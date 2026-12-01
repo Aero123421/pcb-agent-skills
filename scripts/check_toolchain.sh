@@ -1,66 +1,143 @@
 #!/usr/bin/env bash
-# Diagnostic checker for the headless PCB toolchain used by pcb-agent-skills v3.
+# Diagnostic toolchain & per-stage capability checker for pcb-agent-skills v4.
+# Checks KiCad CLI (PCB_KICAD_CLI -> kicad10-cli -> kicad-cli), Python packages
+# (ortools, scipy, numpy, shapely, gerbonara, rtree), and optional CAD/routing/sim CLIs.
+# Supports --json for machine-readable per-stage capability reporting.
 
 set -uo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
-check_bin() {
-  local label="$1"
-  local bin="$2"
-  local required="$3"
-  local path
-  path="$(command -v "$bin" 2>/dev/null || true)"
-  if [[ -n "$path" ]]; then
-    printf "  [OK]       %-24s -> %s\n" "$label" "$path"
-  elif [[ "$required" == "required" ]]; then
-    printf "  [MISSING!] %-24s (REQUIRED)\n" "$label"
-    MISSING_REQ=$((MISSING_REQ + 1))
+JSON_MODE=0
+STRICT_PY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --json) JSON_MODE=1; shift ;;
+    --strict-python) STRICT_PY=1; shift ;;
+    -h|--help)
+      echo "Usage: check_toolchain.sh [--json] [--strict-python]"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+resolve_kicad() {
+  if [[ -n "${PCB_KICAD_CLI:-}" && -x "${PCB_KICAD_CLI}" ]]; then
+    echo "$PCB_KICAD_CLI"
+  elif command -v kicad10-cli >/dev/null 2>&1; then
+    command -v kicad10-cli
+  elif [[ -x "$HOME/.local/bin/kicad10-cli" ]]; then
+    echo "$HOME/.local/bin/kicad10-cli"
+  elif command -v kicad-cli >/dev/null 2>&1; then
+    command -v kicad-cli
   else
-    printf "  [optional] %-24s (not installed)\n" "$label"
+    echo ""
   fi
 }
 
-MISSING_REQ=0
+resolve_py() {
+  if [[ -n "${PCB_TOOLS_PYTHON:-}" && -x "${PCB_TOOLS_PYTHON}" ]]; then
+    echo "$PCB_TOOLS_PYTHON"
+  elif command -v pcb-python >/dev/null 2>&1; then
+    command -v pcb-python
+  else
+    command -v python3 || true
+  fi
+}
 
-echo "=== Core Verification & Grounding Tools ==="
-check_bin "kicad10-cli / kicad-cli" "kicad-cli" "required"
-check_bin "pcb-python (solver env)" "pcb-python" "required"
-check_bin "ngspice" "ngspice" "required"
-check_bin "pdftotext" "pdftotext" "required"
-check_bin "jlc-catalog" "jlc-catalog" "optional"
-check_bin "kicad-sym-pack" "kicad-sym-pack" "optional"
-check_bin "jq" "jq" "optional"
+KICAD_BIN="$(resolve_kicad)"
+PY_BIN="$(resolve_py)"
 
-echo "=== Floorplan, Routing & Analysis Tools ==="
-check_bin "kce" "kce" "optional"
-check_bin "kicad-happy" "kicad-happy" "optional"
-check_bin "pcb-inspector" "pcb-inspector" "optional"
-check_bin "kicadiff" "kicadiff" "optional"
-check_bin "lineforge" "lineforge" "optional"
-check_bin "tracemaker" "tracemaker" "optional"
-check_bin "tracemaker-place" "tracemaker-place" "optional"
-check_bin "krt-route" "krt-route" "optional"
-check_bin "krt-place" "krt-place" "optional"
-check_bin "freerouting-cli" "freerouting-cli" "optional"
-check_bin "gmsh" "gmsh" "optional"
-check_bin "pcb-thermal" "pcb-thermal" "optional"
-
-echo "=== Python Solver & Geometry Packages ==="
-PY_BIN="$(command -v pcb-python 2>/dev/null || command -v python3)"
-"$PY_BIN" - <<'PYEOF'
-for mod in ("ortools", "scipy", "numpy", "yaml", "shapely", "gerbonara", "rtree"):
-    try:
-        m = __import__(mod)
-        ver = getattr(m, "__version__", "ok")
-        print(f"  [OK]       {mod:24s} -> {ver}")
-    except ImportError:
-        print(f"  [missing]  {mod:24s}")
-PYEOF
-
-echo ""
-if [[ "$MISSING_REQ" -gt 0 ]]; then
-  echo "Toolchain check finished with $MISSING_REQ required tool(s) missing."
+if [[ -z "$PY_BIN" ]]; then
+  if [[ "$JSON_MODE" -eq 1 ]]; then
+    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"python3 not found"}'
+  else
+    echo "[MISSING!] python3 not found" >&2
+  fi
   exit 1
 fi
-echo "Toolchain check: ALL REQUIRED TOOLS PRESENT."
-exit 0
+
+"$PY_BIN" - "$JSON_MODE" "$STRICT_PY" "$KICAD_BIN" "$PY_BIN" <<'PYEOF'
+import json, shutil, sys
+
+json_mode = sys.argv[1] == "1"
+strict_py = sys.argv[2] == "1"
+kicad_bin = sys.argv[3]
+py_bin = sys.argv[4]
+
+bins = {
+    "kicad_cli": kicad_bin or None,
+    "python": py_bin or None,
+    "ngspice": shutil.which("ngspice"),
+    "pdftotext": shutil.which("pdftotext"),
+    "jlc_catalog": shutil.which("jlc-catalog"),
+    "kicad_sym_pack": shutil.which("kicad-sym-pack"),
+    "jq": shutil.which("jq"),
+    "kce": shutil.which("kce"),
+    "kicad_happy": shutil.which("kicad-happy"),
+    "pcb_inspector": shutil.which("pcb-inspector"),
+    "kicadiff": shutil.which("kicadiff"),
+    "lineforge": shutil.which("lineforge"),
+    "tracemaker": shutil.which("tracemaker"),
+    "tracemaker_place": shutil.which("tracemaker-place"),
+    "krt_route": shutil.which("krt-route"),
+    "krt_place": shutil.which("krt-place"),
+    "freerouting_cli": shutil.which("freerouting-cli"),
+    "gmsh": shutil.which("gmsh"),
+    "pcb_thermal": shutil.which("pcb-thermal"),
+}
+
+py_mods = {}
+for mod in ("ortools", "scipy", "numpy", "shapely", "gerbonara", "rtree", "yaml"):
+    try:
+        m = __import__(mod)
+        py_mods[mod] = getattr(m, "__version__", "ok")
+    except ImportError:
+        py_mods[mod] = None
+
+stages = {
+    "schematic_datasheet": bool(bins["kicad_cli"] and bins["pdftotext"]),
+    "floorplan_cpsat": bool(py_mods["ortools"] and py_mods["scipy"]),
+    "floorplan_dfm_silk": bool(bins["python"]),
+    "route_automation": bool(bins["tracemaker"] or bins["krt_route"] or bins["freerouting_cli"]),
+    "verify_sentinel_drc": bool(bins["kicad_cli"]),
+    "verify_spice_mc": bool(bins["ngspice"]),
+    "fab_gerber_geometry": bool(py_mods["gerbonara"] and py_mods["shapely"] and py_mods["rtree"]),
+    "fab_jlc_order": bool(bins["python"]),
+}
+
+core_missing = [k for k in ("kicad_cli", "python", "pdftotext") if not bins[k]]
+py_core_missing = [m for m in ("ortools", "scipy", "shapely", "gerbonara", "rtree") if not py_mods[m]]
+failed = bool(core_missing) or (strict_py and bool(py_core_missing))
+
+payload = {
+    "status": "TOOL_MISSING_FAIL_CLOSED" if failed else "OK",
+    "core_missing": core_missing,
+    "python_core_missing": py_core_missing,
+    "binaries": bins,
+    "python_packages": py_mods,
+    "stage_capabilities": stages,
+}
+
+if json_mode:
+    print(json.dumps(payload, indent=2))
+else:
+    print("=== Core & Optional CLI Tools ===")
+    for k, v in bins.items():
+        tag = "[OK]      " if v else ("[MISSING!]" if k in ("kicad_cli", "python", "pdftotext") else "[optional]")
+        print(f"  {tag} {k:20s} -> {v or 'not installed'}")
+    print("\n=== Python Solver & Gerber Packages ===")
+    for k, v in py_mods.items():
+        tag = "[OK]      " if v else "[missing] "
+        print(f"  {tag} {k:20s} -> {v or 'not installed'}")
+    print("\n=== Per-Stage Capability Matrix ===")
+    for k, v in stages.items():
+        print(f"  {'[READY]   ' if v else '[DEGRADED]'} {k}")
+    if failed:
+        print(f"\nToolchain check FAILED: core_missing={core_missing}, py_missing={py_core_missing}")
+    else:
+        print("\nToolchain check: CORE TOOLS PRESENT.")
+
+sys.exit(1 if failed else 0)
+PYEOF

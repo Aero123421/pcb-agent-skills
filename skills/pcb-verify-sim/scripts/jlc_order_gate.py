@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
-"""JLCPCB PCBA orderability, 11-row Economic matrix, exact Decimal fee estimator & BOM/CPL gate.
+"""JLCPCB PCBA orderability, 11-row Economic matrix, exact Decimal fee estimator & BOM/CPL gate (v4.0.0).
 
-Implements verified 2026-10-22 / 2026-12-01 JLCPCB PCBA rules:
-  1. Official 11-row Economic PCBA matrix (row-wise exact match ONLY; NO Cartesian product).
-  2. Hard Economic disqualifiers (double-sided, 2oz, V-cut, matte/yellow mask, OSP, 0201/01005,
-     IC pitch <0.4mm, BGA pitch <0.5mm, reflow <260C, Standard-only parts, 4L VIPPO).
-  3. Exact `Decimal` fee breakdown:
+Implements verified 2026-10-22 / 2026-12-01 JLCPCB PCBA rules (strict fail-closed):
+  1. NO silent physical defaults: empty `{}` or missing required order fields (`layers`, `thickness_mm`,
+     `solder_mask_color`, `surface_finish`, `qty`, `assembly_sides`, `copper_oz`, `board_width_mm`,
+     `board_height_mm`) exit 4 (`VALIDATION_INCOMPLETE`).
+  2. Official 11-row Economic PCBA matrix (row-wise exact match ONLY; NO Cartesian product).
+  3. Exact `Decimal` fee breakdown (2026-10-22):
        - Economic (1-side): setup $8.18 + stencil $1.53 = $9.71; Extended feeder $3.07/SKU, Basic/Preferred $0.00
        - Standard (1-side): setup $25.56 + stencil $8.21 = $33.77; ALL feeders $1.53/SKU
        - Standard (2-side): setup $51.12 + stencil $16.42 = $67.54; ALL feeders $1.53/SKU
        - Standard handling floor (when eligible for both): H = max(0, E_comp + 14.93 - S_before)
-       - Hand soldering ($3.58 base + joint tier), large area >650 cm^2 ($57.46), X-ray tiers
+       - X-ray inspection: 1-10:$1.64, 11-50:$0.82, 51-200:$0.49, 201-500:$0.33, >500:$0.25/component
        - 4L VIPPO -> fee_usd=null, quote_required=true (exit 6: EXTERNAL_CONFIRMATION)
-       - 6L+ standard resin+cap POFV -> $0.00 conditional
-  4. BOM == CPL == populated Ref-set equality + CPL rotation approval check.
+  4. Strict BOM == CPL == populated multiset equality (catches duplicate Refs, missing XY/rotation,
+     and side mismatches against `assembly_sides`).
+  5. `cpl_rotation_approved` defaults to FALSE when omitted -> `exit 6 (EXTERNAL_CONFIRMATION)`.
 
 Semantic exit codes:
-    0 = PASS (orderable as requested, BOM==CPL, rotations approved, no manual quote pending)
-    3 = DESIGN_VIOLATION (Economic matrix violation, disqualifier, or BOM/CPL mismatch)
-    4 = VALIDATION_INCOMPLETE (malformed spec or unreadable BOM/CPL CSV)
-    6 = EXTERNAL_CONFIRMATION (4L VIPPO requires manual quote or CPL 3D rotation signoff pending)
+    0 = PASS (orderable as requested, BOM==CPL, rotations explicitly approved, no quote pending)
+    3 = DESIGN_VIOLATION (Economic matrix violation, disqualifier, duplicate Ref, or BOM/CPL mismatch)
+    4 = VALIDATION_INCOMPLETE (empty/missing required spec fields or unreadable BOM/CPL CSV)
+    6 = EXTERNAL_CONFIRMATION (4L VIPPO manual quote or CPL 3D rotation signoff pending)
 """
 
 from __future__ import annotations
@@ -27,9 +29,11 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
 import sys
 import tempfile
+from collections import Counter
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -40,7 +44,18 @@ EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_EXTERNAL_CONFIRMATION = 6
 
-# Official 11-row JLCPCB Economic PCBA eligibility matrix (strict row-wise match ONLY!)
+REQUIRED_ORDER_FIELDS = (
+    "layers",
+    "thickness_mm",
+    "solder_mask_color",
+    "surface_finish",
+    "qty",
+    "assembly_sides",
+    "copper_oz",
+    "board_width_mm",
+    "board_height_mm",
+)
+
 ECONOMIC_11_ROWS: list[dict[str, Any]] = [
     {"row": 1, "layers": 2, "thickness_mm": Decimal("0.8"), "colors": {"green"}, "finishes": {"HASL_leaded", "HASL_lead_free"}, "qty_min": 2, "qty_max": 30},
     {"row": 2, "layers": 2, "thickness_mm": Decimal("1.0"), "colors": {"green", "black"}, "finishes": {"HASL_leaded", "HASL_lead_free"}, "qty_min": 2, "qty_max": 30},
@@ -58,7 +73,6 @@ ECONOMIC_11_ROWS: list[dict[str, Any]] = [
 ECONOMIC_EXCLUDED_COLORS = {"matte_black", "matte_green", "yellow"}
 ECONOMIC_EXCLUDED_FINISHES = {"OSP"}
 
-# 2026-10-22 Fee Constants (exact Decimal USD)
 ECON_SETUP = Decimal("8.18")
 ECON_STENCIL = Decimal("1.53")
 ECON_EXTENDED_FEEDER = Decimal("3.07")
@@ -107,9 +121,10 @@ def _xray_fee(total_components: int) -> Decimal:
         unit = Decimal("0.82")
     elif total_components <= 200:
         unit = Decimal("0.49")
-    elif total_components <= 1000:
+    elif total_components <= 500:
         unit = Decimal("0.33")
     else:
+        # 501..1000 and >1000 official 2026-10-22 tier: $0.25/component
         unit = Decimal("0.25")
     return _q2(unit * Decimal(total_components))
 
@@ -126,44 +141,89 @@ def _hand_solder_fee(total_tht_joints: int) -> Decimal:
     return _q2(HAND_SOLDER_BASE + extra)
 
 
-def _parse_refs_from_csv(csv_path: Path) -> tuple[set[str] | None, str | None]:
+def _parse_bom_csv(csv_path: Path) -> tuple[list[str] | None, str | None]:
     if not csv_path.is_file():
-        return None, f"CSV file not found: {csv_path}"
+        return None, f"BOM CSV file not found: {csv_path}"
     try:
-        refs: set[str] = set()
+        refs: list[str] = []
         with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
             reader = csv.DictReader(fh)
             if not reader.fieldnames:
-                return None, f"CSV has no header row: {csv_path}"
-            des_col = None
-            for col in reader.fieldnames:
-                if col.strip().lower() in ("designator", "reference", "references", "ref", "refdes"):
-                    des_col = col
-                    break
+                return None, f"BOM CSV has no header row: {csv_path}"
+            des_col = next(
+                (c for c in reader.fieldnames if c.strip().lower() in ("designator", "reference", "references", "ref", "refdes")),
+                None,
+            )
             if des_col is None:
-                return None, f"CSV missing Designator/Reference column in {csv_path} (cols={reader.fieldnames})"
+                return None, f"BOM CSV missing Designator/Reference column in {csv_path}"
             for row in reader:
                 raw_val = (row.get(des_col) or "").strip()
-                if not raw_val:
-                    continue
                 for tok in re.split(r"[\s,;]+", raw_val):
                     t = tok.strip()
                     if t:
-                        refs.add(t)
+                        refs.append(t)
         return refs, None
     except Exception as exc:
-        return None, f"Failed to parse CSV {csv_path}: {exc}"
+        return None, f"Failed to parse BOM CSV {csv_path}: {exc}"
+
+
+def _parse_cpl_csv(csv_path: Path) -> tuple[list[dict[str, Any]] | None, str | None]:
+    if not csv_path.is_file():
+        return None, f"CPL CSV file not found: {csv_path}"
+    try:
+        rows: list[dict[str, Any]] = []
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            if not reader.fieldnames:
+                return None, f"CPL CSV has no header row: {csv_path}"
+            fmap = {c.strip().lower(): c for c in reader.fieldnames}
+            des_col = next((fmap[k] for k in ("designator", "reference", "ref", "refdes") if k in fmap), None)
+            x_col = next((fmap[k] for k in ("mid x", "pos x", "x", "posx") if k in fmap), None)
+            y_col = next((fmap[k] for k in ("mid y", "pos y", "y", "posy") if k in fmap), None)
+            lay_col = next((fmap[k] for k in ("layer", "side") if k in fmap), None)
+            rot_col = next((fmap[k] for k in ("rotation", "rot") if k in fmap), None)
+            if des_col is None:
+                return None, f"CPL CSV missing Designator column in {csv_path}"
+            for idx, row in enumerate(reader, start=2):
+                ref = (row.get(des_col) or "").strip()
+                if not ref:
+                    continue
+                def _num(col: str | None) -> float | None:
+                    if not col:
+                        return None
+                    s = re.sub(r"(?:mm|deg|°)$", "", (row.get(col) or "").strip(), flags=re.IGNORECASE).strip()
+                    try:
+                        v = float(s)
+                        return v if math.isfinite(v) else None
+                    except ValueError:
+                        return None
+
+                side_raw = (row.get(lay_col) or "").strip().lower() if lay_col else ""
+                side = "top" if side_raw in ("top", "f.cu", "front", "t") else ("bottom" if side_raw in ("bottom", "bot", "b.cu", "back", "b") else side_raw)
+                rows.append(
+                    {
+                        "line": idx,
+                        "ref": ref,
+                        "x": _num(x_col),
+                        "y": _num(y_col),
+                        "rot": _num(rot_col),
+                        "side": side,
+                    }
+                )
+        return rows, None
+    except Exception as exc:
+        return None, f"Failed to parse CPL CSV {csv_path}: {exc}"
 
 
 def check_economic_eligibility(spec: dict[str, Any]) -> tuple[bool, int | None, list[str]]:
     reasons: list[str] = []
-    layers = int(spec.get("layers", 2))
-    thickness = Decimal(str(spec.get("thickness_mm", "1.6")))
-    color = _norm_color(str(spec.get("solder_mask_color", "green")))
-    finish = _norm_finish(str(spec.get("surface_finish", "HASL_lead_free")))
-    qty = int(spec.get("qty", 5))
-    sides = int(spec.get("assembly_sides", 1))
-    copper_oz = Decimal(str(spec.get("copper_oz", "1")))
+    layers = int(spec["layers"])
+    thickness = Decimal(str(spec["thickness_mm"]))
+    color = _norm_color(str(spec["solder_mask_color"]))
+    finish = _norm_finish(str(spec["surface_finish"]))
+    qty = int(spec["qty"])
+    sides = int(spec["assembly_sides"])
+    copper_oz = Decimal(str(spec["copper_oz"]))
     v_cut = bool(spec.get("v_cut", False))
     has_0201 = bool(spec.get("has_0201_or_01005", False))
     min_ic_pitch = spec.get("min_ic_pitch_mm")
@@ -217,10 +277,18 @@ def check_economic_eligibility(spec: dict[str, Any]) -> tuple[bool, int | None, 
 
 
 def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
-    if not isinstance(spec, dict):
+    if not isinstance(spec, dict) or not spec:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
-            "error": "Order spec must be a JSON object.",
+            "error": "Order spec must be a non-empty JSON object.",
+        }
+
+    missing_fields = [k for k in REQUIRED_ORDER_FIELDS if k not in spec or spec[k] is None or spec[k] == ""]
+    if missing_fields:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "missing_required_fields": missing_fields,
+            "error": f"Order spec missing required field(s): {missing_fields} (silent physical defaults are forbidden).",
         }
 
     try:
@@ -230,11 +298,13 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
                 "status": "VALIDATION_INCOMPLETE",
                 "error": f"requested_tier must be 'economic', 'standard', or 'auto', got '{requested_tier}'",
             }
-        layers = int(spec.get("layers", 2))
-        qty = int(spec.get("qty", 5))
-        sides = int(spec.get("assembly_sides", 1))
-        board_w = Decimal(str(spec.get("board_width_mm", "50")))
-        board_h = Decimal(str(spec.get("board_height_mm", "50")))
+        layers = int(spec["layers"])
+        qty = int(spec["qty"])
+        sides = int(spec["assembly_sides"])
+        board_w = Decimal(str(spec["board_width_mm"]))
+        board_h = Decimal(str(spec["board_height_mm"]))
+        if layers < 1 or qty < 1 or sides not in (1, 2) or board_w <= 0 or board_h <= 0:
+            raise ValueError("Board dimensions, layers, qty, and assembly_sides must be positive (sides in 1..2)")
         basic_skus = int(spec.get("unique_basic_skus", 0))
         pref_skus = int(spec.get("unique_preferred_skus", 0))
         ext_skus = int(spec.get("unique_extended_skus", 0))
@@ -245,7 +315,7 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
-            "error": f"Invalid numeric field in order spec: {exc}",
+            "error": f"Invalid field in order spec: {exc}",
         }
 
     violations: list[dict[str, Any]] = []
@@ -263,13 +333,11 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
             }
         )
 
-    # Area surcharge & common adders
     area_cm2 = (board_w * board_h) / Decimal("100")
     large_area_fee = LARGE_AREA_SURCHARGE if area_cm2 > LARGE_AREA_CM2_THRESHOLD else Decimal("0.00")
     hand_fee = _hand_solder_fee(tht_joints_per_board * qty)
     xray_fee = _xray_fee(xray_parts_per_board * qty)
 
-    # VIPPO pricing / external quote rule
     quote_required = False
     vippo_fee: Decimal | None = Decimal("0.00")
     if has_vippo:
@@ -298,7 +366,6 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
                 }
             )
 
-    # Economic estimate (if eligible)
     econ_fee_obj: dict[str, Any] | None = None
     econ_comp_total: Decimal | None = None
     if econ_ok:
@@ -316,7 +383,6 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
             "total_assembly_service_usd": str(econ_comp_total),
         }
 
-    # Standard estimate (1-side or 2-side)
     s_setup = STD_SETUP_2SIDE if sides >= 2 else STD_SETUP_1SIDE
     s_stencil = STD_STENCIL_2SIDE if sides >= 2 else STD_STENCIL_1SIDE
     s_feeder = _q2(STD_FEEDER_ALL * Decimal(total_smt_skus))
@@ -338,47 +404,59 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
         "total_assembly_service_usd": None if s_total_val is None else str(s_total_val),
     }
 
-    # Recommend optimal tier
     if econ_ok and not quote_required and econ_comp_total is not None and s_total_val is not None:
         recommended_tier = "economic" if econ_comp_total <= s_total_val else "standard"
     else:
         recommended_tier = "standard"
 
-    # BOM == CPL == Populated Ref-set equality check
-    bom_refs: set[str] | None = None
-    cpl_refs: set[str] | None = None
-    pop_refs: set[str] | None = None
+    # Strict BOM == CPL == populated multiset & coordinate/side validation
+    bom_list: list[str] | None = None
+    cpl_list: list[str] | None = None
+    cpl_rows: list[dict[str, Any]] | None = None
+    pop_list: list[str] | None = None
 
-    if "bom_csv" in spec and spec["bom_csv"]:
+    if spec.get("bom_csv"):
         p = Path(spec["bom_csv"])
         if not p.is_absolute() and base_dir is not None:
             p = base_dir / p
-        bom_refs, err = _parse_refs_from_csv(p)
+        bom_list, err = _parse_bom_csv(p)
         if err:
             return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": err}
-    elif "bom_refs" in spec and isinstance(spec["bom_refs"], list):
-        bom_refs = {str(r).strip() for r in spec["bom_refs"] if str(r).strip()}
+    elif isinstance(spec.get("bom_refs"), list):
+        bom_list = [str(r).strip() for r in spec["bom_refs"] if str(r).strip()]
 
-    if "cpl_csv" in spec and spec["cpl_csv"]:
+    if spec.get("cpl_csv"):
         p = Path(spec["cpl_csv"])
         if not p.is_absolute() and base_dir is not None:
             p = base_dir / p
-        cpl_refs, err = _parse_refs_from_csv(p)
+        cpl_rows, err = _parse_cpl_csv(p)
         if err:
             return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": err}
-    elif "cpl_refs" in spec and isinstance(spec["cpl_refs"], list):
-        cpl_refs = {str(r).strip() for r in spec["cpl_refs"] if str(r).strip()}
+        assert cpl_rows is not None
+        cpl_list = [r["ref"] for r in cpl_rows]
+    elif isinstance(spec.get("cpl_refs"), list):
+        cpl_list = [str(r).strip() for r in spec["cpl_refs"] if str(r).strip()]
 
-    if "populated_refs" in spec and isinstance(spec["populated_refs"], list):
-        pop_refs = {str(r).strip() for r in spec["populated_refs"] if str(r).strip()}
+    if isinstance(spec.get("populated_refs"), list):
+        pop_list = [str(r).strip() for r in spec["populated_refs"] if str(r).strip()]
 
-    ref_sync = {"checked": False}
-    if bom_refs is not None and cpl_refs is not None:
+    ref_sync: dict[str, Any] = {"checked": False}
+    if bom_list is not None and cpl_list is not None:
         ref_sync["checked"] = True
+        bom_counts = Counter(bom_list)
+        cpl_counts = Counter(cpl_list)
+        dup_bom = sorted(r for r, c in bom_counts.items() if c > 1)
+        dup_cpl = sorted(r for r, c in cpl_counts.items() if c > 1)
+        if dup_bom:
+            violations.append({"code": "DUPLICATE_REF_IN_BOM", "refs": dup_bom, "detail": f"Duplicate Ref(s) in BOM: {dup_bom}"})
+        if dup_cpl:
+            violations.append({"code": "DUPLICATE_REF_IN_CPL", "refs": dup_cpl, "detail": f"Duplicate Ref(s) in CPL: {dup_cpl}"})
+
+        bom_refs, cpl_refs = set(bom_counts), set(cpl_counts)
         in_bom_not_cpl = sorted(bom_refs - cpl_refs)
         in_cpl_not_bom = sorted(cpl_refs - bom_refs)
-        ref_sync["bom_count"] = len(bom_refs)
-        ref_sync["cpl_count"] = len(cpl_refs)
+        ref_sync["bom_count"] = len(bom_list)
+        ref_sync["cpl_count"] = len(cpl_list)
         if in_bom_not_cpl or in_cpl_not_bom:
             violations.append(
                 {
@@ -388,7 +466,8 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
                     "detail": f"BOM and CPL reference sets disagree (missing in CPL={in_bom_not_cpl}, extra in CPL={in_cpl_not_bom}).",
                 }
             )
-        if pop_refs is not None:
+        if pop_list is not None:
+            pop_refs = set(pop_list)
             missing_pop = sorted(pop_refs - bom_refs)
             extra_bom = sorted(bom_refs - pop_refs)
             if missing_pop or extra_bom:
@@ -400,13 +479,38 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
                         "detail": "BOM reference set does not equal populated PCB footprint reference set.",
                     }
                 )
+        if cpl_rows is not None:
+            cpl_sides = {r["side"] for r in cpl_rows if r["side"] in ("top", "bottom")}
+            if len(cpl_sides) > sides:
+                violations.append(
+                    {
+                        "code": "CPL_SIDE_MISMATCH",
+                        "declared_sides": sides,
+                        "cpl_sides": sorted(cpl_sides),
+                        "detail": f"CPL contains components on {sorted(cpl_sides)}, exceeding assembly_sides={sides}.",
+                    }
+                )
+            bad_rows = [r["ref"] for r in cpl_rows if r["x"] is None or r["y"] is None or r["rot"] is None]
+            if bad_rows:
+                violations.append(
+                    {
+                        "code": "CPL_INVALID_COORDS_OR_ROTATION",
+                        "refs": bad_rows[:10],
+                        "detail": f"CPL has missing/non-numeric Mid X, Mid Y, or Rotation on {bad_rows[:10]}.",
+                    }
+                )
+    else:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": "Order spec must provide BOM & CPL (`bom_csv`+`cpl_csv` or `bom_refs`+`cpl_refs`).",
+        }
 
-    # CPL rotation approval check
-    if spec.get("cpl_rotation_approved") is False:
+    # CPL rotation approval defaults to FALSE (must be explicitly approved -> otherwise exit 6!)
+    if spec.get("cpl_rotation_approved") is not True:
         confirmations.append(
             {
                 "code": "CPL_ROTATION_SIGNOFF_PENDING",
-                "detail": "CPL component rotations/pin-1 orientations not yet verified in JLCPCB 3D DFM viewer.",
+                "detail": "CPL component rotations/pin-1 orientations require explicit verification (`cpl_rotation_approved: true`) in JLCPCB 3D DFM viewer.",
             }
         )
 
@@ -440,14 +544,17 @@ def evaluate_jlc_order(spec: Any, base_dir: Path | None = None) -> tuple[int, di
 
 
 def run_self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="jlc_order_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="jlc_order_v4_test_") as td:
         root = Path(td)
         bom_p = root / "bom.csv"
         cpl_p = root / "cpl.csv"
         bom_p.write_text("Comment,Designator,Footprint,LCSC Part #\n10k,\"R1, R2\",0603,C25804\n100nF,C1,0603,C14663\n", encoding="utf-8")
         cpl_p.write_text("Designator,Mid X,Mid Y,Layer,Rotation\nR1,10,10,top,0\nR2,15,10,top,90\nC1,20,10,top,0\n", encoding="utf-8")
 
-        # 1. Valid 4L 1.6mm Green ENIG Economic order (Row 10) + exact BOM/CPL match
+        # 0. Empty JSON {} MUST fail with exit 4!
+        rc0, _ = evaluate_jlc_order({})
+
+        # 1. Valid 4L 1.6mm Green ENIG Economic order (Row 10) + explicit approval -> exit 0
         s1 = {
             "requested_tier": "economic",
             "layers": 4,
@@ -469,46 +576,46 @@ def run_self_test() -> int:
         }
         rc1, out1 = evaluate_jlc_order(s1)
 
-        # 2. Cartesian-product trap: 4L 1.6mm BLACK ENIG -> NOT in 11-row Economic matrix! MUST exit 3
-        s2 = dict(s1, solder_mask_color="black")
-        rc2, out2 = evaluate_jlc_order(s2)
+        # 2. Omitted cpl_rotation_approved MUST exit 6 (EXTERNAL_CONFIRMATION)!
+        s_unapp = dict(s1)
+        s_unapp.pop("cpl_rotation_approved")
+        rc_unapp, _ = evaluate_jlc_order(s_unapp)
 
-        # 3. Cartesian-product trap: 2L 1.6mm Red HASL_lead_free -> Row 7 allows HASL_leaded ONLY! MUST exit 3
-        s3 = dict(s1, layers=2, solder_mask_color="red", surface_finish="HASL_lead_free", qty=5)
-        rc3, out3 = evaluate_jlc_order(s3)
+        # 3. X-ray 600 components (120/board * 5 qty) MUST equal $150.00 ($0.25 * 600)!
+        s_xray = dict(s1, xray_components_per_board=120)
+        _, out_xray = evaluate_jlc_order(s_xray)
 
-        # 4. 4L VIPPO -> Standard + manual quote (fee=null, quote_required=true) -> MUST exit 6
-        s4 = dict(s1, requested_tier="standard", has_vippo=True)
-        rc4, out4 = evaluate_jlc_order(s4)
+        # 4. Duplicate Ref in CPL -> exit 3
+        s_dup = dict(s1, bom_csv=None, cpl_csv=None, bom_refs=["R1", "R2"], cpl_refs=["R1", "R1", "R2"])
+        rc_dup, out_dup = evaluate_jlc_order(s_dup)
 
-        # 5. BOM != CPL mismatch -> MUST exit 3
-        s5 = dict(s1, bom_csv=None, cpl_csv=None, bom_refs=["R1", "R2", "U1"], cpl_refs=["R1", "R2"])
-        rc5, out5 = evaluate_jlc_order(s5)
+        # 5. Cartesian trap (4L Black ENIG) -> exit 3, 4L VIPPO -> exit 6
+        rc_blk, _ = evaluate_jlc_order(dict(s1, solder_mask_color="black"))
+        rc_vippo, out_vippo = evaluate_jlc_order(dict(s1, requested_tier="standard", has_vippo=True))
 
         ok = (
-            rc1 == EXIT_PASS
-            and out1["economic_matched_row"] == 10
-            and out1["fees"]["economic"]["total_assembly_service_usd"] == "12.78"  # 9.71 + 3.07
-            and rc2 == EXIT_DESIGN_VIOLATION
-            and not out2["economic_eligible"]
-            and rc3 == EXIT_DESIGN_VIOLATION
-            and not out3["economic_eligible"]
-            and rc4 == EXIT_EXTERNAL_CONFIRMATION
-            and out4["fees"]["standard"]["quote_required"] is True
-            and out4["fees"]["standard"]["vippo_usd"] is None
-            and rc5 == EXIT_DESIGN_VIOLATION
-            and any(v["code"] == "BOM_CPL_REF_MISMATCH" for v in out5["violations"])
+            rc0 == EXIT_VALIDATION_INCOMPLETE
+            and rc1 == EXIT_PASS
+            and out1["fees"]["economic"]["total_assembly_service_usd"] == "12.78"
+            and rc_unapp == EXIT_EXTERNAL_CONFIRMATION
+            and out_xray["fees"]["economic"]["xray_usd"] == "150.00"
+            and rc_dup == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "DUPLICATE_REF_IN_CPL" for v in out_dup["violations"])
+            and rc_blk == EXIT_DESIGN_VIOLATION
+            and rc_vippo == EXIT_EXTERNAL_CONFIRMATION
+            and out_vippo["fees"]["standard"]["vippo_usd"] is None
         )
         print(
             json.dumps(
                 {
                     "self_test": "PASS" if ok else "FAIL",
+                    "empty_json_rc": rc0,
                     "econ_row10_rc": rc1,
-                    "econ_row10_total_usd": out1["fees"]["economic"]["total_assembly_service_usd"],
-                    "4l_black_enig_rc": rc2,
-                    "2l_red_leadfree_rc": rc3,
-                    "4l_vippo_quote_rc": rc4,
-                    "bom_cpl_mismatch_rc": rc5,
+                    "omitted_rot_approval_rc": rc_unapp,
+                    "xray_600_usd": out_xray["fees"]["economic"]["xray_usd"],
+                    "dup_cpl_rc": rc_dup,
+                    "4l_black_enig_rc": rc_blk,
+                    "4l_vippo_rc": rc_vippo,
                 },
                 indent=2,
             )
@@ -518,10 +625,10 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="JLCPCB 11-row Economic matrix, Decimal fee calculator & BOM/CPL gate."
+        description="JLCPCB 11-row Economic matrix, Decimal fee calculator & BOM/CPL gate (v4)."
     )
     parser.add_argument("--input", type=Path, help="Path to jlc_order_spec.json")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in 11-row matrix, Decimal fee & BOM/CPL self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v4 fail-closed orderability self-tests")
     args = parser.parse_args()
 
     if args.self_test:

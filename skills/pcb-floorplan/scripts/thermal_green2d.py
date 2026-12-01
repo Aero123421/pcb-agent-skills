@@ -171,27 +171,45 @@ def evaluate_thermal(spec: dict[str, Any], strict_cooling: bool = False) -> tupl
 
     sources = []
     total_power = 0.0
-    for s in sources_raw:
-        p_w = float(s.get("power_w", -1.0))
-        if not math.isfinite(p_w) or p_w < 0.0:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid power_w on {s.get('ref')}"}
+    for idx, s in enumerate(sources_raw):
+        if not isinstance(s, dict):
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Source at index {idx} is not an object."}
+        try:
+            p_w = float(s.get("power_w", -1.0))
+            x_mm_v = float(s["x_mm"])
+            y_mm_v = float(s["y_mm"])
+            max_t_v = float(s.get("max_temp_c", max_board_temp))
+            if "r0_mm" in s:
+                r0_mm_v = float(s["r0_mm"])
+                if not (math.isfinite(r0_mm_v) and r0_mm_v > 0.0):
+                    raise ValueError(f"Invalid r0_mm={r0_mm_v}")
+                r0_m = r0_mm_v * 1e-3
+            else:
+                w_mm_v = float(s.get("width_mm", 3.0))
+                h_mm_v = float(s.get("height_mm", 3.0))
+                if not (math.isfinite(w_mm_v) and math.isfinite(h_mm_v) and w_mm_v > 0.0 and h_mm_v > 0.0):
+                    raise ValueError(f"Invalid source width/height=({w_mm_v}, {h_mm_v})")
+                r0_m = max(math.sqrt(max((w_mm_v * 1e-3) * (h_mm_v * 1e-3), 1e-8) / math.pi), 0.25e-3)
+        except Exception as exc:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid source {s.get('ref', idx)}: {exc}"}
+        if not (math.isfinite(p_w) and p_w >= 0.0 and math.isfinite(x_mm_v) and math.isfinite(y_mm_v) and math.isfinite(max_t_v)):
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Non-finite parameter on source {s.get('ref', idx)}"}
+        if x_mm_v < 0.0 or x_mm_v > lx_mm or y_mm_v < 0.0 or y_mm_v > ly_mm:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "error": f"Source {s.get('ref', idx)} at ({x_mm_v}, {y_mm_v}) is outside board bounds [0..{lx_mm}] x [0..{ly_mm}].",
+            }
         total_power += p_w
-        x_m = float(s["x_mm"]) * 1e-3
-        y_m = float(s["y_mm"]) * 1e-3
-        if "r0_mm" in s:
-            r0_m = float(s["r0_mm"]) * 1e-3
-        else:
-            w_m = float(s.get("width_mm", 3.0)) * 1e-3
-            h_m = float(s.get("height_mm", 3.0)) * 1e-3
-            r0_m = max(math.sqrt(max(w_m * h_m, 1e-8) / math.pi), 0.25e-3)
+        x_m = x_mm_v * 1e-3
+        y_m = y_mm_v * 1e-3
         sources.append(
             {
-                "ref": str(s["ref"]),
+                "ref": str(s.get("ref", f"SRC_{idx}")),
                 "x_m": x_m,
                 "y_m": y_m,
                 "r0_m": r0_m,
                 "power_w": p_w,
-                "max_temp_c": float(s.get("max_temp_c", max_board_temp)),
+                "max_temp_c": max_t_v,
                 "img_x": _image_coords_1d(x_m, lx, image_order),
                 "img_y": _image_coords_1d(y_m, ly, image_order),
             }

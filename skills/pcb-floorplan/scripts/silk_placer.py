@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Deterministic 'Zero Silkscreen-on-Pad' auditor & placer for KiCad .kicad_pcb files.
+"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & placer for KiCad .kicad_pcb (v4.0.0).
 
-Enforces clean, manufacturable silkscreen typography:
+Enforces clean, readable, manufacturable silkscreen typography:
   - Zero overlap between visible silkscreen text and solder-mask openings (+ 0.20 mm buffer).
+  - Zero overlap with OTHER component bodies (`F.Fab`/`B.Fab` + `F.CrtYd`/`B.CrtYd`), large
+    module/connector housings (>= 6 mm), or board keepout zones (e.g. RF antenna corridors).
+  - Minimum 0.30 mm edge-to-edge clearance between any two visible silkscreen labels.
   - Minimum 0.50 mm inset from Edge.Cuts board outline.
-  - Minimum character height >= 1.00 mm and stroke thickness >= 0.15 mm (JLCPCB safe spec).
+  - Minimum character height >= 1.00 mm and stroke thickness >= 0.15 mm.
   - Readable orthogonal orientation only (0° or 90°; never upside-down 180°/270°).
-  - Zero text-to-text collisions, placed on a 0.10 mm grid with priority:
-      1. Rating / Polarity / Pin1 markers (highest, never hidden)
-      2. Block / Connector labels
-      3. Reference designators (RefDes)
+  - Anti-cheat guard: deleting all visible silkscreen on a populated board exits 3 (`SILK_MISSING_ALL_LABELS`).
+  - Atomic `--apply`: writes to a temp file and swaps only after verification.
 
 Semantic exit codes:
     0 = PASS (zero silkscreen collisions, fab-min compliant, readable)
-    3 = DESIGN_VIOLATION (silkscreen on pad/mask, near edge, below fab min, or colliding)
+    3 = DESIGN_VIOLATION (silk on pad/body/keepout, label collision, near edge, below fab min, or deleted)
     4 = VALIDATION_INCOMPLETE (missing/unparseable PCB or missing Edge.Cuts outline)
 """
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -35,6 +37,7 @@ EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 
 MASK_BUFFER_MM = 0.20
+TEXT_GAP_MM = 0.30
 EDGE_INSET_MM = 0.50
 MIN_FONT_HEIGHT_MM = 1.00
 MIN_FONT_STROKE_MM = 0.15
@@ -134,8 +137,14 @@ def _inv_rot_pt(dx: float, dy: float, deg: float) -> tuple[float, float]:
     return _rot_pt(dx, dy, -deg)
 
 
-def _rect_overlaps(a: tuple[float, float, float, float], b: tuple[float, float, float, float], tol: float = 1e-4) -> bool:
-    return not (a[2] <= b[0] + tol or b[2] <= a[0] + tol or a[3] <= b[1] + tol or b[3] <= a[1] + tol)
+def _rect_overlaps(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 0.0) -> bool:
+    tol = 1e-4
+    return not (
+        a[2] + pad <= b[0] + tol
+        or b[2] + pad <= a[0] + tol
+        or a[3] + pad <= b[1] + tol
+        or b[3] + pad <= a[1] + tol
+    )
 
 
 def _text_bbox(cx: float, cy: float, text: str, font_w: float, font_h: float, stroke: float, angle: float) -> tuple[float, float, float, float]:
@@ -204,7 +213,6 @@ def _extract_outline(pcb_node: SNode) -> tuple[float, float, float, float] | Non
 
 
 def _priority_of(label_text: str, is_ref: bool, fp_ref: str) -> int:
-    # Lower number = higher priority: 1=rating/polarity/Pin1, 2=block/connector, 3=RefDes
     up = label_text.upper()
     if any(k in up for k in ("+", "-", "GND", "VIN", "VOUT", "VCC", "HIGH", "HV", "PIN1", "5V", "12V", "24V", "3V3", "3.3V")):
         return 1
@@ -214,11 +222,19 @@ def _priority_of(label_text: str, is_ref: bool, fp_ref: str) -> int:
 
 
 @dataclass
+class BodyObstacle:
+    ref: str
+    side: str
+    bbox: tuple[float, float, float, float]
+    blocks_own_label: bool
+
+
+@dataclass
 class SilkItem:
     node: SNode
     at_node: SNode | None
-    kind: str  # "fp_property", "fp_text", "gr_text"
-    side: str  # "F" or "B"
+    kind: str
+    side: str
     text: str
     fp_ref: str
     fp_x: float
@@ -238,17 +254,46 @@ class SilkItem:
 def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
     tuple[float, float, float, float] | None,
     dict[str, list[tuple[float, float, float, float]]],
+    dict[str, list[BodyObstacle]],
+    dict[str, list[tuple[float, float, float, float]]],
     list[SilkItem],
 ]:
     outline = _extract_outline(pcb_node)
     mask_keepouts: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
+    body_obstacles: dict[str, list[BodyObstacle]] = {"F": [], "B": []}
+    zone_keepouts: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
     silk_items: list[SilkItem] = []
 
     for c in pcb_node.items[1:]:
         if not isinstance(c, SNode):
             continue
+
+        # Board keepout zones (e.g., RF antenna keepouts, copper/silk keepout corridors)
+        if c.tag == "zone" and _child(c, "keepout") is not None:
+            poly = _child(c, "polygon")
+            pts = _child(poly, "pts") if poly else None
+            if pts:
+                xs = [float(xy.items[1]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
+                ys = [float(xy.items[2]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
+                if xs and ys:
+                    zbox = (min(xs), min(ys), max(xs), max(ys))
+                    lay_c = _child(c, "layer")
+                    lays_c = _child(c, "layers")
+                    zlayers = set()
+                    if lay_c and len(lay_c.items) >= 2:
+                        zlayers.add(str(lay_c.items[1]))
+                    if lays_c:
+                        zlayers |= {str(x) for x in lays_c.items[1:]}
+                    if not zlayers or any(l.startswith("F.") or l.startswith("*") for l in zlayers):
+                        zone_keepouts["F"].append(zbox)
+                    if not zlayers or any(l.startswith("B.") or l.startswith("*") for l in zlayers):
+                        zone_keepouts["B"].append(zbox)
+            continue
+
         if c.tag in ("footprint", "module"):
             fx, fy, fang = _at_of(c)
+            flay_c = _child(c, "layer")
+            fside = "B" if (flay_c and len(flay_c.items) >= 2 and str(flay_c.items[1]).startswith("B.")) else "F"
             fp_ref = ""
             for prop in _children(c, "property"):
                 if len(prop.items) >= 3 and str(prop.items[1]) == "Reference":
@@ -262,6 +307,9 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
 
             pxs: list[float] = []
             pys: list[float] = []
+            fxs: list[float] = []
+            fys: list[float] = []
+
             for p in _children(c, "pad"):
                 plx, ply, pang = _at_of(p)
                 sz = _child(p, "size")
@@ -287,9 +335,43 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                 if "B.Mask" in layers or "*.Mask" in layers:
                     mask_keepouts["B"].append(kbox)
 
-            fp_bbox = (min(pxs), min(pys), max(pxs), max(pys)) if pxs else (fx - 0.5, fy - 0.5, fx + 0.5, fy + 0.5)
+            # Extract Fab / Courtyard body geometry as obstacle
+            for gtag in ("fp_line", "fp_rect", "fp_poly"):
+                for gnode in _children(c, gtag):
+                    gl = _child(gnode, "layer")
+                    gl_s = str(gl.items[1]) if gl and len(gl.items) >= 2 else ""
+                    if gl_s.endswith((".Fab", ".CrtYd")):
+                        for ptag in ("start", "end"):
+                            pt = _child(gnode, ptag)
+                            if pt and len(pt.items) >= 3:
+                                rx, ry = _rot_pt(float(pt.items[1]), float(pt.items[2]), fang)
+                                fxs.append(fx + rx)
+                                fys.append(fy + ry)
+                        pts = _child(gnode, "pts")
+                        if pts:
+                            for xy in _children(pts, "xy"):
+                                if len(xy.items) >= 3:
+                                    rx, ry = _rot_pt(float(xy.items[1]), float(xy.items[2]), fang)
+                                    fxs.append(fx + rx)
+                                    fys.append(fy + ry)
 
-            # Inspect footprint properties and fp_text on silkscreen layers
+            all_xs = pxs + fxs
+            all_ys = pys + fys
+            fp_bbox = (min(all_xs), min(all_ys), max(all_xs), max(all_ys)) if all_xs else (fx - 0.5, fy - 0.5, fx + 0.5, fy + 0.5)
+            if fxs and fys:
+                body_box = (min(fxs), min(fys), max(fxs), max(fys))
+                bw_b = body_box[2] - body_box[0]
+                bh_b = body_box[3] - body_box[1]
+                # Large housings (>= 6 mm on either axis: modules, USB-C, MicroSD, FPC) block even their OWN labels
+                body_obstacles[fside].append(
+                    BodyObstacle(
+                        ref=fp_ref,
+                        side=fside,
+                        bbox=body_box,
+                        blocks_own_label=(max(bw_b, bh_b) >= 6.0),
+                    )
+                )
+
             for tag_kind in ("property", "fp_text"):
                 for tnode in _children(c, tag_kind):
                     if len(tnode.items) < 3 or _is_hidden(tnode):
@@ -365,7 +447,7 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                 )
             )
 
-    return outline, mask_keepouts, silk_items
+    return outline, mask_keepouts, body_obstacles, zone_keepouts, silk_items
 
 
 def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
@@ -377,7 +459,7 @@ def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
     if pcb_node is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
 
-    outline, mask_keepouts, items = _extract_board_silk_and_keepouts(pcb_node)
+    outline, mask_keepouts, body_obstacles, zone_keepouts, items = _extract_board_silk_and_keepouts(pcb_node)
     if outline is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
     bx0, by0, bx1, by1 = outline
@@ -393,6 +475,7 @@ def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
                 "detail": "Board has footprints but ZERO visible silkscreen labels (deleting all silkscreen to score 0 collisions is forbidden).",
             }
         )
+
     boxes_by_side: dict[str, list[tuple[SilkItem, tuple[float, float, float, float]]]] = {"F": [], "B": []}
 
     for it in items:
@@ -453,19 +536,49 @@ def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
                 )
                 break
 
+        for obs in body_obstacles[it.side]:
+            if obs.ref == it.fp_ref and not obs.blocks_own_label:
+                continue
+            if _rect_overlaps(tb, obs.bbox):
+                violations.append(
+                    {
+                        "code": "SILK_OVER_COMPONENT_BODY",
+                        "text": it.text,
+                        "ref": it.fp_ref,
+                        "occluded_by": obs.ref,
+                        "side": it.side,
+                        "detail": f"Silk text '{it.text}' lies inside component body/housing of {obs.ref} (hidden after assembly).",
+                    }
+                )
+                break
+
+        for zbox in zone_keepouts[it.side]:
+            if _rect_overlaps(tb, zbox):
+                violations.append(
+                    {
+                        "code": "SILK_IN_KEEPOUT_ZONE",
+                        "text": it.text,
+                        "ref": it.fp_ref,
+                        "side": it.side,
+                        "detail": f"Silk text '{it.text}' intrudes into a board keepout zone (e.g. RF antenna corridor).",
+                    }
+                )
+                break
+
     for side, side_boxes in boxes_by_side.items():
         for i in range(len(side_boxes)):
             it_a, box_a = side_boxes[i]
             for j in range(i + 1, len(side_boxes)):
                 it_b, box_b = side_boxes[j]
-                if _rect_overlaps(box_a, box_b):
+                if _rect_overlaps(box_a, box_b, pad=TEXT_GAP_MM / 2.0):
                     violations.append(
                         {
                             "code": "SILK_TEXT_OVERLAP",
                             "side": side,
                             "text_a": it_a.text,
                             "text_b": it_b.text,
-                            "detail": f"Silk texts '{it_a.text}' and '{it_b.text}' overlap on {side}.SilkS.",
+                            "min_gap_mm": TEXT_GAP_MM,
+                            "detail": f"Silk texts '{it_a.text}' and '{it_b.text}' violate {TEXT_GAP_MM:.2f} mm min spacing on {side}.SilkS.",
                         }
                     )
 
@@ -494,19 +607,18 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
     if pcb_node is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
 
-    outline, mask_keepouts, items = _extract_board_silk_and_keepouts(pcb_node)
+    outline, mask_keepouts, body_obstacles, zone_keepouts, items = _extract_board_silk_and_keepouts(pcb_node)
     if outline is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
     bx0, by0, bx1, by1 = outline
 
-    # Sort by priority (1=rating/polarity > 2=block/connector > 3=RefDes), deterministic tie-break
     ordered = sorted(items, key=lambda x: (x.priority, x.side, x.fp_ref, x.text))
     placed_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
     replacements: list[tuple[int, int, str]] = []
     moved = 0
     unplaceable: list[dict[str, Any]] = []
 
-    def is_valid(side: str, box: tuple[float, float, float, float]) -> bool:
+    def is_valid(it: SilkItem, box: tuple[float, float, float, float]) -> bool:
         if (
             box[0] < bx0 + EDGE_INSET_MM
             or box[2] > bx1 - EDGE_INSET_MM
@@ -514,40 +626,43 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
             or box[3] > by1 - EDGE_INSET_MM
         ):
             return False
-        for kb in mask_keepouts[side]:
+        for kb in mask_keepouts[it.side]:
             if _rect_overlaps(box, kb):
                 return False
-        for pb in placed_boxes[side]:
-            if _rect_overlaps(box, pb):
+        for obs in body_obstacles[it.side]:
+            if obs.ref == it.fp_ref and not obs.blocks_own_label:
+                continue
+            if _rect_overlaps(box, obs.bbox):
+                return False
+        for zbox in zone_keepouts[it.side]:
+            if _rect_overlaps(box, zbox):
+                return False
+        for pb in placed_boxes[it.side]:
+            if _rect_overlaps(box, pb, pad=TEXT_GAP_MM / 2.0):
                 return False
         return True
 
     for it in ordered:
-        # Enforce safe font metrics in calculation (and if placing)
         fw = max(it.fw, MIN_FONT_HEIGHT_MM)
         fh = max(it.fh, MIN_FONT_HEIGHT_MM)
         th = max(it.stroke, MIN_FONT_STROKE_MM)
 
-        # Keep board-level gr_text fixed if valid
         cur_ang = 0.0 if round(it.world_angle % 360.0, 1) not in (0.0, 90.0) else round(it.world_angle % 360.0, 1)
         cur_box = _text_bbox(it.wx, it.wy, it.text, fw, fh, th, cur_ang)
         if it.kind == "gr_text":
             placed_boxes[it.side].append(cur_box)
             continue
 
-        if is_valid(it.side, cur_box) and round(it.world_angle % 360.0, 1) in (0.0, 90.0):
+        if is_valid(it, cur_box) and round(it.world_angle % 360.0, 1) in (0.0, 90.0):
             placed_boxes[it.side].append(cur_box)
             continue
 
-        # Search expanding N/S/E/W + diagonal offsets around footprint bbox on 0.1 mm grid, angles 0° and 90°
         fbx0, fby0, fbx1, fby1 = it.fp_bbox
         fcx = 0.5 * (fbx0 + fbx1)
         fcy = 0.5 * (fby0 + fby1)
-        half_w = 0.5 * (fbx1 - fbx0)
-        half_h = 0.5 * (fby1 - fby0)
 
         found: tuple[float, float, float, tuple[float, float, float, float]] | None = None
-        for ring in [0.4, 0.8, 1.2, 1.8, 2.5, 3.5, 5.0, 7.0]:
+        for ring in [0.4, 0.8, 1.2, 1.8, 2.5, 3.5, 5.0, 7.0, 9.5]:
             if found is not None:
                 break
             for ang in (0.0, 90.0):
@@ -557,10 +672,10 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
                 tw = 0.5 * (tb0[2] - tb0[0])
                 th_box = 0.5 * (tb0[3] - tb0[1])
                 candidates = [
-                    (fcx, fby0 - th_box - ring),  # North
-                    (fcx, fby1 + th_box + ring),  # South
-                    (fbx1 + tw + ring, fcy),      # East
-                    (fbx0 - tw - ring, fcy),      # West
+                    (fcx, fby0 - th_box - ring),
+                    (fcx, fby1 + th_box + ring),
+                    (fbx1 + tw + ring, fcy),
+                    (fbx0 - tw - ring, fcy),
                     (fbx1 + tw + ring, fby0 - th_box - ring),
                     (fbx0 - tw - ring, fby0 - th_box - ring),
                     (fbx1 + tw + ring, fby1 + th_box + ring),
@@ -569,7 +684,7 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
                 for cx, cy in candidates:
                     sx, sy = _snap(cx), _snap(cy)
                     cand_box = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
-                    if is_valid(it.side, cand_box):
+                    if is_valid(it, cand_box):
                         found = (sx, sy, ang, cand_box)
                         break
 
@@ -586,13 +701,23 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
             replacements.append((it.at_node.start, it.at_node.end, new_at))
             moved += 1
 
-    # Apply text replacements from back to front so offsets stay valid
     new_text = text
     for s, e, rep in sorted(replacements, key=lambda r: r[0], reverse=True):
         new_text = new_text[:s] + rep + new_text[e:]
-    out_path.write_text(new_text, encoding="utf-8")
 
-    rc_audit, audit_res = audit_silkscreen(out_path)
+    # Atomic write via temporary file in destination directory
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".silk_tmp_", suffix=".kicad_pcb", dir=str(out_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(new_text)
+        rc_audit, audit_res = audit_silkscreen(Path(tmp_name))
+        os.replace(tmp_name, out_path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+    audit_res["pcb"] = str(out_path)
     return rc_audit, {
         "status": audit_res["status"],
         "output_pcb": str(out_path),
@@ -603,22 +728,25 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
 
 
 def run_self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="silk_placer_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="silk_placer_v4_test_") as td:
         root = Path(td)
         bad_pcb = root / "bad_silk.kicad_pcb"
         fixed_pcb = root / "fixed_silk.kicad_pcb"
         bad_pcb.write_text(
             '(kicad_pcb (version 20240108)\n'
-            '  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
-            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 10 10)\n'
-            '    (property "Reference" "R1" (at 0 0 180) (layer "F.SilkS")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour not_allowed))\n'
+            '    (polygon (pts (xy 15 0) (xy 25 0) (xy 25 6) (xy 15 6)))\n'
+            '  )\n'
+            '  (footprint "Module:RF_MOD_10x10" (layer "F.Cu") (at 20 12)\n'
+            '    (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS")\n'
             '      (effects (font (size 1.0 1.0) (thickness 0.15)))\n'
             '    )\n'
-            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
-            '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            '    (fp_rect (start -5 -5) (end 5 5) (layer "F.Fab"))\n'
+            '    (pad "1" smd rect (at -5 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
             '  )\n'
-            '  (footprint "Capacitor_SMD:C_0603" (layer "F.Cu") (at 14 10)\n'
-            '    (property "Reference" "C1" (at 0 0 0) (layer "F.SilkS")\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 8 12)\n'
+            '    (property "Reference" "R1" (at 0 0 180) (layer "F.SilkS")\n'
             '      (effects (font (size 1.0 1.0) (thickness 0.15)))\n'
             '    )\n'
             '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
@@ -631,7 +759,6 @@ def run_self_test() -> int:
         rc_before, out_before = audit_silkscreen(bad_pcb)
         rc_after, out_after = place_silkscreen(bad_pcb, fixed_pcb)
 
-        # Anti-cheat: populated board with ALL silkscreen deleted MUST fail (exit 3)
         blank_silk_pcb = root / "blank_silk.kicad_pcb"
         blank_silk_pcb.write_text(
             '(kicad_pcb (version 20240108)\n'
@@ -644,9 +771,10 @@ def run_self_test() -> int:
         )
         rc_blank, out_blank = audit_silkscreen(blank_silk_pcb)
 
+        before_codes = {v["code"] for v in out_before["violations"]}
         ok = (
             rc_before == EXIT_DESIGN_VIOLATION
-            and any(v["code"] == "SILK_ON_PAD_OR_MASK" for v in out_before["violations"])
+            and {"SILK_ON_PAD_OR_MASK", "SILK_OVER_COMPONENT_BODY"}.issubset(before_codes)
             and rc_after == EXIT_PASS
             and out_after["moved_count"] == 2
             and out_after["post_place_audit"]["violation_count"] == 0
@@ -658,7 +786,7 @@ def run_self_test() -> int:
                 {
                     "self_test": "PASS" if ok else "FAIL",
                     "before_rc": rc_before,
-                    "before_violations": out_before["violation_count"],
+                    "before_codes": sorted(before_codes),
                     "after_rc": rc_after,
                     "moved_count": out_after["moved_count"],
                     "after_violations": out_after["post_place_audit"]["violation_count"],
@@ -672,12 +800,12 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Zero Silkscreen-on-Pad deterministic auditor and placer for KiCad .kicad_pcb files."
+        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v4)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--apply", action="store_true", help="Reposition colliding silkscreen labels onto 0.1 mm grid")
     parser.add_argument("--out", type=Path, help="Output .kicad_pcb path when --apply is set (defaults to in-place)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen collision & auto-place self-test")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen collision, body & anti-cheat self-tests")
     args = parser.parse_args()
 
     if args.self_test:

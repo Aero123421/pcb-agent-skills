@@ -57,11 +57,12 @@ QUANTITATIVE_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Structured pin-table row: e.g., "1   VDD   PWR   Power supply" or "Pin 4: EN (Input, active high)"
+# Structured pin-table row: single-column OR multi-column pdftotext -layout pin tables
 PIN_TABLE_ROW_RE = re.compile(
     r"(?:"
-    r"^\s*(?:Pin\s*)?\d{1,3}\s+[A-Z0-9_/+-]{2,20}\s+(?:I/O|IO|IN|OUT|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP)\b"
-    r"|^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+-]{2,20}"
+    r"^\s*(?:Pin\s*)?(?:\d{1,3}|[A-Z]\d{1,2})\s+[A-Z0-9_/+\-]{2,20}\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b"
+    r"|^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+\-]{2,20}"
+    r"|\b\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\s+\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\b"
     r")",
     re.IGNORECASE,
 )
@@ -123,12 +124,14 @@ DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
         ],
     },
     "pin_configuration": {
-        "description": "Package pin numbering, pin names, and electrical I/O types",
+        "description": "Package pin numbering, pin names, and electrical I/O types (requires >=2 pin-table rows)",
         "require_quantitative": True,
         "allow_pin_table": True,
+        "min_matches": 2,
         "patterns": [
-            r"^\s*(?:Pin\s*)?\d{1,3}\s+[A-Z0-9_/+-]{2,20}\s+(?:I/O|IO|IN|OUT|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP)\b",
-            r"^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+-]{2,20}",
+            r"^\s*(?:Pin\s*)?(?:\d{1,3}|[A-Z]\d{1,2})\s+[A-Z0-9_/+\-]{2,20}\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b",
+            r"^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+\-]{2,20}",
+            r"\b\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\s+\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\b",
             r"exposed\s+(?:thermal\s+)?pad",
         ],
     },
@@ -292,10 +295,22 @@ def extract_facts(
                         }
                     )
 
-        if matches:
+        min_req_matches = int(fdef.get("min_matches", 1))
+        if len(matches) >= min_req_matches:
             facts_out[key] = {
                 "status": "VERIFIED",
                 "description": fdef.get("description", ""),
+                "match_count": len(matches),
+                "matches": matches,
+            }
+        elif len(matches) > 0:
+            facts_out[key] = {
+                "status": "PARTIAL",
+                "description": fdef.get("description", ""),
+                "reason": (
+                    f"Only {len(matches)} match(es) found for '{key}' (requires >= {min_req_matches} rows for full verification; "
+                    "cross-check against official symbol/figure before release)."
+                ),
                 "match_count": len(matches),
                 "matches": matches,
             }

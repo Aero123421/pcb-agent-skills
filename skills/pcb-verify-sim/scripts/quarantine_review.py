@@ -43,6 +43,7 @@ EXIT_UNSOUND_TAMPER = 5
 RECOGNIZED_FINDING_KEYS = ("findings", "issues", "violations", "results")
 
 NON_WAIVABLE_HARD_RULES = {
+    # Hard electrical & parity DRC rules
     "shorting_items",
     "unconnected_items",
     "clearance",
@@ -50,15 +51,52 @@ NON_WAIVABLE_HARD_RULES = {
     "invalid_outline",
     "copper_edge_clearance",
     "schematic_parity",
-    "dru_constraint_relaxed",
-    "dru_condition_tampered",
-    "dru_hash_mismatch",
+    # All 20 sentinel_drc.py oracle/DRU/PRO anti-tamper finding kinds (exact match!)
+    "oracle_missing",
+    "oracle_in_workspace",
+    "oracle_required_but_unset",
+    "pro_sha256_mismatch",
+    "pro_rule_missing",
     "pro_rule_relaxed",
-    "oracle_tamper",
+    "pro_severity_downgraded",
+    "pro_netclass_missing",
+    "pro_netclass_rule_missing",
+    "pro_netclass_rule_relaxed",
+    "dru_missing",
+    "dru_sha256_mismatch",
+    "dru_rule_order_changed",
+    "dru_rule_missing",
+    "dru_severity_downgraded",
+    "dru_condition_tampered",
+    "dru_layer_tampered",
+    "dru_constraint_missing",
+    "dru_constraint_relaxed",
     "exclusions_exceeded",
+    # Hard physical / fab / BOM / pin-match gate codes
     "footprint_pin_mismatch",
+    "symbol_pin_count_mismatch",
+    "undeclared_vippo_on_smd_pad",
     "undeclared_vippo",
+    "unfilled_zone_gerber",
+    "gbrjob_stackup_mismatch",
+    "gbrjob_missing_copper_x2_layers",
+    "solder_mask_dam_too_narrow",
+    "silk_on_mask_opening",
+    "silk_missing_all_labels",
+    "bom_cpl_ref_mismatch",
+    "duplicate_ref_in_bom",
+    "duplicate_ref_in_cpl",
+    "tht_annular_ring_insufficient",
+    "pth_annular_ring_insufficient",
+    "economic_matrix_or_rule_violation",
 }
+
+NON_WAIVABLE_PREFIXES = ("dru_", "pro_", "oracle_")
+
+
+def _is_non_waivable(rule_id: str) -> bool:
+    rl = rule_id.strip().lower()
+    return rl in NON_WAIVABLE_HARD_RULES or any(rl.startswith(p) for p in NON_WAIVABLE_PREFIXES)
 
 HIGH_CONFIDENCE_PHYSICAL_RULES = {
     "ES-002",  # ESD clamp return via distance
@@ -216,7 +254,7 @@ def _validate_waivers(waivers: Any) -> list[dict[str, Any]]:
                     "detail": "Every waiver must specify a non-empty 'rule_id'.",
                 }
             )
-        if rid in NON_WAIVABLE_HARD_RULES:
+        if _is_non_waivable(rid):
             tamper.append(
                 {
                     "kind": "hard_rule_waiver_forbidden",
@@ -312,9 +350,9 @@ def triage_findings(
             "message": msg,
         }
 
-        # 1. Non-waivable hard rules always confirm immediately
-        if rid in NON_WAIVABLE_HARD_RULES:
-            out_entry["triage_reason"] = "Non-waivable hard electrical/integrity rule violation."
+        # 1. Non-waivable hard rules always confirm immediately (case-insensitive + prefix guard)
+        if _is_non_waivable(rid):
+            out_entry["triage_reason"] = "Non-waivable hard electrical/integrity/fab rule violation."
             confirmed.append(out_entry)
             continue
 

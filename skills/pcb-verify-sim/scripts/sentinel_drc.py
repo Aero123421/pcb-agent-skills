@@ -562,33 +562,62 @@ def verify_oracle(
 
 
 def _copy_project_snapshot(pcb_path: Path, dst_dir: Path) -> bool:
-    """Copy PCB, PRO, DRU, ALL .kicad_sch files, and local lib tables/libs into isolated dst_dir.
+    """Copy PCB, PRO, DRU, ALL .kicad_sch files, lib tables, and project-local lib directories into dst_dir.
 
+    Resolves ${KIPRJMOD}-relative paths inside sym-lib-table / fp-lib-table so vendored
+    libraries in subdirectories (e.g. libs/*.pretty, libs/*.kicad_sym) are faithfully preserved
+    and never cause false lib_footprint_issues warnings.
     Returns True iff matching root schematic file exists in the snapshot.
     """
-    src_dir = pcb_path.parent
+    src_dir = pcb_path.parent.resolve()
     shutil.copy2(pcb_path, dst_dir / pcb_path.name)
     for ext in (".kicad_pro", ".kicad_dru"):
         p = pcb_path.with_suffix(ext)
         if p.is_file():
             shutil.copy2(p, dst_dir / p.name)
 
-    # Copy all schematic sheets in the project directory
-    for sch in src_dir.glob("*.kicad_sch"):
-        if sch.is_file():
-            shutil.copy2(sch, dst_dir / sch.name)
+    # Copy all schematic sheets in the project directory (and nested sub-sheets)
+    for sch in src_dir.rglob("*.kicad_sch"):
+        if ".git" in sch.parts or "backup" in str(sch).lower():
+            continue
+        rel = sch.relative_to(src_dir)
+        target = dst_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sch, target)
 
-    # Copy local symbol/footprint library tables and vendored local libraries
+    # Copy local symbol/footprint library tables and resolve ${KIPRJMOD} local URIs
+    extra_rel_paths: set[Path] = set()
     for tbl in ("sym-lib-table", "fp-lib-table"):
         tp = src_dir / tbl
         if tp.is_file():
             shutil.copy2(tp, dst_dir / tbl)
+            ttext = tp.read_text(encoding="utf-8", errors="replace")
+            for m in re.finditer(r'\(uri\s+"?([^"\)\s]+)"?\)', ttext):
+                raw_uri = m.group(1)
+                if "${KIPRJMOD}" in raw_uri:
+                    rel_str = raw_uri.split("${KIPRJMOD}", 1)[1].lstrip("/\\")
+                    if rel_str:
+                        extra_rel_paths.add(Path(rel_str))
+                elif not raw_uri.startswith(("/", "$", "~")):
+                    extra_rel_paths.add(Path(raw_uri))
+
     for sym in src_dir.glob("*.kicad_sym"):
         if sym.is_file():
             shutil.copy2(sym, dst_dir / sym.name)
     for d in list(src_dir.glob("*.pretty")) + list(src_dir.glob("*.kicad_symdir")):
         if d.is_dir():
-            shutil.copytree(d, dst_dir / d.name)
+            shutil.copytree(d, dst_dir / d.name, dirs_exist_ok=True)
+
+    for rel in extra_rel_paths:
+        src_item = (src_dir / rel).resolve()
+        if not _is_inside_dir(src_item, src_dir):
+            continue
+        dst_item = dst_dir / rel
+        if src_item.is_dir():
+            shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
+        elif src_item.is_file():
+            dst_item.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_item, dst_item)
 
     return (dst_dir / pcb_path.with_suffix(".kicad_sch").name).is_file()
 
@@ -672,16 +701,23 @@ def _build_sentinel_dru(existing_dru: Path | None) -> str:
 
 
 def _sentinel_fired(drc_json: dict[str, Any]) -> bool:
-    blob = json.dumps(drc_json)
-    return any(
-        tok in blob
-        for tok in (SENTINEL_RULE_TRACK, SENTINEL_RULE_VIA, SENTINEL_RULE_HOLE, SENTINEL_RULE_TEXT)
-    )
+    sentinel_tokens = (SENTINEL_RULE_TRACK, SENTINEL_RULE_VIA, SENTINEL_RULE_HOLE, SENTINEL_RULE_TEXT)
+    violations = drc_json.get("violations")
+    if not isinstance(violations, list):
+        return False
+    for v in violations:
+        if not isinstance(v, dict):
+            continue
+        fields = f"{v.get('description', '')} {v.get('rule', '')} {v.get('type', '')}"
+        if any(tok in fields for tok in sentinel_tokens):
+            return True
+    return False
 
 
 def _extract_pcb_pad_nets(pcb_path: Path) -> dict[tuple[str, str], list[str]]:
     """Parse all physical pad objects in .kicad_pcb into {(ref, pad_num): [net_name, ...]}.
 
+    Supports BOTH KiCad 8/9 2-arg `(net <id> "<name>")` AND KiCad 10 1-arg `(net "<name>")`.
     Preserves duplicate physical pad objects (e.g. multi-pad thermal/GND pins).
     """
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
@@ -690,7 +726,7 @@ def _extract_pcb_pad_nets(pcb_path: Path) -> dict[tuple[str, str], list[str]]:
         return {}
     pad_nets: dict[tuple[str, str], list[str]] = defaultdict(list)
     for item in forms[0][1:]:
-        if not isinstance(item, list) or not item or item[0] != "footprint":
+        if not isinstance(item, list) or not item or item[0] not in ("footprint", "module"):
             continue
         ref = ""
         pads: list[tuple[str, str]] = []
@@ -705,8 +741,11 @@ def _extract_pcb_pad_nets(pcb_path: Path) -> dict[tuple[str, str], list[str]]:
                 pnum = str(sub[1])
                 net_name = ""
                 for psub in sub[4:]:
-                    if isinstance(psub, list) and len(psub) >= 3 and psub[0] == "net":
-                        net_name = str(psub[2])
+                    if isinstance(psub, list) and psub and psub[0] == "net":
+                        if len(psub) >= 3:
+                            net_name = str(psub[2])
+                        elif len(psub) == 2:
+                            net_name = str(psub[1])
                         break
                 if pnum:
                     pads.append((pnum, net_name))
@@ -800,6 +839,7 @@ def run_sentinel_drc(
     require_parity: bool = True,
     strict_parity_warnings: bool = False,
     fail_on_warning: bool = False,
+    mode: str = "auto",
     temp_root: Path | None = None,
     timeout_s: int = DEFAULT_DRC_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any]]:
@@ -809,10 +849,29 @@ def run_sentinel_drc(
             "error": f"PCB file not found: {pcb_path}",
         }
 
+    if mode not in ("auto", "modify", "new-sealed", "new-audit"):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": f"Invalid mode '{mode}' (expected auto|modify|new-sealed|new-audit)",
+        }
+
+    oracle_path = find_oracle_path(pcb_path, oracle_path_arg)
+    effective_mode = mode
+    if mode == "auto":
+        if oracle_path is not None:
+            effective_mode = "modify"
+        elif require_oracle:
+            effective_mode = "modify"
+        else:
+            effective_mode = "new-audit"
+    if effective_mode in ("modify", "new-sealed"):
+        require_oracle = True
+
     kicad_cli = resolve_kicad_cli(kicad_cli_arg)
     if not kicad_cli:
         return EXIT_TOOL_MISSING, {
             "status": "TOOL_MISSING_FAIL_CLOSED",
+            "mode": effective_mode,
             "error": "Neither kicad10-cli nor kicad-cli was found in PATH (or PCB_KICAD_CLI).",
         }
 
@@ -831,6 +890,7 @@ def run_sentinel_drc(
         if not ok_sent or sent_json is None:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
+                "mode": effective_mode,
                 "stage": "sentinel_drc",
                 "kicad_cli": kicad_cli,
                 "error": sent_err,
@@ -840,6 +900,7 @@ def run_sentinel_drc(
     if not sentinel_ok:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "mode": effective_mode,
             "stage": "sentinel_drc",
             "reason": "DRU_SENTINEL_DID_NOT_FIRE_KICAD_23339",
             "kicad_cli": kicad_cli,
@@ -854,6 +915,7 @@ def run_sentinel_drc(
         if require_parity and not has_sch:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
+                "mode": effective_mode,
                 "stage": "schematic_parity",
                 "reason": "MISSING_SCHEMATIC_FOR_PARITY",
                 "sentinel_fired": True,
@@ -871,6 +933,7 @@ def run_sentinel_drc(
         if not ok_real or real_json is None:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
+                "mode": effective_mode,
                 "stage": "real_drc",
                 "kicad_cli": kicad_cli,
                 "sentinel_fired": True,
@@ -884,6 +947,7 @@ def run_sentinel_drc(
                 if bad_pat in combined_logs:
                     return EXIT_VALIDATION_INCOMPLETE, {
                         "status": "VALIDATION_INCOMPLETE",
+                        "mode": effective_mode,
                         "stage": "schematic_parity",
                         "reason": "SILENT_PARITY_SKIP_DETECTED",
                         "sentinel_fired": True,
@@ -895,6 +959,7 @@ def run_sentinel_drc(
             if req_key not in real_json or not isinstance(real_json[req_key], list):
                 return EXIT_VALIDATION_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
+                    "mode": effective_mode,
                     "stage": "real_drc",
                     "reason": "DRC_JSON_SCHEMA_MISSING_KEY",
                     "sentinel_fired": True,
@@ -906,8 +971,33 @@ def run_sentinel_drc(
                 kicad_cli, tdir, pcb_path.with_suffix(".kicad_sch").name, tdir / pcb_path.name, timeout_s
             )
             if (require_parity and has_sch)
-            else {"checked": False, "mismatches": []}
+            else {"checked": False, "skipped_board_only": True, "mismatches": []}
         )
+
+    # Fail closed if XML netlist export failed or returned empty against a populated board
+    if require_parity:
+        if not pad_crosscheck.get("checked"):
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "mode": effective_mode,
+                "stage": "xml_pad_crosscheck",
+                "reason": "XML_NETLIST_EXPORT_FAILED",
+                "sentinel_fired": True,
+                "error": pad_crosscheck.get("error", "XML netlist export did not complete"),
+            }
+        xml_pins = int(pad_crosscheck.get("xml_pins", 0))
+        pcb_pads = int(pad_crosscheck.get("pads_checked", 0))
+        if (xml_pins == 0 and pcb_pads > 0) or (xml_pins > 0 and pcb_pads == 0):
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "mode": effective_mode,
+                "stage": "xml_pad_crosscheck",
+                "reason": "EMPTY_XML_OR_PCB_PAD_SET",
+                "sentinel_fired": True,
+                "xml_pins": xml_pins,
+                "pads_checked": pcb_pads,
+                "error": f"Refusing empty netlist/pad comparison (xml_pins={xml_pins}, pcb_pads={pcb_pads}).",
+            }
 
     violations = real_json["violations"]
     unconnected = real_json["unconnected_items"]
@@ -929,12 +1019,28 @@ def run_sentinel_drc(
     ]
     pad_mismatches = pad_crosscheck.get("mismatches", []) if pad_crosscheck.get("checked") else []
 
+    # Self-consistency PARSER_SUSPECT guard: native KiCad parity=0 yet >=90% of >=10 mismatches have actual_net==""
+    if require_parity and len(parity) == 0 and len(pad_mismatches) >= 10:
+        empty_actual = sum(1 for m in pad_mismatches if m.get("actual_net") == "" and m.get("expected_net"))
+        if empty_actual / len(pad_mismatches) >= 0.90:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "mode": effective_mode,
+                "stage": "xml_pad_crosscheck",
+                "reason": "PARSER_SUSPECT",
+                "sentinel_fired": True,
+                "error": (
+                    f"KiCad native --schematic-parity reported 0 issues, yet {empty_actual}/{len(pad_mismatches)} "
+                    "pad cross-check entries parsed empty actual_net. Do NOT rewrite PCB syntax; inspect parser/netlist."
+                ),
+                "pad_net_mismatches_sample": pad_mismatches[:5],
+            }
+
     # Pass 3: Out-of-workspace read-only oracle anti-tamper check
-    oracle_path = find_oracle_path(pcb_path, oracle_path_arg)
     oracle_checked = False
     oracle_warnings: list[str] = []
 
-    if oracle_path is not None:
+    if oracle_path is not None and effective_mode != "new-audit":
         oracle_checked = True
         oracle_ok, tamper_findings, oracle_warnings = verify_oracle(
             pcb_path=pcb_path,
@@ -945,9 +1051,14 @@ def run_sentinel_drc(
         if not oracle_ok:
             return EXIT_UNSOUND_TAMPER, {
                 "status": "UNSOUND_TAMPER",
+                "mode": effective_mode,
                 "kicad_cli": kicad_cli,
                 "pcb": str(pcb_path),
                 "sentinel_fired": True,
+                "oracle_checked": True,
+                "oracle_verified": False,
+                "local_checks_passed": False,
+                "release_ready": False,
                 "oracle_path": str(oracle_path),
                 "tamper_findings": tamper_findings,
                 "warnings": oracle_warnings,
@@ -955,13 +1066,18 @@ def run_sentinel_drc(
     elif require_oracle:
         return EXIT_UNSOUND_TAMPER, {
             "status": "UNSOUND_TAMPER",
+            "mode": effective_mode,
             "kicad_cli": kicad_cli,
             "pcb": str(pcb_path),
             "sentinel_fired": True,
+            "oracle_checked": False,
+            "oracle_verified": False,
+            "local_checks_passed": False,
+            "release_ready": False,
             "tamper_findings": [
                 {
                     "kind": "oracle_required_but_unset",
-                    "detail": "--require-oracle was set, but neither --oracle nor PCB_ORACLE_DIR was provided.",
+                    "detail": f"Mode '{effective_mode}' requires an oracle, but neither --oracle nor PCB_ORACLE_DIR was provided.",
                 }
             ],
         }
@@ -983,14 +1099,22 @@ def run_sentinel_drc(
         or (fail_on_warning and len(active_warnings) > 0)
     )
     rc = EXIT_DESIGN_VIOLATION if failed_design else EXIT_PASS
+    local_passed = not failed_design
+    oracle_verified = oracle_checked and local_passed
+    release_ready = local_passed and oracle_verified
 
     return rc, {
         "status": "DESIGN_VIOLATION" if failed_design else "PASS",
+        "mode": effective_mode,
         "kicad_cli": kicad_cli,
         "pcb": str(pcb_path),
+        "input_sha256": sha256_file(pcb_path),
         "sentinel_fired": True,
         "parity_checked": require_parity,
         "oracle_checked": oracle_checked,
+        "oracle_verified": oracle_verified,
+        "local_checks_passed": local_passed,
+        "release_ready": release_ready,
         "oracle_path": str(oracle_path) if oracle_path else None,
         "warnings": oracle_warnings,
         "summary": {
@@ -1175,6 +1299,52 @@ sys.exit(0)
         rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
         results["netclass_relaxed_exit_5"] = rc == EXIT_UNSOUND_TAMPER
 
+        # 6a. KiCad 10 1-arg (net "VDD") vs KiCad 9 2-arg (net 1 "VDD") pad parsing
+        pcb_k10 = proj / "k10_pads.kicad_pcb"
+        pcb_k10.write_text(
+            '(kicad_pcb (version 20260101)\n'
+            '  (footprint "R_0603" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "R1")\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu") (net "VDD"))\n'
+            '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        k10_nets = _extract_pcb_pad_nets(pcb_k10)
+        results["kicad10_1arg_and_2arg_pad_nets"] = (
+            k10_nets.get(("R1", "1")) == ["VDD"] and k10_nets.get(("R1", "2")) == ["GND"]
+        )
+
+        # 6b. new-audit mode without oracle: local_checks_passed=True, oracle_verified=False, release_ready=False
+        pro_data["net_settings"]["classes"][1]["clearance"] = 0.20
+        pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
+        os.environ["MOCK_DRC_MODE"] = "pass"
+        rc_na, out_na = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=None, mode="new-audit")
+        results["new_audit_mode_rc0_not_release_ready"] = (
+            rc_na == EXIT_PASS
+            and out_na.get("mode") == "new-audit"
+            and out_na.get("local_checks_passed") is True
+            and out_na.get("oracle_verified") is False
+            and out_na.get("release_ready") is False
+        )
+
+        # 6c. Empty XML netlist against populated PCB -> exit 4 (fail closed!)
+        pcb_pop = proj / "demo.kicad_pcb"
+        pcb_pop.write_text(
+            '(kicad_pcb (version 20260101)\n'
+            '  (footprint "R_0603" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "R1")\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu") (net "VDD"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_exml, out_exml = run_sentinel_drc(pcb_pop, kicad_cli_arg=str(mock_cli), oracle_path_arg=None, mode="new-audit")
+        results["empty_xml_fail_closed_exit_4"] = (
+            rc_exml == EXIT_VALIDATION_INCOMPLETE and out_exml.get("reason") == "EMPTY_XML_OR_PCB_PAD_SET"
+        )
+
         all_ok = all(results.values())
         print(json.dumps({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, indent=2))
         return 0 if all_ok else 1
@@ -1182,11 +1352,12 @@ sys.exit(0)
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="KiCad 10 DRC + Schematic Parity + .kicad_dru Sentinel + Oracle Anti-Tamper Gate (v3)."
+        description="KiCad 9/10 DRC + Schematic Parity + .kicad_dru Sentinel + Oracle Anti-Tamper Gate (v4)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--kicad-cli", dest="kicad_cli", help="Explicit kicad-cli or kicad10-cli executable")
     parser.add_argument("--oracle", type=Path, help="Path to read-only oracle JSON (overrides PCB_ORACLE_DIR)")
+    parser.add_argument("--mode", choices=("auto", "modify", "new-sealed", "new-audit"), default="auto", help="Verification mode (default: auto)")
     parser.add_argument("--require-oracle", action="store_true", help="Fail with exit 5 if no oracle is configured")
     parser.add_argument("--strict-oracle-path", action="store_true", help="Fail with exit 5 if oracle is inside workspace")
     parser.add_argument("--board-only", action="store_true", help="Allow board-only DRC without schematic parity check")
@@ -1229,6 +1400,7 @@ def main() -> int:
         require_parity=not args.board_only,
         strict_parity_warnings=args.strict_parity_warnings,
         fail_on_warning=args.fail_on_warning,
+        mode=args.mode,
         temp_root=args.temp_dir,
         timeout_s=args.timeout,
     )

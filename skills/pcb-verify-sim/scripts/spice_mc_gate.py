@@ -175,7 +175,8 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
     runs = max(0, int(mc.get("runs", 1)))
     seed = int(mc.get("seed", 42))
     params_cfg: dict[str, dict[str, Any]] = mc.get("params", {}) or {}
-    include_corners = bool(mc.get("include_corners", False))
+    # v4: include_corners defaults to TRUE so 2^k extreme opposite corners are always checked!
+    include_corners = bool(mc.get("include_corners", True))
 
     measurements = spec.get("measurements", [])
     meas_names = [str(m["name"]) for m in measurements]
@@ -310,6 +311,29 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
             }
         )
 
+    # Mandatory extreme-corner pass gate: ANY failing extreme corner fails the design regardless of MC yield!
+    corner_failures: list[dict[str, Any]] = []
+    corner_sim_errors: list[str] = []
+    for label, rec in run_records:
+        if not label.startswith("corner_"):
+            continue
+        if rec is None:
+            corner_sim_errors.append(label)
+            continue
+        for metric, lo, hi, _ in parsed_assertions:
+            v = rec.get(metric)
+            if v is None or (lo is not None and v < lo) or (hi is not None and v > hi):
+                corner_failures.append({"corner": label, "metric": metric, "value": v, "min": lo, "max": hi})
+
+    if corner_sim_errors:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "name": spec.get("name", "unnamed"),
+            "ngspice": ngspice,
+            "error": f"Mandatory corner simulation(s) failed to converge/measure: {corner_sim_errors[:5]}",
+            "errors_sample": run_errors[:3],
+        }
+
     # Run-level simultaneous joint yield across ALL assertions
     joint_pass_cnt = 0
     failed_runs_sample: list[str] = []
@@ -333,7 +357,8 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
     default_joint_min = min(y for _, _, _, y in parsed_assertions)
     joint_yield_min = float(spec.get("joint_yield_min_pct", default_joint_min))
     joint_passed = joint_yield_pct >= joint_yield_min - 1e-9
-    if not joint_passed:
+    corners_passed = len(corner_failures) == 0
+    if not joint_passed or not corners_passed:
         any_failed = True
 
     rc = EXIT_DESIGN_VIOLATION if any_failed else EXIT_PASS
@@ -347,6 +372,12 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
         "failed_sim_runs": len(run_errors),
         "metrics": metrics_summary,
         "assertions": assertion_results,
+        "corners": {
+            "included": include_corners,
+            "passed": corners_passed,
+            "failure_count": len(corner_failures),
+            "failures_sample": corner_failures[:10],
+        },
         "joint_yield": {
             "pass_count": joint_pass_cnt,
             "total_runs": total_runs,

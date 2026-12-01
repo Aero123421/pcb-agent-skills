@@ -97,8 +97,9 @@ def parse_sexpr(text: str) -> list[Any]:
     return root
 
 
-def _collect_pins_from_symbol_node(sym_node: list[Any]) -> set[str]:
-    pins: set[str] = set()
+def _collect_pins_from_symbol_node(sym_node: list[Any]) -> dict[str, str]:
+    """Return {pin_number: pin_name} across all units in a symbol node."""
+    pins: dict[str, str] = {}
     stack = list(sym_node[2:])
     while stack:
         item = stack.pop()
@@ -106,18 +107,23 @@ def _collect_pins_from_symbol_node(sym_node: list[Any]) -> set[str]:
             continue
         head = item[0]
         if head == "pin":
+            pnum = ""
+            pname = ""
             for child in item[1:]:
-                if isinstance(child, list) and len(child) >= 2 and child[0] == "number":
-                    num = str(child[1]).strip()
-                    if num:
-                        pins.add(num)
+                if isinstance(child, list) and len(child) >= 2:
+                    if child[0] == "number":
+                        pnum = str(child[1]).strip()
+                    elif child[0] == "name":
+                        pname = str(child[1]).strip()
+            if pnum:
+                pins[pnum] = pname
         elif head == "symbol":
             stack.extend(item[2:])
     return pins
 
 
-def extract_symbol_pins(sym_file: Path, symbol_name: str) -> tuple[set[str] | None, str | None]:
-    """Extract unique pin numbers for `symbol_name` in `.kicad_sym`, resolving `(extends ...)`."""
+def extract_symbol_pin_map(sym_file: Path, symbol_name: str) -> tuple[dict[str, str] | None, str | None]:
+    """Extract {pin_number: pin_name} for `symbol_name` in `.kicad_sym`, resolving `(extends ...)`."""
     if not sym_file.is_file():
         return None, f"Symbol library file not found: {sym_file}"
     try:
@@ -125,7 +131,6 @@ def extract_symbol_pins(sym_file: Path, symbol_name: str) -> tuple[set[str] | No
     except Exception as exc:
         return None, f"Failed to parse symbol file {sym_file}: {exc}"
 
-    # Map top-level symbol name -> node and optional extends parent
     sym_nodes: dict[str, list[Any]] = {}
     extends_map: dict[str, str] = {}
     for top in tree:
@@ -139,14 +144,12 @@ def extract_symbol_pins(sym_file: Path, symbol_name: str) -> tuple[set[str] | No
                     if isinstance(sub, list) and len(sub) >= 2 and sub[0] == "extends":
                         extends_map[sname] = str(sub[1])
 
-    # Match exact name or short name after "Lib:"
     target = symbol_name
     if target not in sym_nodes and ":" in target:
         short = target.split(":", 1)[1]
         if short in sym_nodes:
             target = short
     if target not in sym_nodes:
-        # Also try matching suffix ":<symbol_name>"
         for k in sym_nodes:
             if k.endswith(":" + target):
                 target = k
@@ -156,18 +159,27 @@ def extract_symbol_pins(sym_file: Path, symbol_name: str) -> tuple[set[str] | No
 
     visited: set[str] = set()
     cur: str | None = target
-    pins: set[str] = set()
+    chain: list[str] = []
     while cur is not None:
         if cur in visited:
             return None, f"Cyclic (extends ...) chain detected for symbol '{symbol_name}'"
         visited.add(cur)
-        node = sym_nodes.get(cur)
-        if node is None:
+        if cur not in sym_nodes:
             return None, f"Parent symbol '{cur}' referenced by (extends ...) not found in {sym_file}"
-        pins |= _collect_pins_from_symbol_node(node)
+        chain.append(cur)
         cur = extends_map.get(cur)
 
+    pins: dict[str, str] = {}
+    for sname in reversed(chain):
+        pins.update(_collect_pins_from_symbol_node(sym_nodes[sname]))
     return pins, None
+
+
+def extract_symbol_pins(sym_file: Path, symbol_name: str) -> tuple[set[str] | None, str | None]:
+    pmap, err = extract_symbol_pin_map(sym_file, symbol_name)
+    if err is not None or pmap is None:
+        return None, err
+    return set(pmap.keys()), None
 
 
 def extract_footprint_pads(fp_file: Path) -> tuple[set[str] | None, int, str | None]:
@@ -367,10 +379,11 @@ def validate_parts_lock(
                         else:
                             warnings.append(issue)
 
-        # 3. Symbol vs Footprint pin/pad cross-check
+        # 3. Symbol vs Footprint pin/pad cross-check + optional pin-function map check
         sym_file_raw = entry.get("symbol_file")
         sym_name = str(entry.get("symbol") or "").strip()
         fp_file_raw = entry.get("footprint_file")
+        sym_pin_map: dict[str, str] | None = None
         sym_pins: set[str] | None = None
         fp_pads: set[str] | None = None
         mech_pads = 0
@@ -380,9 +393,11 @@ def validate_parts_lock(
             if sf is None:
                 incomplete.append({"ref": ref, "code": "MISSING_SYMBOL_FILE", "detail": f"Cannot resolve symbol_file '{sym_file_raw}'"})
             else:
-                sym_pins, serr = extract_symbol_pins(sf, sym_name)
+                sym_pin_map, serr = extract_symbol_pin_map(sf, sym_name)
                 if serr:
                     incomplete.append({"ref": ref, "code": "SYMBOL_PARSE_ERROR", "detail": serr})
+                elif sym_pin_map is not None:
+                    sym_pins = set(sym_pin_map.keys())
 
         if fp_file_raw:
             ff = _resolve_path(str(fp_file_raw), project_dir)
@@ -392,6 +407,50 @@ def validate_parts_lock(
                 fp_pads, mech_pads, ferr = extract_footprint_pads(ff)
                 if ferr:
                     incomplete.append({"ref": ref, "code": "FOOTPRINT_PARSE_ERROR", "detail": ferr})
+
+        # Fail closed if a non-DNP part has NO verifiable geometry/catalog/derating data at all
+        if not dnp and sym_pins is None and fp_pads is None and not lcsc and entry.get("rated_voltage_v") is None:
+            incomplete.append(
+                {
+                    "ref": ref,
+                    "code": "PART_LOCK_UNVERIFIABLE_ENTRY",
+                    "detail": f"Populated part '{ref}' specifies neither symbol/footprint files nor LCSC/derating fields; refusing empty PASS.",
+                }
+            )
+
+        # Pin-function alignment check (prevents package-column shifts e.g. GPIO mapped to GND!)
+        exp_pin_funcs = entry.get("pin_functions")
+        if isinstance(exp_pin_funcs, dict) and exp_pin_funcs:
+            if sym_pin_map is None:
+                incomplete.append(
+                    {
+                        "ref": ref,
+                        "code": "PIN_FUNCTIONS_WITHOUT_SYMBOL",
+                        "detail": f"Part '{ref}' declares pin_functions but no parsed symbol_file/symbol was provided.",
+                    }
+                )
+            else:
+                func_mismatches = []
+                for pnum, exp_name in exp_pin_funcs.items():
+                    pnum_s = str(pnum).strip()
+                    exp_s = str(exp_name).strip()
+                    act_s = sym_pin_map.get(pnum_s)
+                    if act_s is None:
+                        func_mismatches.append({"pin": pnum_s, "expected": exp_s, "actual": None})
+                    else:
+                        norm_e = re.sub(r"[^A-Z0-9]+", "", exp_s.upper())
+                        norm_a = re.sub(r"[^A-Z0-9]+", "", act_s.upper())
+                        if norm_e and norm_e not in norm_a and norm_a not in norm_e:
+                            func_mismatches.append({"pin": pnum_s, "expected": exp_s, "actual": act_s})
+                if func_mismatches:
+                    violations.append(
+                        {
+                            "ref": ref,
+                            "code": "SYMBOL_PIN_FUNCTION_MISMATCH",
+                            "mismatches": func_mismatches[:12],
+                            "detail": f"Symbol '{sym_name}' pin names disagree with locked pin_functions on {ref}: {func_mismatches[:4]}",
+                        }
+                    )
 
         if entry.get("expected_pin_count") is not None and sym_pins is not None:
             exp_cnt = int(entry["expected_pin_count"])
@@ -668,6 +727,27 @@ def run_self_test() -> int:
         }
         rc_missing, _ = validate_parts_lock(missing_lock, project_dir=root, use_catalog=False)
 
+        # Case 5: Pin-function column shift (pin 4 is GND in symbol, locked as GPIO_OUT -> MUST exit 3!)
+        colshift_lock = {
+            "assembly_tier": "economic",
+            "parts": [
+                {
+                    "ref": "U3",
+                    "mpn": "GENERIC-AMP-8",
+                    "package": "SOIC-8",
+                    "symbol": "Derived8Pin",
+                    "symbol_file": str(sym_lib),
+                    "footprint_file": str(fp8),
+                    "pin_functions": {"4": "GPIO_OUT", "8": "VDD"},
+                }
+            ],
+        }
+        rc_colshift, out_colshift = validate_parts_lock(colshift_lock, project_dir=root, use_catalog=False)
+
+        # Case 6: Unverifiable empty part entry (no symbol, no footprint, no LCSC, no cap rating) -> MUST exit 4!
+        empty_entry_lock = {"assembly_tier": "economic", "parts": [{"ref": "U9", "mpn": "MYSTERY-IC"}]}
+        rc_unverif, _ = validate_parts_lock(empty_entry_lock, project_dir=root, use_catalog=False)
+
         cap_codes = {v["code"] for v in out_cap["violations"]}
         ok = (
             rc_clean == EXIT_PASS
@@ -676,6 +756,9 @@ def run_self_test() -> int:
             and rc_cap == EXIT_DESIGN_VIOLATION
             and {"ECONOMIC_FORBIDDEN_PACKAGE", "CAP_VOLTAGE_DERATING_INSUFFICIENT", "LOSSY_CAP_DIELECTRIC"}.issubset(cap_codes)
             and rc_missing == EXIT_VALIDATION_INCOMPLETE
+            and rc_colshift == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SYMBOL_PIN_FUNCTION_MISMATCH" for v in out_colshift["violations"])
+            and rc_unverif == EXIT_VALIDATION_INCOMPLETE
         )
         print(
             json.dumps(
@@ -686,6 +769,8 @@ def run_self_test() -> int:
                     "bad_cap_rc": rc_cap,
                     "bad_cap_codes": sorted(cap_codes),
                     "missing_file_rc": rc_missing,
+                    "pin_function_colshift_rc": rc_colshift,
+                    "unverifiable_entry_rc": rc_unverif,
                 },
                 indent=2,
             )
@@ -710,10 +795,11 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
+    pack_out: dict[str, Any] | None = None
     if args.pack_symbols:
-        rc, out = _pack_symbols_via_cli(args.sym_source, args.sym_name, args.pack_symbols)
-        print(json.dumps(out, indent=2))
+        rc, pack_out = _pack_symbols_via_cli(args.sym_source, args.sym_name, args.pack_symbols)
         if rc != EXIT_PASS or not args.lock:
+            print(json.dumps(pack_out, indent=2))
             return rc
 
     if not args.lock:
@@ -732,6 +818,8 @@ def main() -> int:
         use_catalog=not args.no_catalog,
         strict_tier=args.strict_tier,
     )
+    if pack_out is not None:
+        result["symbol_pack"] = pack_out
     print(json.dumps(result, indent=2))
     return rc
 

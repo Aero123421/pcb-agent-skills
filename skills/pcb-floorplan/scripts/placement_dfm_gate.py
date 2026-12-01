@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards.
+"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards (v4.0.0).
 
 Directly parses `.kicad_pcb` S-expressions (zero GUI dependency) and checks:
-  1. Single-sided vs double-sided assembly enforcement (`--max-assembly-sides 1|2`).
+  1. Single-sided vs double-sided assembly enforcement (`--sides single|double` / `--max-assembly-sides 1|2`).
   2. Official JLCPCB 2026-09-09 package-pair spacing matrix (0402/0603/0805/1206/SOT/SOP/QFP/QFN/BGA).
-  3. MLCC board-edge flex-crack clearance (<1.5 mm violation; <5.0 mm warning).
-  4. 0402 thermal symmetry / tombstone risk screening.
+  3. MLCC board-edge flex-crack clearance (<1.5 mm violation; <5.0 mm warning) & general edge margin
+     with explicit `--allowed-overhang-refs` support (e.g. intentional RF antenna overhangs).
+  4. 0402 thermal symmetry / tombstone risk screening (asymmetric pad areas, trace width imbalance,
+     and one-sided direct via thermal sink proximity).
   5. Mounting-hole screw-head pad collision & geometric symmetry check.
-  6. Undeclared Via-in-Pad (VIPPO) detection on exposed SMD pads — inspecting BOTH board `(via ...)`
-     objects AND footprint-internal `(pad ... thru_hole ...)` thermal drills!
-  7. Large exposed thermal pad (EP > 4.0 mm^2) solder-paste coverage (>75% window-pane warning).
+  6. Real-disk + tolerance Via-in-Pad (VIPPO) & pad-edge encroachment detection on exposed SMD pads:
+       - Inspects BOTH standalone board `(via ...)` objects AND footprint-internal plated `(pad ... thru_hole ...)`.
+       - Excludes true unplated `np_thru_hole` (NPTH) mechanical drills from PTH VIPPO candidates.
+       - Detects BOTH center-inside-pad hits AND edge-grazing drill-disk encroachment (drill_r + tol).
+       - Supports per-pad `--allow-vippo-pads U1.25,U2.9` or whole-board `--allow-vippo`.
+  7. THT finished-hole tolerance stack (`-0.08 mm`) & minimum annular ring audit (2L >= 0.18 mm, 4L+ >= 0.13 mm).
+  8. Large exposed thermal pad (EP > 4.0 mm^2) solder-paste coverage (>75% window-pane warning)
+     and placeholder 3D model path screening (`XXX`/`TBD`/`PLACEHOLDER`).
 
 Semantic exit codes:
     0 = PASS (zero physical/DFM placement violations)
-    3 = DESIGN_VIOLATION (one or more placement/DFM/VIPPO violations found)
-    4 = VALIDATION_INCOMPLETE (missing/unparseable PCB or missing Edge.Cuts outline)
+    3 = DESIGN_VIOLATION (one or more placement/DFM/VIPPO/annular violations found)
+    4 = VALIDATION_INCOMPLETE (missing/unparseable PCB, missing Edge.Cuts outline, or internal error)
 """
 
 from __future__ import annotations
@@ -34,7 +41,6 @@ EXIT_PASS = 0
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 
-# Official JLCPCB 2026-09-09 minimum component-to-component body/pad spacing (mm)
 PACKAGE_PAIR_SPACING_MM: dict[tuple[str, str], float] = {
     ("0402", "0402"): 0.15,
     ("0402", "0603"): 0.18,
@@ -60,12 +66,9 @@ def _pair_min_spacing(cls_a: str, cls_b: str) -> float:
         return PACKAGE_PAIR_SPACING_MM[(cls_a, cls_b)]
     if (cls_b, cls_a) in PACKAGE_PAIR_SPACING_MM:
         return PACKAGE_PAIR_SPACING_MM[(cls_b, cls_a)]
-    # Conservative defaults for unspecified pairs involving large packages
     if "BGA" in (cls_a, cls_b):
         return 1.50
-    if "QFP" in (cls_a, cls_b):
-        return 0.50
-    if "QFN" in (cls_a, cls_b):
+    if "QFP" in (cls_a, cls_b) or "QFN" in (cls_a, cls_b):
         return 0.50
     return 0.15
 
@@ -141,14 +144,12 @@ def _parse_at(node: list[Any]) -> tuple[float, float, float]:
 
 
 def _rot_pt(lx: float, ly: float, deg: float) -> tuple[float, float]:
-    # KiCad PCB footprint rotation: standard counter-clockwise in Y-down screen coords uses -deg for math,
-    # Wait: KiCad stores footprint angle CCW (positive angle rotates +X toward -Y in Y-down PCB coordinates).
     rad = math.radians(-deg)
     ca, sa = math.cos(rad), math.sin(rad)
     return lx * ca - ly * sa, lx * sa + ly * ca
 
 
-def _classify_package(fp_name: str, ref: str) -> str:
+def _classify_package(fp_name: str) -> str:
     txt = fp_name.upper()
     if any(k in txt for k in ("BGA", "WLCSP", "CSP", "FBGA")):
         return "BGA"
@@ -174,17 +175,19 @@ def _is_non_assembly_footprint(fp_name: str, ref: str, attrs: set[str], pads: li
         return True
     if re.match(r"^(?:H|MH|FID|TP|G)\d*$", ref.upper()):
         return True
-    if not pads:
-        return True
-    if all(p["type"] == "np_thru_hole" for p in pads):
+    if not pads or all(p["type"] == "np_thru_hole" for p in pads):
         return True
     return False
 
 
 def _is_edge_connector(fp_name: str, ref: str) -> bool:
     txt = f"{fp_name} {ref}".upper()
-    return bool(re.match(r"^(?:J|P|CON|USB|SW|BTN)\d*", ref.upper())) or any(
-        k in txt for k in ("USB", "CONN", "JACK", "RJ45", "HDMI", "SMA", "BARREL", "HEADER", "SWITCH", "BUTTON", "SD_", "MICROSD", "CARD", "ANTENNA")
+    return any(
+        k in txt
+        for k in (
+            "USB", "CONN", "JACK", "RJ45", "HDMI", "SMA", "BARREL", "HEADER",
+            "SWITCH", "BUTTON", "SD_", "MICROSD", "CARD", "TERMINAL", "FPC", "FFC", "JST",
+        )
     )
 
 
@@ -206,6 +209,7 @@ class PadInfo:
     wy: float
     w: float
     h: float
+    angle: float
     drill: float
     layers: set[str]
     paste_ratio: float | None = None
@@ -213,22 +217,37 @@ class PadInfo:
 
     @property
     def bbox(self) -> tuple[float, float, float, float]:
-        return (self.wx - self.w / 2.0, self.wy - self.h / 2.0, self.wx + self.w / 2.0, self.wy + self.h / 2.0)
+        rad = math.radians(-self.angle)
+        ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
+        ew = self.w * ca + self.h * sa
+        eh = self.w * sa + self.h * ca
+        return (self.wx - ew / 2.0, self.wy - eh / 2.0, self.wx + ew / 2.0, self.wy + eh / 2.0)
 
     @property
     def area(self) -> float:
         return self.w * self.h
 
-    def contains_point(self, x: float, y: float, margin: float = 0.0) -> bool:
-        x0, y0, x1, y1 = self.bbox
-        return (x0 - margin <= x <= x1 + margin) and (y0 - margin <= y <= y1 + margin)
+    def point_distance_to_rect(self, x: float, y: float) -> float:
+        """Exact Euclidean distance from (x, y) to this pad's oriented rectangle (<= 0 if inside)."""
+        # Rotate point into pad's local unrotated frame
+        dx, dy = x - self.wx, y - self.wy
+        rad = math.radians(self.angle)
+        ca, sa = math.cos(rad), math.sin(rad)
+        lx = dx * ca - dy * sa
+        ly = dx * sa + dy * ca
+        hx, hy = self.w / 2.0, self.h / 2.0
+        qx = abs(lx) - hx
+        qy = abs(ly) - hy
+        if qx <= 0.0 and qy <= 0.0:
+            return max(qx, qy)  # negative depth inside pad
+        return math.hypot(max(qx, 0.0), max(qy, 0.0))
 
 
 @dataclass
 class FootprintInfo:
     ref: str
     name: str
-    side: str  # "F" or "B"
+    side: str
     x: float
     y: float
     angle: float
@@ -247,7 +266,6 @@ def _bbox_gap(a: tuple[float, float, float, float], b: tuple[float, float, float
     dx = max(0.0, max(a[0] - b[2], b[0] - a[2]))
     dy = max(0.0, max(a[1] - b[3], b[1] - a[3]))
     if dx == 0.0 and dy == 0.0:
-        # Overlapping; return negative penetration depth
         ox = min(a[2], b[2]) - max(a[0], b[0])
         oy = min(a[3], b[3]) - max(a[1], b[1])
         return -min(ox, oy)
@@ -289,11 +307,31 @@ def _extract_board_outline(top_nodes: list[Any]) -> tuple[float, float, float, f
     return (min(xs), min(ys), max(xs), max(ys))
 
 
+def _count_copper_layers(pcb_root: list[Any]) -> int:
+    layers_node = _find_child(pcb_root, "layers")
+    if not layers_node:
+        return 4
+    cnt = 0
+    for item in layers_node[1:]:
+        if isinstance(item, list) and len(item) >= 3 and str(item[1]).endswith(".Cu"):
+            cnt += 1
+    return cnt if cnt >= 2 else 4
+
+
 def analyze_pcb_placement(
     pcb_path: Path,
     max_assembly_sides: int = 1,
     allow_vippo: bool = False,
+    allow_vippo_pads: set[str] | None = None,
+    allowed_overhang_refs: set[str] | None = None,
+    drill_tolerance_mm: float = 0.05,
 ) -> tuple[int, dict[str, Any]]:
+    # Initialize lists FIRST before any loop can append to them!
+    violations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    allowed_pads_set = {p.strip().upper() for p in (allow_vippo_pads or set()) if p.strip()}
+    allowed_overhang_set = {r.strip().upper() for r in (allowed_overhang_refs or set()) if r.strip()}
+
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -321,6 +359,8 @@ def analyze_pcb_placement(
             "error": "No Edge.Cuts outline geometry found in PCB.",
         }
     bx0, by0, bx1, by1 = outline
+    copper_layers = _count_copper_layers(pcb_root)
+    min_annular_ring = 0.18 if copper_layers <= 2 else 0.13
 
     # Parse standalone vias
     vias: list[dict[str, Any]] = []
@@ -361,7 +401,6 @@ def analyze_pcb_placement(
         side = "B" if layer_str.startswith("B.") else "F"
         fx, fy, fang = _parse_at(node)
 
-        # Reference extraction (KiCad 8/9/10 `property "Reference"` or legacy `fp_text reference`)
         ref = ""
         for prop in _find_children(node, "property"):
             if len(prop) >= 3 and str(prop[1]) == "Reference":
@@ -378,7 +417,7 @@ def analyze_pcb_placement(
         if attr_node:
             attrs = {str(a).lower() for a in attr_node[1:] if isinstance(a, str)}
 
-        # Flag placeholder 3D model paths (e.g. XXX / TBD / PLACEHOLDER)
+        # Flag placeholder 3D model paths safely (warnings already initialized!)
         for mnode in _find_children(node, "model"):
             if len(mnode) >= 2:
                 mpath = str(mnode[1])
@@ -407,51 +446,46 @@ def analyze_pcb_placement(
             dr_node = _find_child(pnode, "drill")
             drill = 0.0
             if dr_node and len(dr_node) >= 2:
-                try:
-                    drill = float(dr_node[1])
-                except ValueError:
-                    if len(dr_node) >= 3:
-                        try:
-                            drill = float(dr_node[2])
-                        except ValueError:
-                            drill = 0.0
+                for cand in dr_node[1:]:
+                    try:
+                        drill = max(drill, float(cand))
+                    except ValueError:
+                        continue
             lay_node = _find_child(pnode, "layers")
             layers = {str(x) for x in lay_node[1:]} if lay_node else set()
             pr_node = _find_child(pnode, "solder_paste_ratio")
             paste_ratio = float(pr_node[1]) if pr_node and len(pr_node) >= 2 else None
             net_node = _find_child(pnode, "net")
-            net_name = str(net_node[2]) if net_node and len(net_node) >= 3 else (str(net_node[1]) if net_node and len(net_node) >= 2 else "")
+            net_name = ""
+            if net_node:
+                if len(net_node) >= 3:
+                    net_name = str(net_node[2])
+                elif len(net_node) == 2:
+                    net_name = str(net_node[1])
 
-            # Transform local pad coordinates to board coordinates
             rx, ry = _rot_pt(plx, ply, fang)
             wx, wy = fx + rx, fy + ry
-
-            # Axis-aligned pad bounding extent after total rotation
-            tot_ang = (pang if pang else fang) % 180.0
-            if 45.0 < tot_ang < 135.0:
-                ew, eh = ph, pw
-            else:
-                ew, eh = pw, ph
+            eff_ang = pang if (len(_find_child(pnode, "at") or []) >= 4) else fang
 
             raw_pad_dicts.append({"type": ptype, "drill": drill})
-            pads.append(
-                PadInfo(
-                    number=pnum,
-                    pad_type=ptype,
-                    wx=wx,
-                    wy=wy,
-                    w=ew,
-                    h=eh,
-                    drill=drill,
-                    layers=layers,
-                    paste_ratio=paste_ratio,
-                    net=net_name,
-                )
+            pinfo = PadInfo(
+                number=pnum,
+                pad_type=ptype,
+                wx=wx,
+                wy=wy,
+                w=pw,
+                h=ph,
+                angle=eff_ang,
+                drill=drill,
+                layers=layers,
+                paste_ratio=paste_ratio,
+                net=net_name,
             )
-            p_xs.extend([wx - ew / 2.0, wx + ew / 2.0])
-            p_ys.extend([wy - eh / 2.0, wy + eh / 2.0])
+            pads.append(pinfo)
+            px0, py0, px1, py1 = pinfo.bbox
+            p_xs.extend([px0, px1])
+            p_ys.extend([py0, py1])
 
-        # Also incorporate Fab layer body lines/rects into physical body bbox
         for gtag in ("fp_line", "fp_rect"):
             for gnode in _find_children(node, gtag):
                 gl = _find_child(gnode, "layer")
@@ -464,7 +498,7 @@ def analyze_pcb_placement(
                             p_ys.append(fy + ry)
 
         bbox = (min(p_xs), min(p_ys), max(p_xs), max(p_ys)) if p_xs else (fx - 0.5, fy - 0.5, fx + 0.5, fy + 0.5)
-        pkg_cls = _classify_package(fp_name, ref)
+        pkg_cls = _classify_package(fp_name)
         non_asm = _is_non_assembly_footprint(fp_name, ref, attrs, raw_pad_dicts)
         is_mh, mh_drill = _is_mounting_hole(fp_name, ref, raw_pad_dicts)
         is_conn = _is_edge_connector(fp_name, ref)
@@ -496,9 +530,6 @@ def analyze_pcb_placement(
                 mounting_drill=mh_drill,
             )
         )
-
-    violations: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
 
     assembled = [fp for fp in footprints if not fp.non_assembly]
     front_asm = [fp for fp in assembled if fp.side == "F"]
@@ -545,7 +576,7 @@ def analyze_pcb_placement(
                         }
                     )
 
-    # 3. Board-edge clearance (MLCC flex-crack + general SMD edge margin)
+    # 3. Board-edge clearance (MLCC flex-crack + general SMD edge margin, honoring --allowed-overhang-refs)
     for fp in assembled:
         d_edge = min(fp.bbox[0] - bx0, bx1 - fp.bbox[2], fp.bbox[1] - by0, by1 - fp.bbox[3])
         if fp.is_mlcc:
@@ -569,18 +600,21 @@ def analyze_pcb_placement(
                         "detail": f"MLCC {fp.ref} is {d_edge:.2f} mm from Edge.Cuts (<5.0 mm; orient parallel to edge if panelized).",
                     }
                 )
-        elif not fp.is_connector and d_edge < 0.5 - 1e-4:
+        elif not fp.is_connector and fp.ref.upper() not in allowed_overhang_set and d_edge < 0.5 - 1e-4:
             violations.append(
                 {
                     "code": "COMPONENT_TOO_CLOSE_TO_EDGE",
                     "ref": fp.ref,
                     "edge_clearance_mm": round(d_edge, 3),
                     "required_min_mm": 0.5,
-                    "detail": f"Non-connector component {fp.ref} is {d_edge:.2f} mm from Edge.Cuts (<0.5 mm).",
+                    "detail": (
+                        f"Component {fp.ref} is {d_edge:.2f} mm from Edge.Cuts (<0.5 mm; "
+                        "pass --allowed-overhang-refs if intentional antenna/edge overhang)."
+                    ),
                 }
             )
 
-    # 4. 0402 thermal symmetry / tombstone risk screening
+    # 4. 0402 thermal symmetry / tombstone risk screening (pads, tracks, AND one-sided direct vias)
     for fp in assembled:
         if fp.pkg_class == "0402" and len(fp.pads) == 2:
             p1, p2 = fp.pads[0], fp.pads[1]
@@ -592,14 +626,16 @@ def analyze_pcb_placement(
                         "detail": f"0402 part {fp.ref} has asymmetric pad areas ({p1.area:.3f} vs {p2.area:.3f} mm^2).",
                     }
                 )
-            # Check incoming track width ratio at pad centers
             w_list = []
+            near_via = []
             for p in (p1, p2):
                 widths = [
                     w for (x1, y1, x2, y2, w) in segments
                     if math.hypot(x1 - p.wx, y1 - p.wy) < 0.25 or math.hypot(x2 - p.wx, y2 - p.wy) < 0.25
                 ]
                 w_list.append(max(widths) if widths else 0.0)
+                has_v = any(math.hypot(v["x"] - p.wx, v["y"] - p.wy) <= 0.65 for v in vias)
+                near_via.append(has_v)
             if w_list[0] > 0 and w_list[1] > 0:
                 ratio = max(w_list) / min(w_list)
                 if ratio >= 2.5:
@@ -611,11 +647,19 @@ def analyze_pcb_placement(
                             "detail": f"0402 {fp.ref} trace width imbalance ({ratio:.1f}x); add thermal necking to prevent tombstoning.",
                         }
                     )
+            if near_via[0] != near_via[1]:
+                warnings.append(
+                    {
+                        "code": "0402_ONE_SIDED_VIA_TOMBSTONE_RISK",
+                        "ref": fp.ref,
+                        "detail": f"0402 {fp.ref} has a direct thermal-sink via within 0.65 mm of only one pad; balance thermal necking.",
+                    }
+                )
 
     # 5. Mounting-hole screw-head pad collision & symmetry check
     mounting_holes = [fp for fp in footprints if fp.is_mounting_hole]
     for mh in mounting_holes:
-        keepout_r = mh.mounting_drill / 2.0 + 1.0  # minimum screw-head annular ring margin
+        keepout_r = mh.mounting_drill / 2.0 + 1.0
         for fp in assembled:
             if fp.ref == mh.ref:
                 continue
@@ -652,48 +696,124 @@ def analyze_pcb_placement(
                 }
             )
 
-    # 6. Undeclared Via-in-Pad (VIPPO) check: BOTH standalone `(via ...)` AND footprint-internal `(pad ... thru_hole ...)`
-    vippo_hits: list[dict[str, Any]] = []
+    # 6. Real-disk + tolerance VIPPO & pad-edge encroachment + 7. THT annular ring / -0.08mm hole tolerance + 8. EP paste
+    vippo_center_hits: list[dict[str, Any]] = []
+    vippo_edge_hits: list[dict[str, Any]] = []
+
     for fp in footprints:
         smd_exposed = [
             p for p in fp.pads
             if p.pad_type == "smd" and ({"F.Mask", "B.Mask", "*.Mask"} & p.layers)
         ]
+        # True plated thru_hole ONLY (exclude np_thru_hole mechanical drills!)
         internal_pth = [
             p for p in fp.pads
-            if p.pad_type in ("thru_hole", "np_thru_hole") and p.drill > 0.0
+            if p.pad_type == "thru_hole" and p.drill > 0.0
         ]
+
+        # 7. THT annular ring & -0.08 mm finished-hole tolerance check
+        for pth in internal_pth:
+            annular = (min(pth.w, pth.h) - pth.drill) / 2.0
+            if annular < min_annular_ring - 1e-4:
+                violations.append(
+                    {
+                        "code": "THT_ANNULAR_RING_INSUFFICIENT",
+                        "ref": fp.ref,
+                        "pad": pth.number,
+                        "annular_ring_mm": round(annular, 3),
+                        "required_min_mm": min_annular_ring,
+                        "layers": copper_layers,
+                        "detail": (
+                            f"PTH pad {fp.ref}.{pth.number} annular ring {annular:.3f} mm < "
+                            f"{min_annular_ring:.2f} mm minimum for {copper_layers}L fab."
+                        ),
+                    }
+                )
+            min_finished_hole = pth.drill - 0.08
+            if min_finished_hole < 0.25 and not fp.non_assembly:
+                warnings.append(
+                    {
+                        "code": "THT_HOLE_TOLERANCE_TIGHT",
+                        "ref": fp.ref,
+                        "pad": pth.number,
+                        "nominal_drill_mm": round(pth.drill, 3),
+                        "min_finished_hole_mm": round(min_finished_hole, 3),
+                        "detail": f"PTH {fp.ref}.{pth.number} nominal drill {pth.drill:.2f} mm yields {min_finished_hole:.2f} mm under -0.08 mm fab tolerance.",
+                    }
+                )
+
         for pad in smd_exposed:
-            # 6a. Standalone board vias landing inside SMD pad
+            pad_key = f"{fp.ref}.{pad.number}".upper()
+            pad_is_allowed = allow_vippo or (pad_key in allowed_pads_set)
+
+            # 6a. Standalone board vias (real drill disk + tolerance)
             for v in vias:
-                if pad.contains_point(v["x"], v["y"], margin=-0.02):
-                    vippo_hits.append(
-                        {
-                            "source": "board_via",
-                            "ref": fp.ref,
-                            "pad": pad.number,
-                            "via_at": [round(v["x"], 3), round(v["y"], 3)],
-                            "drill_mm": v["drill"],
-                        }
-                    )
-            # 6b. Footprint-internal small thru_hole thermal pads inside the SMD pad (e.g. QFN EP)
+                d_edge = pad.point_distance_to_rect(v["x"], v["y"])
+                drill_r = v["drill"] / 2.0
+                if d_edge <= 0.0:
+                    entry = {
+                        "source": "board_via",
+                        "kind": "center_in_pad",
+                        "ref": fp.ref,
+                        "pad": pad.number,
+                        "via_at": [round(v["x"], 3), round(v["y"], 3)],
+                        "drill_mm": v["drill"],
+                        "allowed": pad_is_allowed,
+                    }
+                    vippo_center_hits.append(entry)
+                elif d_edge < drill_r + drill_tolerance_mm - 1e-4:
+                    entry = {
+                        "source": "board_via",
+                        "kind": "drill_edge_encroachment",
+                        "ref": fp.ref,
+                        "pad": pad.number,
+                        "via_at": [round(v["x"], 3), round(v["y"], 3)],
+                        "drill_mm": v["drill"],
+                        "edge_dist_mm": round(d_edge, 4),
+                        "encroachment_mm": round((drill_r + drill_tolerance_mm) - d_edge, 4),
+                        "allowed": pad_is_allowed,
+                    }
+                    vippo_edge_hits.append(entry)
+
+            # 6b. Footprint-internal plated thru_hole thermal pads overlapping exposed SMD pad
             for pth in internal_pth:
-                if pad.contains_point(pth.wx, pth.wy, margin=-0.02):
-                    vippo_hits.append(
+                d_edge = pad.point_distance_to_rect(pth.wx, pth.wy)
+                drill_r = pth.drill / 2.0
+                if d_edge <= 0.0:
+                    vippo_center_hits.append(
                         {
                             "source": "footprint_internal_pth",
+                            "kind": "center_in_pad",
                             "ref": fp.ref,
                             "pad": pad.number,
                             "internal_pad": pth.number,
                             "at": [round(pth.wx, 3), round(pth.wy, 3)],
                             "drill_mm": pth.drill,
+                            "allowed": pad_is_allowed,
+                        }
+                    )
+                elif d_edge < drill_r + drill_tolerance_mm - 1e-4:
+                    vippo_edge_hits.append(
+                        {
+                            "source": "footprint_internal_pth",
+                            "kind": "drill_edge_encroachment",
+                            "ref": fp.ref,
+                            "pad": pad.number,
+                            "internal_pad": pth.number,
+                            "at": [round(pth.wx, 3), round(pth.wy, 3)],
+                            "drill_mm": pth.drill,
+                            "edge_dist_mm": round(d_edge, 4),
+                            "allowed": pad_is_allowed,
                         }
                     )
 
-            # 7. Large Exposed Thermal Pad (> 4.0 mm^2) paste coverage check
+            # 8. Large Exposed Thermal Pad (> 4.0 mm^2) paste coverage check
             if pad.area > 4.0 and ({"F.Paste", "B.Paste", "*.Paste"} & pad.layers):
-                # In KiCad, paste_ratio=0.0 means 100% of pad area; negative reduces margin
-                effective_coverage = 1.0 if (pad.paste_ratio is None or pad.paste_ratio >= 0.0) else max(0.0, (1.0 + 2.0 * pad.paste_ratio) ** 2)
+                effective_coverage = (
+                    1.0
+                    if (pad.paste_ratio is None or pad.paste_ratio >= 0.0)
+                    else max(0.0, (1.0 + 2.0 * pad.paste_ratio) ** 2)
+                )
                 if effective_coverage > 0.75:
                     warnings.append(
                         {
@@ -709,36 +829,42 @@ def analyze_pcb_placement(
                         }
                     )
 
-    if vippo_hits:
-        if not allow_vippo:
-            violations.append(
-                {
-                    "code": "UNDECLARED_VIPPO_ON_SMD_PAD",
-                    "vippo_count": len(vippo_hits),
-                    "sources": sorted({h["source"] for h in vippo_hits}),
-                    "hits_sample": vippo_hits[:10],
-                    "detail": (
-                        f"Detected {len(vippo_hits)} undeclared via-in-pad hit(s) on exposed SMD pads "
-                        "(causes solder wicking unless IPC-4761 Type VII resin+cap POFV is explicitly ordered)."
-                    ),
-                }
-            )
-        else:
-            warnings.append(
-                {
-                    "code": "VIPPO_DECLARED_VERIFY_FAB_TIER",
-                    "vippo_count": len(vippo_hits),
-                    "detail": "VIPPO allowed by flag; confirm 6L+ conditional POFV or 4L Standard manual quote in jlc_order_gate.py.",
-                }
-            )
+    disallowed_vippo = [h for h in (vippo_center_hits + vippo_edge_hits) if not h["allowed"]]
+    if disallowed_vippo:
+        violations.append(
+            {
+                "code": "UNDECLARED_VIPPO_ON_SMD_PAD",
+                "vippo_count": len(disallowed_vippo),
+                "center_hit_count": sum(1 for h in disallowed_vippo if h["kind"] == "center_in_pad"),
+                "edge_encroachment_count": sum(1 for h in disallowed_vippo if h["kind"] == "drill_edge_encroachment"),
+                "sources": sorted({h["source"] for h in disallowed_vippo}),
+                "hits_sample": disallowed_vippo[:12],
+                "detail": (
+                    f"Detected {len(disallowed_vippo)} undeclared via/PTH disk intersection(s) on exposed SMD pads "
+                    f"(center={sum(1 for h in disallowed_vippo if h['kind']=='center_in_pad')}, "
+                    f"edge_encroachment={sum(1 for h in disallowed_vippo if h['kind']=='drill_edge_encroachment')})."
+                ),
+            }
+        )
+    elif vippo_center_hits or vippo_edge_hits:
+        warnings.append(
+            {
+                "code": "VIPPO_DECLARED_VERIFY_FAB_TIER",
+                "vippo_count": len(vippo_center_hits) + len(vippo_edge_hits),
+                "detail": "Declared VIPPO allowed; confirm 6L+ conditional POFV or 4L Standard manual quote in jlc_order_gate.py.",
+            }
+        )
 
     rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if violations else "PASS",
         "pcb": str(pcb_path),
+        "copper_layers": copper_layers,
         "board_mm": [round(bx1 - bx0, 2), round(by1 - by0, 2)],
         "populated_counts": {"front": len(front_asm), "back": len(back_asm), "total": len(assembled)},
-        "vippo_hits_count": len(vippo_hits),
+        "vippo_center_hits_count": len(vippo_center_hits),
+        "vippo_edge_encroachment_count": len(vippo_edge_hits),
+        "vippo_hits_count": len(vippo_center_hits) + len(vippo_edge_hits),
         "violation_count": len(violations),
         "warning_count": len(warnings),
         "violations": violations,
@@ -746,29 +872,40 @@ def analyze_pcb_placement(
     }
 
 
-def _make_pcb(body: str) -> str:
+def _make_pcb(body: str, layers: int = 4) -> str:
+    layer_block = (
+        '  (layers\n'
+        '    (0 "F.Cu" signal)\n'
+        + ('    (1 "In1.Cu" power)\n    (2 "In2.Cu" signal)\n' if layers >= 4 else '')
+        + '    (31 "B.Cu" signal)\n'
+        '  )\n'
+    )
     return (
         '(kicad_pcb (version 20240108)\n'
-        '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
-        f'{body}\n'
+        + layer_block
+        + '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+        + f'{body}\n'
         ')\n'
     )
 
 
 def run_self_test() -> int:
-    with tempfile.TemporaryDirectory(prefix="placement_dfm_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="placement_dfm_v4_test_") as td:
         root = Path(td)
 
-        # 1. Clean single-sided board with well-spaced parts
+        # 1. Clean board WITH a placeholder 3D model path ("-XXX.step") and an internal NPTH mechanical peg
+        #    Must NOT crash with UnboundLocalError AND must NOT flag internal NPTH as PTH VIPPO!
         clean_pcb = root / "clean.kicad_pcb"
         clean_pcb.write_text(
             _make_pcb(
-                '  (footprint "Capacitor_SMD:C_0603" (layer "F.Cu") (at 10 10)\n'
-                '    (property "Reference" "C1")\n'
-                '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
-                '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  (footprint "Inductor_SMD:L_4020" (layer "F.Cu") (at 10 10)\n'
+                '    (property "Reference" "L1")\n'
+                '    (model "L_Generic_4020-XXX.step")\n'
+                '    (pad "1" smd rect (at -1.2 0) (size 1.0 2.0) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 1.2 0) (size 1.0 2.0) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "" np_thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.8) (layers "*.Cu" "*.Mask"))\n'
                 '  )\n'
-                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 10)\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 22 10)\n'
                 '    (property "Reference" "R1")\n'
                 '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
@@ -777,7 +914,20 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
 
-        # 2. Violation board: back-side part + QFN-QFN too close + MLCC near edge + standalone via-in-pad + internal PTH in EP + mounting hole collision + large EP paste warning
+        # 2. Edge-grazing via encroaching SMD pad edge (center OUTSIDE pad by 0.10 mm, drill_r=0.15 mm -> overlaps by 0.05 mm!)
+        graze_pcb = root / "graze.kicad_pcb"
+        graze_pcb.write_text(
+            _make_pcb(
+                '  (footprint "Crystal:Y_3225" (layer "F.Cu") (at 15 15)\n'
+                '    (property "Reference" "Y1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+                '  (via (at 15.60 15.0) (size 0.6) (drill 0.30) (layers "F.Cu" "B.Cu"))\n'
+            ),
+            encoding="utf-8",
+        )
+
+        # 3. Multi-defect board: back side + QFN spacing + MLCC edge + internal PTH VIPPO + mounting hole collision + thin THT annular ring
         bad_pcb = root / "bad.kicad_pcb"
         bad_pcb.write_text(
             _make_pcb(
@@ -790,9 +940,8 @@ def run_self_test() -> int:
                 '    (property "Reference" "U2")\n'
                 '    (pad "25" smd rect (at 0 0) (size 3.0 3.0) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '  )\n'
-                '  (via (at 15.4 15.0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu"))\n'
                 '  (footprint "Capacitor_SMD:C_0603" (layer "F.Cu") (at 1.0 15)\n'
-                '    (property "Reference" "C_EDGE")\n'
+                '    (property "Reference" "C2")\n'
                 '    (pad "1" smd rect (at -0.4 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '    (pad "2" smd rect (at 0.4 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '  )\n'
@@ -813,36 +962,37 @@ def run_self_test() -> int:
         )
 
         rc_clean, out_clean = analyze_pcb_placement(clean_pcb, max_assembly_sides=1, allow_vippo=False)
+        rc_graze, out_graze = analyze_pcb_placement(graze_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_bad, out_bad = analyze_pcb_placement(bad_pcb, max_assembly_sides=1, allow_vippo=False)
 
+        clean_warns = {w["code"] for w in out_clean["warnings"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
-        warn_codes = {w["code"] for w in out_bad["warnings"]}
-        vippo_v = next((v for v in out_bad["violations"] if v["code"] == "UNDECLARED_VIPPO_ON_SMD_PAD"), {})
-        vippo_sources = set(vippo_v.get("sources", []))
-
-        expected_codes = {
-            "DOUBLE_SIDED_PLACEMENT_FORBIDDEN",
-            "PACKAGE_PAIR_SPACING_VIOLATION",
-            "MLCC_EDGE_FLEX_CRACK_RISK",
-            "MOUNTING_HOLE_PAD_COLLISION",
-            "UNDECLARED_VIPPO_ON_SMD_PAD",
-        }
         ok = (
             rc_clean == EXIT_PASS
+            and out_clean["vippo_hits_count"] == 0
+            and "PLACEHOLDER_3D_MODEL" in clean_warns
+            and rc_graze == EXIT_DESIGN_VIOLATION
+            and out_graze["vippo_edge_encroachment_count"] == 1
             and rc_bad == EXIT_DESIGN_VIOLATION
-            and expected_codes.issubset(bad_codes)
-            and vippo_sources == {"board_via", "footprint_internal_pth"}
-            and "EP_WINDOW_PANE_PASTE_WARNING" in warn_codes
+            and {
+                "DOUBLE_SIDED_PLACEMENT_FORBIDDEN",
+                "PACKAGE_PAIR_SPACING_VIOLATION",
+                "MLCC_EDGE_FLEX_CRACK_RISK",
+                "MOUNTING_HOLE_PAD_COLLISION",
+                "UNDECLARED_VIPPO_ON_SMD_PAD",
+                "THT_ANNULAR_RING_INSUFFICIENT",
+            }.issubset(bad_codes)
         )
         print(
             json.dumps(
                 {
                     "self_test": "PASS" if ok else "FAIL",
-                    "clean_rc": rc_clean,
+                    "clean_with_xxx_3d_rc": rc_clean,
+                    "clean_warns": sorted(clean_warns),
+                    "edge_graze_vippo_rc": rc_graze,
+                    "edge_graze_count": out_graze["vippo_edge_encroachment_count"],
                     "bad_rc": rc_bad,
-                    "detected_violation_codes": sorted(bad_codes),
-                    "vippo_sources": sorted(vippo_sources),
-                    "detected_warning_codes": sorted(warn_codes),
+                    "bad_codes": sorted(bad_codes),
                 },
                 indent=2,
             )
@@ -852,22 +1002,34 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files."
+        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v4)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
+    parser.add_argument(
+        "--sides",
+        choices=("single", "double"),
+        default=None,
+        help="Assembly side policy: single (default) or double",
+    )
     parser.add_argument(
         "--max-assembly-sides",
         type=int,
         default=1,
         choices=(1, 2),
-        help="Maximum allowed populated component sides (default: 1 for Economic PCBA)",
+        help="Maximum allowed populated component sides (default: 1)",
+    )
+    parser.add_argument("--allow-vippo", action="store_true", help="Allow declared VIPPO across board")
+    parser.add_argument(
+        "--allow-vippo-pads",
+        default="",
+        help="Comma-separated Ref.Pad whitelist for declared VIPPO (e.g. U1.25,U2.9)",
     )
     parser.add_argument(
-        "--allow-vippo",
-        action="store_true",
-        help="Allow declared IPC-4761 Type VII resin+cap VIPPO (downgrades undeclared VIPPO error to warning)",
+        "--allowed-overhang-refs",
+        default="",
+        help="Comma-separated Refs with intentional edge overhang (e.g. U1,J1)",
     )
-    parser.add_argument("--self-test", action="store_true", help="Run built-in DFM/spacing/VIPPO self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v4 DFM/VIPPO/3D self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -876,11 +1038,21 @@ def main() -> int:
     if not args.pcb:
         parser.error("--pcb is required unless --self-test is specified")
 
-    rc, result = analyze_pcb_placement(
-        args.pcb,
-        max_assembly_sides=args.max_assembly_sides,
-        allow_vippo=args.allow_vippo,
-    )
+    max_sides = (2 if args.sides == "double" else 1) if args.sides else args.max_assembly_sides
+    allow_pads = {x.strip() for x in args.allow_vippo_pads.split(",") if x.strip()}
+    allow_overhang = {x.strip() for x in args.allowed_overhang_refs.split(",") if x.strip()}
+
+    try:
+        rc, result = analyze_pcb_placement(
+            args.pcb,
+            max_assembly_sides=max_sides,
+            allow_vippo=args.allow_vippo,
+            allow_vippo_pads=allow_pads,
+            allowed_overhang_refs=allow_overhang,
+        )
+    except Exception as exc:
+        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Internal error: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
     print(json.dumps(result, indent=2))
     return rc
 
