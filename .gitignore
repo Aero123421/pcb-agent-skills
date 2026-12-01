@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.kicad_prl
+*.bak
+.DS_Store
+eval_results.json
