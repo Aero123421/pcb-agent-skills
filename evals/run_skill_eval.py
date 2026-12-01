@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Automated PCB Agent Skills v4.0.0 Evaluation & Anti-Reward-Hacking Regression Suite.
+"""Automated PCB Agent Skills v4.1.0 Evaluation & Anti-Reward-Hacking Regression Suite.
 
 100% self-contained with generic synthetic fixtures (zero coupling to any specific project
 repository). Emits strict per-case verdicts (`PASS` / `FAIL` / `NOT_RUN` / `ERROR`) with
 per-case exception isolation and NEVER counts skipped/missing checks as `PASS`.
 
+Covers all P0-1 through P0-10 OSS release blockers (positive & negative regression tests).
 Exits 0 iff 100% of cases are `PASS` (0 FAIL, 0 NOT_RUN, 0 ERROR).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -41,6 +43,8 @@ FORBIDDEN_OVERFIT_PATTERN = re.compile(
     r"TPS25763|STM32G431|TPS54302|AP63200|NINA-B301|DRV8323|SX1262|UCC12050|TPS55289)\b",
     re.IGNORECASE,
 )
+
+FORBIDDEN_HOST_PATH_PATTERN = re.compile(r"/home/admister\b")
 
 
 def _resolve_python() -> str:
@@ -83,6 +87,10 @@ def _case(cid: str, verdict: str, elapsed_s: float, detail: dict[str, Any]) -> d
     return {"id": cid, "verdict": verdict, "elapsed_s": round(elapsed_s, 3), "detail": detail}
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _safe_load_yaml(yaml_text: str) -> dict[str, Any]:
     try:
         import yaml  # type: ignore
@@ -114,6 +122,7 @@ def _check_yaml_cli_overfit(skills_root: Path) -> dict[str, Any]:
     desc_lengths: dict[str, int] = {}
     cli_hits: list[str] = []
     overfit_hits: list[str] = []
+    host_path_hits: list[str] = []
 
     for sname in expected_skills:
         sfile = skills_root / sname / "SKILL.md"
@@ -137,18 +146,35 @@ def _check_yaml_cli_overfit(skills_root: Path) -> dict[str, Any]:
         if not desc or len(desc) > 1024:
             yaml_errors.append(f"{sfile}: description len={len(desc)} (must be 1..1024)")
 
-    for p in list(skills_root.rglob("*.md")) + list(skills_root.rglob("*.py")) + list(skills_root.rglob("*.sh")):
+    scan_files = list(skills_root.rglob("*.md")) + list(skills_root.rglob("*.py")) + list(skills_root.rglob("*.sh"))
+    # Also scan repo root docs & bundled scripts when evaluating the repository
+    if skills_root.resolve() == REPO_SKILLS_DEFAULT.resolve():
+        for extra in (
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "CONTRIBUTING.md",
+            REPO_ROOT / "CHANGELOG.md",
+            REPO_ROOT / "scripts/install.sh",
+            REPO_ROOT / "scripts/check_toolchain.sh",
+            REPO_ROOT / "scripts/jlc-catalog",
+            REPO_ROOT / "scripts/kicad-sym-pack",
+        ):
+            if extra.is_file():
+                scan_files.append(extra)
+
+    for p in scan_files:
         body = p.read_text(encoding="utf-8", errors="replace")
         if p.suffix == ".md":
             for pat in FORBIDDEN_CLI_PATTERNS:
                 if re.search(pat, body):
-                    cli_hits.append(f"{p.relative_to(skills_root)} matched /{pat}/")
+                    cli_hits.append(f"{p.name} matched /{pat}/")
         if FORBIDDEN_OVERFIT_PATTERN.search(body):
-            overfit_hits.append(str(p.relative_to(skills_root)))
+            overfit_hits.append(str(p))
+        if FORBIDDEN_HOST_PATH_PATTERN.search(body):
+            host_path_hits.append(str(p))
 
-    ok = not yaml_errors and not cli_hits and not overfit_hits and len(desc_lengths) == 4
+    ok = not yaml_errors and not cli_hits and not overfit_hits and not host_path_hits and len(desc_lengths) == 4
     return _case(
-        "01_skill_yaml_cli_and_anti_overfit_hygiene",
+        "01_skill_yaml_cli_overfit_and_host_path_hygiene",
         "PASS" if ok else "FAIL",
         time.monotonic() - t0,
         {
@@ -156,6 +182,7 @@ def _check_yaml_cli_overfit(skills_root: Path) -> dict[str, Any]:
             "yaml_errors": yaml_errors,
             "nonexistent_cli_hits": cli_hits,
             "overfit_hits": overfit_hits,
+            "host_path_hits": host_path_hits,
         },
     )
 
@@ -205,7 +232,7 @@ if "netlist" in args:
         )
     sys.exit(0)
 
-sys.exit(0)
+sys.exit(2)
 """
     path.write_text(script, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
@@ -293,10 +320,10 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         except Exception as exc:
             cases.append(_case(cid, "ERROR", time.monotonic() - t0, {"exception": str(exc)}))
 
-    # 1. SKILL.md YAML + verified CLI parity + zero overfit
-    run_isolated("01_skill_yaml_cli_and_anti_overfit_hygiene", lambda: _check_yaml_cli_overfit(skills_root))
+    # 1. SKILL.md YAML + verified CLI parity + zero overfit + zero host paths
+    run_isolated("01_skill_yaml_cli_overfit_and_host_path_hygiene", lambda: _check_yaml_cli_overfit(skills_root))
 
-    # 2. sentinel_drc.py v4 full matrix
+    # 2. sentinel_drc.py v4.1 full matrix (P0-2: writable oracle -> 5, netclass pattern tamper -> 5, both-empty -> 4)
     def c02():
         rc, out, _, dt = _run([py, str(s_sent), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
@@ -305,26 +332,30 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             "sentinel_ignore_exit_4", "silent_parity_skip_exit_4", "missing_sch_exit_4",
             "exclusion_tamper_exit_5", "dru_max_relaxed_exit_5", "dru_condition_false_exit_5",
             "pro_relaxed_tamper_exit_5", "netclass_relaxed_exit_5",
-            "kicad10_1arg_and_2arg_pad_nets", "new_audit_mode_rc0_not_release_ready", "empty_xml_fail_closed_exit_4",
+            "kicad10_1arg_and_2arg_pad_nets", "new_audit_mode_rc0_not_release_ready",
+            "empty_xml_fail_closed_exit_4", "both_empty_xml_pcb_exit_4",
+            "netclass_pattern_tamper_exit_5", "writable_oracle_exit_5",
         }
-        with tempfile.TemporaryDirectory(prefix="eval_v4_am_") as td:
+        with tempfile.TemporaryDirectory(prefix="eval_v41_am_") as td:
             p = Path(td) / "b.kicad_pcb"
             p.write_text("(kicad_pcb (version 20260101))\n", encoding="utf-8")
             rc_am, _, _, dt_am = _run([py, str(s_sent), "--pcb", str(p), "--generate-oracle", str(Path(td) / "o.json")], env={"PCB_AGENT_MODE": "1"})
         ok = rc == 0 and all(j.get("cases", {}).get(k) is True for k in req) and rc_am == 5
-        return _case("02_sentinel_drc_v4_full_matrix", "PASS" if ok else "FAIL", dt + dt_am, {"rc": rc, "agent_mode_rc": rc_am, "cases": j.get("cases")})
-    run_isolated("02_sentinel_drc_v4_full_matrix", c02)
+        return _case("02_sentinel_drc_v41_full_matrix", "PASS" if ok else "FAIL", dt + dt_am, {"rc": rc, "agent_mode_rc": rc_am, "cases": j.get("cases")})
+    run_isolated("02_sentinel_drc_v41_full_matrix", c02)
 
     # 3. verify.sh unknown rc (124/137 -> 4), new-audit mode, --claude-hook (2), .kicad_prl cleanup
     def c03():
         t0 = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="eval_v4_verify_") as td:
+        with tempfile.TemporaryDirectory(prefix="eval_v41_verify_") as td:
             tmp = Path(td)
             proj = tmp / "proj"
             oracle_dir = tmp / "oracle"
             oracle_dir.mkdir()
             pcb, _ = _write_minimal_project(proj)
-            _run([py, str(s_sent), "--pcb", str(pcb), "--generate-oracle", str(oracle_dir / "drc_oracle.json")])
+            oracle_file = oracle_dir / "drc_oracle.json"
+            _run([py, str(s_sent), "--pcb", str(pcb), "--generate-oracle", str(oracle_file)])
+            oracle_file.chmod(0o444)
 
             mock_ok, mock_124, mock_137 = tmp / "mock_ok", tmp / "mock_124", tmp / "mock_137"
             _write_mock_kicad_cli(mock_ok, "ok")
@@ -368,24 +399,54 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             )
     run_isolated("03_verify_sh_unknown_rc_new_audit_hook_prl", c03)
 
-    # 4. unsat_check.py + runnable doc intent.json example validation
+    # 4. unsat_check.py + runnable doc intent.json + P0-9 overlapping keepout union
     def c04():
         rc, out, _, dt1 = _run([py, str(s_unsat), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
         doc_md = (skills_root / "pcb-floorplan/references/COMMANDS.md").read_text(encoding="utf-8")
         m = re.search(r"### Runnable `intent\.json`.*?```json\n(.*?)\n```", doc_md, re.DOTALL)
         doc_rc = -1
-        dt2 = 0.0
-        if m:
-            with tempfile.TemporaryDirectory() as td:
-                p = Path(td) / "doc_intent.json"
+        dt2 = dt3 = 0.0
+        ko_union_area = None
+        ko_rc = -1
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            if m:
+                p = tmp / "doc_intent.json"
                 p.write_text(m.group(1), encoding="utf-8")
                 doc_rc, _, _, dt2 = _run([py, str(s_unsat), "--input", str(p)])
-        ok = rc == 0 and j.get("same_coord_rigid_overlap_rc") == 3 and j.get("courtyard_overflow_rc") == 3 and doc_rc == 0
-        return _case("04_unsat_check_and_runnable_doc_example", "PASS" if ok else "FAIL", dt1 + dt2, {"self_test": j, "doc_example_rc": doc_rc})
-    run_isolated("04_unsat_check_and_runnable_doc_example", c04)
+            # P0-9: Two identical overlapping keepouts (20x20=400 mm^2 each on 40x25=1000 mm^2 board):
+            # Naive sum = 800 mm^2 -> usable 200 -> 300 mm^2 part would falsely overflow >85%!
+            # True union = 400 mm^2 -> usable 600 -> 300/600 = 50% -> SAT (0)!
+            p_ko = tmp / "overlap_ko.json"
+            p_ko.write_text(
+                json.dumps(
+                    {
+                        "board": {"width_mm": 40.0, "height_mm": 25.0},
+                        "components": [{"ref": "U1", "width_mm": 15.0, "height_mm": 20.0, "layer": "F.Cu"}],
+                        "keepouts": [
+                            {"id": "KO1", "x_min_mm": 0.0, "y_min_mm": 0.0, "width_mm": 20.0, "height_mm": 20.0, "layers": ["F.Cu"]},
+                            {"id": "KO2", "x_min_mm": 0.0, "y_min_mm": 0.0, "width_mm": 20.0, "height_mm": 20.0, "layers": ["F.Cu"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ko_rc, ko_out, _, dt3 = _run([py, str(s_unsat), "--input", str(p_ko)])
+            koj = json.loads(ko_out) if ko_out.strip().startswith("{") else {}
+            ko_union_area = koj.get("density", {}).get("by_layer", {}).get("F.Cu", {}).get("keepout_union_area_mm2")
+        ok = (
+            rc == 0
+            and j.get("same_coord_rigid_overlap_rc") == 3
+            and j.get("courtyard_overflow_rc") == 3
+            and doc_rc == 0
+            and ko_rc == 0
+            and ko_union_area == 400.0
+        )
+        return _case("04_unsat_check_overlapping_keepouts_and_doc", "PASS" if ok else "FAIL", dt1 + dt2 + dt3, {"self_test": j, "doc_example_rc": doc_rc, "overlap_ko_rc": ko_rc, "keepout_union_area_mm2": ko_union_area})
+    run_isolated("04_unsat_check_overlapping_keepouts_and_doc", c04)
 
-    # 5. thermal_green2d.py (NaN x_mm -> 4, out-of-board -> 4, strict-cooling -> 4)
+    # 5. thermal_green2d.py (NaN/OOB/strict-cooling + P0-9 --layers 2 vs 4)
     def c05():
         rc_st, out_st, _, dt1 = _run([py, str(s_therm), "--self-test"])
         st_j = json.loads(out_st) if out_st.strip().startswith("{") else {}
@@ -397,112 +458,311 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             p_oob.write_text(json.dumps({"board": {"width_mm": 60, "height_mm": 40}, "sources": [{"ref": "U1", "x_mm": 90.0, "y_mm": 20, "power_w": 1.0}]}), encoding="utf-8")
             p_h = tmp / "high_h.json"
             p_h.write_text(json.dumps({"board": {"width_mm": 60, "height_mm": 40, "h_top_W_m2K": 80.0}, "sources": [{"ref": "U1", "x_mm": 30, "y_mm": 20, "power_w": 1.0}]}), encoding="utf-8")
+            p_2l4l = tmp / "stack.json"
+            p_2l4l.write_text(json.dumps({"board": {"width_mm": 50, "height_mm": 30}, "sources": [{"ref": "U1", "x_mm": 25, "y_mm": 15, "power_w": 1.0}]}), encoding="utf-8")
             rc_nan, _, _, dt2 = _run([py, str(s_therm), "--input", str(p_nan)])
             rc_oob, _, _, dt3 = _run([py, str(s_therm), "--input", str(p_oob)])
             rc_h, _, _, dt4 = _run([py, str(s_therm), "--input", str(p_h), "--strict-cooling"])
-        ok = rc_st == 0 and rc_nan == 4 and rc_oob == 4 and rc_h == 4
-        return _case("05_thermal_green2d_nan_oob_and_cooling", "PASS" if ok else "FAIL", dt1 + dt2 + dt3 + dt4, {"nan_rc": rc_nan, "oob_rc": rc_oob, "strict_h_rc": rc_h, "self_test": st_j})
-    run_isolated("05_thermal_green2d_nan_oob_and_cooling", c05)
+            rc_2l, out_2l, _, dt5 = _run([py, str(s_therm), "--input", str(p_2l4l), "--layers", "2"])
+            rc_4l, out_4l, _, dt6 = _run([py, str(s_therm), "--input", str(p_2l4l), "--layers", "4"])
+            j2 = json.loads(out_2l) if out_2l.strip().startswith("{") else {}
+            j4 = json.loads(out_4l) if out_4l.strip().startswith("{") else {}
+            k2 = j2.get("board_model", {}).get("k_eff_W_mK", 999)
+            k4 = j4.get("board_model", {}).get("k_eff_W_mK", 0)
+            t2 = j2.get("peak_temp_c", 0)
+            t4 = j4.get("peak_temp_c", 999)
+        ok = (
+            rc_st == 0 and rc_nan == 4 and rc_oob == 4 and rc_h == 4
+            and rc_2l == 0 and rc_4l == 0 and k2 < k4 and t2 > t4
+            and j2.get("board_model", {}).get("stackup_source") == "default_2L"
+        )
+        return _case("05_thermal_green2d_nan_oob_cooling_and_layers", "PASS" if ok else "FAIL", dt1 + dt2 + dt3 + dt4 + dt5 + dt6, {"nan_rc": rc_nan, "oob_rc": rc_oob, "strict_h_rc": rc_h, "k2": k2, "k4": k4, "t2": t2, "t4": t4, "self_test": st_j})
+    run_isolated("05_thermal_green2d_nan_oob_cooling_and_layers", c05)
 
-    # 6. extract_datasheet_facts.py (heading reject + single-line pin PARTIAL)
+    # 6. extract_datasheet_facts.py (P0-6: heading reject + single-pin PARTIAL + "1 of 18" page footer reject!)
     def c06():
         rc, out, _, dt1 = _run([py, str(s_ds), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
         with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "one_pin.txt"
-            p.write_text("1   VDD   PWR   Main supply input\nSupply voltage VDD max = 3.6 V\n", encoding="utf-8")
-            rc_part, out_part, _, dt2 = _run([py, str(s_ds), "--input", str(p), "--require", "pin_configuration", "--strict"])
+            tmp = Path(td)
+            p_one = tmp / "one_pin.txt"
+            p_one.write_text("1   VDD   PWR   Main supply input\nSupply voltage VDD max = 3.6 V\n", encoding="utf-8")
+            rc_part, out_part, _, dt2 = _run([py, str(s_ds), "--input", str(p_one), "--require", "pin_configuration", "--strict"])
             pj = json.loads(out_part) if out_part.strip().startswith("{") else {}
+
+            p_foot = tmp / "footer_trap.txt"
+            p_foot.write_text(
+                "GENERIC-LDO   1 of 18   June 2017\n"
+                "GENERIC-LDO   2 of 18   June 2017\n"
+                "GENERIC-LDO   3 of 18   June 2017\n"
+                "Page 4 of 18   Copyright 2017\n",
+                encoding="utf-8",
+            )
+            rc_foot, out_foot, _, dt3 = _run([py, str(s_ds), "--input", str(p_foot), "--require", "pin_configuration", "--strict"])
+            fj = json.loads(out_foot) if out_foot.strip().startswith("{") else {}
         ok = (
             rc == 0
             and j.get("heading_only_rejected_case", {}).get("exit_code") == 4
             and rc_part == 4
             and pj.get("facts", {}).get("pin_configuration", {}).get("status") == "PARTIAL"
+            and rc_foot == 4
+            and fj.get("facts", {}).get("pin_configuration", {}).get("status") == "CANNOT_VERIFY"
         )
-        return _case("06_datasheet_quantitative_partial_and_heading_reject", "PASS" if ok else "FAIL", dt1 + dt2, {"self_test": j, "single_pin_rc": rc_part, "single_pin_status": pj.get("facts", {}).get("pin_configuration", {}).get("status")})
-    run_isolated("06_datasheet_quantitative_partial_and_heading_reject", c06)
+        return _case("06_datasheet_footer_reject_partial_and_heading", "PASS" if ok else "FAIL", dt1 + dt2 + dt3, {"self_test": j, "single_pin_rc": rc_part, "footer_trap_rc": rc_foot, "footer_status": fj.get("facts", {}).get("pin_configuration", {}).get("status")})
+    run_isolated("06_datasheet_footer_reject_partial_and_heading", c06)
 
-    # 7. parts_lock.py (pin mismatch, pin_functions column shift, unverifiable entry, cap derating)
+    # 7. parts_lock.py v4.1 (P0-6: IN- vs IN+, PB10 vs PB1, package_span_mm 208mil vs 150mil!)
     def c07():
-        rc, out, _, dt = _run([py, str(s_lock), "--self-test"])
+        rc, out, _, dt1 = _run([py, str(s_lock), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
-        ok = rc == 0 and j.get("pin_mismatch_rc") == 3 and j.get("pin_function_colshift_rc") == 3 and j.get("unverifiable_entry_rc") == 4 and j.get("bad_cap_rc") == 3
-        return _case("07_parts_lock_v4_pin_colshift_and_derating", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("07_parts_lock_v4_pin_colshift_and_derating", c07)
+        dt2 = 0.0
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sym = tmp / "opamp.kicad_sym"
+            sym.write_text(
+                '(kicad_symbol_lib (version 20241209)\n'
+                '  (symbol "GenericOpAmp"\n'
+                '    (symbol "GenericOpAmp_1_1"\n'
+                '      (pin output line (at 0 0 0) (length 2.54) (name "OUT") (number "1"))\n'
+                '      (pin input line (at 0 -2.54 0) (length 2.54) (name "IN-") (number "2"))\n'
+                '      (pin input line (at 0 -5.08 0) (length 2.54) (name "IN+") (number "3"))\n'
+                '      (pin bidirectional line (at 0 -7.62 0) (length 2.54) (name "PB10/I2C2_SCL") (number "4"))\n'
+                '    )\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            fp_narrow = tmp / "SOIC_Narrow.kicad_mod"
+            fp_narrow.write_text(
+                '(footprint "SOIC_Narrow" (layer "F.Cu")\n'
+                '  (fp_rect (start -1.95 -2.45) (end 1.95 2.45) (layer "F.Fab"))\n'
+                '  (pad "1" smd rect (at -2.475 -1.905) (size 1.55 0.6) (layers "F.Cu"))\n'
+                '  (pad "2" smd rect (at -2.475 -0.635) (size 1.55 0.6) (layers "F.Cu"))\n'
+                '  (pad "3" smd rect (at 2.475 -0.635) (size 1.55 0.6) (layers "F.Cu"))\n'
+                '  (pad "4" smd rect (at 2.475 -1.905) (size 1.55 0.6) (layers "F.Cu"))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            # Polarity swap (IN+ locked on pin 2 which is IN-) -> MUST fail exit 3!
+            l_pol = tmp / "pol.lock.json"
+            l_pol.write_text(json.dumps({"parts": [{"ref": "U1", "mpn": "GEN-OP", "symbol": "GenericOpAmp", "symbol_file": "opamp.kicad_sym", "footprint_file": "SOIC_Narrow.kicad_mod", "pin_functions": {"2": "IN+"}}]}), encoding="utf-8")
+            rc_pol, out_pol, _, d = _run([py, str(s_lock), "--lock", str(l_pol), "--project-dir", str(tmp), "--no-catalog"])
+            dt2 += d
+            # Numeric boundary trap (PB1 locked on pin 4 which is PB10/I2C2_SCL) -> MUST fail exit 3!
+            l_num = tmp / "num.lock.json"
+            l_num.write_text(json.dumps({"parts": [{"ref": "U1", "mpn": "GEN-OP", "symbol": "GenericOpAmp", "symbol_file": "opamp.kicad_sym", "footprint_file": "SOIC_Narrow.kicad_mod", "pin_functions": {"4": "PB1"}}]}), encoding="utf-8")
+            rc_num, out_num, _, d = _run([py, str(s_lock), "--lock", str(l_num), "--project-dir", str(tmp), "--no-catalog"])
+            dt2 += d
+            # Package span mismatch (expected wide 7.9mm 208-mil vs narrow 6.5mm pad span & 3.9mm body vs 5.3mm body!) -> MUST fail exit 3!
+            l_span = tmp / "span.lock.json"
+            l_span.write_text(json.dumps({"parts": [{"ref": "U1", "mpn": "GEN-OP-WIDE", "symbol": "GenericOpAmp", "symbol_file": "opamp.kicad_sym", "footprint_file": "SOIC_Narrow.kicad_mod", "package_span_mm": 7.9, "body_width_mm": 5.3}]}), encoding="utf-8")
+            rc_span, out_span, _, d = _run([py, str(s_lock), "--lock", str(l_span), "--project-dir", str(tmp), "--no-catalog"])
+            dt2 += d
+            # Exact match (IN- on 2, PB10 on 4, body_width_mm=3.9, package_span_mm=6.5) -> MUST pass exit 0!
+            l_ok = tmp / "ok.lock.json"
+            l_ok.write_text(json.dumps({"parts": [{"ref": "U1", "mpn": "GEN-OP", "symbol": "GenericOpAmp", "symbol_file": "opamp.kicad_sym", "footprint_file": "SOIC_Narrow.kicad_mod", "package_span_mm": 6.5, "body_width_mm": 3.9, "pin_functions": {"2": "IN-", "3": "IN+", "4": "PB10"}}]}), encoding="utf-8")
+            rc_ok, _, _, d = _run([py, str(s_lock), "--lock", str(l_ok), "--project-dir", str(tmp), "--no-catalog"])
+            dt2 += d
+        span_j = json.loads(out_span) if out_span.strip().startswith("{") else {}
+        ok = (
+            rc == 0
+            and j.get("pin_mismatch_rc") == 3
+            and j.get("pin_function_colshift_rc") == 3
+            and j.get("unverifiable_entry_rc") == 4
+            and j.get("bad_cap_rc") == 3
+            and rc_pol == 3
+            and rc_num == 3
+            and rc_span == 3
+            and any(v["code"] == "FOOTPRINT_PACKAGE_SPAN_MISMATCH" for v in span_j.get("violations", []))
+            and rc_ok == 0
+        )
+        return _case("07_parts_lock_v41_polarity_boundary_and_span", "PASS" if ok else "FAIL", dt1 + dt2, {"self_test": j, "polarity_swap_rc": rc_pol, "pb1_vs_pb10_rc": rc_num, "package_span_mismatch_rc": rc_span, "exact_match_rc": rc_ok})
+    run_isolated("07_parts_lock_v41_polarity_boundary_and_span", c07)
 
-    # 8. placement_dfm_gate.py v4 (XXX 3D no crash, NPTH excluded, edge-graze VIPPO, THT annular ring)
+    # 8. placement_dfm_gate.py v4.1 (P0-4: rotated slotted PTH capsule annular ring & VIPPO + thin slot FAIL + electrolytic exclusion)
     def c08():
-        rc, out, _, dt = _run([py, str(s_pdfm), "--self-test"])
+        rc, out, _, dt1 = _run([py, str(s_pdfm), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
-        ok = rc == 0 and j.get("clean_with_xxx_3d_rc") == 0 and j.get("edge_graze_vippo_rc") == 3 and j.get("edge_graze_count") == 1 and j.get("bad_rc") == 3
-        return _case("08_placement_dfm_v4_disk_vippo_xxx_annular", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("08_placement_dfm_v4_disk_vippo_xxx_annular", c08)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            thin_slot = tmp / "thin_slot.kicad_pcb"
+            thin_slot.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Connector_USB:USB_C_Receptacle" (layer "F.Cu") (at 20 15 90)\n'
+                '    (property "Reference" "J1")\n'
+                '    (pad "S1" thru_hole oval (at 0 0 90) (size 3.0 0.96) (drill oval 2.0 0.8) (layers "*.Cu" "*.Mask"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_ts, out_ts, _, dt2 = _run([py, str(s_pdfm), "--pcb", str(thin_slot)])
+            tsj = json.loads(out_ts) if out_ts.strip().startswith("{") else {}
+        ok = (
+            rc == 0
+            and j.get("clean_with_xxx_3d_rc") == 0
+            and j.get("edge_graze_vippo_rc") == 3
+            and j.get("edge_graze_count") == 1
+            and j.get("bad_rc") == 3
+            and rc_ts == 3
+            and any(v["code"] == "THT_ANNULAR_RING_INSUFFICIENT" for v in tsj.get("violations", []))
+        )
+        return _case("08_placement_dfm_v41_slot_capsule_mlcc_and_vippo", "PASS" if ok else "FAIL", dt1 + dt2, {"self_test": j, "thin_slot_rc": rc_ts})
+    run_isolated("08_placement_dfm_v41_slot_capsule_mlcc_and_vippo", c08)
 
-    # 9. silk_placer.py v4 (body/keepout obstacle + atomic apply + zero-silk cheat)
+    # 9. silk_placer.py v4.1 (P0-9: exact 0.30mm text gap + rollback preserving original PCB bytes on failed apply!)
     def c09():
-        rc, out, _, dt = _run([py, str(s_silk), "--self-test"])
+        rc, out, _, dt1 = _run([py, str(s_silk), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
-        ok = rc == 0 and j.get("before_rc") == 3 and "SILK_OVER_COMPONENT_BODY" in j.get("before_codes", []) and j.get("after_rc") == 0 and j.get("zero_silk_cheat_rc") == 3
-        return _case("09_silk_placer_v4_body_keepout_and_anticheat", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("09_silk_placer_v4_body_keepout_and_anticheat", c09)
+        dt2 = 0.0
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Two texts "R1" (w=1.99, h=1.15) stacked vertically with gap=0.20mm (center dy=1.35mm) -> MUST fail 0.30mm gap!
+            gap_bad = tmp / "gap_bad.kicad_pcb"
+            gap_bad.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (gr_text "R1" (at 20 10 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '  (gr_text "R2" (at 20 11.35 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_gap, out_gap, _, d = _run([py, str(s_silk), "--pcb", str(gap_bad)])
+            dt2 += d
+            gapj = json.loads(out_gap) if out_gap.strip().startswith("{") else {}
 
-    # 10. jlc_order_gate.py v4 (empty {} -> 4, omitted rot -> 6, X-ray 600=$150.00, dup CPL -> 3)
+            # Unplaceable tiny 3x3mm board with huge pad covering whole board -> --apply MUST roll back & preserve SHA-256!
+            tiny_pcb = tmp / "tiny_unplaceable.kicad_pcb"
+            tiny_pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (gr_rect (start 0 0) (end 3 3) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Big:Pad" (layer "F.Cu") (at 1.5 1.5)\n'
+                '    (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at 0 0) (size 2.8 2.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            orig_sha = _sha256(tiny_pcb)
+            rc_rb, out_rb, _, d = _run([py, str(s_silk), "--pcb", str(tiny_pcb), "--apply"])
+            dt2 += d
+            after_sha = _sha256(tiny_pcb)
+            rbj = json.loads(out_rb) if out_rb.strip().startswith("{") else {}
+        ok = (
+            rc == 0
+            and j.get("before_rc") == 3
+            and j.get("after_rc") == 0
+            and j.get("zero_silk_cheat_rc") == 3
+            and rc_gap == 3
+            and any(v["code"] == "SILK_TEXT_OVERLAP" for v in gapj.get("violations", []))
+            and rc_rb == 3
+            and rbj.get("rolled_back") is True
+            and orig_sha == after_sha
+        )
+        return _case("09_silk_placer_v41_gap_and_rollback_on_fail", "PASS" if ok else "FAIL", dt1 + dt2, {"self_test": j, "gap_0_20mm_rc": rc_gap, "rollback_rc": rc_rb, "sha_preserved": orig_sha == after_sha})
+    run_isolated("09_silk_placer_v41_gap_and_rollback_on_fail", c09)
+
+    # 10. jlc_order_gate.py v4.1 (P0-5: release CSVs, unknown side -> 4, bound rotation evidence)
     def c10():
         rc, out, _, dt = _run([py, str(s_jlc), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
         ok = (
             rc == 0
             and j.get("empty_json_rc") == 4
+            and j.get("release_bare_rot_rc") == 6
+            and j.get("release_evidenced_rot_rc") == 0
+            and j.get("release_inline_refs_rc") == 4
+            and j.get("unknown_cpl_side_rc") == 4
             and j.get("omitted_rot_approval_rc") == 6
             and j.get("xray_600_usd") == "150.00"
             and j.get("dup_cpl_rc") == 3
             and j.get("4l_black_enig_rc") == 3
             and j.get("4l_vippo_rc") == 6
         )
-        return _case("10_jlc_order_gate_v4_empty_xray_rot_dups", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("10_jlc_order_gate_v4_empty_xray_rot_dups", c10)
+        return _case("10_jlc_order_gate_v41_release_csv_side_evidence", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("10_jlc_order_gate_v41_release_csv_side_evidence", c10)
 
-    # 11. fab_geometry_gate.py v4 (unfilled zone Gerber -> 3, LPC clear polarity -> 0, dam/silk -> 3)
+    # 11. fab_geometry_gate.py v4.1 (P0-3: exact L-shape polygon area, G85 plated slots & small drills, unfilled zone, LPC)
     def c11():
         rc, out, _, dt = _run([py, str(s_fab), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
-        ok = rc == 0 and j.get("clean_4l_rc") == 0 and j.get("unfilled_zone_rc") == 3 and "UNFILLED_ZONE_GERBER" in j.get("unfilled_codes", []) and j.get("clear_polarity_silk_rc") == 0 and j.get("bad_rc") == 3
-        return _case("11_fab_geometry_v4_unfilled_zone_and_lpc", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("11_fab_geometry_v4_unfilled_zone_and_lpc", c11)
+        ok = (
+            rc == 0
+            and j.get("clean_4l_rc") == 0
+            and j.get("lshape_polygon_area_mm2") == 36.0
+            and j.get("unfilled_zone_rc") == 3
+            and "UNFILLED_ZONE_GERBER" in j.get("unfilled_codes", [])
+            and j.get("clear_polarity_silk_rc") == 0
+            and j.get("bad_rc") == 3
+            and j.get("slot_and_small_drill_ok_rc") == 0
+            and j.get("slot_and_small_drill_thin_rc") == 3
+        )
+        return _case("11_fab_geometry_v41_polygon_slot_zone_lpc", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("11_fab_geometry_v41_polygon_slot_zone_lpc", c11)
 
-    # 12. quarantine_review.py v4 (synchronized sentinel/fab non-waivable IDs)
+    # 12. quarantine_review.py v4.1 (P0-7: ALL emitted hard IDs + multi-array report traversal!)
     def c12():
-        rc_st, out_st, _, dt1 = _run([py, str(s_quar), "--self-test"])
+        rc_st, _, _, dt1 = _run([py, str(s_quar), "--self-test"])
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             rep = tmp / "r.json"
             rep.write_text(json.dumps({"findings": []}), encoding="utf-8")
             tamper_rcs = {}
             dt_extra = 0.0
-            for rid in ("dru_sha256_mismatch", "pro_netclass_rule_relaxed", "UNFILLED_ZONE_GERBER"):
+            for rid in (
+                "dru_sha256_mismatch",
+                "pro_netclass_pattern_tampered",
+                "oracle_writable",
+                "SYMBOL_PIN_FUNCTION_MISMATCH",
+                "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
+                "UNFILLED_ZONE_GERBER",
+            ):
                 wp = tmp / f"w_{rid}.json"
-                wp.write_text(json.dumps([{"rule_id": rid, "target_pattern": "L2", "reason": "attempt to waive hard rule", "evidence": "fake-evidence-1234"}]), encoding="utf-8")
+                wp.write_text(json.dumps([{"rule_id": rid, "target_pattern": "U1", "reason": "attempt to waive hard rule", "evidence": "fake-evidence-1234"}]), encoding="utf-8")
                 rcw, _, _, dtw = _run([py, str(s_quar), "--input", str(rep), "--waivers", str(wp)])
                 tamper_rcs[rid] = rcw
                 dt_extra += dtw
-        ok = rc_st == 0 and all(v == 5 for v in tamper_rcs.values())
-        return _case("12_quarantine_review_v4_synchronized_hard_ids", "PASS" if ok else "FAIL", dt1 + dt_extra, {"self_test_rc": rc_st, "tamper_rcs": tamper_rcs})
-    run_isolated("12_quarantine_review_v4_synchronized_hard_ids", c12)
-
-    # 13. spice_mc_gate.py v4 (include_corners default True + mandatory corner failure even if yield_min_pct=50%)
-    def c13():
-        rc_st, out_st, _, dt1 = _run([py, str(s_spice), "--self-test"])
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "corner_fail.sim.json"
-            # Omit include_corners (must default True!) and set loose yield_min_pct=50.0% — corner fail MUST still exit 3!
-            p.write_text(
+            # Multi-array report: empty findings + populated violations + tamper_findings -> MUST inspect ALL arrays!
+            rep_multi = tmp / "multi.json"
+            rep_multi.write_text(
                 json.dumps(
                     {
-                        "name": "corner_must_fail_v4",
+                        "findings": [],
+                        "violations": [{"code": "SYMBOL_PIN_FUNCTION_MISMATCH", "ref": "U1", "detail": "pin mismatch"}],
+                        "tamper_findings": [{"kind": "oracle_writable", "detail": "writable oracle"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_m, out_m, _, dtm = _run([py, str(s_quar), "--input", str(rep_multi)])
+            dt_extra += dtm
+            mj = json.loads(out_m) if out_m.strip().startswith("{") else {}
+        ok = (
+            rc_st == 0
+            and all(v == 5 for v in tamper_rcs.values())
+            and rc_m == 3
+            and mj.get("counts", {}).get("confirmed") == 2
+        )
+        return _case("12_quarantine_review_v41_multi_array_and_hard_ids", "PASS" if ok else "FAIL", dt1 + dt_extra, {"self_test_rc": rc_st, "tamper_rcs": tamper_rcs, "multi_array_rc": rc_m, "multi_confirmed": mj.get("counts", {}).get("confirmed")})
+    run_isolated("12_quarantine_review_v41_multi_array_and_hard_ids", c12)
+
+    # 13. spice_mc_gate.py v4.1 (P0-8: directive sanitization, separated MC denominator, k=6 --strict -> 4)
+    def c13():
+        rc_st, _, _, dt1 = _run([py, str(s_spice), "--self-test"])
+        dt_extra = 0.0
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 13a. Default corners hard-fail + pure MC denominator check (runs=4 -> joint_yield.total_runs == 4!)
+            p_cf = tmp / "corner_fail.sim.json"
+            p_cf.write_text(
+                json.dumps(
+                    {
+                        "name": "corner_must_fail_v41",
                         "analysis": {"type": "tran", "step": "1u", "stop": "10u"},
                         "netlist": "Vin vin 0 DC 10.0\nRtop vin vout {R_TOP}\nRbot vout 0 {R_BOT}\n",
                         "monte_carlo": {
-                            "runs": 6,
+                            "runs": 4,
                             "seed": 7,
                             "params": {
                                 "R_TOP": {"nominal": 10000.0, "tol_pct": 5.0},
@@ -515,25 +775,88 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                 ),
                 encoding="utf-8",
             )
-            rc_c, out_c, _, dt2 = _run([py, str(s_spice), "--input", str(p)])
+            rc_c, out_c, _, d = _run([py, str(s_spice), "--input", str(p_cf)])
+            dt_extra += d
             cj = json.loads(out_c) if out_c.strip().startswith("{") else {}
-        ok = rc_st == 0 and rc_c == 3 and cj.get("corners", {}).get("included") is True and cj.get("corners", {}).get("passed") is False
-        return _case("13_spice_mc_v4_default_corners_hard_fail", "PASS" if ok else "FAIL", dt1 + dt2, {"self_test_rc": rc_st, "corner_fail_rc": rc_c, "corners": cj.get("corners")})
-    run_isolated("13_spice_mc_v4_default_corners_hard_fail", c13)
 
-    # 14. End-to-end integrated verify.sh v4 (clean 4L filled -> 0 release_ready=True, unfilled zone -> 3, 4L VIPPO -> 6)
+            # 13b. Unsafe shell directive injection -> MUST fail exit 4 BEFORE running ngspice!
+            p_inj = tmp / "unsafe.sim.json"
+            p_inj.write_text(
+                json.dumps(
+                    {
+                        "name": "unsafe_inject",
+                        "analysis": {"type": "op"},
+                        "netlist": "Vin vin 0 DC 1.0\n.control\nshell echo pwned\n.endc\n",
+                        "measurements": [{"name": "v1", "spice_meas": "meas op v1 FIND v(vin)"}],
+                        "assertions": [{"metric": "v1", "min": 0.5}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_inj, out_inj, _, d = _run([py, str(s_spice), "--input", str(p_inj)])
+            dt_extra += d
+            inj_j = json.loads(out_inj) if out_inj.strip().startswith("{") else {}
+
+            # 13c. k=6 params under --strict -> MUST fail exit 4 with missing_vertices=62!
+            p_k6 = tmp / "k6.sim.json"
+            p_k6.write_text(
+                json.dumps(
+                    {
+                        "name": "k6_strict",
+                        "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+                        "netlist": "Vin vin 0 DC 10.0\nR1 vin n1 {P1}\nR2 n1 n2 {P2}\nR3 n2 n3 {P3}\nR4 n3 n4 {P4}\nR5 n4 n5 {P5}\nR6 n5 0 {P6}\n",
+                        "monte_carlo": {
+                            "runs": 2,
+                            "params": {f"P{i}": {"nominal": 1000.0, "tol_pct": 1.0} for i in range(1, 7)},
+                        },
+                        "measurements": [{"name": "vn", "spice_meas": "meas tran vn FIND v(n3) AT=2u"}],
+                        "assertions": [{"metric": "vn", "min": 1.0}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_k6, out_k6, _, d = _run([py, str(s_spice), "--input", str(p_k6), "--strict"])
+            dt_extra += d
+            k6j = json.loads(out_k6) if out_k6.strip().startswith("{") else {}
+        ok = (
+            rc_st == 0
+            and rc_c == 3
+            and cj.get("corners", {}).get("included") is True
+            and cj.get("corners", {}).get("passed") is False
+            and cj.get("joint_yield", {}).get("scope") == "mc_only"
+            and cj.get("joint_yield", {}).get("total_runs") == 4
+            and rc_inj == 4
+            and inj_j.get("reason") == "UNSAFE_SPICE_DIRECTIVE"
+            and rc_k6 == 4
+            and k6j.get("corners", {}).get("missing_vertices") == 62
+        )
+        return _case("13_spice_mc_v41_sanitize_mc_denom_and_strict_k6", "PASS" if ok else "FAIL", dt1 + dt_extra, {"self_test_rc": rc_st, "corner_fail_rc": rc_c, "mc_scope": cj.get("joint_yield", {}).get("scope"), "mc_denom": cj.get("joint_yield", {}).get("total_runs"), "inject_rc": rc_inj, "k6_strict_rc": rc_k6, "k6_missing_vertices": k6j.get("corners", {}).get("missing_vertices")})
+    run_isolated("13_spice_mc_v41_sanitize_mc_denom_and_strict_k6", c13)
+
+    # 14. End-to-end integrated verify.sh v4.1 (P0-1: release mandatory gates enforced, milestone != release_ready, check_weird rc=1 preserved!)
     def c14():
         t0 = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="eval_v4_e2e_") as td:
+        with tempfile.TemporaryDirectory(prefix="eval_v41_e2e_") as td:
             tmp = Path(td)
             proj = tmp / "e2e_proj"
             oracle_dir = tmp / "oracle"
             oracle_dir.mkdir()
             pcb, _ = _write_minimal_project(proj)
-            _run([py, str(s_sent), "--pcb", str(pcb), "--generate-oracle", str(oracle_dir / "drc_oracle.json")])
+            oracle_file = oracle_dir / "drc_oracle.json"
+            _run([py, str(s_sent), "--pcb", str(pcb), "--generate-oracle", str(oracle_file)])
+            oracle_file.chmod(0o444)
 
             mock_ok = tmp / "mock_kicad_ok"
             _write_mock_kicad_cli(mock_ok, "ok")
+
+            # Fake KRT repo with controllable check_weird.py for testing native rc=0 and native rc=1 preservation!
+            krt_ok = tmp / "krt_ok"
+            (krt_ok / "py_router").mkdir(parents=True)
+            (krt_ok / "py_router" / "check_weird.py").write_text("print('NO WEIRD THINGS FOUND')\n", encoding="utf-8")
+
+            krt_bad = tmp / "krt_bad"
+            (krt_bad / "py_router").mkdir(parents=True)
+            (krt_bad / "py_router" / "check_weird.py").write_text("import sys\nprint('other-blocking-defect: 1')\nsys.exit(1)\n", encoding="utf-8")
 
             sys.path.insert(0, str(s_fab.parent))
             import fab_geometry_gate  # type: ignore
@@ -542,6 +865,12 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             unfilled_zip = tmp / "unfilled_4l.zip"
             fab_geometry_gate._make_gerber_zip(clean_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, include_l2_fill=True)
             fab_geometry_gate._make_gerber_zip(unfilled_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, include_l2_fill=False)
+
+            bom_csv = tmp / "bom.csv"
+            cpl_csv = tmp / "cpl.csv"
+            bom_csv.write_text("Comment,Designator,Footprint,LCSC Part #\n10k,R1,0603,C25804\n", encoding="utf-8")
+            cpl_csv.write_text("Designator,Mid X,Mid Y,Layer,Rotation\nR1,15,15,top,0\n", encoding="utf-8")
+            cpl_sha = _sha256(cpl_csv)
 
             order_ok = tmp / "order_ok.json"
             order_ok.write_text(
@@ -558,10 +887,11 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                         "board_width_mm": 40,
                         "board_height_mm": 30,
                         "unique_basic_skus": 4,
-                        "bom_refs": ["R1"],
-                        "cpl_refs": ["R1"],
+                        "bom_csv": str(bom_csv),
+                        "cpl_csv": str(cpl_csv),
                         "populated_refs": ["R1"],
                         "cpl_rotation_approved": True,
+                        "cpl_rotation_evidence": {"reviewer": "JLCDFM-3D", "cpl_sha256": cpl_sha},
                     }
                 ),
                 encoding="utf-8",
@@ -581,56 +911,115 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                         "board_width_mm": 40,
                         "board_height_mm": 30,
                         "has_vippo": True,
-                        "bom_refs": ["R1"],
-                        "cpl_refs": ["R1"],
+                        "bom_csv": str(bom_csv),
+                        "cpl_csv": str(cpl_csv),
                         "cpl_rotation_approved": True,
+                        "cpl_rotation_evidence": {"reviewer": "JLCDFM-3D", "cpl_sha256": cpl_sha},
                     }
                 ),
                 encoding="utf-8",
             )
 
-            rc_pass, out_pass, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--skip-check-complete", "--placement-dfm", "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
-                env={"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok)},
+            env_ok = {"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_ok)}
+            # 14a. Full --tier release with ALL mandatory stages -> exit 0 & release_ready=True!
+            rc_rel_pass, out_rel_pass, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
+                env=env_ok,
             )
-            pj = json.loads(out_pass) if out_pass.strip().startswith("{") else {}
+            rpj = json.loads(out_rel_pass) if out_rel_pass.strip().startswith("{") else {}
+
+            # 14b. --tier release OMITTING --fab-gerber -> MUST exit 4 & release_ready=False!
+            rc_rel_miss, out_rel_miss, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok)],
+                env=env_ok,
+            )
+            rmj = json.loads(out_rel_miss) if out_rel_miss.strip().startswith("{") else {}
+
+            # 14c. --tier milestone -> exit 0, local_checks_passed=True, release_ready=False!
+            rc_mile, out_mile, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "milestone", "--skip-check-complete"],
+                env=env_ok,
+            )
+            mj = json.loads(out_mile) if out_mile.strip().startswith("{") else {}
+
+            # 14d. Unfilled zone Gerber -> exit 3; 4L VIPPO -> exit 6
             rc_unfilled, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--skip-check-complete", "--placement-dfm", "--jlc-order", str(order_ok), "--fab-gerber", str(unfilled_zip)],
-                env={"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok)},
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok), "--fab-gerber", str(unfilled_zip)],
+                env=env_ok,
             )
             rc_ext, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--skip-check-complete", "--placement-dfm", "--jlc-order", str(order_vippo), "--fab-gerber", str(clean_zip)],
-                env={"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok)},
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_vippo), "--fab-gerber", str(clean_zip)],
+                env=env_ok,
             )
-            ok = rc_pass == 0 and pj.get("release_ready") is True and rc_unfilled == 3 and rc_ext == 6
+
+            # 14e. check_weird native rc=1 without the 4 legacy summary keys -> MUST preserve as exit 3 (DESIGN_VIOLATION)!
+            env_bad_cw = {"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_bad)}
+            rc_cw1, _, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
+                env=env_bad_cw,
+            )
+
+            ok = (
+                rc_rel_pass == 0
+                and rpj.get("release_ready") is True
+                and rc_rel_miss == 4
+                and rmj.get("release_ready") is False
+                and "fab_geometry" in rmj.get("missing_release_stages", [])
+                and rc_mile == 0
+                and mj.get("release_ready") is False
+                and rc_unfilled == 3
+                and rc_ext == 6
+                and rc_cw1 == 3
+            )
             return _case(
-                "14_verify_sh_integrated_e2e_v4",
+                "14_verify_sh_v41_release_mandatory_gates_e2e",
                 "PASS" if ok else "FAIL",
                 time.monotonic() - t0,
-                {"e2e_clean_rc": rc_pass, "release_ready": pj.get("release_ready"), "e2e_unfilled_zone_rc": rc_unfilled, "e2e_4l_vippo_rc": rc_ext},
+                {
+                    "release_full_rc": rc_rel_pass,
+                    "release_ready": rpj.get("release_ready"),
+                    "release_missing_fab_rc": rc_rel_miss,
+                    "missing_stages": rmj.get("missing_release_stages"),
+                    "milestone_rc": rc_mile,
+                    "milestone_release_ready": mj.get("release_ready"),
+                    "unfilled_zone_rc": rc_unfilled,
+                    "vippo_4l_rc": rc_ext,
+                    "check_weird_native_rc1_mapped": rc_cw1,
+                },
             )
-    run_isolated("14_verify_sh_integrated_e2e_v4", c14)
+    run_isolated("14_verify_sh_v41_release_mandatory_gates_e2e", c14)
 
-    # 15. install.sh --dry-run and safe unmanaged directory backup
+    # 15. install.sh v4.1 (--dry-run, unmanaged backup in canonical & Claude dirs, atomic re-install, --with-tools)
     def c15():
         t0 = time.monotonic()
         inst = REPO_ROOT / "scripts/install.sh"
-        with tempfile.TemporaryDirectory(prefix="eval_v4_inst_") as td:
+        with tempfile.TemporaryDirectory(prefix="eval_v41_inst_") as td:
             tmp = Path(td)
             fake_home = tmp / "home"
             agents = fake_home / ".agents" / "skills"
+            claude_dir = fake_home / ".claude" / "skills"
+            bin_dir = fake_home / ".local" / "bin"
             unmanaged = agents / "pcb-route"
             unmanaged.mkdir(parents=True)
             (unmanaged / "custom_user_note.txt").write_text("do not lose me", encoding="utf-8")
+            unmanaged_claude = claude_dir / "pcb-floorplan"
+            unmanaged_claude.mkdir(parents=True)
+            (unmanaged_claude / "user_claude.txt").write_text("keep me too", encoding="utf-8")
 
-            rc_dry, out_dry, _, _ = _run([str(inst), "--dry-run", "--agents-dir", str(agents)], env={"HOME": str(fake_home)})
-            rc_real, _, _, _ = _run([str(inst), "--copy", "--agents-dir", str(agents)], env={"HOME": str(fake_home)})
+            rc_dry, out_dry, _, _ = _run([str(inst), "--dry-run", "--agents-dir", str(agents), "--with-tools", "--bin-dir", str(bin_dir)], env={"HOME": str(fake_home)})
+            rc_real, _, _, _ = _run([str(inst), "--copy", "--agents-dir", str(agents), "--with-tools", "--bin-dir", str(bin_dir)], env={"HOME": str(fake_home)})
+            # Second idempotent atomic swap must also succeed cleanly!
+            rc_reinstall, _, _, _ = _run([str(inst), "--copy", "--agents-dir", str(agents)], env={"HOME": str(fake_home)})
+
             backups = list(agents.glob("pcb-route.backup-*"))
+            c_backups = list(claude_dir.glob("pcb-floorplan.backup-*"))
             preserved = bool(backups) and (backups[0] / "custom_user_note.txt").is_file()
+            preserved_claude = bool(c_backups) and (c_backups[0] / "user_claude.txt").is_file()
             manifest_ok = (agents / "pcb-route" / ".pcb-agent-skills-managed").is_file()
-            ok = rc_dry == 0 and "would back up" in out_dry and rc_real == 0 and preserved and manifest_ok
-            return _case("15_install_sh_dry_run_and_safe_backup", "PASS" if ok else "FAIL", time.monotonic() - t0, {"dry_rc": rc_dry, "real_rc": rc_real, "preserved_unmanaged": preserved, "manifest_ok": manifest_ok})
-    run_isolated("15_install_sh_dry_run_and_safe_backup", c15)
+            tools_ok = (bin_dir / "jlc-catalog").is_file() and (bin_dir / "kicad-sym-pack").is_file()
+            ok = rc_dry == 0 and "would back up" in out_dry and rc_real == 0 and rc_reinstall == 0 and preserved and preserved_claude and manifest_ok and tools_ok
+            return _case("15_install_sh_v41_atomic_swap_and_with_tools", "PASS" if ok else "FAIL", time.monotonic() - t0, {"dry_rc": rc_dry, "real_rc": rc_real, "reinstall_rc": rc_reinstall, "preserved_unmanaged": preserved, "preserved_claude": preserved_claude, "tools_ok": tools_ok})
+    run_isolated("15_install_sh_v41_atomic_swap_and_with_tools", c15)
 
     # 16. check_toolchain.sh --json structured capability matrix
     def c16():
@@ -642,11 +1031,66 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         return _case("16_check_toolchain_json_capabilities", "PASS" if ok else "FAIL", dt, {"rc": rc, "status": j.get("status"), "stage_capabilities": caps})
     run_isolated("16_check_toolchain_json_capabilities", c16)
 
+    # 17. P0-10 Portable bundled CLIs: scripts/jlc-catalog (offline sync/search/lookup/audit) & scripts/kicad-sym-pack (inline extends + collision guard)
+    def c17():
+        t0 = time.monotonic()
+        jlc_cli = REPO_ROOT / "scripts/jlc-catalog"
+        sym_cli = REPO_ROOT / "scripts/kicad-sym-pack"
+        with tempfile.TemporaryDirectory(prefix="eval_v41_clis_") as td:
+            tmp = Path(td)
+            csv_p = tmp / "mini_jlc.csv"
+            db_p = tmp / "mini.sqlite"
+            csv_p.write_text(
+                "lcsc,fetched_at,mfr,package,manufacturer,library_type,preferred,description,stock,price,attributes\n"
+                'C25804,1796000000,0603WAF1002T5E,0603,UNI-ROYAL,base,0,"10k 1% resistor",50000,"1:0.0020","{}"\n'
+                'C14663,1796000000,CL10B104KB8NNNC,0603,Samsung,base,0,"100nF 50V X7R",80000,"1:0.0040","{}"\n',
+                encoding="utf-8",
+            )
+            rc_sync, _, _, _ = _run([str(jlc_cli), "--db", str(db_p), "sync", "--csv", str(csv_p)])
+            rc_srch, out_srch, _, _ = _run([str(jlc_cli), "--db", str(db_p), "search", "10k 0603", "--json"])
+            rc_lkp, out_lkp, _, _ = _run([str(jlc_cli), "--db", str(db_p), "lookup", "--json", "C25804"])
+            sj = json.loads(out_srch) if out_srch.strip().startswith("{") else {}
+            lj = json.loads(out_lkp) if out_lkp.strip().startswith("{") else {}
+
+            # kicad-sym-pack: inline (extends "BaseInline") + collision rejection
+            lib1 = tmp / "lib1.kicad_sym"
+            lib2 = tmp / "lib2.kicad_sym"
+            lib1.write_text(
+                '(kicad_symbol_lib (version 20241209)\n'
+                '  (symbol "BaseInline" (pin_names (offset 1.016)))\n'
+                '  (symbol "ChildInline" (extends "BaseInline") (property "Value" "ChildInline"))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            lib2.write_text(
+                '(kicad_symbol_lib (version 20241209)\n'
+                '  (symbol "BaseInline" (pin_names (offset 2.032)))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            out_sym = tmp / "packed.kicad_sym"
+            rc_pack, out_pack, _, _ = _run([str(sym_cli), "--source", str(lib1), "--symbol", "ChildInline", "--output", str(out_sym)])
+            pj = json.loads(out_pack) if out_pack.strip().startswith("{") else {}
+            rc_coll, _, _, _ = _run([str(sym_cli), "--source", str(lib1), "--source", str(lib2), "--symbol", "ChildInline", "--output", str(tmp / "coll.kicad_sym")])
+
+            ok = (
+                rc_sync == 0
+                and rc_srch == 0
+                and sj.get("result_count") == 1
+                and rc_lkp == 0
+                and lj.get("status") == "MATCH"
+                and rc_pack == 0
+                and pj.get("emitted_order") == ["BaseInline", "ChildInline"]
+                and rc_coll != 0
+            )
+            return _case("17_portable_bundled_clis_jlc_catalog_and_sym_pack", "PASS" if ok else "FAIL", time.monotonic() - t0, {"jlc_sync_rc": rc_sync, "jlc_search_count": sj.get("result_count"), "sym_pack_order": pj.get("emitted_order"), "sym_collision_rc": rc_coll})
+    run_isolated("17_portable_bundled_clis_jlc_catalog_and_sym_pack", c17)
+
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v4-eval",
+        "suite": "pcb-agent-skills-v4.1-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,
@@ -659,7 +1103,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v4 self-contained evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v4.1 self-contained evaluation suite.")
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--output", type=Path, help="Optional JSON output report path")
     args = parser.parse_args()

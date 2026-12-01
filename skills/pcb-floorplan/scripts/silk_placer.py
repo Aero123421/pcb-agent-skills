@@ -570,7 +570,7 @@ def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
             it_a, box_a = side_boxes[i]
             for j in range(i + 1, len(side_boxes)):
                 it_b, box_b = side_boxes[j]
-                if _rect_overlaps(box_a, box_b, pad=TEXT_GAP_MM / 2.0):
+                if _rect_overlaps(box_a, box_b, pad=TEXT_GAP_MM):
                     violations.append(
                         {
                             "code": "SILK_TEXT_OVERLAP",
@@ -638,7 +638,7 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
             if _rect_overlaps(box, zbox):
                 return False
         for pb in placed_boxes[it.side]:
-            if _rect_overlaps(box, pb, pad=TEXT_GAP_MM / 2.0):
+            if _rect_overlaps(box, pb, pad=TEXT_GAP_MM):
                 return False
         return True
 
@@ -705,14 +705,25 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
     for s, e, rep in sorted(replacements, key=lambda r: r[0], reverse=True):
         new_text = new_text[:s] + rep + new_text[e:]
 
-    # Atomic write via temporary file in destination directory
+    # Atomic write via temporary file in destination directory — ONLY commit if post-placement audit passes!
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    had_existing = out_path.exists()
+    orig_mode = out_path.stat().st_mode if had_existing else None
     fd, tmp_name = tempfile.mkstemp(prefix=".silk_tmp_", suffix=".kicad_pcb", dir=str(out_path.parent))
+    committed = False
+    rolled_back = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(new_text)
         rc_audit, audit_res = audit_silkscreen(Path(tmp_name))
-        os.replace(tmp_name, out_path)
+        if rc_audit == EXIT_PASS:
+            if orig_mode is not None:
+                os.chmod(tmp_name, orig_mode)
+            os.replace(tmp_name, out_path)
+            committed = True
+        else:
+            # P0-9: Never overwrite existing PCB when post-placement audit fails — roll back cleanly!
+            rolled_back = True
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
@@ -721,6 +732,8 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
     return rc_audit, {
         "status": audit_res["status"],
         "output_pcb": str(out_path),
+        "committed": committed,
+        "rolled_back": rolled_back,
         "moved_count": moved,
         "unplaceable": unplaceable,
         "post_place_audit": audit_res,

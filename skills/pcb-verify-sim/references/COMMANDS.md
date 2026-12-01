@@ -1,8 +1,10 @@
-# Verification, Simulation, Orderability & Fab Signoff Reference (v4)
+# Verification, Simulation, Orderability & Fab Signoff Reference (v4.1)
 
 ## 1. Anti-Reward-Hacking DRC Sentinel & Unified Gate
 
 ### 0→1 New Design (`new-audit` Mode — No Pre-Existing Oracle Needed)
+Under `--tier release`, ALL mandatory release gates (`sentinel_drc`, `schematic_erc`, `check_weird`, `placement_dfm`, `--jlc-order`, `--fab-gerber`) MUST execute — omitting any mandatory release gate escalates to `exit 4 (VALIDATION_INCOMPLETE)`.
+
 ```bash
 ~/.agents/skills/pcb-verify-sim/scripts/verify.sh \
   --project-dir . \
@@ -11,8 +13,9 @@
   --sides single \
   --copper-oz 1.0 \
   --mask-color green \
+  --parts-lock parts.lock.json \
   --jlc-order fab/jlc_order_spec.json \
-  --fab-gerber fab/gerbers.zip \
+  --fab-gerber fab/board-jlcpcb-gerbers.zip \
   --sim-spec sim/startup_timing.sim.json
 ```
 
@@ -20,7 +23,7 @@
 ```bash
 ORACLE_DIR="$HOME/.local/state/my-board-oracle"
 mkdir -p "$ORACLE_DIR"
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py \
   --pcb board.kicad_pcb \
   --generate-oracle "$ORACLE_DIR/drc_oracle.json"
@@ -31,12 +34,14 @@ PCB_ORACLE_DIR="$ORACLE_DIR" \
   --project-dir . \
   --mode modify \
   --tier release \
+  --jlc-order fab/jlc_order_spec.json \
+  --fab-gerber fab/board-jlcpcb-gerbers.zip \
   --base-ref main
 ```
 
-### Run Standalone v4 Gate Self-Tests
+### Run Standalone v4.1 Gate Self-Tests
 ```bash
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py --self-test
@@ -47,25 +52,32 @@ PY="${PCB_TOOLS_PYTHON:-pcb-python}"
 ## 2. Fast Inner Loop Physics & Quarantine Tools
 
 ```bash
-TMP_P="${TMPDIR:-/tmp}/verify_inner_$$"
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
+KICAD_CLI="${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}"
 
-# Impedance sweep (analytical fast; reserve --method cgp for final signoff)
-lineforge solve stackup.yaml --method analytical --output json
+# Impedance solve (analytical fast; reserve --method cgp for final signoff)
+lineforge solve --type microstrip --W 0.25mm --H 0.20mm --T 0.035mm --er 4.4 --method analytical --output json
+# Or from a geometry JSON file:
+# lineforge solve --json geometry.json --method analytical --output json
 
-# Mandatory-corner 2^k + ngspice Monte Carlo joint yield gate
-pcb-python ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --input sim/startup_timing.sim.json
+# Mandatory-corner 2^k + ngspice Monte Carlo joint yield gate (--strict fails exit 4 if k > 5 prevents full 2^k enumeration)
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --input sim/startup_timing.sim.json --strict
+
+# Export XML netlist + run kicad-happy analyzers -> quarantine triage
+LC_ALL=C "$KICAD_CLI" sch export netlist --format kicadxml --output "$WORK_TMP/netlist.xml" board.kicad_sch
+kicad-happy sch board.kicad_sch --output "$WORK_TMP/kh_sch.json"
+kicad-happy pcb board.kicad_pcb --output "$WORK_TMP/kh_pcb.json"
+kicad-happy emc --pcb "$WORK_TMP/kh_pcb.json" --output "$WORK_TMP/kh_emc.json"
+kicad-happy thermal --schematic "$WORK_TMP/kh_sch.json" --pcb "$WORK_TMP/kh_pcb.json" --output "$WORK_TMP/kh_therm.json"
 
 # Fail-closed false-positive quarantine triage
-pcb-python ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py \
-  --input "${TMP_P}_inspector.json" \
-  --netlist "${TMP_P}_netlist.xml" \
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py \
+  --input "$WORK_TMP/kh_emc.json" \
+  --netlist "$WORK_TMP/netlist.xml" \
   --datasheet-facts docs/datasheet_cache/ic_datasheet.facts.json \
   --waivers docs/evidenced_waivers.json
-
-# kicad-happy PCB -> EMC (pass PCB JSON output to `kicad-happy emc --pcb`)
-kicad-happy pcb board.kicad_pcb --output "${TMP_P}_kh_pcb.json"
-kicad-happy emc --pcb "${TMP_P}_kh_pcb.json" --output "${TMP_P}_kh_emc.json"
-kicad-happy thermal board.kicad_pcb --output "${TMP_P}_kh_therm.json"
 
 # Visual & diff regression
 pcb-inspector analyze board.kicad_pcb
@@ -76,6 +88,7 @@ kicadiff check main board.kicad_pcb
 
 ### Export JLCPCB Package (After Refilling & Saving Zones!)
 ```bash
+# Produces fab/<project>-jlcpcb-gerbers.zip, BOM CSV, and CPL CSV
 kce fab package --preset jlcpcb --require-lcsc --output-dir fab/
 ```
 
@@ -97,19 +110,20 @@ kce fab package --preset jlcpcb --require-lcsc --output-dir fab/
 
 ### Run Orderability & Real-Gerber Zone-Fill / Geometry Gates
 ```bash
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
-"$PY" ~/.agents/skills/pcb-verify-sim/scripts/jlc_order_gate.py --input fab/jlc_order_spec.json
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
+# Under --tier release, real bom_csv + cpl_csv and cpl_rotation_evidence matching cpl_csv SHA-256 are required!
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/jlc_order_gate.py --input fab/jlc_order_spec.json --tier release
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/fab_geometry_gate.py \
-  --gerber fab/gerbers.zip \
+  --gerber fab/board-jlcpcb-gerbers.zip \
   --pcb board.kicad_pcb \
   --copper-oz 1.0 \
   --mask-color green
 ```
 
 ### Mandatory JLCDFM + Human Fab Signoff Checklist
-- [ ] `fab_geometry_gate.py` passed (`.gbrjob` == X2 `L1..LN`, **0 `UNFILLED_ZONE_GERBER`**, mask dams `>= 0.10/0.13/0.20 mm`, 0 silk-on-mask, PTH annular rings `>= 0.18/0.13 mm`).
-- [ ] `jlc_order_gate.py` passed (11-row Economic/Standard eligibility, `BOM == CPL == populated`, 0 duplicates, live stock/tier re-checked, 4L VIPPO quote resolved if any).
+- [ ] `fab_geometry_gate.py` passed (`.gbrjob` == X2 `L1..LN`, **0 `UNFILLED_ZONE_GERBER`**, exact polygon copper regions, mask dams `>= 0.10/0.13/0.20 mm`, 0 silk-on-mask, round + G85 slotted PTH annular rings `>= 0.18/0.13 mm`).
+- [ ] `jlc_order_gate.py --tier release` passed (11-row Economic/Standard eligibility, real `bom_csv` == `cpl_csv` == populated, 0 unknown CPL sides, 0 duplicates, live stock/tier re-checked, 4L VIPPO quote resolved if any).
 - [ ] Uploaded Gerber ZIP + BOM + CPL to **JLCDFM** / fab CAM viewer with zero critical CAM flags.
 - [ ] THT finished-hole `±0.08 mm` tolerance stack and stencil area ratio ($\ge 0.66$) verified.
-- [ ] CPL component rotations and pin-1 / polarity markers visually confirmed in 3D assembly preview (`cpl_rotation_approved: true`).
+- [ ] CPL component rotations and pin-1 / polarity markers visually confirmed in 3D assembly preview (`cpl_rotation_approved: true` with `cpl_rotation_evidence: {"reviewer": "...", "cpl_sha256": "<sha256>"}`).
 - [ ] Human signoff recorded before submitting order.

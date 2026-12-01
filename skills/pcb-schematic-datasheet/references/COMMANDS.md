@@ -1,11 +1,11 @@
-# Schematic & Datasheet Commands Reference (v4)
+# Schematic & Datasheet Commands Reference (v4.1)
 
 ## 1. Quantitative Datasheet Grounding (`scripts/extract_datasheet_facts.py`)
 
-Extracts page-cited verbatim facts into `datasheet_facts.json`, supports multi-column `pdftotext -layout` pin tables, rejects bare section headings, and marks single-line pin matches as `PARTIAL` (requiring `>= 2` pin-table rows for `VERIFIED`):
+Extracts page-cited verbatim facts into `datasheet_facts.json`, supports multi-column `pdftotext -layout` pin tables, rejects bare headings and page footers (e.g. `"1 of 18"`), and requires `>= 2` distinct pin numbers for `pin_configuration: VERIFIED` (otherwise `PARTIAL` or `CANNOT_VERIFY`):
 
 ```bash
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 "$PY" ~/.agents/skills/pcb-schematic-datasheet/scripts/extract_datasheet_facts.py \
   --input docs/datasheets/ic_datasheet.pdf \
   --part GENERIC-IC-MPN \
@@ -18,26 +18,32 @@ PY="${PCB_TOOLS_PYTHON:-pcb-python}"
 
 ## 2. Offline Part Lookup (`jlc-catalog`) & Symbol Packing (`kicad-sym-pack`)
 
+Both portable helper CLIs are bundled in `scripts/` (installable via `./scripts/install.sh --copy --with-tools`):
+
 ```bash
+# Build/refresh offline Basic+Preferred SQLite catalog (optional; uses $JLC_CATALOG_DIR or ~/.local/share/pcb-tools/jlcparts)
+jlc-catalog sync
+
 # Offline Basic+Preferred SQLite search (supports both positional terms and -q/--query)
 jlc-catalog search "10k 0603"
 jlc-catalog search -q "100nF X7R" -p 0402,0603 -t basic,preferred --json
 jlc-catalog lookup --json C25804 C14663
 jlc-catalog audit
 
-# Normalize KiCad 10 .kicad_symdir/ or library symbols (resolving extends) into a single project-local .kicad_sym
+# Normalize KiCad 9/10 .kicad_symdir/ or .kicad_sym libraries (resolving inline & multiline extends) into a single project-local .kicad_sym
+KICAD_SYM_DIR="${KICAD_SYMBOL_DIR:-/usr/share/kicad/symbols}"
 kicad-sym-pack \
-  --source /usr/share/kicad/symbols/Device.kicad_sym \
+  --source "${KICAD_SYM_DIR}/Device.kicad_sym" \
   --symbol R --symbol C \
   --output libs/project_local.kicad_sym
 ```
 
 ## 3. Single-Source Parts Lock Gate (`scripts/parts_lock.py`)
 
-Validates `parts.lock.json` BEFORE schematic/PCB authoring: checks `.kicad_sym` pins vs `.kicad_mod` pads, optional `pin_functions` symbol pin-name alignment (blocking package-column shifts), MLCC voltage derating (`>= 1.5x` hard / `>= 2.0x` recommended), dielectric (`C0G`/`X7R` vs forbidden `Y5V`/`Z5U`), Economic package floor (`>= 0402`), and offline `jlc-catalog` tier/staleness:
+Validates `parts.lock.json` per block/part before authoring that block (unverified parts block only their dependent block; design and verify independent blocks immediately): checks `.kicad_sym` pins vs `.kicad_mod` pads, polarity- & boundary-preserving `pin_functions` alignment (`IN-` vs `IN+`, `PB10` vs `PB1`), optional `package_span_mm` / `body_width_mm` mechanical width checks (blocking 208-mil vs 150-mil mismatches), MLCC voltage derating (`>= 1.5x` hard / `>= 2.0x` recommended), dielectric (`C0G`/`X7R` vs forbidden `Y5V`/`Z5U`), Economic package floor (`>= 0402`), and offline `jlc-catalog` tier/staleness:
 
 ```bash
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 "$PY" ~/.agents/skills/pcb-schematic-datasheet/scripts/parts_lock.py \
   --lock parts.lock.json \
   --project-dir .
@@ -59,7 +65,9 @@ PY="${PCB_TOOLS_PYTHON:-pcb-python}"
       "symbol_file": "libs/project_local.kicad_sym",
       "footprint_file": "libs/project_local.pretty/SOIC-8.kicad_mod",
       "expected_pin_count": 8,
-      "pin_functions": { "4": "GND", "8": "VDD" }
+      "package_span_mm": 5.3,
+      "body_width_mm": 3.9,
+      "pin_functions": { "2": "IN-", "3": "IN+", "4": "GND", "8": "VDD" }
     },
     {
       "ref": "C1",
@@ -82,18 +90,22 @@ PY="${PCB_TOOLS_PYTHON:-pcb-python}"
 ## 4. Deterministic Schematic Authoring & Atomic Reload
 
 ```bash
-# Apply declarative schematic intent (use --patch for ECO edits so existing refs are never pruned)
-cp board.kicad_sch board.kicad_sch.bak
+KICAD_CLI="${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}"
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+
+# Starting from an empty directory (0->1 new design): bootstrap project first
+# kce project new my_board && cd my_board
+
+# Back up existing schematic (if present) before applying declarative intent (--patch for ECO edits)
+[[ -f board.kicad_sch ]] && cp board.kicad_sch "$WORK_TMP/board.bak.kicad_sch"
 kce sch apply intent_sch.json --power-flags
 
-# Atomic reload-check immediately after edit (PID-scoped temp file avoids parallel collisions)
-TMP_ERC="${TMPDIR:-/tmp}/erc_${$}.json"
-if ! LC_ALL=C kicad10-cli sch erc --format json --severity-all --output "$TMP_ERC" board.kicad_sch; then
-  mv board.kicad_sch.bak board.kicad_sch
-  rm -f "$TMP_ERC"
+# Atomic reload-check immediately after edit
+if ! LC_ALL=C "$KICAD_CLI" sch erc --format json --severity-all --output "$WORK_TMP/erc.json" board.kicad_sch; then
+  [[ -f "$WORK_TMP/board.bak.kicad_sch" ]] && cp "$WORK_TMP/board.bak.kicad_sch" board.kicad_sch
   exit 1
 fi
-rm -f board.kicad_sch.bak "$TMP_ERC"
 
 # Sync schematic netlist & footprints forward into PCB
 kce pcb update
@@ -102,21 +114,24 @@ kce pcb update
 ## 5. Pre-Layout Multi-Stage Electrical, KLC & Firmware Audit
 
 ```bash
-TMP_PREFIX="${TMPDIR:-/tmp}/sch_audit_$$"
+KICAD_CLI="${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}"
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
 
 # 1. KiCad ERC (JSON + exit on violations)
-LC_ALL=C kicad10-cli sch erc --format json --severity-all --exit-code-violations \
-  --output "${TMP_PREFIX}_erc.json" board.kicad_sch
+LC_ALL=C "$KICAD_CLI" sch erc --format json --severity-all --exit-code-violations \
+  --output "$WORK_TMP/erc.json" board.kicad_sch
 
 # 2. kicad-happy schematic & BOM audit
-kicad-happy sch board.kicad_sch --output "${TMP_PREFIX}_kh_sch.json"
-kicad-happy bom board.kicad_sch --output "${TMP_PREFIX}_kh_bom.json"
+kicad-happy sch board.kicad_sch --output "$WORK_TMP/kh_sch.json"
+kicad-happy bom analyze board.kicad_sch --json > "$WORK_TMP/kh_bom.json"
 
 # 3. KiCad Library Convention (KLC) check on local symbols & footprints
-pcb-python -m klc_check.check_symbol libs/project_local.kicad_sym
-pcb-python -m klc_check.check_footprint libs/project_local.pretty/*.kicad_mod
+"$PY" -m klc_check.check_symbol libs/project_local.kicad_sym
+"$PY" -m klc_check.check_footprint libs/project_local.pretty/*.kicad_mod
 
 # 4. Export machine-readable KiCad XML netlist for firmware pinout cross-check
-LC_ALL=C kicad10-cli sch export netlist --format kicadxml \
-  --output "${TMP_PREFIX}_netlist.xml" board.kicad_sch
+LC_ALL=C "$KICAD_CLI" sch export netlist --format kicadxml \
+  --output "$WORK_TMP/netlist.xml" board.kicad_sch
 ```

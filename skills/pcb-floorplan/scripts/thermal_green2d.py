@@ -77,30 +77,75 @@ def _finite_pos(val: Any) -> float | None:
         return None
 
 
-def compute_k_eff(board: dict[str, Any]) -> float:
-    if "k_eff_W_mK" in board:
-        return float(board["k_eff_W_mK"])
+DEFAULT_STACKUPS: dict[int, list[dict[str, float]]] = {
+    2: [
+        {"thickness_um": 35.0, "coverage": 0.40},
+        {"thickness_um": 35.0, "coverage": 0.55},
+    ],
+    4: [
+        {"thickness_um": 35.0, "coverage": 0.40},
+        {"thickness_um": 35.0, "coverage": 0.85},
+        {"thickness_um": 35.0, "coverage": 0.65},
+        {"thickness_um": 35.0, "coverage": 0.40},
+    ],
+    6: [
+        {"thickness_um": 35.0, "coverage": 0.40},
+        {"thickness_um": 35.0, "coverage": 0.85},
+        {"thickness_um": 35.0, "coverage": 0.45},
+        {"thickness_um": 35.0, "coverage": 0.45},
+        {"thickness_um": 35.0, "coverage": 0.85},
+        {"thickness_um": 35.0, "coverage": 0.40},
+    ],
+}
+
+
+def compute_k_eff_with_meta(board: dict[str, Any], layers_override: int | None = None) -> tuple[float, dict[str, Any]]:
+    if "k_eff_W_mK" in board and layers_override is None:
+        k_val = float(board["k_eff_W_mK"])
+        if not (math.isfinite(k_val) and k_val > 0.0):
+            raise ValueError(f"Invalid k_eff_W_mK={board['k_eff_W_mK']!r}")
+        return k_val, {"stackup_source": "explicit_k_eff", "layers": board.get("layers")}
+
     t_total_m = float(board.get("thickness_mm", 1.6)) * 1e-3
-    cu_layers = board.get(
-        "copper_layers",
-        [
-            {"thickness_um": 35.0, "coverage": 0.4},
-            {"thickness_um": 35.0, "coverage": 0.85},
-            {"thickness_um": 35.0, "coverage": 0.65},
-            {"thickness_um": 35.0, "coverage": 0.4},
-        ],
-    )
+    if "copper_layers" in board and layers_override is None:
+        cu_layers = board["copper_layers"]
+        if not isinstance(cu_layers, list) or not cu_layers:
+            raise ValueError("board.copper_layers must be a non-empty list.")
+        src_tag = "explicit_copper_layers"
+        n_layers = len(cu_layers)
+    else:
+        n_layers = int(layers_override if layers_override is not None else board.get("layers", 4))
+        if n_layers not in DEFAULT_STACKUPS:
+            raise ValueError(f"Unsupported default layer count {n_layers} (use 2, 4, or 6, or pass explicit copper_layers).")
+        cu_layers = DEFAULT_STACKUPS[n_layers]
+        src_tag = f"default_{n_layers}L"
+
     k_cu = float(board.get("k_cu_W_mK", K_CU_W_MK))
     k_fr4 = float(board.get("k_fr4_W_mK", K_FR4_W_MK))
+    if not (math.isfinite(k_cu) and k_cu > 0.0 and math.isfinite(k_fr4) and k_fr4 > 0.0):
+        raise ValueError("k_cu_W_mK and k_fr4_W_mK must be finite positive numbers.")
     cu_eff_m = 0.0
     cu_raw_m = 0.0
-    for layer in cu_layers:
-        t_cu = float(layer.get("thickness_um", 35.0)) * 1e-6
-        cov = max(0.0, min(1.0, float(layer.get("coverage", 0.5))))
+    for idx, layer in enumerate(cu_layers):
+        t_um = float(layer.get("thickness_um", 35.0))
+        cov = float(layer.get("coverage", 0.5))
+        if not (math.isfinite(t_um) and t_um >= 0.0):
+            raise ValueError(f"Invalid copper_layers[{idx}].thickness_um={t_um!r}")
+        if not (math.isfinite(cov) and 0.0 <= cov <= 1.0):
+            raise ValueError(f"copper_layers[{idx}].coverage must be in [0.0, 1.0], got {cov!r}")
+        t_cu = t_um * 1e-6
         cu_raw_m += t_cu
         cu_eff_m += t_cu * cov
+    if cu_raw_m > t_total_m + 1e-9:
+        raise ValueError(f"Total copper thickness ({cu_raw_m * 1e3:.3f} mm) exceeds board thickness ({t_total_m * 1e3:.3f} mm).")
     fr4_m = max(0.0, t_total_m - cu_raw_m)
-    return (k_cu * cu_eff_m + k_fr4 * fr4_m) / t_total_m
+    k_eff = (k_cu * cu_eff_m + k_fr4 * fr4_m) / t_total_m
+    return k_eff, {"stackup_source": src_tag, "layers": n_layers, "copper_layers": cu_layers}
+
+
+def compute_k_eff(board: dict[str, Any], layers_override: int | None = None) -> float:
+    k_eff, _ = compute_k_eff_with_meta(board, layers_override=layers_override)
+    return k_eff
 
 
 def _image_coords_1d(coord: float, length: float, order: int) -> list[float]:
@@ -111,7 +156,11 @@ def _image_coords_1d(coord: float, length: float, order: int) -> list[float]:
     return imgs
 
 
-def evaluate_thermal(spec: dict[str, Any], strict_cooling: bool = False) -> tuple[int, dict[str, Any]]:
+def evaluate_thermal(
+    spec: dict[str, Any],
+    strict_cooling: bool = False,
+    layers_override: int | None = None,
+) -> tuple[int, dict[str, Any]]:
     if not isinstance(spec, dict) or not isinstance(spec.get("board"), dict):
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Spec must be a JSON object with 'board'."}
 
@@ -144,7 +193,10 @@ def evaluate_thermal(spec: dict[str, Any], strict_cooling: bool = False) -> tupl
     assert lx_mm and ly_mm and t_mm and h_top and h_bot
 
     lx, ly, t_m = lx_mm * 1e-3, ly_mm * 1e-3, t_mm * 1e-3
-    k_eff = compute_k_eff(board)
+    try:
+        k_eff, stackup_meta = compute_k_eff_with_meta(board, layers_override=layers_override)
+    except Exception as exc:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid copper stackup: {exc}"}
     h_total = h_top + h_bot
     t_amb = float(board.get("t_ambient_c", 25.0))
     max_board_temp = float(board.get("max_board_temp_c", 85.0))
@@ -295,6 +347,8 @@ def evaluate_thermal(spec: dict[str, Any], strict_cooling: bool = False) -> tupl
             "width_mm": round(lx_mm, 2),
             "height_mm": round(ly_mm, 2),
             "thickness_mm": round(t_mm, 3),
+            "layers": stackup_meta.get("layers"),
+            "stackup_source": stackup_meta.get("stackup_source"),
             "k_eff_W_mK": round(k_eff, 3),
             "h_top_W_m2K": round(h_top, 3),
             "h_bot_W_m2K": round(h_bot, 3),
@@ -354,8 +408,9 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v3).")
+    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v4.1).")
     parser.add_argument("--input", type=Path, help="Path to thermal_spec.json")
+    parser.add_argument("--layers", type=int, choices=(2, 4, 6), default=None, help="Override default copper layer stackup (2|4|6)")
     parser.add_argument("--strict-cooling", action="store_true", help="Fail (exit 4) if h > 25 W/m^2K without cooling declaration")
     parser.add_argument("--self-test", action="store_true", help="Run built-in physics & anti-fail-open self-tests")
     args = parser.parse_args()
@@ -370,7 +425,7 @@ def main() -> int:
         print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read input JSON: {exc}"}))
         return EXIT_INCOMPLETE
 
-    rc, result = evaluate_thermal(spec, strict_cooling=args.strict_cooling)
+    rc, result = evaluate_thermal(spec, strict_cooling=args.strict_cooling, layers_override=args.layers)
     print(json.dumps(result, indent=2))
     return rc
 

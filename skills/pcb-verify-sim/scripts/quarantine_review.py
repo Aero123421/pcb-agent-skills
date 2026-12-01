@@ -40,7 +40,15 @@ EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
 
-RECOGNIZED_FINDING_KEYS = ("findings", "issues", "violations", "results")
+RECOGNIZED_FINDING_KEYS = (
+    "findings",
+    "issues",
+    "violations",
+    "results",
+    "tamper_findings",
+    "unconnected_items",
+    "schematic_parity",
+)
 
 NON_WAIVABLE_HARD_RULES = {
     # Hard electrical & parity DRC rules
@@ -51,9 +59,13 @@ NON_WAIVABLE_HARD_RULES = {
     "invalid_outline",
     "copper_edge_clearance",
     "schematic_parity",
-    # All 20 sentinel_drc.py oracle/DRU/PRO anti-tamper finding kinds (exact match!)
+    # All sentinel_drc.py oracle/DRU/PRO anti-tamper finding kinds (exact match!)
     "oracle_missing",
     "oracle_in_workspace",
+    "oracle_writable",
+    "oracle_board_mismatch",
+    "oracle_corrupt_json",
+    "oracle_schema_invalid",
     "oracle_required_but_unset",
     "pro_sha256_mismatch",
     "pro_rule_missing",
@@ -62,32 +74,61 @@ NON_WAIVABLE_HARD_RULES = {
     "pro_netclass_missing",
     "pro_netclass_rule_missing",
     "pro_netclass_rule_relaxed",
+    "pro_netclass_pattern_tampered",
     "dru_missing",
+    "dru_deleted",
     "dru_sha256_mismatch",
     "dru_rule_order_changed",
     "dru_rule_missing",
+    "dru_rule_deleted",
     "dru_severity_downgraded",
     "dru_condition_tampered",
+    "dru_condition_disabled",
     "dru_layer_tampered",
     "dru_constraint_missing",
+    "dru_constraint_deleted",
     "dru_constraint_relaxed",
     "exclusions_exceeded",
-    # Hard physical / fab / BOM / pin-match gate codes
+    # Hard parts_lock / placement / silk / fab / order gate codes (exact match!)
     "footprint_pin_mismatch",
+    "footprint_package_span_mismatch",
     "symbol_pin_count_mismatch",
+    "symbol_pin_function_mismatch",
+    "cap_voltage_derating_insufficient",
+    "lossy_cap_dielectric",
+    "economic_forbidden_package",
+    "invalid_lcsc_format",
+    "duplicate_ref",
     "undeclared_vippo_on_smd_pad",
     "undeclared_vippo",
+    "double_sided_placement_forbidden",
+    "package_pair_spacing_violation",
+    "mlcc_edge_flex_crack_risk",
+    "mounting_hole_pad_collision",
     "unfilled_zone_gerber",
+    "missing_profile_outline_gerber",
     "gbrjob_stackup_mismatch",
     "gbrjob_missing_copper_x2_layers",
     "solder_mask_dam_too_narrow",
     "silk_on_mask_opening",
+    "silk_stroke_too_thin",
+    "silk_height_below_min",
+    "silk_over_component_body",
+    "silk_in_keepout_zone",
+    "silk_text_overlap",
     "silk_missing_all_labels",
     "bom_cpl_ref_mismatch",
+    "bom_populated_ref_mismatch",
+    "bom_missing_lcsc_part",
     "duplicate_ref_in_bom",
     "duplicate_ref_in_cpl",
+    "cpl_side_mismatch",
+    "cpl_invalid_coords_or_rotation",
+    "cpl_unknown_side",
+    "vippo_unsupported_on_2l",
     "tht_annular_ring_insufficient",
     "pth_annular_ring_insufficient",
+    "pth_missing_copper_pad",
     "economic_matrix_or_rule_violation",
 }
 
@@ -136,43 +177,45 @@ FORBIDDEN_CATCHALL_PATTERNS = {"", ".*", ".+", "^.*$", "^.+$", "*", "(.*)"}
 
 
 def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Strictly validate and normalize analyzer reports into a uniform list of finding dicts."""
+    """Strictly validate and normalize analyzer reports across ALL recognized finding arrays."""
+    source_entries: list[tuple[str, Any]] = []
     if isinstance(raw, list):
-        source = raw
+        source_entries = [("root", e) for e in raw]
     elif isinstance(raw, dict):
-        matched_key = None
-        for key in RECOGNIZED_FINDING_KEYS:
-            if key in raw:
-                matched_key = key
-                break
-        if matched_key is None:
+        matched_keys = [k for k in RECOGNIZED_FINDING_KEYS if k in raw]
+        if not matched_keys:
             return None, (
                 f"Unrecognized report schema: expected list or dict containing one of "
                 f"{list(RECOGNIZED_FINDING_KEYS)}, got keys={sorted(raw.keys())}"
             )
-        source = raw[matched_key]
-        if not isinstance(source, list):
-            return None, f"Schema error: '{matched_key}' must be a JSON array, got {type(source).__name__}"
+        for key in matched_keys:
+            arr = raw[key]
+            if not isinstance(arr, list):
+                return None, f"Schema error: '{key}' must be a JSON array, got {type(arr).__name__}"
+            for e in arr:
+                source_entries.append((key, e))
     else:
         return None, f"Schema error: report root must be a JSON array or object, got {type(raw).__name__}"
 
     items: list[dict[str, Any]] = []
-    for idx, entry in enumerate(source):
+    for idx, (src_key, entry) in enumerate(source_entries):
         if not isinstance(entry, dict):
-            return None, f"Schema error: finding at index {idx} must be an object, got {type(entry).__name__}"
+            return None, f"Schema error: finding at index {idx} ({src_key}) must be an object, got {type(entry).__name__}"
         rule_id = str(
             entry.get("rule_id")
             or entry.get("code")
+            or entry.get("kind")
             or entry.get("id")
             or entry.get("type")
             or ""
         ).strip()
         if not rule_id:
-            return None, f"Schema error: finding at index {idx} missing non-empty rule_id/code/id/type"
-        severity = str(entry.get("severity") or entry.get("level") or "warning").strip().lower()
+            return None, f"Schema error: finding at index {idx} ({src_key}) missing non-empty rule_id/code/kind/id/type"
+        severity = str(entry.get("severity") or entry.get("level") or ("error" if src_key in ("tamper_findings", "violations") else "warning")).strip().lower()
         target = str(
             entry.get("ref")
             or entry.get("component")
+            or entry.get("rule")
             or entry.get("net")
             or entry.get("target")
             or ""
@@ -185,6 +228,7 @@ def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | No
         items.append(
             {
                 "index": idx,
+                "source_array": src_key,
                 "rule_id": rule_id,
                 "severity": severity,
                 "target": target,

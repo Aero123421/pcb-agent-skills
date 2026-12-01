@@ -1,32 +1,39 @@
-# PCB Routing Commands Reference (v4)
+# PCB Routing Commands Reference (v4.1)
 
 ## 1. Atomic Edit Wrapper Pattern
 
-Always back up and reload-check after every automated routing import or script edit (PID-scoped temp files prevent parallel collisions):
+Always back up and reload-check after every automated routing import or script edit (private `mktemp -d` temp dir prevents parallel collisions):
 
 ```bash
 PCB="board.kicad_pcb"
-TMP_DRC="${TMPDIR:-/tmp}/drc_reload_$$.json"
-cp "$PCB" "${PCB}.bak"
+KICAD_CLI="${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}"
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+cp "$PCB" "$WORK_TMP/board.bak.kicad_pcb"
 
 # ... run routing step writing to "$PCB" ...
 
-if ! LC_ALL=C kicad10-cli pcb drc --refill-zones --format json --output "$TMP_DRC" "$PCB" >/dev/null 2>&1; then
+if ! LC_ALL=C "$KICAD_CLI" pcb drc --refill-zones --format json --output "$WORK_TMP/drc_reload.json" "$PCB" >/dev/null 2>&1; then
   echo "ERROR: KiCad failed to reload $PCB — rolling back" >&2
-  mv "${PCB}.bak" "$PCB"
-  rm -f "$TMP_DRC"
+  cp "$WORK_TMP/board.bak.kicad_pcb" "$PCB"
   exit 1
 fi
-rm -f "${PCB}.bak" "$TMP_DRC"
 ```
 
 ## 2. Stage 1: Critical Nets, Diff Pairs & Length Matching (`KiCadRoutingTools`)
 
-> **WARNING (`.kicad_pro` Tampering Guard)**: `KiCadRoutingTools` defaults to `--escalation fab`, which silently relaxes `.kicad_pro` clearance/via/drill/annular rules! Always pass **`--escalation off`** and verify `.kicad_pro` via `sentinel_drc.py`.
+> **WARNING (`.kicad_pro` Tampering Guard)**: Low-level `KiCadRoutingTools` routing scripts default to `--escalation fab`, which can silently relax `.kicad_pro` clearance/via/drill/annular rules! Use `--board-rules --keep-placement --write-fill` with high-level `krt-route` (`autoroute.py`) or explicitly pass **`--escalation off`** to low-level `py_router/route.py`, and always verify `.kicad_pro` via `sentinel_drc.py`.
 
 ```bash
-# Rust 45-degree A* routing for critical nets (rule escalation strictly disabled!)
-krt-route board.kicad_pcb --escalation off --nets "DIFF_P,DIFF_N,CLK_MAIN" --diff-pair --dubins
+# High-level deterministic routing plan (2 positional args: input_file output_file; preserves board rules & fills zones)
+krt-route board.kicad_pcb board_routed.kicad_pcb --board-rules --keep-placement --write-fill
+
+# Low-level per-net / diff-pair routing (rule escalation strictly disabled!)
+KRT_REPO="${KRT_REPO:-$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools}"
+krt-python "$KRT_REPO/py_router/route.py" board.kicad_pcb \
+  --output board_crit.kicad_pcb \
+  --nets DIFF_P DIFF_N CLK_MAIN \
+  --escalation off
 ```
 
 ## 3. Stage 2: Bulk General Nets
@@ -40,11 +47,11 @@ tracemaker route board.kicad_pcb \
   --split-cost 4
 ```
 
-### Fallback: `kce pcb dsn` + `Freerouting v2.6.0` (`freerouting-cli`)
+### Fallback: `kce pcb dsn` + `Freerouting v2.6.0` (`freerouting-cli`) + `kce pcb ses`
 ```bash
-BOARD_NAME="$(basename board.kicad_pcb .kicad_pcb)"
-DSN_PATH="${TMPDIR:-/tmp}/${BOARD_NAME}_$$.dsn"
-SES_PATH="${TMPDIR:-/tmp}/${BOARD_NAME}_$$.ses"
+WORK_TMP="$(mktemp -d)"
+DSN_PATH="$WORK_TMP/board.dsn"
+SES_PATH="$WORK_TMP/board.ses"
 
 # 1. Export Specctra DSN via kce (KiCad CLI has no Specctra DSN export)
 kce pcb dsn -o "$DSN_PATH"
@@ -60,15 +67,22 @@ freerouting-cli \
   --router.autorouter.max_passes=5 \
   --router.fanout.enabled=false \
   --router.optimizer.enabled=false
+
+# 4. Import Specctra SES back into board.kicad_pcb and immediately reload-check via KiCad CLI
+kce pcb ses "$SES_PATH"
+LC_ALL=C "${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}" pcb drc \
+  --refill-zones --format json --output "$WORK_TMP/drc_ses.json" board.kicad_pcb
+rm -rf "$WORK_TMP"
 ```
 
 ## 4. Stage 3: Refill-and-SAVE Zones, Return-Path Audit & Copper Hygiene
 
-> **CRITICAL**: `kicad10-cli pcb drc --refill-zones` refills zones ONLY in memory! Before exporting Gerbers, refill and SAVE zones into `.kicad_pcb` (verified by `fab_geometry_gate.py` `UNFILLED_ZONE_GERBER`).
+> **CRITICAL**: `kicad-cli pcb drc --refill-zones` refills zones ONLY in memory! Before exporting Gerbers, refill and SAVE zones into `.kicad_pcb` (verified by `fab_geometry_gate.py` `UNFILLED_ZONE_GERBER`).
 
 ```bash
 # Refill all copper zones AND save into board.kicad_pcb via kicad10-python / pcbnew
-kicad10-python -c '
+KICAD_PY="${PCB_KICAD_PYTHON:-$(command -v kicad10-python || command -v python3)}"
+"$KICAD_PY" -c '
 import pcbnew, sys
 b = pcbnew.LoadBoard(sys.argv[1])
 pcbnew.ZONE_FILLER(b).Fill(b.Zones())
@@ -78,19 +92,19 @@ b.Save(sys.argv[1])
 # Return-path continuity audit (verified CLI: --nets wildcard)
 tracemaker return-paths --nets '*' board.kicad_pcb
 
-# Copper hygiene check (require stacked-copper=0, dangling-end=0, dangling-via=0, soft-joint=0)
+# Copper hygiene check (require native rc=0 and stacked-copper=0, dangling-end=0, dangling-via=0, soft-joint=0)
 KRT_REPO="${KRT_REPO:-$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools}"
 krt-python "$KRT_REPO/py_router/check_weird.py" board.kicad_pcb
 
 # Zone-refill DRC + schematic parity check
-TMP_DRC="${TMPDIR:-/tmp}/drc_post_route_$$.json"
-LC_ALL=C kicad10-cli pcb drc \
+WORK_TMP="$(mktemp -d)"
+LC_ALL=C "${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}" pcb drc \
   --refill-zones \
   --schematic-parity \
   --severity-all \
   --format json \
-  --output "$TMP_DRC" \
+  --output "$WORK_TMP/drc_post_route.json" \
   board.kicad_pcb
-jq '{violations: (.violations | length), unconnected: (.unconnected_items | length), parity: (.schematic_parity | length)}' "$TMP_DRC"
-rm -f "$TMP_DRC"
+jq '{violations: (.violations | length), unconnected: (.unconnected_items | length), parity: (.schematic_parity | length)}' "$WORK_TMP/drc_post_route.json"
+rm -rf "$WORK_TMP"
 ```

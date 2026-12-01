@@ -201,6 +201,73 @@ def _is_mounting_hole(fp_name: str, ref: str, pads: list[dict[str, Any]]) -> tup
     return False, 0.0
 
 
+def _segment_distance_to_aabb(
+    x1: float, y1: float, x2: float, y2: float, hx: float, hy: float
+) -> float:
+    """Exact minimum Euclidean distance between segment [(x1,y1),(x2,y2)] and axis-aligned box [-hx,hx]x[-hy,hy].
+    Returns <= 0.0 if the segment intersects or lies inside the box.
+    """
+    def _pt_dist(px: float, py: float) -> float:
+        qx = abs(px) - hx
+        qy = abs(py) - hy
+        if qx <= 0.0 and qy <= 0.0:
+            return max(qx, qy)
+        return math.hypot(max(qx, 0.0), max(qy, 0.0))
+
+    dx = x2 - x1
+    dy = y2 - y1
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq < 1e-12:
+        return _pt_dist(x1, y1)
+
+    # Liang-Barsky intersection check against [-hx, hx] x [-hy, hy]
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x1 + hx), (dx, hx - x1), (-dy, y1 + hy), (dy, hy - y1)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                t0 = 2.0
+                break
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    t0 = 2.0
+                    break
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    t0 = 2.0
+                    break
+                if r < t1:
+                    t1 = r
+    if t0 <= t1 and 0.0 <= t0 <= 1.0:
+        # Intersects box: return negative depth at midpoint of clipped segment
+        tm = 0.5 * (t0 + t1)
+        return _pt_dist(x1 + tm * dx, y1 + tm * dy)
+
+    # Disjoint: minimum occurs either at endpoints, or closest point on segment to one of the 4 corners,
+    # or orthogonal projection onto one of the 4 box edges.
+    best = min(_pt_dist(x1, y1), _pt_dist(x2, y2))
+    # Closest point on segment to each box corner
+    for cx in (-hx, hx):
+        for cy in (-hy, hy):
+            t = max(0.0, min(1.0, ((cx - x1) * dx + (cy - y1) * dy) / seg_len_sq))
+            best = min(best, _pt_dist(x1 + t * dx, y1 + t * dy))
+    # Intersections of segment with x = +/-hx and y = +/-hy lines
+    if abs(dx) > 1e-12:
+        for cx in (-hx, hx):
+            t = (cx - x1) / dx
+            if 0.0 < t < 1.0:
+                best = min(best, _pt_dist(cx, y1 + t * dy))
+    if abs(dy) > 1e-12:
+        for cy in (-hy, hy):
+            t = (cy - y1) / dy
+            if 0.0 < t < 1.0:
+                best = min(best, _pt_dist(x1 + t * dx, cy))
+    return best
+
+
 @dataclass
 class PadInfo:
     number: str
@@ -214,6 +281,48 @@ class PadInfo:
     layers: set[str]
     paste_ratio: float | None = None
     net: str = ""
+    pad_shape: str = "rect"
+    drill_x: float = 0.0
+    drill_y: float = 0.0
+    drill_is_oval: bool = False
+    drill_ox: float = 0.0
+    drill_oy: float = 0.0
+
+    @property
+    def drill_wx(self) -> float:
+        rx, _ = _rot_pt(self.drill_ox, self.drill_oy, self.angle)
+        return self.wx + rx
+
+    @property
+    def drill_wy(self) -> float:
+        _, ry = _rot_pt(self.drill_ox, self.drill_oy, self.angle)
+        return self.wy + ry
+
+    @property
+    def min_annular_ring_mm(self) -> float:
+        """Exact 2-axis annular ring along pad's local X and Y axes (supports round & slotted/oval PTH + offset)."""
+        dx = self.drill_x if self.drill_x > 0.0 else self.drill
+        dy = self.drill_y if self.drill_y > 0.0 else self.drill
+        ring_x = (self.w - dx) / 2.0 - abs(self.drill_ox)
+        ring_y = (self.h - dy) / 2.0 - abs(self.drill_oy)
+        return min(ring_x, ring_y)
+
+    def drill_capsule_endpoints_and_radius(self) -> tuple[tuple[float, float], tuple[float, float], float]:
+        """Return ((ax, ay), (bx, by), radius) in world coords for a round disk or rotated oval/slotted capsule."""
+        dx = self.drill_x if self.drill_x > 0.0 else self.drill
+        dy = self.drill_y if self.drill_y > 0.0 else self.drill
+        cx, cy = self.drill_wx, self.drill_wy
+        if abs(dx - dy) < 1e-6:
+            return (cx, cy), (cx, cy), dx / 2.0
+        if dx > dy:
+            half_span = (dx - dy) / 2.0
+            r = dy / 2.0
+            ux, uy = _rot_pt(half_span, 0.0, self.angle)
+        else:
+            half_span = (dy - dx) / 2.0
+            r = dx / 2.0
+            ux, uy = _rot_pt(0.0, half_span, self.angle)
+        return (cx - ux, cy - uy), (cx + ux, cy + uy), r
 
     @property
     def bbox(self) -> tuple[float, float, float, float]:
@@ -229,7 +338,6 @@ class PadInfo:
 
     def point_distance_to_rect(self, x: float, y: float) -> float:
         """Exact Euclidean distance from (x, y) to this pad's oriented rectangle (<= 0 if inside)."""
-        # Rotate point into pad's local unrotated frame
         dx, dy = x - self.wx, y - self.wy
         rad = math.radians(self.angle)
         ca, sa = math.cos(rad), math.sin(rad)
@@ -239,8 +347,20 @@ class PadInfo:
         qx = abs(lx) - hx
         qy = abs(ly) - hy
         if qx <= 0.0 and qy <= 0.0:
-            return max(qx, qy)  # negative depth inside pad
+            return max(qx, qy)
         return math.hypot(max(qx, 0.0), max(qy, 0.0))
+
+    def capsule_distance_to_rect(
+        self, p1: tuple[float, float], p2: tuple[float, float]
+    ) -> float:
+        """Exact Euclidean distance from world centerline segment [p1, p2] to this pad's oriented rectangle."""
+        rad = math.radians(self.angle)
+        ca, sa = math.cos(rad), math.sin(rad)
+        dx1, dy1 = p1[0] - self.wx, p1[1] - self.wy
+        dx2, dy2 = p2[0] - self.wx, p2[1] - self.wy
+        lx1, ly1 = dx1 * ca - dy1 * sa, dx1 * sa + dy1 * ca
+        lx2, ly2 = dx2 * ca - dy2 * sa, dx2 * sa + dy2 * ca
+        return _segment_distance_to_aabb(lx1, ly1, lx2, ly2, self.w / 2.0, self.h / 2.0)
 
 
 @dataclass
@@ -318,6 +438,33 @@ def _count_copper_layers(pcb_root: list[Any]) -> int:
     return cnt if cnt >= 2 else 4
 
 
+def _load_parts_lock_mlcc_map(parts_lock_path: Path | None) -> dict[str, bool]:
+    """Optional Ref -> is_mlcc map from parts.lock.json (distinguishes MLCC vs electrolytic/tantalum/film)."""
+    if parts_lock_path is None or not parts_lock_path.is_file():
+        return {}
+    try:
+        data = json.loads(parts_lock_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[str, bool] = {}
+    for entry in (data.get("parts") or []) if isinstance(data, dict) else []:
+        if not isinstance(entry, dict):
+            continue
+        ref = str(entry.get("ref") or "").strip().upper()
+        if not ref:
+            continue
+        cat = str(entry.get("category") or "").strip().lower()
+        diel = str(entry.get("dielectric") or "").strip().upper()
+        pkg = str(entry.get("package") or "").strip().upper()
+        mpn = str(entry.get("mpn") or "").strip().upper()
+        non_cer = any(k in f"{cat} {diel} {pkg} {mpn}" for k in ("ELECTROLYTIC", "TANTALUM", "ALUMINUM", "POLYMER", "FILM", "SUPERCAP", "RADIAL", "AXIAL", "CASE_"))
+        if non_cer:
+            out[ref] = False
+        elif diel in ("C0G", "NP0", "COG", "X7R", "X5R", "X6S", "X7S", "X8R", "MLCC") or "MLCC" in cat:
+            out[ref] = True
+    return out
+
+
 def analyze_pcb_placement(
     pcb_path: Path,
     max_assembly_sides: int = 1,
@@ -325,12 +472,14 @@ def analyze_pcb_placement(
     allow_vippo_pads: set[str] | None = None,
     allowed_overhang_refs: set[str] | None = None,
     drill_tolerance_mm: float = 0.05,
+    parts_lock_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     # Initialize lists FIRST before any loop can append to them!
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     allowed_pads_set = {p.strip().upper() for p in (allow_vippo_pads or set()) if p.strip()}
     allowed_overhang_set = {r.strip().upper() for r in (allowed_overhang_refs or set()) if r.strip()}
+    lock_mlcc_map = _load_parts_lock_mlcc_map(parts_lock_path)
 
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {
@@ -439,18 +588,42 @@ def analyze_pcb_placement(
         for pnode in _find_children(node, "pad"):
             pnum = str(pnode[1]) if len(pnode) >= 2 else ""
             ptype = str(pnode[2]) if len(pnode) >= 3 else "smd"
+            pshape = str(pnode[3]) if len(pnode) >= 4 else "rect"
             plx, ply, pang = _parse_at(pnode)
             sz = _find_child(pnode, "size")
             pw = float(sz[1]) if sz and len(sz) >= 2 else 0.5
             ph = float(sz[2]) if sz and len(sz) >= 3 else pw
             dr_node = _find_child(pnode, "drill")
-            drill = 0.0
+            drill_x = 0.0
+            drill_y = 0.0
+            drill_is_oval = False
+            drill_ox = 0.0
+            drill_oy = 0.0
             if dr_node and len(dr_node) >= 2:
+                dr_nums: list[float] = []
                 for cand in dr_node[1:]:
+                    if isinstance(cand, list):
+                        if cand and cand[0] == "offset" and len(cand) >= 3:
+                            try:
+                                drill_ox = float(cand[1])
+                                drill_oy = float(cand[2])
+                            except (ValueError, TypeError):
+                                pass
+                        continue
+                    s_cand = str(cand).strip().lower()
+                    if s_cand == "oval":
+                        drill_is_oval = True
+                        continue
                     try:
-                        drill = max(drill, float(cand))
+                        dr_nums.append(float(s_cand))
                     except ValueError:
                         continue
+                if len(dr_nums) >= 2:
+                    drill_x, drill_y = dr_nums[0], dr_nums[1]
+                    drill_is_oval = drill_is_oval or (abs(drill_x - drill_y) > 1e-6)
+                elif len(dr_nums) == 1:
+                    drill_x = drill_y = dr_nums[0]
+            drill = max(drill_x, drill_y)
             lay_node = _find_child(pnode, "layers")
             layers = {str(x) for x in lay_node[1:]} if lay_node else set()
             pr_node = _find_child(pnode, "solder_paste_ratio")
@@ -480,6 +653,12 @@ def analyze_pcb_placement(
                 layers=layers,
                 paste_ratio=paste_ratio,
                 net=net_name,
+                pad_shape=pshape,
+                drill_x=drill_x,
+                drill_y=drill_y,
+                drill_is_oval=drill_is_oval,
+                drill_ox=drill_ox,
+                drill_oy=drill_oy,
             )
             pads.append(pinfo)
             px0, py0, px1, py1 = pinfo.bbox
@@ -502,14 +681,33 @@ def analyze_pcb_placement(
         non_asm = _is_non_assembly_footprint(fp_name, ref, attrs, raw_pad_dicts)
         is_mh, mh_drill = _is_mounting_hole(fp_name, ref, raw_pad_dicts)
         is_conn = _is_edge_connector(fp_name, ref)
-        is_mlcc = (
-            not non_asm
-            and (bool(re.match(r"^C\d+", ref.upper())) or "CAPACITOR_SMD" in fp_name.upper())
-            and any(p.pad_type == "smd" for p in pads)
-            and pkg_cls in ("0402", "0603", "0805", "1206", "OTHER")
-            and "ELECTROLYTIC" not in fp_name.upper()
-            and "TANTALUM" not in fp_name.upper()
+        fp_up = fp_name.upper()
+        non_ceramic_cap = any(
+            k in fp_up
+            for k in (
+                "ELECTROLYTIC", "TANTALUM", "CP_", "C_ELEC", "C_RADIAL", "C_AXIAL",
+                "FILM", "POLYMER", "SUPERCAP", "ALUMINUM", "PANASONIC_D", "CASE_", "EIA-",
+            )
         )
+        smd_2pad_ceramic = (
+            len(pads) == 2
+            and all(p.pad_type == "smd" for p in pads)
+            and (
+                pkg_cls in ("0402", "0603", "0805", "1206")
+                or bool(re.search(r"(?:^|[_\-\s])(?:1210|1812|2220)(?:$|[_\-\s])", fp_up))
+                or "MLCC" in fp_up
+            )
+        )
+        ref_up = ref.upper()
+        if ref_up in lock_mlcc_map:
+            is_mlcc = (not non_asm) and lock_mlcc_map[ref_up]
+        else:
+            is_mlcc = (
+                not non_asm
+                and not non_ceramic_cap
+                and smd_2pad_ceramic
+                and (bool(re.match(r"^C\d+", ref_up)) or "CAPACITOR_SMD" in fp_up or "MLCC" in fp_up)
+            )
 
         footprints.append(
             FootprintInfo(
@@ -711,15 +909,17 @@ def analyze_pcb_placement(
             if p.pad_type == "thru_hole" and p.drill > 0.0
         ]
 
-        # 7. THT annular ring & -0.08 mm finished-hole tolerance check
+        # 7. THT annular ring (exact 2-axis for round & slotted/oval PTH + offset!) & -0.08 mm hole tolerance
         for pth in internal_pth:
-            annular = (min(pth.w, pth.h) - pth.drill) / 2.0
+            annular = pth.min_annular_ring_mm
             if annular < min_annular_ring - 1e-4:
                 violations.append(
                     {
                         "code": "THT_ANNULAR_RING_INSUFFICIENT",
                         "ref": fp.ref,
                         "pad": pth.number,
+                        "drill_mm": [round(pth.drill_x, 3), round(pth.drill_y, 3)] if pth.drill_is_oval else round(pth.drill, 3),
+                        "pad_size_mm": [round(pth.w, 3), round(pth.h, 3)],
                         "annular_ring_mm": round(annular, 3),
                         "required_min_mm": min_annular_ring,
                         "layers": copper_layers,
@@ -729,16 +929,17 @@ def analyze_pcb_placement(
                         ),
                     }
                 )
-            min_finished_hole = pth.drill - 0.08
+            minor_drill = min(pth.drill_x, pth.drill_y) if (pth.drill_x > 0 and pth.drill_y > 0) else pth.drill
+            min_finished_hole = minor_drill - 0.08
             if min_finished_hole < 0.25 and not fp.non_assembly:
                 warnings.append(
                     {
                         "code": "THT_HOLE_TOLERANCE_TIGHT",
                         "ref": fp.ref,
                         "pad": pth.number,
-                        "nominal_drill_mm": round(pth.drill, 3),
+                        "nominal_drill_mm": round(minor_drill, 3),
                         "min_finished_hole_mm": round(min_finished_hole, 3),
-                        "detail": f"PTH {fp.ref}.{pth.number} nominal drill {pth.drill:.2f} mm yields {min_finished_hole:.2f} mm under -0.08 mm fab tolerance.",
+                        "detail": f"PTH {fp.ref}.{pth.number} nominal minor drill {minor_drill:.2f} mm yields {min_finished_hole:.2f} mm under -0.08 mm fab tolerance.",
                     }
                 )
 
@@ -775,10 +976,10 @@ def analyze_pcb_placement(
                     }
                     vippo_edge_hits.append(entry)
 
-            # 6b. Footprint-internal plated thru_hole thermal pads overlapping exposed SMD pad
+            # 6b. Footprint-internal plated thru_hole (exact round disk OR rotated 2-axis capsule/slot!)
             for pth in internal_pth:
-                d_edge = pad.point_distance_to_rect(pth.wx, pth.wy)
-                drill_r = pth.drill / 2.0
+                p1, p2, cap_r = pth.drill_capsule_endpoints_and_radius()
+                d_edge = pad.capsule_distance_to_rect(p1, p2)
                 if d_edge <= 0.0:
                     vippo_center_hits.append(
                         {
@@ -787,12 +988,12 @@ def analyze_pcb_placement(
                             "ref": fp.ref,
                             "pad": pad.number,
                             "internal_pad": pth.number,
-                            "at": [round(pth.wx, 3), round(pth.wy, 3)],
-                            "drill_mm": pth.drill,
+                            "at": [round(pth.drill_wx, 3), round(pth.drill_wy, 3)],
+                            "drill_mm": [round(pth.drill_x, 3), round(pth.drill_y, 3)] if pth.drill_is_oval else round(pth.drill, 3),
                             "allowed": pad_is_allowed,
                         }
                     )
-                elif d_edge < drill_r + drill_tolerance_mm - 1e-4:
+                elif d_edge < cap_r + drill_tolerance_mm - 1e-4:
                     vippo_edge_hits.append(
                         {
                             "source": "footprint_internal_pth",
@@ -800,9 +1001,10 @@ def analyze_pcb_placement(
                             "ref": fp.ref,
                             "pad": pad.number,
                             "internal_pad": pth.number,
-                            "at": [round(pth.wx, 3), round(pth.wy, 3)],
-                            "drill_mm": pth.drill,
+                            "at": [round(pth.drill_wx, 3), round(pth.drill_wy, 3)],
+                            "drill_mm": [round(pth.drill_x, 3), round(pth.drill_y, 3)] if pth.drill_is_oval else round(pth.drill, 3),
                             "edge_dist_mm": round(d_edge, 4),
+                            "encroachment_mm": round((cap_r + drill_tolerance_mm) - d_edge, 4),
                             "allowed": pad_is_allowed,
                         }
                     )
@@ -893,8 +1095,10 @@ def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="placement_dfm_v4_test_") as td:
         root = Path(td)
 
-        # 1. Clean board WITH a placeholder 3D model path ("-XXX.step") and an internal NPTH mechanical peg
-        #    Must NOT crash with UnboundLocalError AND must NOT flag internal NPTH as PTH VIPPO!
+        # 1. Clean board WITH a placeholder 3D model path ("-XXX.step"), internal NPTH mechanical peg,
+        #    a USB-C-style rotated slotted shell PTH pad (3.0x1.6mm pad, 2.0x0.8mm oval slot next to an SMD pad
+        #    at 0.70mm X offset -> true capsule gap = 0.70 - 0.30 - 0.30 = 0.10mm > 0.05mm, true ring = 0.40mm!),
+        #    AND an electrolytic capacitor near board edge (must NOT be falsely flagged as MLCC flex-crack!).
         clean_pcb = root / "clean.kicad_pcb"
         clean_pcb.write_text(
             _make_pcb(
@@ -905,7 +1109,17 @@ def run_self_test() -> int:
                 '    (pad "2" smd rect (at 1.2 0) (size 1.0 2.0) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '    (pad "" np_thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.8) (layers "*.Cu" "*.Mask"))\n'
                 '  )\n'
-                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 22 10)\n'
+                '  (footprint "Connector_USB:USB_C_Receptacle" (layer "F.Cu") (at 20 15 90)\n'
+                '    (property "Reference" "J1")\n'
+                '    (pad "S1" thru_hole oval (at 0 0 90) (size 3.0 1.6) (drill oval 2.0 0.8 (offset 0 0)) (layers "*.Cu" "*.Mask"))\n'
+                '    (pad "A1" smd rect (at 0 1.05 90) (size 0.6 0.4) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+                '  (footprint "Capacitor_SMD:CP_Elec_6.3x5.4" (layer "F.Cu") (at 34 2.5)\n'
+                '    (property "Reference" "C_BULK")\n'
+                '    (pad "1" smd rect (at -1.5 0) (size 1.2 1.2) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 1.5 0) (size 1.2 1.2) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 28 10)\n'
                 '    (property "Reference" "R1")\n'
                 '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
@@ -1029,7 +1243,13 @@ def main() -> int:
         default="",
         help="Comma-separated Refs with intentional edge overhang (e.g. U1,J1)",
     )
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v4 DFM/VIPPO/3D self-tests")
+    parser.add_argument(
+        "--parts-lock",
+        type=Path,
+        default=None,
+        help="Optional parts.lock.json for accurate MLCC vs electrolytic/tantalum classification",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v4.1 DFM/slot-capsule/VIPPO/3D self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -1049,6 +1269,7 @@ def main() -> int:
             allow_vippo=args.allow_vippo,
             allow_vippo_pads=allow_pads,
             allowed_overhang_refs=allow_overhang,
+            parts_lock_path=args.parts_lock,
         )
     except Exception as exc:
         print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Internal error: {exc}"}))

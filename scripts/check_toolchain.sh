@@ -5,7 +5,8 @@
 # Supports --json for machine-readable per-stage capability reporting.
 
 set -uo pipefail
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PATH="$SCRIPT_DIR:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 JSON_MODE=0
 STRICT_PY=0

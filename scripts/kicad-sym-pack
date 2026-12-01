@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""
+kicad-sym-pack: Portable KiCad 9/10 symbol library normalizer (v4.1.0).
+Reads EITHER unpacked directory libraries (*.kicad_symdir/) OR packed (*.kicad_sym) files,
+recursively resolves (extends "Parent") chains (both inline and multiline!), guards against
+cross-source duplicate symbol name collisions, preserves KiCad format version, and writes a
+verbatim packed project-local .kicad_sym atomically.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _extract_lib_version(text: str) -> int | None:
+    m = re.search(r"\(kicad_symbol_lib\s+\(version\s+(\d+)\)", text)
+    if not m:
+        m = re.search(r"\(version\s+(\d+)\)", text[:400])
+    return int(m.group(1)) if m else None
+
+
+def parse_top_level_symbols(text: str) -> tuple[dict[str, str], int | None]:
+    """Extract verbatim (symbol "Name" ...) subtrees and header version without reconstructing."""
+    symbols: dict[str, str] = {}
+    ver = _extract_lib_version(text)
+    n = len(text)
+    start_lib = text.find("(kicad_symbol_lib")
+    if start_lib < 0:
+        return symbols, ver
+
+    depth = 0
+    in_str = False
+    esc = False
+    sym_start = None
+    i = start_lib
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+                if depth == 2 and text.startswith("(symbol", i):
+                    nxt = text[i + 7 : i + 8]
+                    if nxt in (" ", "\t", "\n", "\r"):
+                        sym_start = i
+            elif ch == ")":
+                if depth == 2 and sym_start is not None:
+                    subtree = text[sym_start : i + 1]
+                    m = re.match(r'\(symbol\s+"([^"]+)"', subtree)
+                    if m:
+                        symbols[m.group(1)] = subtree
+                    sym_start = None
+                depth -= 1
+                if depth == 0:
+                    break
+        i += 1
+    return symbols, ver
+
+
+def find_extends(subtree: str) -> str | None:
+    """Return parent symbol name if (extends "Parent") exists at direct child depth 2 of this symbol.
+    Handles BOTH multiline AND inline single-line `(symbol "Child" (extends "Parent") ...)` definitions!
+    """
+    depth = 0
+    in_str = False
+    esc = False
+    n = len(subtree)
+    i = 0
+    while i < n:
+        ch = subtree[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+                if depth == 2 and subtree.startswith("(extends", i):
+                    m = re.match(r'\(extends\s+"([^"]+)"\s*\)', subtree[i:])
+                    if m:
+                        return m.group(1)
+            elif ch == ")":
+                depth -= 1
+        i += 1
+    return None
+
+
+def load_library_symbols(lib_path: Path) -> tuple[dict[str, str], int | None]:
+    symbols: dict[str, str] = {}
+    max_ver: int | None = None
+    if lib_path.is_dir():
+        for sym_file in sorted(lib_path.glob("*.kicad_sym")):
+            s, v = parse_top_level_symbols(sym_file.read_text(encoding="utf-8", errors="replace"))
+            symbols.update(s)
+            if v is not None:
+                max_ver = v if max_ver is None else max(max_ver, v)
+    elif lib_path.is_file():
+        s, v = parse_top_level_symbols(lib_path.read_text(encoding="utf-8", errors="replace"))
+        symbols.update(s)
+        max_ver = v
+    else:
+        raise FileNotFoundError(f"Symbol library not found: {lib_path}")
+    return symbols, max_ver
+
+
+def pack_symbols(
+    sources: list[str | Path],
+    requested_names: list[str],
+    out_path: Path,
+    allow_override: bool = False,
+    format_version: int | None = None,
+) -> dict:
+    pool: dict[str, str] = {}
+    pool_origin: dict[str, str] = {}
+    source_kinds: dict[str, str] = {}
+    detected_max_ver: int | None = None
+
+    for src in sources:
+        p = Path(src)
+        source_kinds[str(p)] = "symdir" if p.is_dir() else "packed_sym"
+        loaded, ver = load_library_symbols(p)
+        if ver is not None:
+            detected_max_ver = ver if detected_max_ver is None else max(detected_max_ver, ver)
+        for name, subtree in loaded.items():
+            if name in pool and not allow_override and pool[name] != subtree:
+                raise ValueError(
+                    f"Symbol name collision for '{name}' between '{pool_origin[name]}' and '{p}'. "
+                    "Pass --allow-override if intentional."
+                )
+            pool[name] = subtree
+            pool_origin[name] = str(p)
+
+    ordered: list[tuple[str, str]] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+    extends_resolved: list[dict[str, str]] = []
+
+    def resolve(name: str) -> None:
+        if name in visited:
+            return
+        if name in visiting:
+            raise ValueError(f"Circular (extends) chain involving symbol: {name}")
+        if name not in pool:
+            raise KeyError(f"Symbol '{name}' not found in provided libraries")
+        visiting.add(name)
+        subtree = pool[name]
+        parent = find_extends(subtree)
+        if parent:
+            extends_resolved.append({"child": name, "parent": parent})
+            resolve(parent)
+        visiting.remove(name)
+        visited.add(name)
+        ordered.append((name, subtree))
+
+    targets = requested_names if requested_names else sorted(pool.keys())
+    for name in targets:
+        resolve(name)
+
+    emitted_version = format_version or detected_max_ver or 20241209
+    lines = [
+        "(kicad_symbol_lib",
+        f"\t(version {emitted_version})",
+        '\t(generator "kicad_sym_pack")',
+        '\t(generator_version "1.1")',
+    ]
+    for _, subtree in ordered:
+        indented = "\n".join("\t" + ln for ln in subtree.splitlines())
+        lines.append(indented)
+    lines.append(")")
+    content = "\n".join(lines) + "\n"
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".sym_pack_", suffix=".kicad_sym", dir=str(out_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, out_path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+    return {
+        "output": str(out_path),
+        "format_version": emitted_version,
+        "sources": source_kinds,
+        "requested": requested_names or ["ALL"],
+        "emitted_order": [name for name, _ in ordered],
+        "emitted_count": len(ordered),
+        "extends_resolved": extends_resolved,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Pack KiCad 9/10 .kicad_symdir or .kicad_sym symbols (with inline & multiline extends resolution) into a single .kicad_sym"
+    )
+    ap.add_argument("--source", "-s", action="append", required=True, help="Source .kicad_symdir directory or .kicad_sym file (repeatable)")
+    ap.add_argument("--symbol", "-n", action="append", default=[], help="Symbol name to extract (repeatable; omit for all)")
+    ap.add_argument("--output", "-o", type=Path, required=True, help="Output packed .kicad_sym file")
+    ap.add_argument("--version", type=int, default=None, help="Override emitted KiCad symbol library format version (default: source max or 20241209)")
+    ap.add_argument("--allow-override", action="store_true", help="Allow later --source libraries to override duplicate symbol names")
+    args = ap.parse_args()
+    try:
+        res = pack_symbols(args.source, args.symbol, args.output, allow_override=args.allow_override, format_version=args.version)
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "error": str(exc)}, indent=2))
+        sys.exit(1)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

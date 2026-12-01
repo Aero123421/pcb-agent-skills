@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Unified Cross-Harness PCB Verification Gate v4.0.0 (fail-closed, anti-reward-hacking).
+# Unified Cross-Harness PCB Verification Gate v4.1.0 (fail-closed, anti-reward-hacking).
 #
 # Unified Semantic Exit Code Precedence:
 #   5 (UNSOUND_TAMPER) > 1 (TOOL_MISSING) > 4 (VALIDATION_INCOMPLETE) > 3 (DESIGN_VIOLATION) > 6 (EXTERNAL_CONFIRMATION) > 0 (PASS)
 # CRITICAL:
 #   - Any unknown non-zero child exit code (2, 124, 127, 137, etc.) ALWAYS maps to 4 (VALIDATION_INCOMPLETE), NEVER 0.
 #   - Any missing or unrecognized stage JSON `status` ALWAYS maps to 4 (VALIDATION_INCOMPLETE), NEVER 0.
+#   - Under `--tier release`, missing/SKIPPED mandatory gates (--fab-gerber, --jlc-order, --placement-dfm, --check-weird,
+#     schematic_erc unless --board-only) ALWAYS escalate to exit 4 (VALIDATION_INCOMPLETE) and NEVER emit release_ready=true.
+#   - `release_ready=true` requires `--tier release`, `final_rc == 0`, `oracle_verified == true`, and 0 missing release stages.
 #   - Supports 3 explicit modes (--mode auto|modify|new-sealed|new-audit) and 3 tiers (--tier fast|milestone|release).
 #   - Claude Code Hook Mode (--claude-hook): maps any non-zero failure to exit 2 with stderr feedback.
 
@@ -29,9 +32,11 @@ SIDES="single"
 ALLOW_VIPPO=0
 ALLOW_VIPPO_PADS=""
 ALLOWED_OVERHANG_REFS=""
+PARTS_LOCK=""
 CLAUDE_HOOK=0
 REQUIRE_ORACLE=0
 ALLOW_IN_WORKSPACE_ORACLE=0
+ALLOW_WRITABLE_ORACLE=0
 BOARD_ONLY=0
 REQUIRE_CHECK_COMPLETE=0
 SKIP_CHECK_COMPLETE=0
@@ -53,17 +58,19 @@ Options:
   --oracle FILE                 Explicit read-only oracle JSON (overrides PCB_ORACLE_DIR)
   --require-oracle              Fail closed (exit 5) if no oracle is configured
   --allow-in-workspace-oracle   Allow oracle inside project dir (NOT recommended for agents)
+  --allow-writable-oracle       Do not fail with exit 5 on writable oracle permissions
   --board-only                  Skip schematic parity requirement (board-only mode)
   --base-ref REF                Git base ref for kicadiff regression check (e.g. main)
   --sim-spec FILE               Optional .sim.json spec for ngspice Monte Carlo gate
   --check-weird                 Run KRT py_router/check_weird.py copper hygiene gate
   --placement-dfm               Run placement_dfm_gate.py on board
+  --parts-lock FILE             Optional parts.lock.json forwarded to placement_dfm_gate.py
   --sides single|double         Assembly side policy passed to placement_dfm_gate.py (default: single)
   --allow-vippo                 Allow declared VIPPO in placement_dfm_gate.py
   --allow-vippo-pads LIST       Comma-separated Ref.Pad whitelist for declared VIPPO
   --allowed-overhang-refs LIST  Comma-separated Refs allowed to overhang board edge
-  --jlc-order FILE              Run jlc_order_gate.py with order_spec.json
-  --fab-gerber FILE             Run fab_geometry_gate.py on Gerber ZIP/dir
+  --jlc-order FILE              Run jlc_order_gate.py with order_spec.json (mandatory under --tier release)
+  --fab-gerber FILE             Run fab_geometry_gate.py on Gerber ZIP/dir (mandatory under --tier release)
   --copper-oz FLOAT             Outer copper weight oz for fab_geometry_gate.py (default: 1.0)
   --mask-color COLOR            Solder mask color for fab_geometry_gate.py (default: green)
   --require-check-complete      Fail closed (exit 1) if check_complete.py is unavailable
@@ -75,29 +82,38 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+    echo "Missing value for option: $1" >&2
+    exit 4
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --project-dir) PROJECT_DIR="$2"; shift 2 ;;
-    --pcb) PCB_FILE="$2"; shift 2 ;;
-    --sch) SCH_FILE="$2"; shift 2 ;;
-    --mode) MODE="$2"; shift 2 ;;
-    --tier) TIER="$2"; shift 2 ;;
-    --oracle) ORACLE_FILE="$2"; shift 2 ;;
+    --project-dir) require_arg "$@"; PROJECT_DIR="$2"; shift 2 ;;
+    --pcb) require_arg "$@"; PCB_FILE="$2"; shift 2 ;;
+    --sch) require_arg "$@"; SCH_FILE="$2"; shift 2 ;;
+    --mode) require_arg "$@"; MODE="$2"; shift 2 ;;
+    --tier) require_arg "$@"; TIER="$2"; shift 2 ;;
+    --oracle) require_arg "$@"; ORACLE_FILE="$2"; shift 2 ;;
     --require-oracle) REQUIRE_ORACLE=1; shift ;;
     --allow-in-workspace-oracle) ALLOW_IN_WORKSPACE_ORACLE=1; shift ;;
+    --allow-writable-oracle) ALLOW_WRITABLE_ORACLE=1; shift ;;
     --board-only) BOARD_ONLY=1; shift ;;
-    --base-ref) BASE_REF="$2"; shift 2 ;;
-    --sim-spec) SIM_SPEC="$2"; shift 2 ;;
+    --base-ref) require_arg "$@"; BASE_REF="$2"; shift 2 ;;
+    --sim-spec) require_arg "$@"; SIM_SPEC="$2"; shift 2 ;;
     --check-weird) RUN_CHECK_WEIRD=1; shift ;;
     --placement-dfm) RUN_PLACEMENT_DFM=1; shift ;;
-    --sides) SIDES="$2"; shift 2 ;;
+    --parts-lock) require_arg "$@"; PARTS_LOCK="$2"; shift 2 ;;
+    --sides) require_arg "$@"; SIDES="$2"; shift 2 ;;
     --allow-vippo) ALLOW_VIPPO=1; shift ;;
-    --allow-vippo-pads) ALLOW_VIPPO_PADS="$2"; shift 2 ;;
-    --allowed-overhang-refs) ALLOWED_OVERHANG_REFS="$2"; shift 2 ;;
-    --jlc-order) JLC_ORDER_SPEC="$2"; shift 2 ;;
-    --fab-gerber) FAB_GERBER="$2"; shift 2 ;;
-    --copper-oz) COPPER_OZ="$2"; shift 2 ;;
-    --mask-color) MASK_COLOR="$2"; shift 2 ;;
+    --allow-vippo-pads) require_arg "$@"; ALLOW_VIPPO_PADS="$2"; shift 2 ;;
+    --allowed-overhang-refs) require_arg "$@"; ALLOWED_OVERHANG_REFS="$2"; shift 2 ;;
+    --jlc-order) require_arg "$@"; JLC_ORDER_SPEC="$2"; shift 2 ;;
+    --fab-gerber) require_arg "$@"; FAB_GERBER="$2"; shift 2 ;;
+    --copper-oz) require_arg "$@"; COPPER_OZ="$2"; shift 2 ;;
+    --mask-color) require_arg "$@"; MASK_COLOR="$2"; shift 2 ;;
     --require-check-complete) REQUIRE_CHECK_COMPLETE=1; shift ;;
     --skip-check-complete) SKIP_CHECK_COMPLETE=1; shift ;;
     --require-kicadiff) REQUIRE_KICADIFF=1; shift ;;
@@ -108,7 +124,29 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Tier presets: fast skips check_complete; release enforces check_weird + placement_dfm
+case "$MODE" in
+  auto|modify|new-sealed|new-audit) ;;
+  *) echo "Invalid --mode '$MODE' (expected auto|modify|new-sealed|new-audit)" >&2; exit 4 ;;
+esac
+case "$TIER" in
+  fast|milestone|release) ;;
+  *) echo "Invalid --tier '$TIER' (expected fast|milestone|release)" >&2; exit 4 ;;
+esac
+case "$SIDES" in
+  single|double) ;;
+  *) echo "Invalid --sides '$SIDES' (expected single|double)" >&2; exit 4 ;;
+esac
+if [[ "$REQUIRE_KICADIFF" -eq 1 && -z "$BASE_REF" ]]; then
+  echo "Conflicting arguments: --require-kicadiff requires --base-ref REF" >&2
+  exit 4
+fi
+if [[ ! -d "$PROJECT_DIR" ]]; then
+  echo '{"status":"VALIDATION_INCOMPLETE","error":"--project-dir does not exist"}'
+  [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify failed: project dir not found" >&2; exit 2; }
+  exit 4
+fi
+
+# Tier presets: fast skips check_complete; release enforces check_weird + placement_dfm + fab_geometry + jlc_order
 if [[ "$TIER" == "fast" ]]; then
   SKIP_CHECK_COMPLETE=1
 elif [[ "$TIER" == "release" ]]; then
@@ -117,6 +155,27 @@ elif [[ "$TIER" == "release" ]]; then
 fi
 
 PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+
+resolve_rel_path() {
+  local raw="$1"
+  if [[ -z "$raw" ]]; then
+    echo ""
+  elif [[ "$raw" == /* ]]; then
+    echo "$raw"
+  elif [[ -e "$PROJECT_DIR/$raw" ]]; then
+    echo "$PROJECT_DIR/$raw"
+  else
+    echo "$raw"
+  fi
+}
+
+PCB_FILE="$(resolve_rel_path "$PCB_FILE")"
+SCH_FILE="$(resolve_rel_path "$SCH_FILE")"
+ORACLE_FILE="$(resolve_rel_path "$ORACLE_FILE")"
+SIM_SPEC="$(resolve_rel_path "$SIM_SPEC")"
+JLC_ORDER_SPEC="$(resolve_rel_path "$JLC_ORDER_SPEC")"
+FAB_GERBER="$(resolve_rel_path "$FAB_GERBER")"
+PARTS_LOCK="$(resolve_rel_path "$PARTS_LOCK")"
 
 resolve_python() {
   if [[ -n "${PCB_TOOLS_PYTHON:-}" && -x "${PCB_TOOLS_PYTHON}" ]]; then
@@ -157,8 +216,14 @@ resolve_kicad_cli() {
 
 KICAD_CLI="$(resolve_kicad_cli)"
 
+AMBIGUOUS_PCB_ERR=""
 if [[ -z "$PCB_FILE" ]]; then
-  PCB_FILE="$(find "$PROJECT_DIR" -maxdepth 2 -name '*.kicad_pcb' ! -name '*-backups*' | sort | head -n 1 || true)"
+  mapfile -t FOUND_PCBS < <(find "$PROJECT_DIR" -maxdepth 2 -name '*.kicad_pcb' ! -path '*-backups*' ! -name '*.bak' | sort)
+  if [[ "${#FOUND_PCBS[@]}" -eq 1 ]]; then
+    PCB_FILE="${FOUND_PCBS[0]}"
+  elif [[ "${#FOUND_PCBS[@]}" -gt 1 ]]; then
+    AMBIGUOUS_PCB_ERR="Multiple .kicad_pcb files found in $PROJECT_DIR (${FOUND_PCBS[*]}); pass explicit --pcb FILE."
+  fi
 fi
 if [[ -z "$SCH_FILE" && -n "$PCB_FILE" ]]; then
   CAND_SCH="${PCB_FILE%.kicad_pcb}.kicad_sch"
@@ -195,7 +260,11 @@ update_rc() {
   fi
 }
 
-TMP_DIR="$(mktemp -d -t pcb_verify_v4_XXXXXX)"
+TMP_DIR="$(mktemp -d -t pcb_verify_v4_XXXXXX)" || {
+  echo '{"status":"VALIDATION_INCOMPLETE","error":"Failed to create temporary directory"}'
+  [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2
+  exit 4
+}
 ERC_LOCAL_PATH=""
 CREATED_PRLS=()
 
@@ -217,10 +286,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Stage 1: Sentinel DRC + Parity + Oracle (with 3-mode contract)
+# Stage 1: Sentinel DRC + Parity + Oracle (with 3-mode contract & strict oracle guards)
 DRC_OUT="$TMP_DIR/drc.json"
 DRC_RC=0
-if [[ -z "$PCB_FILE" || ! -f "$PCB_FILE" ]]; then
+if [[ -n "$AMBIGUOUS_PCB_ERR" ]]; then
+  "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"status":"VALIDATION_INCOMPLETE","error":sys.argv[1]}))' "$AMBIGUOUS_PCB_ERR" > "$DRC_OUT"
+  DRC_RC=4
+elif [[ -z "$PCB_FILE" || ! -f "$PCB_FILE" ]]; then
   echo '{"status":"VALIDATION_INCOMPLETE","error":"No .kicad_pcb file found in project"}' > "$DRC_OUT"
   DRC_RC=4
 else
@@ -229,6 +301,7 @@ else
   [[ -n "$ORACLE_FILE" ]] && DRC_ARGS+=(--oracle "$ORACLE_FILE")
   [[ "$REQUIRE_ORACLE" -eq 1 ]] && DRC_ARGS+=(--require-oracle)
   [[ "$ALLOW_IN_WORKSPACE_ORACLE" -eq 0 ]] && DRC_ARGS+=(--strict-oracle-path)
+  [[ "$ALLOW_WRITABLE_ORACLE" -eq 1 ]] && DRC_ARGS+=(--allow-writable-oracle)
   [[ "$BOARD_ONLY" -eq 1 ]] && DRC_ARGS+=(--board-only)
 
   "$PYTHON_BIN" "$SCRIPT_DIR/sentinel_drc.py" "${DRC_ARGS[@]}" > "$DRC_OUT" 2>"$TMP_DIR/drc.stderr"
@@ -267,7 +340,7 @@ else
       "$(cat "$TMP_DIR/erc.stderr" "$TMP_DIR/erc.stdout" | tr '\n' ' ')" > "$ERC_OUT"
     ERC_RC=4
   else
-    "$PYTHON_BIN" - "$ERC_RAW" "$ERC_OUT" <<'PYEOF'
+    "$PYTHON_BIN" - "$ERC_RAW" "$ERC_OUT" "$SCH_FILE" <<'PYEOF'
 import json, sys
 from pathlib import Path
 raw = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -276,19 +349,33 @@ if "sheets" not in raw or not isinstance(raw["sheets"], list):
     sys.exit(4)
 errors = 0
 warnings = 0
+excluded_errors = 0
+excluded_warnings = 0
 exclusions = 0
 for sheet in raw["sheets"]:
     for v in sheet.get("violations", []) or []:
+        sev = str(v.get("severity", "error")).lower()
         if v.get("excluded"):
             exclusions += 1
+            if sev == "error":
+                excluded_errors += 1
+            elif sev == "warning":
+                excluded_warnings += 1
             continue
-        sev = str(v.get("severity", "error")).lower()
         if sev == "error":
             errors += 1
         elif sev == "warning":
             warnings += 1
 status = "DESIGN_VIOLATION" if errors > 0 else "PASS"
-Path(sys.argv[2]).write_text(json.dumps({"status": status, "errors": errors, "warnings": warnings, "exclusions": exclusions}), encoding="utf-8")
+Path(sys.argv[2]).write_text(json.dumps({
+    "status": status,
+    "schematic": sys.argv[3],
+    "errors": errors,
+    "warnings": warnings,
+    "exclusions": exclusions,
+    "excluded_errors": excluded_errors,
+    "excluded_warnings": excluded_warnings,
+}), encoding="utf-8")
 sys.exit(3 if errors > 0 else 0)
 PYEOF
     ERC_RC=$?
@@ -302,7 +389,7 @@ CC_RC=0
 CHECK_COMPLETE_BIN=""
 for cand in \
   "$(command -v check_complete.py 2>/dev/null || true)" \
-  "$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools/check_complete.py" \
+  "${KRT_REPO:-$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools}/check_complete.py" \
   "$HOME/.local/share/pcb-tools/bin/check_complete.py"; do
   if [[ -n "$cand" && -f "$cand" ]]; then
     CHECK_COMPLETE_BIN="$cand"
@@ -338,11 +425,11 @@ else
 fi
 update_rc "$CC_RC"
 
-# Stage 4: Optional KRT check_weird.py copper hygiene (preserves real rc & fails closed if unparseable!)
+# Stage 4: Optional KRT check_weird.py copper hygiene (preserves upstream blocking native rc=1!)
 CW_OUT="$TMP_DIR/check_weird.json"
 CW_RC=0
 if [[ "$RUN_CHECK_WEIRD" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
-  CW_BIN="$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools/py_router/check_weird.py"
+  CW_BIN="${KRT_REPO:-$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools}/py_router/check_weird.py"
   if [[ -f "$CW_BIN" ]]; then
     "$KRT_PYTHON_BIN" "$CW_BIN" "$PCB_FILE" >"$TMP_DIR/cw.stdout" 2>"$TMP_DIR/cw.stderr"
     CW_RAW=$?
@@ -354,15 +441,14 @@ txt = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
 err = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
 no_weird = "NO WEIRD THINGS FOUND" in txt.upper()
 counts = {}
-for k in ("stacked-copper", "dangling-end", "dangling-via", "soft-joint", "redundant-cycle", "removable-segment"):
-    m = re.search(rf"{re.escape(k)}:\s*(\d+)", txt)
-    if m:
-        counts[k] = int(m.group(1))
-if not no_weird and not counts:
+for m in re.finditer(r"^\s*([a-z0-9\-]+):\s*(\d+)\b", txt, re.MULTILINE):
+    counts[m.group(1)] = int(m.group(2))
+if not no_weird and not counts and raw_rc == 0:
     Path(sys.argv[4]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "native_rc": raw_rc, "error": err or "Unparseable check_weird output", "stdout_tail": txt[-300:]}), encoding="utf-8")
     sys.exit(4)
 fatal = sum(counts.get(k, 0) for k in ("stacked-copper", "dangling-end", "dangling-via", "soft-joint"))
-if fatal > 0:
+# Preserve upstream blocking exit code (raw_rc == 1 means blocking copper defects even outside the 4 summary keys!)
+if fatal > 0 or (raw_rc == 1 and not no_weird):
     status, rc = "DESIGN_VIOLATION", 3
 elif raw_rc not in (0, 1):
     status, rc = "VALIDATION_INCOMPLETE", 4
@@ -389,6 +475,7 @@ if [[ "$RUN_PLACEMENT_DFM" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
   [[ "$ALLOW_VIPPO" -eq 1 ]] && PDFM_ARGS+=(--allow-vippo)
   [[ -n "$ALLOW_VIPPO_PADS" ]] && PDFM_ARGS+=(--allow-vippo-pads "$ALLOW_VIPPO_PADS")
   [[ -n "$ALLOWED_OVERHANG_REFS" ]] && PDFM_ARGS+=(--allowed-overhang-refs "$ALLOWED_OVERHANG_REFS")
+  [[ -n "$PARTS_LOCK" ]] && PDFM_ARGS+=(--parts-lock "$PARTS_LOCK")
   "$PYTHON_BIN" "$SKILLS_ROOT/pcb-floorplan/scripts/placement_dfm_gate.py" "${PDFM_ARGS[@]}" > "$PDFM_OUT" 2>"$TMP_DIR/pdfm.stderr"
   PDFM_RC=$?
 else
@@ -396,18 +483,20 @@ else
 fi
 update_rc "$PDFM_RC"
 
-# Stage 6: Optional jlc_order_gate.py
+# Stage 6: Optional jlc_order_gate.py (mandatory under --tier release; forwards --tier release!)
 JLC_OUT="$TMP_DIR/jlc_order.json"
 JLC_RC=0
 if [[ -n "$JLC_ORDER_SPEC" ]]; then
-  "$PYTHON_BIN" "$SCRIPT_DIR/jlc_order_gate.py" --input "$JLC_ORDER_SPEC" > "$JLC_OUT" 2>"$TMP_DIR/jlc.stderr"
+  JLC_ARGS=(--input "$JLC_ORDER_SPEC")
+  [[ "$TIER" == "release" ]] && JLC_ARGS+=(--tier release)
+  "$PYTHON_BIN" "$SCRIPT_DIR/jlc_order_gate.py" "${JLC_ARGS[@]}" > "$JLC_OUT" 2>"$TMP_DIR/jlc.stderr"
   JLC_RC=$?
 else
   echo '{"status":"SKIPPED","reason":"--jlc-order not set"}' > "$JLC_OUT"
 fi
 update_rc "$JLC_RC"
 
-# Stage 7: Optional fab_geometry_gate.py (propagates --copper-oz, --mask-color, and --pcb for zone-fill check!)
+# Stage 7: Optional fab_geometry_gate.py (mandatory under --tier release; propagates --copper-oz, --mask-color, --pcb)
 FABG_OUT="$TMP_DIR/fab_geom.json"
 FABG_RC=0
 if [[ -n "$FAB_GERBER" ]]; then
@@ -458,16 +547,18 @@ update_rc "$KD_RC"
 SIM_OUT="$TMP_DIR/spice_mc.json"
 SIM_RC=0
 if [[ -n "$SIM_SPEC" ]]; then
-  "$PYTHON_BIN" "$SCRIPT_DIR/spice_mc_gate.py" --input "$SIM_SPEC" > "$SIM_OUT" 2>"$TMP_DIR/sim.stderr"
+  SIM_ARGS=(--input "$SIM_SPEC")
+  [[ "$TIER" == "release" ]] && SIM_ARGS+=(--strict)
+  "$PYTHON_BIN" "$SCRIPT_DIR/spice_mc_gate.py" "${SIM_ARGS[@]}" > "$SIM_OUT" 2>"$TMP_DIR/sim.stderr"
   SIM_RC=$?
 else
   echo '{"status":"SKIPPED","reason":"--sim-spec not provided"}' > "$SIM_OUT"
 fi
 update_rc "$SIM_RC"
 
-# Aggregate with STRICT fail-closed JSON integrity check (unknown/missing status ALWAYS escalates to 4!)
+# Aggregate with STRICT fail-closed JSON integrity & release-tier mandatory-stage enforcement!
 AGG_RC=0
-"$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" \
+"$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$BOARD_ONLY" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" \
   "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" "$SIM_OUT" <<'PYEOF'
 import json, sys
 from pathlib import Path
@@ -481,7 +572,6 @@ status_map = {
     5: "UNSOUND_TAMPER",
     6: "EXTERNAL_CONFIRMATION",
 }
-# ONLY "PASS" and "SKIPPED" map to 0; ANY unknown or missing status maps to 4 (fail closed)!
 stage_status_rc = {
     "PASS": 0,
     "SKIPPED": 0,
@@ -498,13 +588,17 @@ final_rc = int(sys.argv[1])
 if final_rc not in rank:
     final_rc = 4
 
+req_mode = sys.argv[2]
+tier = sys.argv[3]
+board_only = sys.argv[4] == "1"
+
 names = [
     "sentinel_drc", "schematic_erc", "check_complete", "check_weird",
     "placement_dfm", "jlc_order", "fab_geometry", "kicadiff", "spice_mc",
 ]
 stages = {}
 executed = []
-for name, path in zip(names, sys.argv[7:]):
+for name, path in zip(names, sys.argv[8:]):
     try:
         obj = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(obj, dict):
@@ -515,27 +609,47 @@ for name, path in zip(names, sys.argv[7:]):
     st = str(obj.get("status", ""))
     if st != "SKIPPED":
         executed.append(name)
-    cand = stage_status_rc.get(st, 4)  # UNKNOWN/MISSING -> 4, NEVER 0!
+    cand = stage_status_rc.get(st, 4)
     if rank[cand] > rank[final_rc]:
         final_rc = cand
+
+# P0-1: Under --tier release, EVERY mandatory release gate must actually execute (no SKIPPED -> PASS!)
+missing_release_stages = []
+if tier == "release":
+    required_release = ["sentinel_drc", "placement_dfm", "jlc_order", "fab_geometry", "check_weird"]
+    if not board_only:
+        required_release.append("schematic_erc")
+    for req_name in required_release:
+        st = str(stages.get(req_name, {}).get("status", ""))
+        if st == "SKIPPED" or not st:
+            missing_release_stages.append(req_name)
+    if missing_release_stages and rank[4] > rank[final_rc]:
+        final_rc = 4
 
 drc_stage = stages.get("sentinel_drc", {})
 oracle_verified = bool(drc_stage.get("oracle_verified", False))
 local_passed = final_rc in (0, 6)
-release_ready = (final_rc == 0) and oracle_verified
+# P0-1: release_ready is ONLY true under --tier release with final_rc==0, oracle_verified, and 0 missing release stages!
+release_ready = (
+    tier == "release"
+    and final_rc == 0
+    and oracle_verified
+    and not missing_release_stages
+)
 
 report = {
     "status": status_map.get(final_rc, "VALIDATION_INCOMPLETE"),
     "exit_code": final_rc,
-    "mode": drc_stage.get("mode", sys.argv[2]),
-    "tier": sys.argv[3],
+    "mode": drc_stage.get("mode", req_mode),
+    "tier": tier,
     "local_checks_passed": local_passed,
     "oracle_verified": oracle_verified,
     "release_ready": release_ready,
     "executed_gates": executed,
-    "project_dir": sys.argv[4],
-    "pcb": sys.argv[5] or None,
-    "schematic": sys.argv[6] or None,
+    "missing_release_stages": missing_release_stages,
+    "project_dir": sys.argv[5],
+    "pcb": sys.argv[6] or None,
+    "schematic": sys.argv[7] or None,
     "stages": stages,
 }
 print(json.dumps(report, indent=2))

@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""
+jlc-catalog: Portable sub-100ms offline JLCPCB Basic/Preferred SQLite catalog CLI (v4.1.0).
+Self-contained (Python 3 stdlib only, zero host-specific paths) with built-in CSV->SQLite
+sync, 7-item ingestion audit, >20% shrinkage guard, atomic DB replacement, and mandatory
+staleness & non-exhaustiveness warnings.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+SOURCE_URL = "https://cdfer.github.io/jlcpcb-parts-database/jlcpcb-components-basic-preferred.csv"
+STALE_DAYS_THRESHOLD = 30
+REQUIRED_COLS = [
+    "lcsc", "fetched_at", "mfr", "package", "manufacturer",
+    "library_type", "preferred", "description", "stock", "price", "attributes",
+]
+CANARY_LCSCS = ["C25744", "C1525", "C7955"]
+CATALOG_NOTE = (
+    "Offline CDFER Basic+Preferred subset omits stock<5 and 0201 parts; "
+    "absence from this catalog does NOT mean the part does not exist on JLCPCB/LCSC."
+)
+NO_MATCH_NEXT_STEP = (
+    "Not in local Basic/Preferred subset; search live LCSC/manufacturer catalog or kicad-happy lcsc script"
+)
+
+
+def default_base_dir() -> Path:
+    env_dir = os.environ.get("JLC_CATALOG_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        cand = Path(xdg).expanduser() / "pcb-tools" / "jlcparts"
+        if cand.exists():
+            return cand
+    return Path.home() / ".local" / "share" / "pcb-tools" / "jlcparts"
+
+
+def default_db_path() -> Path:
+    return default_base_dir() / "jlc_parts.sqlite"
+
+
+def normalize_lcsc(raw: str) -> str:
+    s = (raw or "").strip().upper()
+    if not s:
+        return ""
+    if s.startswith("C"):
+        return s
+    if s.isdigit():
+        return f"C{s}"
+    return s
+
+
+def classify_tier(library_type: str, preferred: str, basic: str) -> str:
+    lt = (library_type or "").strip().lower()
+    pref = (preferred or "").strip().lower()
+    bsc = (basic or "").strip().lower()
+    if lt == "base" or bsc == "1":
+        return "basic"
+    if lt == "preferred" or (lt == "expand" and pref in ("1", "true", "yes")):
+        return "preferred"
+    return "extended"
+
+
+def parse_first_tier_price(price_str: str) -> str | None:
+    if not price_str:
+        return None
+    parts = [p.strip() for p in price_str.split(",") if ":" in p]
+    if not parts:
+        return None
+    try:
+        tiers = []
+        for p in parts:
+            rng, val = p.split(":", 1)
+            m = re.match(r"(\d+)", rng.strip())
+            if not m:
+                continue
+            tiers.append((int(m.group(1)), str(Decimal(val.strip()))))
+        if not tiers:
+            return None
+        tiers.sort(key=lambda x: x[0])
+        return tiers[0][1]
+    except Exception:
+        return None
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_db(csv_path: Path, db_path: Path, http_last_modified: str | None = None, force: bool = False) -> dict:
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"CSV not found: {csv_path}")
+
+    now_dt = datetime.now(timezone.utc)
+    now_ts = int(now_dt.timestamp())
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    csv_sha = sha256_file(csv_path)
+    csv_bytes = csv_path.stat().st_size
+
+    prev_rows = None
+    if db_path.is_file():
+        try:
+            con_old = sqlite3.connect(str(db_path))
+            row = con_old.execute("SELECT value FROM catalog_meta WHERE key='row_count'").fetchone()
+            if row:
+                prev_rows = int(row[0])
+            con_old.close()
+        except Exception:
+            prev_rows = None
+
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        cols = reader.fieldnames or []
+        missing_cols = [c for c in REQUIRED_COLS if c not in cols]
+        if missing_cols:
+            raise ValueError(f"Audit FAIL (missing required columns): {missing_cols}")
+
+        rows_by_lcsc: dict[str, dict] = {}
+        raw_row_count = 0
+        tier_counts = {"basic": 0, "preferred": 0, "extended": 0}
+        count_0201 = 0
+        fetched_vals: list[int] = []
+        stale_over_30d = 0
+
+        for r in reader:
+            raw_row_count += 1
+            code = normalize_lcsc(r.get("lcsc", ""))
+            if not code:
+                continue
+            tier = classify_tier(r.get("library_type", ""), r.get("preferred", ""), r.get("basic", ""))
+            pkg = (r.get("package") or "").strip()
+            if "0201" in pkg:
+                count_0201 += 1
+            try:
+                fts = int(r.get("fetched_at") or 0)
+            except ValueError:
+                fts = 0
+            if fts > 0:
+                fetched_vals.append(fts)
+                if (now_ts - fts) > STALE_DAYS_THRESHOLD * 86400:
+                    stale_over_30d += 1
+            try:
+                stock = int(r.get("stock") or 0)
+            except ValueError:
+                stock = 0
+            try:
+                moq = int(r.get("Min Order Qty") or 1)
+            except ValueError:
+                moq = 1
+            try:
+                attrition_qty = int(r.get("Attrition Qty") or 0)
+            except ValueError:
+                attrition_qty = 0
+
+            first_price = parse_first_tier_price(r.get("price", ""))
+            prev = rows_by_lcsc.get(code)
+            if prev is None or fts >= prev["fetched_at"]:
+                rows_by_lcsc[code] = {
+                    "lcsc_code": code,
+                    "lcsc_num": int(code[1:]) if code[1:].isdigit() else 0,
+                    "tier": tier,
+                    "library_type": (r.get("library_type") or "").strip(),
+                    "preferred": int(r.get("preferred") or 0) if str(r.get("preferred") or "0").isdigit() else 0,
+                    "mfr": (r.get("mfr") or "").strip(),
+                    "manufacturer": (r.get("manufacturer") or "").strip(),
+                    "package": pkg,
+                    "category": (r.get("category") or "").strip(),
+                    "subcategory": (r.get("subcategory") or "").strip(),
+                    "description": (r.get("description") or "").strip(),
+                    "datasheet": (r.get("datasheet") or "").strip(),
+                    "stock": stock,
+                    "price_raw": (r.get("price") or "").strip(),
+                    "unit_price_min_qty": first_price,
+                    "moq": moq,
+                    "attrition_qty": attrition_qty,
+                    "assembly_process": (r.get("assembly_process") or r.get("Assembly Process") or "").strip(),
+                    "joints": int(r.get("joints") or 0) if str(r.get("joints") or "0").isdigit() else 0,
+                    "attributes_json": (r.get("attributes") or "").strip(),
+                    "fetched_at": fts,
+                    "fetched_at_iso": datetime.fromtimestamp(fts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if fts > 0 else "",
+                }
+
+    for v in rows_by_lcsc.values():
+        tier_counts[v["tier"]] = tier_counts.get(v["tier"], 0) + 1
+
+    shrink_status = "first_build"
+    if prev_rows is not None and prev_rows > 0:
+        ratio = raw_row_count / prev_rows
+        if ratio < 0.80 and not force:
+            raise RuntimeError(f"SHRINKAGE GUARD TRIGGERED: new={raw_row_count} < 80% of prev={prev_rows} ({ratio*100:.1f}%)")
+        shrink_status = f"ok ({raw_row_count}/{prev_rows} = {ratio*100:.1f}%)"
+
+    canaries = {
+        c: (
+            {"found": True, "mfr": rows_by_lcsc[c]["mfr"], "package": rows_by_lcsc[c]["package"], "tier": rows_by_lcsc[c]["tier"]}
+            if c in rows_by_lcsc else {"found": False}
+        )
+        for c in CANARY_LCSCS
+    }
+
+    audit = {
+        "1_row_and_unique_counts": {"raw_rows": raw_row_count, "unique_lcsc": len(rows_by_lcsc)},
+        "2_required_columns": {"checked": len(REQUIRED_COLS), "missing": missing_cols, "pass": len(missing_cols) == 0},
+        "3_tier_and_0201_breakdown": {"tiers": tier_counts, "rows_with_0201_pkg": count_0201},
+        "4_freshness_distribution": {
+            "http_last_modified": http_last_modified,
+            "built_at_utc": now_iso,
+            "fetched_at_min_utc": datetime.fromtimestamp(min(fetched_vals), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if fetched_vals else None,
+            "fetched_at_max_utc": datetime.fromtimestamp(max(fetched_vals), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if fetched_vals else None,
+            "rows_older_than_30d": stale_over_30d,
+            "rows_older_than_30d_pct": round(100.0 * stale_over_30d / max(1, raw_row_count), 2),
+        },
+        "5_canary_checks": canaries,
+        "6_shrinkage_guard": {"prev_rows": prev_rows, "status": shrink_status, "threshold_pct": 20.0},
+        "7_source_provenance": {"source_url": SOURCE_URL, "csv_bytes": csv_bytes, "csv_sha256": csv_sha},
+    }
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".jlc_parts_", suffix=".sqlite.tmp", dir=str(db_path.parent))
+    os.close(fd)
+    tmp_db = Path(tmp_name)
+    try:
+        con = sqlite3.connect(str(tmp_db))
+        con.execute("PRAGMA journal_mode=OFF;")
+        con.execute("PRAGMA synchronous=OFF;")
+        con.executescript("""
+            CREATE TABLE catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE parts (
+                lcsc_code TEXT PRIMARY KEY,
+                lcsc_num INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                library_type TEXT,
+                preferred INTEGER,
+                mfr TEXT,
+                manufacturer TEXT,
+                package TEXT,
+                category TEXT,
+                subcategory TEXT,
+                description TEXT,
+                datasheet TEXT,
+                stock INTEGER,
+                price_raw TEXT,
+                unit_price_min_qty TEXT,
+                moq INTEGER,
+                attrition_qty INTEGER,
+                assembly_process TEXT,
+                joints INTEGER,
+                attributes_json TEXT,
+                fetched_at INTEGER,
+                fetched_at_iso TEXT
+            );
+            CREATE INDEX idx_parts_tier ON parts(tier);
+            CREATE INDEX idx_parts_pkg ON parts(package);
+            CREATE INDEX idx_parts_stock ON parts(stock DESC);
+            CREATE INDEX idx_parts_mfr ON parts(mfr);
+        """)
+        con.executemany("""
+            INSERT INTO parts VALUES (
+                :lcsc_code, :lcsc_num, :tier, :library_type, :preferred, :mfr, :manufacturer,
+                :package, :category, :subcategory, :description, :datasheet, :stock, :price_raw,
+                :unit_price_min_qty, :moq, :attrition_qty, :assembly_process, :joints,
+                :attributes_json, :fetched_at, :fetched_at_iso
+            )
+        """, list(rows_by_lcsc.values()))
+        meta_kv = {
+            "schema_version": "1.0",
+            "built_at_utc": now_iso,
+            "built_at_epoch": str(now_ts),
+            "row_count": str(raw_row_count),
+            "unique_lcsc": str(len(rows_by_lcsc)),
+            "csv_sha256": csv_sha,
+            "http_last_modified": http_last_modified or "",
+            "stale_over_30d_pct": str(audit["4_freshness_distribution"]["rows_older_than_30d_pct"]),
+            "audit_json": json.dumps(audit, ensure_ascii=False),
+        }
+        con.executemany("INSERT INTO catalog_meta(key, value) VALUES(?, ?)", list(meta_kv.items()))
+        con.commit()
+        con.close()
+        os.replace(tmp_db, db_path)
+    finally:
+        if tmp_db.exists():
+            tmp_db.unlink()
+    return audit
+
+
+def connect_ro(db_path: Path):
+    if not db_path.is_file():
+        print(json.dumps({"error": f"Catalog DB not found: {db_path}. Run `jlc-catalog sync` first."}))
+        sys.exit(1)
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def load_meta(con) -> dict[str, str]:
+    return {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM catalog_meta")}
+
+
+def format_part(row, now_ts: int) -> dict:
+    fts = int(row["fetched_at"] or 0)
+    age_days = round((now_ts - fts) / 86400.0, 1) if fts > 0 else None
+    is_stale = (age_days is None) or (age_days > STALE_DAYS_THRESHOLD)
+    warning = (
+        f"STALE_OBSERVATION ({age_days}d old > 30d): Re-verify live stock, tier, and pricing on JLCPCB before ordering."
+        if is_stale else None
+    )
+    attrs = {}
+    if row["attributes_json"]:
+        try:
+            attrs = json.loads(row["attributes_json"])
+        except Exception:
+            attrs = {}
+    return {
+        "lcsc": row["lcsc_code"],
+        "tier": row["tier"],
+        "mfr": row["mfr"],
+        "manufacturer": row["manufacturer"],
+        "package": row["package"],
+        "category": row["category"],
+        "subcategory": row["subcategory"],
+        "description": row["description"],
+        "stock_snapshot": row["stock"],
+        "unit_price_min_qty_usd": row["unit_price_min_qty"],
+        "price_tiers_raw": row["price_raw"],
+        "moq": row["moq"],
+        "attrition_qty": row["attrition_qty"],
+        "joints": row["joints"],
+        "assembly_process": row["assembly_process"],
+        "datasheet": row["datasheet"],
+        "attributes": attrs,
+        "fetched_at_utc": row["fetched_at_iso"],
+        "age_days": age_days,
+        "is_stale_over_30d": is_stale,
+        "stale_warning": warning,
+    }
+
+
+def _escape_like(tok: str) -> str:
+    return tok.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def cmd_lookup(args) -> None:
+    t0 = time.perf_counter()
+    con = connect_ro(args.db)
+    meta = load_meta(con)
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+
+    results = []
+    missing = []
+    for raw in args.codes:
+        c = normalize_lcsc(raw)
+        row = con.execute("SELECT * FROM parts WHERE lcsc_code = ?", (c,)).fetchone()
+        if row:
+            results.append(format_part(row, now_ts))
+        else:
+            missing.append(c)
+    con.close()
+
+    status = "MATCH" if (results and not missing) else ("PARTIAL_MATCH" if results else "NO_MATCH_IN_SUBSET")
+    payload = {
+        "command": "lookup",
+        "status": status,
+        "next_step": NO_MATCH_NEXT_STEP if missing else None,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "found_count": len(results),
+        "missing_codes": missing,
+        "stale_warning": (
+            f"Catalog freshness warning: {meta.get('stale_over_30d_pct', '?')}% of rows are >30d old "
+            "(re-verify live JLCPCB stock/tier before ordering)."
+        ),
+        "catalog_note": CATALOG_NOTE,
+        "db_meta": {
+            "built_at_utc": meta.get("built_at_utc"),
+            "http_last_modified": meta.get("http_last_modified"),
+            "csv_sha256": meta.get("csv_sha256"),
+            "unique_lcsc": int(meta.get("unique_lcsc", 0)),
+        },
+        "results": results,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for p in results:
+            print(f"{p['lcsc']:10s} [{p['tier']:9s}] {p['package']:12s} {p['mfr']:22s} ${p['unit_price_min_qty_usd']} stock={p['stock_snapshot']} ({p['age_days']}d old)")
+        if missing:
+            print(f"Not in offline Basic/Preferred subset: {', '.join(missing)} | {NO_MATCH_NEXT_STEP}")
+
+
+def cmd_search(args) -> None:
+    t0 = time.perf_counter()
+    con = connect_ro(args.db)
+    meta = load_meta(con)
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+
+    where = []
+    params: list = []
+
+    if args.tier:
+        tiers = [t.strip().lower() for t in args.tier.split(",") if t.strip()]
+        where.append(f"p.tier IN ({','.join('?' for _ in tiers)})")
+        params.extend(tiers)
+
+    if args.package:
+        pkgs = [x.strip() for x in args.package.split(",") if x.strip()]
+        pkg_clauses = []
+        for pk in pkgs:
+            pkg_clauses.append("LOWER(p.package) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(pk.lower())}%")
+        where.append("(" + " OR ".join(pkg_clauses) + ")")
+
+    if args.min_stock is not None:
+        where.append("p.stock >= ?")
+        params.append(args.min_stock)
+
+    if args.query:
+        tokens = [t for t in re.split(r"\s+", args.query.strip()) if t]
+        for tok in tokens:
+            where.append(
+                "(LOWER(p.mfr) LIKE ? ESCAPE '\\' OR LOWER(p.description) LIKE ? ESCAPE '\\' "
+                "OR LOWER(p.attributes_json) LIKE ? ESCAPE '\\' OR LOWER(p.category) LIKE ? ESCAPE '\\' "
+                "OR LOWER(p.subcategory) LIKE ? ESCAPE '\\' OR LOWER(p.manufacturer) LIKE ? ESCAPE '\\' "
+                "OR LOWER(p.lcsc_code) LIKE ? ESCAPE '\\' OR LOWER(p.package) LIKE ? ESCAPE '\\')"
+            )
+            like = f"%{_escape_like(tok.lower())}%"
+            params.extend([like] * 8)
+
+    sql = "SELECT p.* FROM parts p"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY CASE p.tier WHEN 'basic' THEN 0 WHEN 'preferred' THEN 1 ELSE 2 END, p.stock DESC LIMIT ?"
+    params.append(args.limit)
+
+    rows = con.execute(sql, params).fetchall()
+    results = [format_part(r, now_ts) for r in rows]
+    con.close()
+
+    status = "MATCH" if results else "NO_MATCH_IN_SUBSET"
+    payload = {
+        "command": "search",
+        "status": status,
+        "next_step": NO_MATCH_NEXT_STEP if not results else None,
+        "query": args.query,
+        "filters": {"package": args.package, "tier": args.tier, "min_stock": args.min_stock, "limit": args.limit},
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "result_count": len(results),
+        "stale_warning": (
+            f"Catalog freshness warning: {meta.get('stale_over_30d_pct', '?')}% of rows are >30d old "
+            "(re-verify live JLCPCB stock/tier before ordering)."
+        ),
+        "catalog_note": CATALOG_NOTE,
+        "db_meta": {
+            "built_at_utc": meta.get("built_at_utc"),
+            "http_last_modified": meta.get("http_last_modified"),
+            "unique_lcsc": int(meta.get("unique_lcsc", 0)),
+        },
+        "results": results,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for p in results:
+            print(f"{p['lcsc']:10s} [{p['tier']:9s}] {p['package']:12s} {p['mfr']:24s} ${p['unit_price_min_qty_usd']} stock={p['stock_snapshot']} ({p['age_days']}d)")
+        if not results:
+            print(f"NO_MATCH_IN_SUBSET: {NO_MATCH_NEXT_STEP}")
+        print(f"--- {len(results)} matches in {payload['elapsed_ms']} ms | {payload['stale_warning']}")
+
+
+def cmd_audit(args) -> None:
+    con = connect_ro(args.db)
+    meta = load_meta(con)
+    con.close()
+    audit = json.loads(meta.get("audit_json", "{}"))
+    print(json.dumps(audit, indent=2, ensure_ascii=False))
+
+
+def cmd_sync(args) -> None:
+    db_path = args.db
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    http_lm = None
+    if args.csv:
+        csv_path = args.csv
+        audit = build_db(csv_path, db_path, http_last_modified=None, force=args.force)
+    else:
+        fd, tmp_csv_name = tempfile.mkstemp(prefix=".jlc_dl_", suffix=".csv", dir=str(db_path.parent))
+        os.close(fd)
+        tmp_csv = Path(tmp_csv_name)
+        try:
+            req = urllib.request.Request(SOURCE_URL, headers={"User-Agent": "pcb-agent-skills/4.1"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                http_lm = resp.headers.get("Last-Modified")
+                with tmp_csv.open("wb") as out_f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+            audit = build_db(tmp_csv, db_path, http_last_modified=http_lm, force=args.force)
+        finally:
+            if tmp_csv.exists():
+                tmp_csv.unlink()
+    print(json.dumps(audit, indent=2, ensure_ascii=False))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="jlc-catalog", description="Portable offline JLCPCB Basic/Preferred SQLite catalog CLI")
+    ap.add_argument("--db", type=Path, default=default_db_path(), help="Path to jlc_parts.sqlite (or set JLC_CATALOG_DIR)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_s = sub.add_parser("search", help="Search offline catalog")
+    p_s.add_argument("terms", nargs="*", metavar="TERM", help="Optional positional search terms (e.g. '10k 0603')")
+    p_s.add_argument("--query", "-q", default=None, help="Free-text terms (e.g. '10k 1%%' or '100nF X7R')")
+    p_s.add_argument("--package", "-p", default=None, help="Comma-separated package substrings (e.g. '0402,0603' or 'SOT-23')")
+    p_s.add_argument("--tier", "-t", default=None, help="Comma-separated tiers: basic,preferred,extended")
+    p_s.add_argument("--min-stock", type=int, default=None)
+    p_s.add_argument("--limit", "-n", type=int, default=10)
+    p_s.add_argument("--json", action="store_true")
+    p_s.set_defaults(func=cmd_search)
+
+    p_l = sub.add_parser("lookup", help="Look up one or more LCSC codes (e.g. C25803 C25744)")
+    p_l.add_argument("codes", nargs="+")
+    p_l.add_argument("--json", action="store_true")
+    p_l.set_defaults(func=cmd_lookup)
+
+    p_a = sub.add_parser("audit", help="Print 7-item ingestion audit JSON")
+    p_a.set_defaults(func=cmd_audit)
+
+    p_u = sub.add_parser("sync", help="Download CDFER CSV (or ingest --csv) and rebuild SQLite atomically with shrinkage guard")
+    p_u.add_argument("--csv", type=Path, default=None, help="Optional local CSV path (offline build)")
+    p_u.add_argument("--force", action="store_true", help="Bypass >20%% shrinkage guard")
+    p_u.set_defaults(func=cmd_sync)
+
+    args = ap.parse_args()
+    if args.cmd == "search":
+        if args.query is not None and args.terms:
+            p_s.error("Specify either positional search terms or --query/-q, not both.")
+        args.query = (args.query if args.query is not None else " ".join(args.terms)).strip()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

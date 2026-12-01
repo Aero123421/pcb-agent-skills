@@ -45,22 +45,22 @@ PY="${PCB_TOOLS_PYTHON:-pcb-python}"
 
 ## 2. 2D Neumann Green's Function Thermal Surrogate (`scripts/thermal_green2d.py`)
 
-Defaults to realistic natural convection (`h_top_W_m2K=10.0`, `h_bot_W_m2K=8.0`), rejects `NaN`/`Inf` and out-of-board sources (`exit 4`), distinguishes $T_{\text{board}}$ from $T_j$, and flags unbacked $h > 25\;\text{W/(m}^2\cdot\text{K)}$:
+Defaults to realistic natural convection (`h_top_W_m2K=10.0`, `h_bot_W_m2K=8.0`), supports `--layers 2|4|6` (or `board.layers`) for realistic copper spreading $k_{\text{eff}}$, rejects `NaN`/`Inf` and out-of-board sources (`exit 4`), distinguishes $T_{\text{board}}$ from $T_j$, and flags unbacked $h > 25\;\text{W/(m}^2\cdot\text{K)}$:
 
 ```bash
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
-"$PY" ~/.agents/skills/pcb-floorplan/scripts/thermal_green2d.py --input thermal_spec.json --strict-cooling
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
+"$PY" ~/.agents/skills/pcb-floorplan/scripts/thermal_green2d.py --input thermal_spec.json --layers 4 --strict-cooling
 "$PY" ~/.agents/skills/pcb-floorplan/scripts/thermal_green2d.py --self-test
 ```
 
-## 3. Physical DFM, Spacing, THT & Real-Disk VIPPO Gate (`scripts/placement_dfm_gate.py`)
+## 3. Physical DFM, Spacing, THT & Real-Disk / Capsule VIPPO Gate (`scripts/placement_dfm_gate.py`)
 
 ```bash
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 
-# Single-sided Economic check (default)
+# Single-sided Economic check (default; optional --parts-lock distinguishes MLCC vs electrolytic/tantalum)
 "$PY" ~/.agents/skills/pcb-floorplan/scripts/placement_dfm_gate.py \
-  --pcb board.kicad_pcb --sides single
+  --pcb board.kicad_pcb --sides single --parts-lock parts.lock.json
 
 # With explicitly declared RF antenna overhang and per-pad POFV whitelist
 "$PY" ~/.agents/skills/pcb-floorplan/scripts/placement_dfm_gate.py \
@@ -102,15 +102,20 @@ PY="${PCB_TOOLS_PYTHON:-pcb-python}"
 ## 5. Multi-Stage Placement & 3D Enclosure Check
 
 ```bash
-# Fast global/refinement placement
-tracemaker-place board.kicad_pcb --mode routable --output board_placed.kicad_pcb
+KICAD_CLI="${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}"
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
 
-# Bounded legalization (verified flag: --max-dist, never allow silent teleportation > 5 mm)
+# Fast global/refinement placement (writes into board.kicad_pcb after backup)
+cp board.kicad_pcb "$WORK_TMP/board.pre_place.kicad_pcb"
+tracemaker-place board.kicad_pcb --mode routable --output board.kicad_pcb
+
+# Bounded legalization on the same board (verified flag: --max-dist, never allow silent teleportation > 5 mm)
 kce pcb legalize --max-dist 5 --strict
 
-# Mandatory 3D enclosure height check
-LC_ALL=C kicad10-cli pcb export step --subst-models \
-  --output "${TMPDIR:-/tmp}/board_$$.step" board_placed.kicad_pcb
+# Mandatory 3D enclosure height check on the same legalized board
+LC_ALL=C "$KICAD_CLI" pcb export step --subst-models \
+  --output "$WORK_TMP/board.step" board.kicad_pcb
 ```
 
 ## 6. Three Generic Architecture Archetypes

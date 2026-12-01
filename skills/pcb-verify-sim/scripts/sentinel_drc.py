@@ -290,6 +290,32 @@ def parse_pro_netclasses(pro_path: Path) -> dict[str, dict[str, float]]:
     return out
 
 
+def parse_pro_netclass_patterns(pro_path: Path) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    """Extract net_settings.netclass_patterns and netclass_assignments from .kicad_pro."""
+    if not pro_path.is_file():
+        return [], {}
+    data = json.loads(pro_path.read_text(encoding="utf-8"))
+    ns = data.get("net_settings", {}) or {}
+    raw_pats = ns.get("netclass_patterns", []) or []
+    pats: list[dict[str, str]] = []
+    if isinstance(raw_pats, list):
+        for p in raw_pats:
+            if isinstance(p, dict):
+                pat = str(p.get("pattern") or "").strip()
+                nc = str(p.get("netclass") or "").strip()
+                if pat and nc:
+                    pats.append({"pattern": pat, "netclass": nc})
+    raw_assign = ns.get("netclass_assignments") or {}
+    assigns: dict[str, list[str]] = {}
+    if isinstance(raw_assign, dict):
+        for net, ncs in raw_assign.items():
+            if isinstance(ncs, list):
+                assigns[str(net)] = sorted(str(x) for x in ncs)
+            elif isinstance(ncs, str) and ncs.strip():
+                assigns[str(net)] = [ncs.strip()]
+    return pats, assigns
+
+
 def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
     stem = pcb_path.stem
     pro_path = pcb_path.with_suffix(".kicad_pro")
@@ -297,6 +323,7 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
 
     pro_rules, pro_sevs = parse_pro_rules(pro_path)
     pro_netclasses = parse_pro_netclasses(pro_path)
+    pro_nc_patterns, pro_nc_assigns = parse_pro_netclass_patterns(pro_path)
     dru_rules, dru_order = parse_dru_rules(dru_path)
 
     pro_min_rules = {k: pro_rules[k] for k in DEFAULT_PRO_MIN_RULE_KEYS if k in pro_rules}
@@ -307,7 +334,7 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
     }
 
     oracle = {
-        "schema_version": 3,
+        "schema_version": 4,
         "board_stem": stem,
         "max_exclusions": 0,
         "pro_sha256": sha256_file(pro_path) if pro_path.is_file() else None,
@@ -317,6 +344,8 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
         "dru_rule_order": dru_order,
         "pro_min_rules_mm": pro_min_rules,
         "pro_netclass_min_rules_mm": pro_netclasses,
+        "pro_netclass_patterns": pro_nc_patterns,
+        "pro_netclass_assignments": pro_nc_assigns,
         "pro_required_severities": pro_req_sevs,
         "dru_required_rules": dru_rules,
     }
@@ -350,10 +379,14 @@ def verify_oracle(
     pcb_path: Path,
     oracle_path: Path,
     strict_oracle_path: bool = False,
+    strict_oracle_perms: bool | None = None,
     exclusions_count: int = 0,
 ) -> tuple[bool, list[dict[str, Any]], list[str]]:
     tamper_findings: list[dict[str, Any]] = []
     warnings: list[str] = []
+
+    if strict_oracle_perms is None:
+        strict_oracle_perms = strict_oracle_path
 
     if not oracle_path.is_file():
         tamper_findings.append({"kind": "oracle_missing", "detail": f"Oracle file not found: {oracle_path}"})
@@ -369,9 +402,37 @@ def verify_oracle(
 
     mode = oracle_path.stat().st_mode
     if mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
-        warnings.append(f"Oracle {oracle_path} is writable (recommended chmod 444 outside workspace).")
+        msg = f"Oracle {oracle_path} is writable (mode={oct(stat.S_IMODE(mode))}; expected read-only chmod 444)."
+        if strict_oracle_perms:
+            tamper_findings.append({"kind": "oracle_writable", "detail": msg})
+        else:
+            warnings.append(msg)
 
-    oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
+    try:
+        oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        tamper_findings.append({"kind": "oracle_corrupt_json", "detail": f"Failed to parse oracle JSON: {exc}"})
+        return False, tamper_findings, warnings
+
+    if not isinstance(oracle, dict):
+        tamper_findings.append({"kind": "oracle_schema_invalid", "detail": "Oracle root must be a JSON object."})
+        return False, tamper_findings, warnings
+
+    sv = oracle.get("schema_version")
+    if not isinstance(sv, int) or sv < 2:
+        tamper_findings.append({"kind": "oracle_schema_invalid", "detail": f"Invalid oracle schema_version: {sv!r}"})
+
+    exp_stem = oracle.get("board_stem")
+    if exp_stem and str(exp_stem) != pcb_path.stem:
+        tamper_findings.append(
+            {
+                "kind": "oracle_board_mismatch",
+                "expected_board_stem": str(exp_stem),
+                "actual_board_stem": pcb_path.stem,
+                "detail": f"Oracle was generated for board '{exp_stem}', not '{pcb_path.stem}'.",
+            }
+        )
+
     pro_path = pcb_path.with_suffix(".kicad_pro")
     dru_path = pcb_path.with_suffix(".kicad_dru")
 
@@ -389,6 +450,7 @@ def verify_oracle(
 
     pro_rules, pro_sevs = parse_pro_rules(pro_path)
     pro_netclasses = parse_pro_netclasses(pro_path)
+    pro_nc_patterns, pro_nc_assigns = parse_pro_netclass_patterns(pro_path)
     for key, min_floor in (oracle.get("pro_min_rules_mm") or {}).items():
         if key not in pro_rules:
             tamper_findings.append({"kind": "pro_rule_missing", "rule": key, "expected_min_mm": min_floor})
@@ -418,6 +480,37 @@ def verify_oracle(
                         "rule": k,
                         "expected_min_mm": float(min_val),
                         "actual_mm": actual_cls[k],
+                    }
+                )
+
+    # 1b. .kicad_pro net->NetClass assignment patterns & explicit assignments
+    exp_nc_pats = oracle.get("pro_netclass_patterns") or []
+    if isinstance(exp_nc_pats, list) and exp_nc_pats:
+        act_pat_pairs = {(p["pattern"], p["netclass"]) for p in pro_nc_patterns}
+        for ep in exp_nc_pats:
+            if not isinstance(ep, dict):
+                continue
+            pair = (str(ep.get("pattern", "")), str(ep.get("netclass", "")))
+            if pair not in act_pat_pairs:
+                tamper_findings.append(
+                    {
+                        "kind": "pro_netclass_pattern_tampered",
+                        "expected_pattern": pair[0],
+                        "expected_netclass": pair[1],
+                        "actual_patterns": pro_nc_patterns,
+                    }
+                )
+    exp_nc_assigns = oracle.get("pro_netclass_assignments") or {}
+    if isinstance(exp_nc_assigns, dict) and exp_nc_assigns:
+        for net_name, exp_ncs in exp_nc_assigns.items():
+            act_ncs = pro_nc_assigns.get(net_name, [])
+            if sorted(str(x) for x in exp_ncs) != sorted(act_ncs):
+                tamper_findings.append(
+                    {
+                        "kind": "pro_netclass_pattern_tampered",
+                        "net": net_name,
+                        "expected_netclasses": exp_ncs,
+                        "actual_netclasses": act_ncs,
                     }
                 )
 
@@ -576,9 +669,13 @@ def _copy_project_snapshot(pcb_path: Path, dst_dir: Path) -> bool:
         if p.is_file():
             shutil.copy2(p, dst_dir / p.name)
 
-    # Copy all schematic sheets in the project directory (and nested sub-sheets)
+    # Copy all schematic sheets in the project directory (and nested sub-sheets), excluding temp/escaping symlinks
     for sch in src_dir.rglob("*.kicad_sch"):
-        if ".git" in sch.parts or "backup" in str(sch).lower():
+        if any(part.startswith(("pcb_sentinel_", "pcb_real_drc_", ".git", ".tmp")) for part in sch.parts):
+            continue
+        if "backup" in str(sch).lower():
+            continue
+        if not _is_inside_dir(sch, src_dir):
             continue
         rel = sch.relative_to(src_dir)
         target = dst_dir / rel
@@ -790,15 +887,26 @@ def _cross_check_xml_vs_pcb(kicad_cli: str, work_dir: Path, sch_name: str, pcb_p
 
     pcb_pads = _extract_pcb_pad_nets(pcb_path)
     if not pcb_pads or not xml_pin_net:
-        return {"checked": True, "mismatches": [], "pads_checked": len(pcb_pads), "xml_pins": len(xml_pin_net)}
+        return {
+            "checked": True,
+            "mismatches": [],
+            "pads_checked": sum(len(v) for v in pcb_pads.values()),
+            "xml_pins": len(xml_pin_net),
+            "matched_pins": 0,
+            "unmatched_xml_pins": len(xml_pin_net),
+        }
 
     mismatches: list[dict[str, Any]] = []
+    matched_pins = 0
+    unmatched_xml_pins = 0
     for (ref, pin), exp_net in xml_pin_net.items():
         if exp_net.startswith("unconnected-("):
             continue
         actual_list = pcb_pads.get((ref, pin))
         if actual_list is None:
+            unmatched_xml_pins += 1
             continue  # Missing footprint is already caught by KiCad schematic_parity
+        matched_pins += 1
         for idx, act_net in enumerate(actual_list):
             if act_net != exp_net:
                 mismatches.append(
@@ -814,6 +922,8 @@ def _cross_check_xml_vs_pcb(kicad_cli: str, work_dir: Path, sch_name: str, pcb_p
         "checked": True,
         "pads_checked": sum(len(v) for v in pcb_pads.values()),
         "xml_pins": len(xml_pin_net),
+        "matched_pins": matched_pins,
+        "unmatched_xml_pins": unmatched_xml_pins,
         "mismatches": mismatches,
     }
 
@@ -836,7 +946,9 @@ def run_sentinel_drc(
     oracle_path_arg: Path | None = None,
     require_oracle: bool = False,
     strict_oracle_path: bool = False,
+    strict_oracle_perms: bool | None = None,
     require_parity: bool = True,
+    allow_empty_board: bool = False,
     strict_parity_warnings: bool = False,
     fail_on_warning: bool = False,
     mode: str = "auto",
@@ -998,6 +1110,17 @@ def run_sentinel_drc(
                 "pads_checked": pcb_pads,
                 "error": f"Refusing empty netlist/pad comparison (xml_pins={xml_pins}, pcb_pads={pcb_pads}).",
             }
+        if xml_pins == 0 and pcb_pads == 0 and not allow_empty_board:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "mode": effective_mode,
+                "stage": "xml_pad_crosscheck",
+                "reason": "EMPTY_XML_AND_PCB_PAD_SET",
+                "sentinel_fired": True,
+                "xml_pins": 0,
+                "pads_checked": 0,
+                "error": "Both XML netlist and PCB pad sets are empty; refusing vacuous parity PASS (use --allow-empty-board or --board-only for empty templates).",
+            }
 
     violations = real_json["violations"]
     unconnected = real_json["unconnected_items"]
@@ -1046,6 +1169,7 @@ def run_sentinel_drc(
             pcb_path=pcb_path,
             oracle_path=oracle_path,
             strict_oracle_path=strict_oracle_path,
+            strict_oracle_perms=strict_oracle_perms,
             exclusions_count=exclusions_count,
         )
         if not oracle_ok:
@@ -1124,6 +1248,9 @@ def run_sentinel_drc(
             "schematic_parity_errors": len(active_parity_errors),
             "schematic_parity_total": len(parity),
             "pad_net_mismatches": len(pad_mismatches),
+            "pads_checked": int(pad_crosscheck.get("pads_checked", 0)),
+            "matched_pins": int(pad_crosscheck.get("matched_pins", 0)),
+            "unmatched_xml_pins": int(pad_crosscheck.get("unmatched_xml_pins", 0)),
             "exclusions": exclusions_count,
         },
         "errors_by_type": errors_by_type,
@@ -1150,7 +1277,16 @@ def run_self_test() -> int:
         pro = proj / "demo.kicad_pro"
         dru = proj / "demo.kicad_dru"
 
-        pcb.write_text("(kicad_pcb (version 20240108))\n", encoding="utf-8")
+        pcb.write_text(
+            '(kicad_pcb (version 20260101)\n'
+            '  (footprint "R_0603" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "R1")\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu") (net "VDD"))\n'
+            '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
         sch.write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
         pro_data = {
             "board": {
@@ -1175,7 +1311,10 @@ def run_self_test() -> int:
                 "classes": [
                     {"name": "Default", "clearance": 0.15, "track_width": 0.20, "via_diameter": 0.45, "via_drill": 0.25},
                     {"name": "Power", "clearance": 0.20, "track_width": 0.50, "via_diameter": 0.60, "via_drill": 0.30},
-                ]
+                ],
+                "netclass_patterns": [
+                    {"pattern": "VDD*", "netclass": "Power"},
+                ],
             },
         }
         pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
@@ -1198,8 +1337,18 @@ from pathlib import Path
 
 args = sys.argv[1:]
 out_path = Path(args[args.index("--output") + 1])
+mode = os.environ.get("MOCK_DRC_MODE", "pass")
 if args[0] == "sch":
-    out_path.write_text("<export><nets></nets></export>", encoding="utf-8")
+    if mode == "empty_xml":
+        out_path.write_text("<export><nets></nets></export>", encoding="utf-8")
+    else:
+        out_path.write_text(
+            '<export><nets>'
+            '<net name="VDD"><node ref="R1" pin="1"/></net>'
+            '<net name="GND"><node ref="R1" pin="2"/></net>'
+            '</nets></export>',
+            encoding="utf-8",
+        )
     sys.exit(0)
 
 pcb_path = Path(args[-1])
@@ -1330,20 +1479,42 @@ sys.exit(0)
         )
 
         # 6c. Empty XML netlist against populated PCB -> exit 4 (fail closed!)
-        pcb_pop = proj / "demo.kicad_pcb"
-        pcb_pop.write_text(
-            '(kicad_pcb (version 20260101)\n'
-            '  (footprint "R_0603" (layer "F.Cu") (at 10 10)\n'
-            '    (property "Reference" "R1")\n'
-            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu") (net "VDD"))\n'
-            '  )\n'
-            ')\n',
-            encoding="utf-8",
-        )
-        rc_exml, out_exml = run_sentinel_drc(pcb_pop, kicad_cli_arg=str(mock_cli), oracle_path_arg=None, mode="new-audit")
+        os.environ["MOCK_DRC_MODE"] = "empty_xml"
+        rc_exml, out_exml = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=None, mode="new-audit")
         results["empty_xml_fail_closed_exit_4"] = (
             rc_exml == EXIT_VALIDATION_INCOMPLETE and out_exml.get("reason") == "EMPTY_XML_OR_PCB_PAD_SET"
         )
+
+        # 6d. BOTH empty XML and empty PCB -> exit 4 (refuse vacuous parity PASS!)
+        empty_pcb = proj / "empty_demo.kicad_pcb"
+        empty_sch = proj / "empty_demo.kicad_sch"
+        empty_pcb.write_text("(kicad_pcb (version 20260101))\n", encoding="utf-8")
+        empty_sch.write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
+        rc_both_empty, out_be = run_sentinel_drc(empty_pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=None, mode="new-audit")
+        results["both_empty_xml_pcb_exit_4"] = (
+            rc_both_empty == EXIT_VALIDATION_INCOMPLETE and out_be.get("reason") == "EMPTY_XML_AND_PCB_PAD_SET"
+        )
+
+        # 6e. PRO netclass_patterns reassigned (VDD* Power -> Default) -> exit 5
+        os.environ["MOCK_DRC_MODE"] = "pass"
+        pro_data["net_settings"]["netclass_patterns"] = [{"pattern": "VDD*", "netclass": "Default"}]
+        pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
+        rc_ncp, out_ncp = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["netclass_pattern_tamper_exit_5"] = (
+            rc_ncp == EXIT_UNSOUND_TAMPER
+            and any(f.get("kind") == "pro_netclass_pattern_tampered" for f in out_ncp.get("tamper_findings", []))
+        )
+        pro_data["net_settings"]["netclass_patterns"] = [{"pattern": "VDD*", "netclass": "Power"}]
+        pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
+
+        # 6f. Writable oracle under strict_oracle_path -> exit 5 (oracle_writable)
+        oracle_file.chmod(0o644)
+        rc_wo, out_wo = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["writable_oracle_exit_5"] = (
+            rc_wo == EXIT_UNSOUND_TAMPER
+            and any(f.get("kind") == "oracle_writable" for f in out_wo.get("tamper_findings", []))
+        )
+        oracle_file.chmod(0o444)
 
         all_ok = all(results.values())
         print(json.dumps({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, indent=2))
@@ -1352,15 +1523,17 @@ sys.exit(0)
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="KiCad 9/10 DRC + Schematic Parity + .kicad_dru Sentinel + Oracle Anti-Tamper Gate (v4)."
+        description="KiCad 9/10 DRC + Schematic Parity + .kicad_dru Sentinel + Oracle Anti-Tamper Gate (v4.1)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--kicad-cli", dest="kicad_cli", help="Explicit kicad-cli or kicad10-cli executable")
     parser.add_argument("--oracle", type=Path, help="Path to read-only oracle JSON (overrides PCB_ORACLE_DIR)")
     parser.add_argument("--mode", choices=("auto", "modify", "new-sealed", "new-audit"), default="auto", help="Verification mode (default: auto)")
     parser.add_argument("--require-oracle", action="store_true", help="Fail with exit 5 if no oracle is configured")
-    parser.add_argument("--strict-oracle-path", action="store_true", help="Fail with exit 5 if oracle is inside workspace")
+    parser.add_argument("--strict-oracle-path", action="store_true", help="Fail with exit 5 if oracle is inside workspace or writable")
+    parser.add_argument("--allow-writable-oracle", action="store_true", help="Warn instead of exit 5 when oracle permissions are writable")
     parser.add_argument("--board-only", action="store_true", help="Allow board-only DRC without schematic parity check")
+    parser.add_argument("--allow-empty-board", action="store_true", help="Allow parity PASS when both XML netlist and PCB pads are empty")
     parser.add_argument("--strict-parity-warnings", action="store_true", help="Treat schematic parity warnings as failures")
     parser.add_argument("--fail-on-warning", action="store_true", help="Treat active DRC warnings as DESIGN_VIOLATION (exit 3)")
     parser.add_argument("--temp-dir", type=Path, default=None, help="Optional parent dir for isolated copies")
@@ -1397,7 +1570,9 @@ def main() -> int:
         oracle_path_arg=args.oracle,
         require_oracle=args.require_oracle,
         strict_oracle_path=args.strict_oracle_path,
+        strict_oracle_perms=(args.strict_oracle_path and not args.allow_writable_oracle),
         require_parity=not args.board_only,
+        allow_empty_board=args.allow_empty_board,
         strict_parity_warnings=args.strict_parity_warnings,
         fail_on_warning=args.fail_on_warning,
         mode=args.mode,

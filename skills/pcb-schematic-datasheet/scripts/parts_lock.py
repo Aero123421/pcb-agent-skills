@@ -182,28 +182,131 @@ def extract_symbol_pins(sym_file: Path, symbol_name: str) -> tuple[set[str] | No
     return set(pmap.keys()), None
 
 
-def extract_footprint_pads(fp_file: Path) -> tuple[set[str] | None, int, str | None]:
-    """Return (unique_numbered_pads, unnumbered_mechanical_pad_count, error)."""
+def extract_footprint_geometry(fp_file: Path) -> tuple[set[str] | None, int, dict[str, float | None], str | None]:
+    """Return (unique_numbered_pads, unnumbered_mechanical_pad_count, geom_metrics, error).
+
+    Computes outer pad-to-pad span (pad_span_x_mm, pad_span_y_mm) and Fab body dimensions
+    (fab_width_mm, fab_height_mm) to catch same-pin-count width mismatches (e.g. 208 mil vs 150 mil).
+    """
     if not fp_file.is_file():
-        return None, 0, f"Footprint file not found: {fp_file}"
+        return None, 0, {}, f"Footprint file not found: {fp_file}"
     try:
         tree = parse_sexpr(fp_file.read_text(encoding="utf-8", errors="replace"))
     except Exception as exc:
-        return None, 0, f"Failed to parse footprint {fp_file}: {exc}"
+        return None, 0, {}, f"Failed to parse footprint {fp_file}: {exc}"
 
     numbered: set[str] = set()
     unnumbered = 0
+    pad_xs: list[float] = []
+    pad_ys: list[float] = []
+    fab_xs: list[float] = []
+    fab_ys: list[float] = []
+
     for top in tree:
         if not isinstance(top, list) or not top or top[0] not in ("footprint", "module"):
             continue
         for child in top[1:]:
-            if isinstance(child, list) and len(child) >= 2 and child[0] == "pad":
+            if not isinstance(child, list) or not child:
+                continue
+            tag = child[0]
+            if tag == "pad" and len(child) >= 2:
                 pnum = str(child[1]).strip()
                 if pnum:
                     numbered.add(pnum)
                 else:
                     unnumbered += 1
-    return numbered, unnumbered, None
+                at_x = at_y = 0.0
+                pw = ph = 0.0
+                for sub in child[2:]:
+                    if isinstance(sub, list) and sub:
+                        if sub[0] == "at" and len(sub) >= 3:
+                            try:
+                                at_x, at_y = float(sub[1]), float(sub[2])
+                            except ValueError:
+                                pass
+                        elif sub[0] == "size" and len(sub) >= 3:
+                            try:
+                                pw, ph = float(sub[1]), float(sub[2])
+                            except ValueError:
+                                pass
+                if pnum:
+                    pad_xs.extend([at_x - pw / 2.0, at_x + pw / 2.0])
+                    pad_ys.extend([at_y - ph / 2.0, at_y + ph / 2.0])
+            elif tag in ("fp_line", "fp_rect"):
+                is_fab = False
+                pts: list[tuple[float, float]] = []
+                for sub in child[1:]:
+                    if isinstance(sub, list) and len(sub) >= 2:
+                        if sub[0] == "layer" and str(sub[1]).endswith(".Fab"):
+                            is_fab = True
+                        elif sub[0] in ("start", "end") and len(sub) >= 3:
+                            try:
+                                pts.append((float(sub[1]), float(sub[2])))
+                            except ValueError:
+                                pass
+                if is_fab:
+                    for x, y in pts:
+                        fab_xs.append(x)
+                        fab_ys.append(y)
+
+    geom: dict[str, float | None] = {
+        "pad_span_x_mm": round(max(pad_xs) - min(pad_xs), 3) if pad_xs else None,
+        "pad_span_y_mm": round(max(pad_ys) - min(pad_ys), 3) if pad_ys else None,
+        "fab_width_mm": round(max(fab_xs) - min(fab_xs), 3) if fab_xs else None,
+        "fab_height_mm": round(max(fab_ys) - min(fab_ys), 3) if fab_ys else None,
+    }
+    return numbered, unnumbered, geom, None
+
+
+def extract_footprint_pads(fp_file: Path) -> tuple[set[str] | None, int, str | None]:
+    """Return (unique_numbered_pads, unnumbered_mechanical_pad_count, error)."""
+    numbered, unnumbered, _, err = extract_footprint_geometry(fp_file)
+    return numbered, unnumbered, err
+
+
+def _canonical_pin_tokens(raw: str) -> set[str]:
+    """Split multi-function pin names while STRICTLY preserving polarity (+, -, #, ~) and numeric boundaries.
+
+    Examples:
+      'IN-' -> {'IN-'} (does NOT match 'IN+'!)
+      'PB10' -> {'PB10'} (does NOT match 'PB1'!)
+      'PA1/ADC1_IN1/TIM2_CH2' -> {'PA1', 'ADC1_IN1', 'TIM2_CH2', 'PA1/ADC1_IN1/TIM2_CH2'}
+      '~{RESET}' or '/RESET' -> {'~RESET', 'RESET_N'}
+    """
+    s = raw.strip().upper()
+    if not s:
+        return set()
+    # Convert KiCad overbar syntax ~{NAME} -> ~NAME
+    s = re.sub(r"~\{([^}]+)\}", r"~\1", s)
+    parts = [p.strip() for p in re.split(r"[/,;\s]+", s) if p.strip()]
+    out: set[str] = set()
+    for p in ([s] if len(parts) > 1 else []) + parts:
+        cleaned = re.sub(r"[^A-Z0-9_+\-#~]", "", p)
+        if not cleaned:
+            continue
+        out.add(cleaned)
+        # Canonicalize active-low aliases (~RST, RST#, RST_N) WITHOUT ever confusing + vs -!
+        if cleaned.startswith("~") and len(cleaned) > 1:
+            base = cleaned[1:]
+            out.add(f"{base}_N")
+            out.add(f"{base}#")
+        elif cleaned.endswith("#") and len(cleaned) > 1:
+            base = cleaned[:-1]
+            out.add(f"{base}_N")
+            out.add(f"~{base}")
+        elif cleaned.endswith("_N") and len(cleaned) > 2:
+            base = cleaned[:-2]
+            out.add(f"~{base}")
+            out.add(f"{base}#")
+    return out
+
+
+def _pin_function_matches(expected: str, actual: str) -> bool:
+    exp_toks = _canonical_pin_tokens(expected)
+    act_toks = _canonical_pin_tokens(actual)
+    if not exp_toks or not act_toks:
+        return False
+    return bool(exp_toks & act_toks)
 
 
 def _resolve_path(raw_path: str | None, project_dir: Path | None) -> Path | None:
@@ -213,9 +316,7 @@ def _resolve_path(raw_path: str | None, project_dir: Path | None) -> Path | None
     if p.is_absolute():
         return p
     if project_dir is not None:
-        cand = project_dir / p
-        if cand.exists():
-            return cand
+        return project_dir / p
     return p
 
 
@@ -227,13 +328,16 @@ def _query_jlc_catalog(lcsc_codes: list[str]) -> tuple[dict[str, dict[str, Any]]
         jlc_bin = str(Path.home() / ".local/bin/jlc-catalog")
     if not jlc_bin:
         return {}, "jlc-catalog not installed; offline tier/freshness check skipped"
-    proc = subprocess.run(
-        [jlc_bin, "lookup", "--json", *sorted(set(lcsc_codes))],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [jlc_bin, "lookup", "--json", *sorted(set(lcsc_codes))],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {}, f"jlc-catalog lookup error: {exc}"
     if proc.returncode != 0:
         return {}, f"jlc-catalog lookup failed (rc={proc.returncode}): {(proc.stderr or '').strip()[:200]}"
     try:
@@ -386,6 +490,7 @@ def validate_parts_lock(
         sym_pin_map: dict[str, str] | None = None
         sym_pins: set[str] | None = None
         fp_pads: set[str] | None = None
+        fp_geom: dict[str, float | None] = {}
         mech_pads = 0
 
         if sym_file_raw and sym_name:
@@ -404,7 +509,7 @@ def validate_parts_lock(
             if ff is None:
                 incomplete.append({"ref": ref, "code": "MISSING_FOOTPRINT_FILE", "detail": f"Cannot resolve footprint_file '{fp_file_raw}'"})
             else:
-                fp_pads, mech_pads, ferr = extract_footprint_pads(ff)
+                fp_pads, mech_pads, fp_geom, ferr = extract_footprint_geometry(ff)
                 if ferr:
                     incomplete.append({"ref": ref, "code": "FOOTPRINT_PARSE_ERROR", "detail": ferr})
 
@@ -418,7 +523,7 @@ def validate_parts_lock(
                 }
             )
 
-        # Pin-function alignment check (prevents package-column shifts e.g. GPIO mapped to GND!)
+        # Pin-function alignment check (strictly preserves polarity +/-/#/~ & numeric boundaries!)
         exp_pin_funcs = entry.get("pin_functions")
         if isinstance(exp_pin_funcs, dict) and exp_pin_funcs:
             if sym_pin_map is None:
@@ -435,13 +540,8 @@ def validate_parts_lock(
                     pnum_s = str(pnum).strip()
                     exp_s = str(exp_name).strip()
                     act_s = sym_pin_map.get(pnum_s)
-                    if act_s is None:
-                        func_mismatches.append({"pin": pnum_s, "expected": exp_s, "actual": None})
-                    else:
-                        norm_e = re.sub(r"[^A-Z0-9]+", "", exp_s.upper())
-                        norm_a = re.sub(r"[^A-Z0-9]+", "", act_s.upper())
-                        if norm_e and norm_e not in norm_a and norm_a not in norm_e:
-                            func_mismatches.append({"pin": pnum_s, "expected": exp_s, "actual": act_s})
+                    if act_s is None or not _pin_function_matches(exp_s, act_s):
+                        func_mismatches.append({"pin": pnum_s, "expected": exp_s, "actual": act_s})
                 if func_mismatches:
                     violations.append(
                         {
@@ -449,6 +549,55 @@ def validate_parts_lock(
                             "code": "SYMBOL_PIN_FUNCTION_MISMATCH",
                             "mismatches": func_mismatches[:12],
                             "detail": f"Symbol '{sym_name}' pin names disagree with locked pin_functions on {ref}: {func_mismatches[:4]}",
+                        }
+                    )
+
+        # Optional mechanical package span / body width check (catches 208-mil vs 150-mil same-pin-count errors!)
+        if entry.get("package_span_mm") is not None:
+            if fp_pads is None:
+                incomplete.append({"ref": ref, "code": "PACKAGE_SPAN_WITHOUT_FOOTPRINT", "detail": f"Part '{ref}' declares package_span_mm without a parsed footprint_file."})
+            else:
+                exp_span = float(entry["package_span_mm"])
+                tol_span = float(entry.get("package_span_tol_mm", 0.60))
+                sx, sy = fp_geom.get("pad_span_x_mm"), fp_geom.get("pad_span_y_mm")
+                cands = [v for v in (sx, sy) if v is not None]
+                if not cands or min(abs(v - exp_span) for v in cands) > tol_span + 1e-6:
+                    violations.append(
+                        {
+                            "ref": ref,
+                            "code": "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
+                            "expected_package_span_mm": exp_span,
+                            "tolerance_mm": tol_span,
+                            "actual_pad_span_mm": [sx, sy],
+                            "detail": (
+                                f"Footprint pad outer span {sx}x{sy} mm on {ref} disagrees with locked "
+                                f"package_span_mm={exp_span:.2f} +/- {tol_span:.2f} mm (check narrow vs wide package variant!)."
+                            ),
+                        }
+                    )
+
+        if entry.get("body_width_mm") is not None:
+            if fp_pads is None:
+                incomplete.append({"ref": ref, "code": "BODY_WIDTH_WITHOUT_FOOTPRINT", "detail": f"Part '{ref}' declares body_width_mm without a parsed footprint_file."})
+            else:
+                exp_bw = float(entry["body_width_mm"])
+                tol_bw = float(entry.get("body_width_tol_mm", 0.50))
+                fw, fh = fp_geom.get("fab_width_mm"), fp_geom.get("fab_height_mm")
+                cands = [v for v in (fw, fh) if v is not None]
+                if not cands:
+                    incomplete.append({"ref": ref, "code": "FOOTPRINT_MISSING_FAB_OUTLINE", "detail": f"Part '{ref}' declares body_width_mm but footprint lacks *.Fab outline."})
+                elif min(abs(v - exp_bw) for v in cands) > tol_bw + 1e-6:
+                    violations.append(
+                        {
+                            "ref": ref,
+                            "code": "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
+                            "expected_body_width_mm": exp_bw,
+                            "tolerance_mm": tol_bw,
+                            "actual_fab_mm": [fw, fh],
+                            "detail": (
+                                f"Footprint *.Fab body {fw}x{fh} mm on {ref} disagrees with locked "
+                                f"body_width_mm={exp_bw:.2f} +/- {tol_bw:.2f} mm."
+                            ),
                         }
                     )
 

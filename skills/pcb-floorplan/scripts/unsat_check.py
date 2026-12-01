@@ -57,19 +57,74 @@ def _load_ortools():
         return None
 
 
+def _union_clipped_rect_area(
+    rects: list[tuple[float, float, float, float]],
+    clip_box: tuple[float, float, float, float],
+) -> float:
+    """Exact area of the union of axis-aligned rectangles clipped to clip_box (never double-counts overlaps!)."""
+    cx0, cy0, cx1, cy1 = clip_box
+    if cx1 <= cx0 or cy1 <= cy0 or not rects:
+        return 0.0
+    clipped: list[tuple[float, float, float, float]] = []
+    for x0, y0, x1, y1 in rects:
+        ix0, iy0 = max(x0, cx0), max(y0, cy0)
+        ix1, iy1 = min(x1, cx1), min(y1, cy1)
+        if ix1 > ix0 and iy1 > iy0:
+            clipped.append((ix0, iy0, ix1, iy1))
+    if not clipped:
+        return 0.0
+    try:
+        from shapely.geometry import box as shapely_box  # type: ignore
+        from shapely.ops import unary_union  # type: ignore
+
+        return float(unary_union([shapely_box(*r) for r in clipped]).area)
+    except ImportError:
+        # Exact coordinate-compression sweep-line fallback when shapely is not installed
+        xs = sorted({x for r in clipped for x in (r[0], r[2])})
+        area = 0.0
+        for i in range(len(xs) - 1):
+            dx = xs[i + 1] - xs[i]
+            if dx <= 0.0:
+                continue
+            xmid = 0.5 * (xs[i] + xs[i + 1])
+            ys = sorted((r[1], r[3]) for r in clipped if r[0] <= xmid <= r[2])
+            if not ys:
+                continue
+            cur_lo, cur_hi = ys[0]
+            covered_y = 0.0
+            for lo, hi in ys[1:]:
+                if lo <= cur_hi:
+                    cur_hi = max(cur_hi, hi)
+                else:
+                    covered_y += cur_hi - cur_lo
+                    cur_lo, cur_hi = lo, hi
+            covered_y += cur_hi - cur_lo
+            area += dx * covered_y
+        return area
+
+
 def check_courtyard_utilization(spec: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
-    """Compute per-layer courtyard area utilization against usable board area."""
+    """Compute per-layer courtyard area utilization against clipped, union-merged usable board area."""
     board = spec["board"]
+    ox = float(board.get("origin_x_mm", 0.0))
+    oy = float(board.get("origin_y_mm", 0.0))
     bw = float(board["width_mm"])
     bh = float(board["height_mm"])
-    edge_margin = float(board.get("edge_keepout_mm", 0.0))
-    usable_base = max(0.0, (bw - 2.0 * edge_margin) * (bh - 2.0 * edge_margin))
+    edge_margin = max(0.0, float(board.get("edge_keepout_mm", 0.0)))
+    usable_box = (ox + edge_margin, oy + edge_margin, ox + bw - edge_margin, oy + bh - edge_margin)
+    usable_base = max(0.0, (usable_box[2] - usable_box[0]) * (usable_box[3] - usable_box[1]))
 
-    keepout_area_by_layer: dict[str, float] = {}
+    keepout_rects_by_layer: dict[str, list[tuple[float, float, float, float]]] = {}
     for ko in spec.get("keepouts", []):
-        ka = float(ko["width_mm"]) * float(ko["height_mm"])
+        kx0 = float(ko["x_min_mm"])
+        ky0 = float(ko["y_min_mm"])
+        kw = float(ko["width_mm"])
+        kh = float(ko["height_mm"])
+        if kw <= 0.0 or kh <= 0.0:
+            continue
+        rect = (kx0, ky0, kx0 + kw, ky0 + kh)
         for lay in ko.get("layers", ["F.Cu", "B.Cu"]):
-            keepout_area_by_layer[str(lay)] = keepout_area_by_layer.get(str(lay), 0.0) + ka
+            keepout_rects_by_layer.setdefault(str(lay), []).append(rect)
 
     comp_area_by_layer: dict[str, float] = {}
     for c in spec.get("components", []):
@@ -82,10 +137,12 @@ def check_courtyard_utilization(spec: dict[str, Any]) -> tuple[bool, dict[str, A
     overflow = False
     warnings: list[str] = []
     for lay, used in comp_area_by_layer.items():
-        usable = max(1e-6, usable_base - keepout_area_by_layer.get(lay, 0.0))
+        ko_union_area = _union_clipped_rect_area(keepout_rects_by_layer.get(lay, []), usable_box)
+        usable = max(1e-6, usable_base - ko_union_area)
         ratio = used / usable
         report[lay] = {
             "courtyard_area_mm2": round(used, 2),
+            "keepout_union_area_mm2": round(ko_union_area, 2),
             "usable_area_mm2": round(usable, 2),
             "utilization": round(ratio, 4),
         }
@@ -119,7 +176,29 @@ def solve_feasibility(
     if not comps:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "components list is empty."}
 
-    comp_refs = {str(c["ref"]) for c in comps}
+    # Validate finite numbers, no duplicate refs, non-negative clearances, valid edges
+    seen_refs: set[str] = set()
+    default_clr_val = float(spec.get("default_clearance_mm", 0.0))
+    if not math.isfinite(default_clr_val) or default_clr_val < 0.0:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid default_clearance_mm={default_clr_val}"}
+    for c in comps:
+        ref = str(c.get("ref") or "").strip()
+        if not ref:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Component entry missing 'ref'."}
+        if ref in seen_refs:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Duplicate component ref '{ref}'."}
+        seen_refs.add(ref)
+        cw_v, ch_v = float(c.get("width_mm", 0)), float(c.get("height_mm", 0))
+        if not (math.isfinite(cw_v) and math.isfinite(ch_v) and cw_v > 0 and ch_v > 0):
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid width/height on {ref}."}
+        clr_c = float(c.get("clearance_mm", default_clr_val))
+        if not (math.isfinite(clr_c) and clr_c >= 0.0):
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid clearance_mm={clr_c} on {ref}."}
+        edge_v = c.get("edge")
+        if edge_v is not None and edge_v not in ("left", "right", "top", "bottom"):
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Unknown edge '{edge_v}' on {ref}."}
+
+    comp_refs = seen_refs
     # Validate all referenced refs exist (no silent ignoring of typos!)
     for grp in spec.get("groups", []):
         for m in grp.get("members", []):
@@ -155,6 +234,7 @@ def solve_feasibility(
     oy = _mm_to_units_round(float(board.get("origin_y_mm", 0.0)), scale)
     bw = _mm_to_units_floor(float(board["width_mm"]), scale)
     bh = _mm_to_units_floor(float(board["height_mm"]), scale)
+    edge_ko = _mm_to_units_ceil(max(0.0, float(board.get("edge_keepout_mm", 0.0))), scale)
     default_clr_mm = float(spec.get("default_clearance_mm", 0.0))
 
     margin = max(bw, bh, _mm_to_units_ceil(100.0, scale)) * 2
@@ -189,10 +269,11 @@ def solve_feasibility(
             f"bounds:{ref}",
             f"{ref} ({c['width_mm']}x{c['height_mm']}mm) must lie inside board outline",
         )
-        model.Add(x_vars[ref] - hw >= ox).OnlyEnforceIf(a_bounds)
-        model.Add(x_vars[ref] + hw <= ox + bw).OnlyEnforceIf(a_bounds)
-        model.Add(y_vars[ref] - hh >= oy).OnlyEnforceIf(a_bounds)
-        model.Add(y_vars[ref] + hh <= oy + bh).OnlyEnforceIf(a_bounds)
+        eff_ko = 0 if (c.get("edge") or c.get("fixed")) else edge_ko
+        model.Add(x_vars[ref] - hw >= ox + eff_ko).OnlyEnforceIf(a_bounds)
+        model.Add(x_vars[ref] + hw <= ox + bw - eff_ko).OnlyEnforceIf(a_bounds)
+        model.Add(y_vars[ref] - hh >= oy + eff_ko).OnlyEnforceIf(a_bounds)
+        model.Add(y_vars[ref] + hh <= oy + bh - eff_ko).OnlyEnforceIf(a_bounds)
 
         if c.get("fixed"):
             fx = _mm_to_units_round(float(c["x_mm"]), scale)

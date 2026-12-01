@@ -75,19 +75,64 @@ def _param_corners(pdef: dict[str, Any]) -> tuple[float, float, float]:
     return nom - span, nom, nom + span
 
 
-def _build_corner_sets(params_cfg: dict[str, dict[str, Any]]) -> list[tuple[str, dict[str, float]]]:
+PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+UNSAFE_NETLIST_RE = re.compile(
+    r"(?:"
+    r"^\s*\.(?:control|endc|include|lib|csparam|system|shell)\b"
+    r"|^\s*(?:shell|system|cd|source|write|wrdata|gnuplot|hardcopy|echo|edit|alter|destroy|quit)\b"
+    r"|`|\$\("
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+SAFE_MEAS_RE = re.compile(r"^\s*meas\s+(?:tran|ac|dc|op|sp)\s+[A-Za-z_][A-Za-z0-9_]*\b[^\n\r;`]*$", re.IGNORECASE)
+
+
+def _validate_spec_safety(spec: dict[str, Any], params_cfg: dict[str, dict[str, Any]]) -> str | None:
+    """Reject unsafe ngspice directives, shell escapes, invalid parameter identifiers, or non-finite bounds."""
+    netlist = str(spec.get("netlist") or "")
+    if not netlist.strip():
+        return "Spec 'netlist' is empty."
+    if UNSAFE_NETLIST_RE.search(netlist):
+        return "UNSAFE_SPICE_DIRECTIVE: netlist contains forbidden control/include/shell directive or backtick."
+    for k, pdef in params_cfg.items():
+        if not PARAM_NAME_RE.match(str(k)):
+            return f"UNSAFE_SPICE_DIRECTIVE: invalid parameter name '{k}' (must match [A-Za-z_][A-Za-z0-9_]*)."
+        if not isinstance(pdef, dict):
+            return f"Invalid parameter definition for '{k}'."
+        for nk in ("min", "max", "nominal", "tol_pct"):
+            if nk in pdef and pdef[nk] is not None:
+                v = float(pdef[nk])
+                if not math.isfinite(v):
+                    return f"Parameter '{k}.{nk}' must be finite, got {pdef[nk]!r}."
+        if "min" in pdef and "max" in pdef and float(pdef["min"]) > float(pdef["max"]):
+            return f"Parameter '{k}' has min > max ({pdef['min']} > {pdef['max']})."
+    for m in spec.get("measurements", []):
+        sm = str(m.get("spice_meas") or "").strip()
+        if "\n" in sm or "\r" in sm or not SAFE_MEAS_RE.match(sm) or UNSAFE_NETLIST_RE.search(sm):
+            return f"UNSAFE_SPICE_DIRECTIVE: measurement '{m.get('name')}' has disallowed spice_meas syntax: {sm!r}"
+    return None
+
+
+def _build_corner_sets(params_cfg: dict[str, dict[str, Any]]) -> tuple[list[tuple[str, dict[str, float]]], dict[str, Any]]:
     if not params_cfg:
-        return []
+        return [], {"param_count": 0, "total_vertices": 0, "vertices_enumerated": 0, "missing_vertices": 0, "full_2k_enumerated": True}
     keys = sorted(params_cfg.keys())
     bounds = {k: _param_corners(params_cfg[k]) for k in keys}
     nom_set = {k: bounds[k][1] for k in keys}
     corners: list[tuple[str, dict[str, float]]] = [("corner_nom", nom_set)]
+    total_vertices = 2 ** len(keys)
 
     if len(keys) <= 5:
-        # Full 2^k Cartesian extreme corners (includes all opposite-direction combinations)
         for idx, bits in enumerate(itertools.product((0, 2), repeat=len(keys))):
             pset = {k: bounds[k][b] for k, b in zip(keys, bits)}
             corners.append((f"corner_{idx:02d}", pset))
+        meta = {
+            "param_count": len(keys),
+            "total_vertices": total_vertices,
+            "vertices_enumerated": total_vertices,
+            "missing_vertices": 0,
+            "full_2k_enumerated": True,
+        }
     else:
         corners.append(("corner_all_min", {k: bounds[k][0] for k in keys}))
         corners.append(("corner_all_max", {k: bounds[k][2] for k in keys}))
@@ -98,7 +143,15 @@ def _build_corner_sets(params_cfg: dict[str, dict[str, Any]]) -> list[tuple[str,
             p_hi = dict(nom_set)
             p_hi[k] = bounds[k][2]
             corners.append((f"corner_oat_{k}_max", p_hi))
-    return corners
+        # Only all-min and all-max are true 2^k extreme vertices; OAT points are face centers
+        meta = {
+            "param_count": len(keys),
+            "total_vertices": total_vertices,
+            "vertices_enumerated": 2,
+            "missing_vertices": total_vertices - 2,
+            "full_2k_enumerated": False,
+        }
+    return corners, meta
 
 
 def _build_analysis_cmd(analysis: dict[str, Any]) -> str:
@@ -163,7 +216,12 @@ def _parse_measurements(stdout: str, names: list[str]) -> dict[str, float | None
     return found
 
 
-def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeout_s: int = 30) -> tuple[int, dict[str, Any]]:
+def run_monte_carlo(
+    spec: dict[str, Any],
+    ngspice_bin: str | None = None,
+    timeout_s: int = 30,
+    strict: bool = False,
+) -> tuple[int, dict[str, Any]]:
     ngspice = ngspice_bin or shutil.which("ngspice")
     if not ngspice:
         return EXIT_TOOL_MISSING, {
@@ -175,7 +233,7 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
     runs = max(0, int(mc.get("runs", 1)))
     seed = int(mc.get("seed", 42))
     params_cfg: dict[str, dict[str, Any]] = mc.get("params", {}) or {}
-    # v4: include_corners defaults to TRUE so 2^k extreme opposite corners are always checked!
+    # v4+: include_corners defaults to TRUE so 2^k extreme opposite corners are always checked!
     include_corners = bool(mc.get("include_corners", True))
 
     measurements = spec.get("measurements", [])
@@ -187,11 +245,45 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
             "error": "Spec must define non-empty 'measurements' and 'assertions'.",
         }
 
+    safety_err = _validate_spec_safety(spec, params_cfg)
+    if safety_err:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "UNSAFE_SPICE_DIRECTIVE",
+            "error": safety_err,
+        }
+
     rng = random.Random(seed)
     run_param_sets: list[tuple[str, dict[str, float]]] = []
+    corner_meta: dict[str, Any] = {
+        "param_count": len(params_cfg),
+        "total_vertices": (2 ** len(params_cfg)) if params_cfg else 0,
+        "vertices_enumerated": 0,
+        "missing_vertices": (2 ** len(params_cfg)) if params_cfg else 0,
+        "full_2k_enumerated": not bool(params_cfg),
+    }
 
     if include_corners and params_cfg:
-        run_param_sets.extend(_build_corner_sets(params_cfg))
+        corner_sets, corner_meta = _build_corner_sets(params_cfg)
+        run_param_sets.extend(corner_sets)
+    elif strict and params_cfg:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "CORNERS_DISABLED_UNDER_STRICT",
+            "corners": corner_meta,
+            "error": "Strict mode requires include_corners=true when stochastic parameters are defined.",
+        }
+
+    if strict and corner_meta["missing_vertices"] > 0:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "INCOMPLETE_CORNER_ENUMERATION",
+            "corners": corner_meta,
+            "error": (
+                f"Cannot enumerate all 2^{corner_meta['param_count']}={corner_meta['total_vertices']} extreme vertices "
+                f"(missing_vertices={corner_meta['missing_vertices']}); reduce corner parameter dimension <= 5 or partition subcircuits."
+            ),
+        }
 
     for i in range(runs):
         run_param_sets.append((f"mc_{i:03d}", {k: _sample_param(rng, v) for k, v in params_cfg.items()}))
@@ -276,6 +368,12 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
             "samples": len(svals),
         }
 
+    # Separate stochastic MC runs from deterministic extreme corners so MC yield denominator is pure!
+    mc_records = [(lbl, rec) for lbl, rec in run_records if lbl.startswith("mc_")]
+    corner_records = [(lbl, rec) for lbl, rec in run_records if lbl.startswith("corner_")]
+    eval_records = mc_records if mc_records else run_records
+    eval_total = len(eval_records)
+
     assertion_results = []
     any_failed = False
     parsed_assertions: list[tuple[str, float | None, float | None, float]] = []
@@ -287,13 +385,13 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
         parsed_assertions.append((metric, lo, hi, yield_min))
 
         pass_cnt = 0
-        for _, rec in run_records:
+        for _, rec in eval_records:
             if rec is None or metric not in rec:
                 continue
             v = rec[metric]
             if (lo is None or v >= lo) and (hi is None or v <= hi):
                 pass_cnt += 1
-        yield_pct = round(100.0 * pass_cnt / total_runs, 2)
+        yield_pct = round(100.0 * pass_cnt / eval_total, 2) if eval_total > 0 else 0.0
         passed = yield_pct >= yield_min - 1e-9
         if not passed:
             any_failed = True
@@ -305,7 +403,9 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
                 "max": hi,
                 "yield_min_pct": yield_min,
                 "pass_count": pass_cnt,
-                "total_runs": total_runs,
+                "sample_count": eval_total,
+                "total_runs": eval_total,
+                "yield_scope": "mc_only" if mc_records else "all_runs",
                 "yield_pct": yield_pct,
                 "passed": passed,
             }
@@ -314,9 +414,7 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
     # Mandatory extreme-corner pass gate: ANY failing extreme corner fails the design regardless of MC yield!
     corner_failures: list[dict[str, Any]] = []
     corner_sim_errors: list[str] = []
-    for label, rec in run_records:
-        if not label.startswith("corner_"):
-            continue
+    for label, rec in corner_records:
         if rec is None:
             corner_sim_errors.append(label)
             continue
@@ -334,10 +432,10 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
             "errors_sample": run_errors[:3],
         }
 
-    # Run-level simultaneous joint yield across ALL assertions
+    # Run-level simultaneous joint yield strictly over MC runs (or all_runs if runs==0)
     joint_pass_cnt = 0
     failed_runs_sample: list[str] = []
-    for label, rec in run_records:
+    for label, rec in eval_records:
         if rec is None:
             if len(failed_runs_sample) < 5:
                 failed_runs_sample.append(label)
@@ -353,11 +451,11 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
         elif len(failed_runs_sample) < 5:
             failed_runs_sample.append(label)
 
-    joint_yield_pct = round(100.0 * joint_pass_cnt / total_runs, 2)
+    joint_yield_pct = round(100.0 * joint_pass_cnt / eval_total, 2) if eval_total > 0 else 0.0
     default_joint_min = min(y for _, _, _, y in parsed_assertions)
     joint_yield_min = float(spec.get("joint_yield_min_pct", default_joint_min))
     joint_passed = joint_yield_pct >= joint_yield_min - 1e-9
-    corners_passed = len(corner_failures) == 0
+    corners_passed = len(corner_failures) == 0 if corner_records else (not params_cfg or not include_corners)
     if not joint_passed or not corners_passed:
         any_failed = True
 
@@ -368,6 +466,8 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
         "ngspice": ngspice,
         "seed": seed,
         "total_runs": total_runs,
+        "mc_runs": len(mc_records),
+        "corner_runs": len(corner_records),
         "valid_runs": valid_runs,
         "failed_sim_runs": len(run_errors),
         "metrics": metrics_summary,
@@ -375,12 +475,19 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
         "corners": {
             "included": include_corners,
             "passed": corners_passed,
+            "corners_run": len(corner_records),
+            "param_count": corner_meta["param_count"],
+            "total_vertices": corner_meta["total_vertices"],
+            "vertices_enumerated": corner_meta["vertices_enumerated"],
+            "missing_vertices": corner_meta["missing_vertices"],
+            "full_2k_enumerated": corner_meta["full_2k_enumerated"],
             "failure_count": len(corner_failures),
             "failures_sample": corner_failures[:10],
         },
         "joint_yield": {
+            "scope": "mc_only" if mc_records else "all_runs",
             "pass_count": joint_pass_cnt,
-            "total_runs": total_runs,
+            "total_runs": eval_total,
             "yield_pct": joint_yield_pct,
             "yield_min_pct": joint_yield_min,
             "passed": joint_passed,
@@ -534,6 +641,7 @@ def main() -> int:
     parser.add_argument("--input", type=Path, help="Path to .sim.json specification")
     parser.add_argument("--ngspice", help="Optional explicit ngspice binary path")
     parser.add_argument("--timeout", type=int, default=30, help="Per-run ngspice timeout in seconds (default: 30)")
+    parser.add_argument("--strict", action="store_true", help="Fail closed (exit 4) if k>5 prevents full 2^k vertex enumeration or corners disabled")
     parser.add_argument("--self-test", action="store_true", help="Run generic ngspice startup + opposite-corner self-tests")
     args = parser.parse_args()
 
@@ -549,7 +657,7 @@ def main() -> int:
         print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read spec JSON: {exc}"}))
         return EXIT_VALIDATION_INCOMPLETE
 
-    rc, result = run_monte_carlo(spec, ngspice_bin=args.ngspice, timeout_s=args.timeout)
+    rc, result = run_monte_carlo(spec, ngspice_bin=args.ngspice, timeout_s=args.timeout, strict=args.strict)
     print(json.dumps(result, indent=2))
     return rc
 

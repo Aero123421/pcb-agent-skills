@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
-"""Real-Gerber manufacturing geometry, zone-fill & stackup gate powered by gerbonara + shapely + rtree (v4.0.0).
+"""Real-Gerber manufacturing geometry, zone-fill & stackup gate powered by gerbonara + shapely + rtree (v4.1.0).
 
 Audits the ACTUAL exported Gerber ZIP or folder:
-  1. `.gbrjob` LayerNumber & L1..LN vs Gerber X2 `%TF.FileFunction` stackup consistency.
+  1. `.gbrjob` LayerNumber & L1..LN vs Gerber X2 `%TF.FileFunction` stackup consistency + duplicate-layer guard.
   2. Unfilled-Zone / Missing-Plane Gerber Detection (`UNFILLED_ZONE_GERBER`, exit 3):
-       - Inspects real copper `Region` polygon fill area on every copper layer.
+       - Converts every `gerbonara` `Region.outline` (including curved arc edges & inch-to-mm scaling) into
+         exact Shapely polygons (NEVER coarse bounding boxes!) and composites dark/clear polarity (`LPD`/`LPC`).
        - If `--pcb` is given, cross-checks every layer containing a non-keepout `(zone ...)` in `.kicad_pcb`
-         to guarantee the shipped Gerber actually contains poured copper (blocks unfilled-zone Gerbers!).
+         (and fails closed with exit 4 if explicit `--pcb` is unreadable/missing).
        - Even without `--pcb`, flags any 4L+ inner reference plane (`L2`) containing zero poured Region copper.
-  3. Accurate Gerber Clear Polarity (`LPC`/`LPD`) compositing on silkscreen & copper so cleared silk is
-     never falsely flagged as overlapping mask openings.
+  3. Accurate Gerber Clear Polarity (`LPC`/`LPD`) compositing on silkscreen, soldermask & copper.
   4. Real remaining solder-mask dam width between adjacent mask openings:
        - 1 oz green/red/yellow/blue/purple: >= 0.10 mm
        - 1 oz black/white/matte_black/matte_green: >= 0.13 mm
        - 2 oz all colors: >= 0.20 mm
   5. Zero silkscreen-on-solder-mask-opening overlap + silkscreen >= 0.15 mm stroke / >= 1.00 mm height.
-  6. Plated through-hole (Excellon `.drl`) minimum copper annular ring audit (2L >= 0.18 mm, 4L+ >= 0.13 mm).
+  6. Plated through-hole & routed-slot (Excellon `.drl` `Flash` + `G85` `Line`) minimum copper annular ring
+     audit across ALL plated diameters (no naive `<= 0.45 mm` skip!) on L1 & bottom copper layers
+     (2L >= 0.18 mm, 4L+ >= 0.13 mm). Fails closed (`exit 4`) on unparseable Excellon files.
 
 Semantic exit codes:
     0 = PASS (all Gerber X2, zone-fill, mask dam, annular ring, and silkscreen checks passed)
     1 = TOOL_MISSING_FAIL_CLOSED (`gerbonara`, `shapely`, or `rtree` not installed)
     3 = DESIGN_VIOLATION (unfilled zone Gerber, stackup mismatch, narrow mask dam, thin annular ring, silk defect)
-    4 = VALIDATION_INCOMPLETE (missing/corrupt Gerber ZIP or no Gerber files found)
+    4 = VALIDATION_INCOMPLETE (missing/corrupt Gerber/Excellon, duplicate layer files, unreadable --pcb, oversized ZIP)
 """
 
 from __future__ import annotations
@@ -41,6 +43,8 @@ EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
+
+MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap per archive member
 
 try:
     from gerbonara import ExcellonFile, GerberFile
@@ -64,63 +68,154 @@ def min_mask_dam_mm(copper_oz: float, mask_color: str) -> float:
     return 0.10
 
 
-def _aperture_width_mm(ap: Any) -> float:
+def _unit_scale_mm(obj: Any) -> float:
+    u = str(getattr(obj, "unit", "mm") or "mm").strip().lower()
+    if u in ("in", "inch", "inches"):
+        return 25.4
+    return 1.0
+
+
+def _aperture_width_mm(ap: Any, scale: float = 1.0) -> float:
     if ap is None:
         return 0.0
+    ap_scale = _unit_scale_mm(ap) if getattr(ap, "unit", None) is not None else scale
     if hasattr(ap, "diameter") and ap.diameter is not None:
-        return float(ap.diameter)
+        return float(ap.diameter) * ap_scale
     w = getattr(ap, "w", None)
     h = getattr(ap, "h", None)
     if w is not None and h is not None:
-        return float(min(w, h))
+        return float(min(w, h)) * ap_scale
     bb = ap.bounding_box() if hasattr(ap, "bounding_box") else None
     if bb:
-        return float(min(abs(bb[1][0] - bb[0][0]), abs(bb[1][1] - bb[0][1])))
+        return float(min(abs(bb[1][0] - bb[0][0]), abs(bb[1][1] - bb[0][1]))) * ap_scale
     return 0.0
+
+
+def _sample_arc_pts(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    cx_rel: float,
+    cy_rel: float,
+    clockwise: bool,
+    n_segs: int = 16,
+) -> list[tuple[float, float]]:
+    """Sample circular arc from (x1, y1) to (x2, y2) with center at (x1 + cx_rel, y1 + cy_rel)."""
+    cx = x1 + cx_rel
+    cy = y1 + cy_rel
+    r = math.hypot(x1 - cx, y1 - cy)
+    if r < 1e-9:
+        return [(x1, y1), (x2, y2)]
+    a1 = math.atan2(y1 - cy, x1 - cx)
+    a2 = math.atan2(y2 - cy, x2 - cx)
+    if clockwise:
+        delta = a2 - a1
+        if delta >= -1e-9:
+            delta -= 2.0 * math.pi
+    else:
+        delta = a2 - a1
+        if delta <= 1e-9:
+            delta += 2.0 * math.pi
+    steps = max(4, min(64, int(math.ceil(abs(delta) / (math.pi / max(4, n_segs))))))
+    pts = [(x1, y1)]
+    for k in range(1, steps):
+        ang = a1 + delta * (k / steps)
+        pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    pts.append((x2, y2))
+    return pts
+
+
+def _region_to_polygon(obj: Any, scale: float) -> Any | None:
+    """Convert a gerbonara Region (with straight and/or arc outline segments) into an exact Shapely polygon."""
+    outline = getattr(obj, "outline", None)
+    if not outline or len(outline) < 3:
+        return None
+    arc_centers = getattr(obj, "arc_centers", None) or []
+    pts: list[tuple[float, float]] = []
+
+    def _pt(item: Any) -> tuple[float, float] | None:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            return (float(item[0]) * scale, float(item[1]) * scale)
+        if hasattr(item, "p1"):
+            return (float(item.p1[0]) * scale, float(item.p1[1]) * scale)
+        return None
+
+    for idx, item in enumerate(outline):
+        p = _pt(item)
+        if p is None:
+            continue
+        if idx > 0 and idx - 1 < len(arc_centers) and arc_centers[idx - 1] is not None and pts:
+            ac = arc_centers[idx - 1]
+            # gerbonara arc_centers entries are typically (clockwise, (cx_rel, cy_rel)) or (cx_rel, cy_rel, cw)
+            cw = False
+            cx_rel = cy_rel = 0.0
+            if isinstance(ac, (tuple, list)) and len(ac) == 2 and isinstance(ac[1], (tuple, list)):
+                cw = bool(ac[0])
+                cx_rel, cy_rel = float(ac[1][0]) * scale, float(ac[1][1]) * scale
+            elif isinstance(ac, (tuple, list)) and len(ac) >= 2 and isinstance(ac[0], (int, float)):
+                cx_rel, cy_rel = float(ac[0]) * scale, float(ac[1]) * scale
+                cw = bool(ac[2]) if len(ac) >= 3 else False
+            if math.hypot(cx_rel, cy_rel) > 1e-9:
+                arc_pts = _sample_arc_pts(pts[-1][0], pts[-1][1], p[0], p[1], cx_rel, cy_rel, cw, n_segs=12)
+                pts.extend(arc_pts[1:])
+                continue
+        pts.append(p)
+
+    if len(pts) < 3:
+        return None
+    try:
+        poly = Polygon(pts)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if not poly.is_empty:
+            return poly
+    except Exception:
+        return None
+    return None
 
 
 def _obj_to_shapely(obj: Any, ignore_polarity: bool = False) -> Any | None:
     if not ignore_polarity and not getattr(obj, "polarity_dark", True):
         return None
+    scale = _unit_scale_mm(obj)
     if isinstance(obj, Flash):
         bb = obj.bounding_box()
         if bb is None:
             return None
         (x0, y0), (x1, y1) = bb
+        x0, y0, x1, y1 = float(x0) * scale, float(y0) * scale, float(x1) * scale, float(y1) * scale
         ap = getattr(obj, "aperture", None)
         if ap is not None and hasattr(ap, "diameter") and getattr(ap, "diameter", None):
-            return Point(float(obj.x), float(obj.y)).buffer(float(ap.diameter) / 2.0, quad_segs=8)
+            dia = _aperture_width_mm(ap, scale)
+            return Point(float(obj.x) * scale, float(obj.y) * scale).buffer(dia / 2.0, quad_segs=12)
         if abs(x1 - x0) < 1e-6 and abs(y1 - y0) < 1e-6:
             return None
-        return shapely_box(float(x0), float(y0), float(x1), float(y1))
+        return shapely_box(x0, y0, x1, y1)
     if isinstance(obj, Line):
-        r = max(_aperture_width_mm(getattr(obj, "aperture", None)) / 2.0, 0.005)
-        if math.hypot(obj.x2 - obj.x1, obj.y2 - obj.y1) < 1e-6:
-            return Point(float(obj.x1), float(obj.y1)).buffer(r, quad_segs=6)
-        return LineString([(float(obj.x1), float(obj.y1)), (float(obj.x2), float(obj.y2))]).buffer(r, quad_segs=4)
+        r = max(_aperture_width_mm(getattr(obj, "aperture", None), scale) / 2.0, 0.005)
+        x1, y1 = float(obj.x1) * scale, float(obj.y1) * scale
+        x2, y2 = float(obj.x2) * scale, float(obj.y2) * scale
+        if math.hypot(x2 - x1, y2 - y1) < 1e-6:
+            return Point(x1, y1).buffer(r, quad_segs=8)
+        return LineString([(x1, y1), (x2, y2)]).buffer(r, quad_segs=6)
     if isinstance(obj, Arc):
-        r = max(_aperture_width_mm(getattr(obj, "aperture", None)) / 2.0, 0.005)
-        bb = obj.bounding_box()
-        if bb:
-            (x0, y0), (x1, y1) = bb
-            return shapely_box(float(x0), float(y0), float(x1), float(y1))
-        return LineString([(float(obj.x1), float(obj.y1)), (float(obj.x2), float(obj.y2))]).buffer(r, quad_segs=4)
+        r = max(_aperture_width_mm(getattr(obj, "aperture", None), scale) / 2.0, 0.005)
+        x1, y1 = float(obj.x1) * scale, float(obj.y1) * scale
+        x2, y2 = float(obj.x2) * scale, float(obj.y2) * scale
+        cx_rel = float(getattr(obj, "cx", 0.0)) * scale
+        cy_rel = float(getattr(obj, "cy", 0.0)) * scale
+        cw = bool(getattr(obj, "clockwise", False))
+        pts = _sample_arc_pts(x1, y1, x2, y2, cx_rel, cy_rel, cw, n_segs=16)
+        return LineString(pts).buffer(r, quad_segs=6)
     if isinstance(obj, Region):
-        pts = []
-        if hasattr(obj, "outline") and obj.outline:
-            for seg in obj.outline:
-                if hasattr(seg, "p1"):
-                    pts.append((float(seg.p1[0]), float(seg.p1[1])))
-        if len(pts) >= 3:
-            poly = Polygon(pts)
-            if not poly.is_valid:
-                poly = poly.buffer(0)
-            if not poly.is_empty:
-                return poly
+        poly = _region_to_polygon(obj, scale)
+        if poly is not None:
+            return poly
         bb = obj.bounding_box()
         if bb:
             (x0, y0), (x1, y1) = bb
-            return shapely_box(float(x0), float(y0), float(x1), float(y1))
+            return shapely_box(float(x0) * scale, float(y0) * scale, float(x1) * scale, float(y1) * scale)
     return None
 
 
@@ -135,7 +230,6 @@ def _composite_polarity_geoms(objects: list[Any]) -> tuple[list[Any], bool]:
                 geoms.append(g)
         return geoms, False
 
-    # Sequential polarity compositing (handles LPD dark + LPC clear cutouts faithfully)
     active: list[Any] = []
     for obj in objects:
         g = _obj_to_shapely(obj, ignore_polarity=True)
@@ -144,7 +238,6 @@ def _composite_polarity_geoms(objects: list[Any]) -> tuple[list[Any], bool]:
         if getattr(obj, "polarity_dark", True):
             active.append(g)
         else:
-            # Subtract clear object from all prior dark geometries whose bounds intersect
             gb = g.bounds
             next_active: list[Any] = []
             for prev in active:
@@ -159,13 +252,18 @@ def _composite_polarity_geoms(objects: list[Any]) -> tuple[list[Any], bool]:
     return active, True
 
 
-def _extract_pcb_zone_layers(pcb_path: Path) -> set[str]:
-    """Return KiCad copper layer names (e.g. 'F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu') with non-keepout zones."""
+def _extract_pcb_zone_layers(pcb_path: Path) -> tuple[set[str] | None, str | None]:
+    """Return (zone_layers, error). Fails closed if explicit --pcb is missing or unreadable."""
     if not pcb_path.is_file():
-        return set()
-    txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+        return None, f"Explicit --pcb file not found: {pcb_path}"
+    try:
+        txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        return None, f"Failed to read --pcb {pcb_path}: {exc}"
+    if "(kicad_pcb" not in txt:
+        return None, f"Explicit --pcb file does not contain (kicad_pcb ...): {pcb_path}"
+
     zone_layers: set[str] = set()
-    # Match top-level (zone ...) blocks safely by counting parentheses
     idx = 0
     n = len(txt)
     while idx < n:
@@ -199,7 +297,7 @@ def _extract_pcb_zone_layers(pcb_path: Path) -> set[str]:
         if m_lays:
             for ltok in re.findall(r'"([^"]+\.Cu)"', m_lays.group(1)):
                 zone_layers.add(ltok)
-    return zone_layers
+    return zone_layers, None
 
 
 def _kicad_layer_to_lnum(layer_name: str, total_layers: int) -> str:
@@ -266,6 +364,8 @@ def _load_gerber_inputs(gerber_path: Path) -> tuple[list[tuple[str, bytes]], lis
                 for info in zf.infolist():
                     if info.is_dir():
                         continue
+                    if info.file_size > MAX_ZIP_ENTRY_BYTES:
+                        return [], [], None, f"ZIP entry '{info.filename}' exceeds {MAX_ZIP_ENTRY_BYTES} byte safety limit."
                     name = Path(info.filename).name
                     raw = zf.read(info)
                     if name.lower().endswith(".gbrjob"):
@@ -277,16 +377,24 @@ def _load_gerber_inputs(gerber_path: Path) -> tuple[list[tuple[str, bytes]], lis
         except Exception as exc:
             return [], [], None, f"Failed to read Gerber ZIP {gerber_path}: {exc}"
     elif gerber_path.is_dir():
+        root_resolved = gerber_path.resolve()
         for p in sorted(gerber_path.rglob("*")):
             if not p.is_file():
                 continue
+            try:
+                p.resolve().relative_to(root_resolved)
+            except ValueError:
+                continue  # Ignore symlinks escaping gerber_path
             name = p.name
-            if name.lower().endswith(".gbrjob"):
-                gbrjob = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-            elif name.lower().endswith(g_exts):
-                gerber_files.append((name, p.read_bytes()))
-            elif name.lower().endswith((".drl", ".xln")):
-                drill_files.append((name, p.read_bytes()))
+            try:
+                if name.lower().endswith(".gbrjob"):
+                    gbrjob = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                elif name.lower().endswith(g_exts):
+                    gerber_files.append((name, p.read_bytes()))
+                elif name.lower().endswith((".drl", ".xln")):
+                    drill_files.append((name, p.read_bytes()))
+            except Exception as exc:
+                return [], [], None, f"Failed to read Gerber file '{p}': {exc}"
     else:
         return [], [], None, f"Gerber path must be a .zip file or directory: {gerber_path}"
 
@@ -309,6 +417,15 @@ def audit_gerbers(
             "error": f"Required Python dependencies missing (gerbonara/shapely/rtree): {DEPS_ERR}",
         }
 
+    if not (math.isfinite(copper_oz) and copper_oz > 0):
+        return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid copper_oz={copper_oz}"}
+
+    pcb_zone_layers: set[str] | None = None
+    if pcb_path is not None:
+        pcb_zone_layers, pcb_err = _extract_pcb_zone_layers(pcb_path)
+        if pcb_err:
+            return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": pcb_err}
+
     raw_files, drill_files, gbrjob, err = _load_gerber_inputs(gerber_path)
     if err:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": err}
@@ -320,8 +437,10 @@ def audit_gerbers(
     copper_layers: dict[str, tuple[str, GerberFile]] = {}
     mask_files: dict[str, GerberFile] = {}
     silk_files: dict[str, GerberFile] = {}
+    profile_gf: GerberFile | None = None
     has_profile = False
     x2_map: dict[str, Any] = {}
+    duplicate_layers: list[dict[str, str]] = []
 
     for fname, data in raw_files:
         try:
@@ -335,18 +454,41 @@ def audit_gerbers(
         role, tag = _classify_layer(fname, attrs)
         x2_map[fname] = {"role": role, "tag": tag, "x2_file_function": list(attrs[".FileFunction"]) if ".FileFunction" in attrs else None}
         if role == "copper":
+            if tag in copper_layers:
+                duplicate_layers.append({"role": role, "tag": tag, "existing": copper_layers[tag][0], "duplicate": fname})
             copper_layers[tag] = (fname, gf)
         elif role == "soldermask" and tag in ("Top", "Bot"):
+            if tag in mask_files:
+                duplicate_layers.append({"role": role, "tag": tag, "duplicate": fname})
             mask_files[tag] = gf
         elif role == "silkscreen" and tag in ("Top", "Bot"):
+            if tag in silk_files:
+                duplicate_layers.append({"role": role, "tag": tag, "duplicate": fname})
             silk_files[tag] = gf
         elif role == "profile":
             has_profile = True
+            profile_gf = gf
+
+    if duplicate_layers:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "code": "DUPLICATE_GERBER_LAYER",
+            "duplicates": duplicate_layers,
+            "error": f"Archive/folder contains duplicate Gerber files for the same layer: {duplicate_layers}",
+        }
 
     n_copper = len(copper_layers)
-    # Normalize "Bot" tag to f"L{n_copper}"
     if "Bot" in copper_layers and f"L{n_copper}" not in copper_layers:
         copper_layers[f"L{n_copper}"] = copper_layers.pop("Bot")
+
+    # Compute approximate board area from Profile Gerber (for sanity reporting)
+    board_area_mm2: float | None = None
+    if profile_gf is not None:
+        p_geoms, _ = _composite_polarity_geoms(profile_gf.objects)
+        if p_geoms:
+            pu = unary_union(p_geoms)
+            bx0, by0, bx1, by1 = pu.bounds
+            board_area_mm2 = round((bx1 - bx0) * (by1 - by0), 2)
 
     # 1. .gbrjob vs actual Gerber X2 stackup consistency
     if not has_profile:
@@ -386,28 +528,33 @@ def audit_gerbers(
                     }
                 )
 
-    # 2. Unfilled-Zone / Missing-Plane Copper Gerber Audit (CRITICAL v4 gate!)
+    # 2. Unfilled-Zone / Missing-Plane Copper Gerber Audit (using TRUE polygons + polarity compositing!)
     zone_layer_stats: dict[str, dict[str, Any]] = {}
     for ltag, (fname, gf) in sorted(copper_layers.items()):
-        region_objs = [o for o in gf.objects if isinstance(o, Region) and getattr(o, "polarity_dark", True)]
-        region_area = 0.0
-        for ro in region_objs:
-            rg = _obj_to_shapely(ro)
-            if rg is not None and not rg.is_empty:
-                region_area += float(rg.area)
+        region_all = [o for o in gf.objects if isinstance(o, Region)]
+        dark_regions = [o for o in region_all if getattr(o, "polarity_dark", True)]
+        # Composite all Region dark+clear objects (plus any clear cutouts on copper layer)
+        region_and_clear = [o for o in gf.objects if isinstance(o, Region) or not getattr(o, "polarity_dark", True)]
+        eff_region_geoms, had_cu_clear = _composite_polarity_geoms(region_and_clear)
+        if eff_region_geoms:
+            merged_cu = unary_union(eff_region_geoms)
+            region_area = float(merged_cu.area)
+        else:
+            region_area = 0.0
         zone_layer_stats[ltag] = {
             "file": fname,
             "total_objects": len(gf.objects),
-            "region_count": len(region_objs),
+            "region_count": len(dark_regions),
             "region_area_mm2": round(region_area, 2),
+            "clear_polarity_composited": had_cu_clear,
+            "fill_pct_of_board_bbox": round(100.0 * region_area / board_area_mm2, 1) if board_area_mm2 and board_area_mm2 > 0 else None,
         }
 
     expected_zone_ltags: set[str] = set()
-    if pcb_path and pcb_path.is_file():
-        for klay in _extract_pcb_zone_layers(pcb_path):
+    if pcb_zone_layers is not None:
+        for klay in pcb_zone_layers:
             expected_zone_ltags.add(_kicad_layer_to_lnum(klay, n_copper))
     elif n_copper >= 4 and "L2" in copper_layers:
-        # On 4L+ boards without --pcb, L2 is the primary GND reference plane: if it has 0 regions and few traces, flag it!
         l2_st = zone_layer_stats["L2"]
         if l2_st["region_count"] == 0 and l2_st["total_objects"] < 25:
             expected_zone_ltags.add("L2")
@@ -430,7 +577,7 @@ def audit_gerbers(
                 }
             )
 
-    # 3. Solder-mask dam width + 4. Silkscreen-on-mask-opening (with LPC clear-polarity compositing)
+    # 3. Solder-mask dam width + 4. Silkscreen-on-mask-opening (with exact polygon & LPC clear-polarity compositing)
     mask_stats: dict[str, Any] = {}
     silk_stats: dict[str, Any] = {}
 
@@ -493,7 +640,7 @@ def audit_gerbers(
                 if not getattr(obj, "polarity_dark", True):
                     continue
                 if isinstance(obj, (Line, Arc)):
-                    w_mm = _aperture_width_mm(getattr(obj, "aperture", None))
+                    w_mm = _aperture_width_mm(getattr(obj, "aperture", None), _unit_scale_mm(obj))
                     if 0.0 < w_mm < min_silk_stroke_mm - 1e-4:
                         thin_strokes.append({"width_mm": round(w_mm, 4), "required_min_mm": min_silk_stroke_mm})
 
@@ -584,52 +731,105 @@ def audit_gerbers(
                     }
                 )
 
-    # 5. Excellon PTH annular ring check (if plated drill file + L1 copper present)
+    # 5. Excellon PTH round-hole & G85 routed-slot annular ring check (NO <=0.45 mm skip, checks L1 & Bot!)
     min_ring = 0.18 if n_copper <= 2 else 0.13
+    min_via_ring = 0.10 if n_copper >= 4 else 0.125
     pth_ring_violations: list[dict[str, Any]] = []
-    if drill_files and "L1" in copper_layers:
-        l1_flashes = [o for o in copper_layers["L1"][1].objects if isinstance(o, Flash) and getattr(o, "polarity_dark", True)]
-        l1_idx = rtree_index.Index()
-        l1_bbs = []
-        for i, fl in enumerate(l1_flashes):
-            bb = fl.bounding_box()
-            if bb:
-                rect = (float(bb[0][0]), float(bb[0][1]), float(bb[1][0]), float(bb[1][1]))
-                l1_bbs.append((fl, rect))
-                l1_idx.insert(len(l1_bbs) - 1, rect)
+    pth_missing_pad_violations: list[dict[str, Any]] = []
+    drills_audited = 0
+
+    outer_cu_tags = [t for t in ("L1", f"L{n_copper}") if t in copper_layers]
+    if drill_files and outer_cu_tags:
+        layer_cu_geoms: dict[str, tuple[list[Any], Any]] = {}
+        for ltag in outer_cu_tags:
+            cu_geoms, _ = _composite_polarity_geoms(copper_layers[ltag][1].objects)
+            cidx = rtree_index.Index()
+            for ci, cg in enumerate(cu_geoms):
+                cidx.insert(ci, cg.bounds)
+            layer_cu_geoms[ltag] = (cu_geoms, cidx)
 
         for dname, draw in drill_files:
             if "npth" in dname.lower():
                 continue
             try:
                 ef = ExcellonFile.from_string(draw.decode("utf-8", errors="replace"), filename=dname)
-            except Exception:
-                continue
+            except Exception as exc:
+                return EXIT_VALIDATION_INCOMPLETE, {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "code": "EXCELLON_PARSE_ERROR",
+                    "error": f"Failed to parse Excellon drill file '{dname}': {exc}",
+                }
             for obj in ef.objects:
-                if not isinstance(obj, Flash):
+                ap = getattr(obj, "aperture", None)
+                if getattr(ap, "plated", None) is False:
                     continue
-                dia = _aperture_width_mm(getattr(obj, "aperture", None))
-                if dia <= 0.45:  # skip standard small vias (checked by DRC)
+                scale = _unit_scale_mm(obj)
+                dia = _aperture_width_mm(ap, scale)
+                if dia <= 0.0:
                     continue
-                hx, hy = float(obj.x), float(obj.y)
-                for ci in l1_idx.intersection((hx - 0.1, hy - 0.1, hx + 0.1, hy + 0.1)):
-                    fl, rect = l1_bbs[ci]
-                    if math.hypot(float(fl.x) - hx, float(fl.y) - hy) < 0.05:
-                        pad_min_dim = min(rect[2] - rect[0], rect[3] - rect[1])
-                        ring = (pad_min_dim - dia) / 2.0
-                        if ring < min_ring - 1e-4:
-                            pth_ring_violations.append(
-                                {
-                                    "drill_file": dname,
-                                    "at": [round(hx, 3), round(hy, 3)],
-                                    "drill_mm": round(dia, 3),
-                                    "pad_min_mm": round(pad_min_dim, 3),
-                                    "annular_ring_mm": round(ring, 3),
-                                    "required_min_mm": min_ring,
-                                }
-                            )
-                        break
+                hole_r = dia / 2.0
+                if isinstance(obj, Flash):
+                    hx, hy = float(obj.x) * scale, float(obj.y) * scale
+                    hole_geom = Point(hx, hy).buffer(hole_r, quad_segs=12)
+                    hole_kind = "round"
+                    hole_loc = [round(hx, 3), round(hy, 3)]
+                elif isinstance(obj, Line):
+                    x1, y1 = float(obj.x1) * scale, float(obj.y1) * scale
+                    x2, y2 = float(obj.x2) * scale, float(obj.y2) * scale
+                    hole_geom = LineString([(x1, y1), (x2, y2)]).buffer(hole_r, quad_segs=10)
+                    hole_kind = "slot"
+                    hole_loc = [round(0.5 * (x1 + x2), 3), round(0.5 * (y1 + y2), 3)]
+                else:
+                    continue
 
+                drills_audited += 1
+                req_r = min_via_ring if (hole_kind == "round" and dia <= 0.35) else min_ring
+                hb = hole_geom.bounds
+                search_b = (hb[0] - req_r - 0.5, hb[1] - req_r - 0.5, hb[2] + req_r + 0.5, hb[3] + req_r + 0.5)
+
+                for ltag, (cu_geoms, cidx) in layer_cu_geoms.items():
+                    cand_ids = list(cidx.intersection(search_b))
+                    nearby = [cu_geoms[ci] for ci in cand_ids if cu_geoms[ci].intersects(hole_geom)]
+                    if not nearby:
+                        pth_missing_pad_violations.append(
+                            {
+                                "drill_file": dname,
+                                "layer": ltag,
+                                "kind": hole_kind,
+                                "at": hole_loc,
+                                "drill_mm": round(dia, 3),
+                            }
+                        )
+                        continue
+                    cu_union = unary_union(nearby)
+                    # Exact minimum radial copper annular ring around the hole/slot boundary:
+                    # distance from hole exterior boundary to copper exterior boundary (0 if hole protrudes outside copper!)
+                    if not cu_union.contains(hole_geom.buffer(-1e-4)):
+                        ring = 0.0
+                    else:
+                        ring = float(hole_geom.boundary.distance(cu_union.boundary))
+                    if ring < req_r - 1e-3:
+                        pth_ring_violations.append(
+                            {
+                                "drill_file": dname,
+                                "layer": ltag,
+                                "kind": hole_kind,
+                                "at": hole_loc,
+                                "drill_mm": round(dia, 3),
+                                "annular_ring_mm": round(ring, 3),
+                                "required_min_mm": req_r,
+                            }
+                        )
+
+    if pth_missing_pad_violations:
+        violations.append(
+            {
+                "code": "PTH_MISSING_COPPER_PAD",
+                "count": len(pth_missing_pad_violations),
+                "samples": pth_missing_pad_violations[:10],
+                "detail": f"Detected {len(pth_missing_pad_violations)} plated hole(s)/slot(s) with no copper land on an outer layer.",
+            }
+        )
     if pth_ring_violations:
         violations.append(
             {
@@ -637,7 +837,7 @@ def audit_gerbers(
                 "count": len(pth_ring_violations),
                 "required_min_mm": min_ring,
                 "samples": pth_ring_violations[:10],
-                "detail": f"Detected {len(pth_ring_violations)} plated through-hole(s) with annular ring < {min_ring:.2f} mm.",
+                "detail": f"Detected {len(pth_ring_violations)} plated through-hole(s)/slot(s) with insufficient copper annular ring.",
             }
         )
 
@@ -649,6 +849,8 @@ def audit_gerbers(
         "mask_color": mask_color,
         "required_mask_dam_mm": req_dam,
         "copper_layers_found": n_copper,
+        "board_bbox_area_mm2": board_area_mm2,
+        "drills_audited": drills_audited,
         "has_profile": has_profile,
         "gbrjob_present": gbrjob is not None,
         "zone_layer_stats": zone_layer_stats,
@@ -669,6 +871,9 @@ def _make_gerber_zip(
     silk_on_mask: bool,
     include_l2_fill: bool = True,
     use_clear_silk_cutout: bool = False,
+    l_shaped_l2_fill: bool = False,
+    drill_file_text: str | None = None,
+    extra_cu_pads: str = "",
 ) -> None:
     x2_um = int(round((1.0 + mask_gap_mm) * 1_000_000))
     f_mask = (
@@ -677,17 +882,31 @@ def _make_gerber_zip(
         f"X{x2_um}Y0D03*\nM02*\n"
     )
     b_mask = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Soldermask,Bot*%\nM02*\n"
-    f_cu = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n%ADD10C,0.25*%\nG01*\nD10*\nX0Y0D02*\nX5000000Y0D01*\nM02*\n"
-    l2_fill = (
-        "G36*\nX-4000000Y-4000000D02*\nX9000000Y-4000000D01*\nX9000000Y9000000D01*\n"
-        "X-4000000Y9000000D01*\nX-4000000Y-4000000D01*\nG37*\n"
-        if include_l2_fill
-        else ""
+    f_cu = (
+        "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n"
+        "%ADD10C,0.25*%\nG01*\nD10*\nX0Y0D02*\nX5000000Y0D01*\n"
+        f"{extra_cu_pads}M02*\n"
     )
+    if l_shaped_l2_fill:
+        # L-shaped concave region: 10x10 bbox (100 mm^2) with exact polygon area = 36 mm^2!
+        l2_fill = (
+            "G36*\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y2000000D01*\n"
+            "X2000000Y2000000D01*\nX2000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\nG37*\n"
+        )
+    elif include_l2_fill:
+        l2_fill = (
+            "G36*\nX-4000000Y-4000000D02*\nX9000000Y-4000000D01*\nX9000000Y9000000D01*\n"
+            "X-4000000Y9000000D01*\nX-4000000Y-4000000D01*\nG37*\n"
+        )
+    else:
+        l2_fill = ""
     in1_cu = f"%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L2,Inr*%\n%ADD10C,0.25*%\nG01*\n{l2_fill}M02*\n"
     in2_cu = f"%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L3,Inr*%\n%ADD10C,0.25*%\nG01*\n{l2_fill}M02*\n"
     b_tag = f"L{gbrjob_layers}" if gbrjob_layers in (2, 4) else "L2"
-    b_cu = f"%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,{b_tag},Bot*%\n%ADD10C,0.25*%\nG01*\nD10*\nX0Y0D02*\nX5000000Y0D01*\nM02*\n"
+    b_cu = (
+        f"%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,{b_tag},Bot*%\n"
+        f"%ADD10C,0.25*%\nG01*\nD10*\nX0Y0D02*\nX5000000Y0D01*\n{extra_cu_pads}M02*\n"
+    )
     profile = (
         "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n%ADD10C,0.10*%\nG01*\nD10*\n"
         "X-5000000Y-5000000D02*\nX10000000Y-5000000D01*\nX10000000Y10000000D01*\nX-5000000Y10000000D01*\nX-5000000Y-5000000D01*\nM02*\n"
@@ -718,6 +937,8 @@ def _make_gerber_zip(
         zf.writestr("board-B_Mask.gbr", b_mask)
         zf.writestr("board-F_Silkscreen.gbr", f_silk)
         zf.writestr("board-Edge_Cuts.gbr", profile)
+        if drill_file_text is not None:
+            zf.writestr("board-PTH.drl", drill_file_text)
 
 
 def run_self_test() -> int:
@@ -725,47 +946,70 @@ def run_self_test() -> int:
         print(json.dumps({"self_test": "FAIL", "error": DEPS_ERR}))
         return EXIT_TOOL_MISSING
 
-    with tempfile.TemporaryDirectory(prefix="fab_geom_v4_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="fab_geom_v41_test_") as td:
         root = Path(td)
         clean_zip = root / "clean_4l.zip"
+        lshape_zip = root / "lshape_4l.zip"
         unfilled_zip = root / "unfilled_4l.zip"
         clear_silk_zip = root / "clear_silk_2l.zip"
         bad_zip = root / "bad_gerbers.zip"
+        slot_ok_zip = root / "slot_ok_4l.zip"
+        slot_thin_zip = root / "slot_thin_4l.zip"
 
-        # 1. Clean 4L filled-zone ZIP -> PASS (0)
         _make_gerber_zip(clean_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, include_l2_fill=True)
-        # 2. 4L with UNFILLED L2 GND plane -> MUST FAIL with UNFILLED_ZONE_GERBER (3)!
+        # Concave L-shape polygon area MUST be 36.0 mm^2 (NOT 100.0 mm^2 bbox!)
+        _make_gerber_zip(lshape_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, l_shaped_l2_fill=True)
         _make_gerber_zip(unfilled_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, include_l2_fill=False)
-        # 3. 2L with silk line cleared over mask pad by %LPC*% -> MUST PASS (0)!
         _make_gerber_zip(clear_silk_zip, gbrjob_layers=2, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=True, use_clear_silk_cutout=True)
-        # 4. Defective ZIP: narrow dam + silk-on-mask + thin stroke
         _make_gerber_zip(bad_zip, gbrjob_layers=2, mask_gap_mm=0.06, silk_stroke_mm=0.10, silk_on_mask=True)
 
+        # Plated G85 slot (0.8mm tool from x=2 to x=4, y=6) + small 0.30mm plated via at (8, 6)
+        drl = "M48\nMETRIC,TZ\nT1C0.300\nT2C0.800\n%\nT1\nX8.0Y6.0\nT2\nX2.0Y6.0G85X4.0Y6.0\nM30\n"
+        # Good pads: 0.60mm pad for 0.30mm via (0.15mm ring >= 0.10mm) and 3.6x1.6mm obround/rect pad for 2.8x0.8mm slot (0.40mm ring >= 0.13mm)
+        cu_good = "%ADD20C,0.60*%\n%ADD21R,3.60X1.60*%\nD20*\nX8000000Y6000000D03*\nD21*\nX3000000Y6000000D03*\n"
+        # Thin pads: 0.36mm pad for 0.30mm via (0.03mm ring < 0.10mm!) + 2.9x0.9mm pad for 2.8x0.8mm slot (0.05mm ring < 0.13mm!)
+        cu_thin = "%ADD20C,0.36*%\n%ADD21R,2.90X0.90*%\nD20*\nX8000000Y6000000D03*\nD21*\nX3000000Y6000000D03*\n"
+        _make_gerber_zip(slot_ok_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, drill_file_text=drl, extra_cu_pads=cu_good)
+        _make_gerber_zip(slot_thin_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, drill_file_text=drl, extra_cu_pads=cu_thin)
+
         rc_clean, _ = audit_gerbers(clean_zip, copper_oz=1.0, mask_color="green")
+        rc_lshape, out_lshape = audit_gerbers(lshape_zip, copper_oz=1.0, mask_color="green")
+        l2_area = out_lshape["zone_layer_stats"]["L2"]["region_area_mm2"]
         rc_unfilled, out_unfilled = audit_gerbers(unfilled_zip, copper_oz=1.0, mask_color="green")
         rc_clear, _ = audit_gerbers(clear_silk_zip, copper_oz=1.0, mask_color="green")
         rc_bad, out_bad = audit_gerbers(bad_zip, copper_oz=1.0, mask_color="green")
+        rc_slot_ok, out_slot_ok = audit_gerbers(slot_ok_zip, copper_oz=1.0, mask_color="green")
+        rc_slot_thin, out_slot_thin = audit_gerbers(slot_thin_zip, copper_oz=1.0, mask_color="green")
 
         unfilled_codes = {v["code"] for v in out_unfilled["violations"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
+        thin_codes = {v["code"] for v in out_slot_thin["violations"]}
         ok = (
             rc_clean == EXIT_PASS
+            and rc_lshape == EXIT_PASS
+            and abs(l2_area - 36.0) < 0.2
             and rc_unfilled == EXIT_DESIGN_VIOLATION
             and "UNFILLED_ZONE_GERBER" in unfilled_codes
             and rc_clear == EXIT_PASS
             and rc_bad == EXIT_DESIGN_VIOLATION
             and {"SOLDER_MASK_DAM_TOO_NARROW", "SILK_ON_MASK_OPENING", "SILK_STROKE_TOO_THIN"}.issubset(bad_codes)
+            and rc_slot_ok == EXIT_PASS
+            and out_slot_ok["drills_audited"] == 2
+            and rc_slot_thin == EXIT_DESIGN_VIOLATION
+            and "PTH_ANNULAR_RING_INSUFFICIENT" in thin_codes
         )
         print(
             json.dumps(
                 {
                     "self_test": "PASS" if ok else "FAIL",
                     "clean_4l_rc": rc_clean,
+                    "lshape_polygon_area_mm2": l2_area,
                     "unfilled_zone_rc": rc_unfilled,
                     "unfilled_codes": sorted(unfilled_codes),
                     "clear_polarity_silk_rc": rc_clear,
                     "bad_rc": rc_bad,
-                    "bad_codes": sorted(bad_codes),
+                    "slot_and_small_drill_ok_rc": rc_slot_ok,
+                    "slot_and_small_drill_thin_rc": rc_slot_thin,
                 },
                 indent=2,
             )
@@ -775,13 +1019,13 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Real-Gerber manufacturing geometry, zone-fill & stackup gate (v4)."
+        description="Real-Gerber manufacturing geometry, zone-fill & stackup gate (v4.1)."
     )
     parser.add_argument("--gerber", type=Path, help="Path to Gerber .zip archive or extracted directory")
     parser.add_argument("--pcb", type=Path, help="Optional .kicad_pcb to cross-check declared zone layers against shipped Gerbers")
     parser.add_argument("--copper-oz", type=float, default=1.0, help="Outer copper weight in oz (default: 1.0)")
     parser.add_argument("--mask-color", default="green", help="Solder mask color (default: green)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v4 zone-fill, LPC clear-polarity & mask dam self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v4.1 polygon, slot, zone-fill & LPC self-tests")
     args = parser.parse_args()
 
     if args.self_test:

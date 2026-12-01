@@ -57,15 +57,75 @@ QUANTITATIVE_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Structured pin-table row: single-column OR multi-column pdftotext -layout pin tables
-PIN_TABLE_ROW_RE = re.compile(
+# Page footer / header noise detector (blocks e.g. "AP2112 ... 1 of 18 ... June 2017" from matching pin tables!)
+PAGE_FOOTER_NOISE_RE = re.compile(
     r"(?:"
-    r"^\s*(?:Pin\s*)?(?:\d{1,3}|[A-Z]\d{1,2})\s+[A-Z0-9_/+\-]{2,20}\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b"
-    r"|^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+\-]{2,20}"
-    r"|\b\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\s+\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\b"
+    r"\b\d{1,3}\s+of\s+\d{1,3}\b"
+    r"|\bpage\s+\d{1,3}\b"
+    r"|©|\bcopyright\b"
+    r"|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:19|20)\d\d\b"
+    r"|\brev(?:ision)?\.?\s*[a-z0-9.\-]+\b"
+    r"|\bwww\.[a-z0-9.\-]+"
     r")",
     re.IGNORECASE,
 )
+
+NON_PIN_NAME_STOPWORDS = {
+    "OF", "PAGE", "REV", "TO", "IN", "ON", "AT", "BY", "FOR", "THE", "AND", "OR",
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    "JUNE", "JULY", "MARCH", "APRIL", "TABLE", "FIGURE", "SECTION", "NOTE", "NOTES",
+    "TYP", "MIN", "MAX", "NOM", "PIN", "PINS", "NAME", "TYPE", "DESCRIPTION", "FUNCTION",
+}
+
+# Structured pin-table row: single-column OR multi-column pdftotext -layout pin tables
+PIN_TABLE_SINGLE_RE = re.compile(
+    r"^\s*(?:Pin\s*)?(\d{1,3}|[A-Z]\d{1,2})\s+([A-Z0-9_/+\-#~]{2,20})\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b",
+    re.IGNORECASE,
+)
+PIN_TABLE_COLON_RE = re.compile(
+    r"^\s*Pin\s+(\d{1,3})\s*[:\-]\s*([A-Z0-9_/+\-#~]{2,20})\b",
+    re.IGNORECASE,
+)
+PIN_TABLE_MULTI_RE = re.compile(
+    r"(?:^|\s)(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})\s+(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})(?:\s|$)",
+    re.IGNORECASE,
+)
+
+PIN_TABLE_ROW_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:Pin\s*)?(?:\d{1,3}|[A-Z]\d{1,2})\s+[A-Z0-9_/+\-#~]{2,20}\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b"
+    r"|^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+\-#~]{2,20}"
+    r"|(?:^|\s)\d{1,3}\s+[A-Z][A-Z0-9_/+\-#~]{1,16}\s+\d{1,3}\s+[A-Z][A-Z0-9_/+\-#~]{1,16}(?:\s|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _extract_pin_numbers_from_row(line: str) -> list[str]:
+    """Return extracted pin numbers from a validated pin-table row, or [] if line is footer/prose noise."""
+    if PAGE_FOOTER_NOISE_RE.search(line):
+        return []
+    m = PIN_TABLE_SINGLE_RE.search(line)
+    if m:
+        pnum, pname = m.group(1).upper(), m.group(2).upper()
+        if pname not in NON_PIN_NAME_STOPWORDS and not re.fullmatch(r"\d+", pname):
+            return [pnum]
+    m = PIN_TABLE_COLON_RE.search(line)
+    if m:
+        pnum, pname = m.group(1).upper(), m.group(2).upper()
+        if pname not in NON_PIN_NAME_STOPWORDS and not re.fullmatch(r"\d+", pname):
+            return [pnum]
+    m = PIN_TABLE_MULTI_RE.search(line)
+    if m:
+        p1, n1, p2, n2 = m.group(1).upper(), m.group(2).upper(), m.group(3).upper(), m.group(4).upper()
+        if (
+            n1 not in NON_PIN_NAME_STOPWORDS
+            and n2 not in NON_PIN_NAME_STOPWORDS
+            and not re.fullmatch(r"\d+", n1)
+            and not re.fullmatch(r"\d+", n2)
+        ):
+            return [p1, p2]
+    return []
 
 # Bare heading detector (section titles without quantitative data)
 BARE_HEADING_RE = re.compile(
@@ -206,11 +266,15 @@ def index_pages_and_lines(text: str) -> list[tuple[int, int, str]]:
 def _is_grounded_evidence_line(line: str, require_quantitative: bool, allow_pin_table: bool) -> bool:
     if not require_quantitative:
         return True
+    if allow_pin_table:
+        if _extract_pin_numbers_from_row(line):
+            return True
+        # Exposed pad mention with explicit dimension (e.g. "Exposed pad 2.0 mm x 2.0 mm")
+        if re.search(r"exposed\s+(?:thermal\s+)?pad", line, re.IGNORECASE) and QUANTITATIVE_VALUE_RE.search(line):
+            return True
+        return False
     if QUANTITATIVE_VALUE_RE.search(line):
         return True
-    if allow_pin_table and PIN_TABLE_ROW_RE.search(line):
-        return True
-    # Explicitly reject bare headings or prose lacking quantitative units/pin table rows
     if BARE_HEADING_RE.match(line):
         return False
     return False
@@ -263,10 +327,17 @@ def extract_facts(
     facts_out: dict[str, Any] = {}
 
     for key, fdef in fact_defs.items():
-        compiled = [re.compile(pat, re.IGNORECASE) for pat in fdef.get("patterns", [])]
+        try:
+            compiled = [re.compile(pat, re.IGNORECASE) for pat in fdef.get("patterns", [])]
+        except re.error as exc:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "error": f"Invalid custom regex pattern in fact '{key}': {exc}",
+            }
         req_quant = bool(fdef.get("require_quantitative", True))
         allow_pin = bool(fdef.get("allow_pin_table", False))
         matches: list[dict[str, Any]] = []
+        distinct_pins: set[str] = set()
         rejected_headings: list[dict[str, Any]] = []
         seen_lines: set[int] = set()
 
@@ -276,6 +347,8 @@ def extract_facts(
             if any(rx.search(line_text) for rx in compiled):
                 seen_lines.add(line_num)
                 if _is_grounded_evidence_line(line_text, req_quant, allow_pin):
+                    row_pins = _extract_pin_numbers_from_row(line_text) if allow_pin else []
+                    distinct_pins.update(row_pins)
                     matches.append(
                         {
                             "page": page_num,
@@ -291,16 +364,20 @@ def extract_facts(
                             "page": page_num,
                             "line": line_num,
                             "quote": line_text.strip()[:160],
-                            "reason": "Matched keyword/heading without quantitative value+unit or pin-table row",
+                            "reason": "Matched keyword/heading or page footer without quantitative value+unit or valid pin-table row",
                         }
                     )
 
         min_req_matches = int(fdef.get("min_matches", 1))
-        if len(matches) >= min_req_matches:
+        enough_evidence = (len(matches) >= min_req_matches) and (
+            not allow_pin or len(distinct_pins) >= min_req_matches
+        )
+        if enough_evidence:
             facts_out[key] = {
                 "status": "VERIFIED",
                 "description": fdef.get("description", ""),
                 "match_count": len(matches),
+                **({"distinct_pins_found": sorted(distinct_pins)} if allow_pin else {}),
                 "matches": matches,
             }
         elif len(matches) > 0:
@@ -308,10 +385,12 @@ def extract_facts(
                 "status": "PARTIAL",
                 "description": fdef.get("description", ""),
                 "reason": (
-                    f"Only {len(matches)} match(es) found for '{key}' (requires >= {min_req_matches} rows for full verification; "
-                    "cross-check against official symbol/figure before release)."
+                    f"Only {len(distinct_pins) if allow_pin else len(matches)} verified "
+                    f"{'distinct pin(s)' if allow_pin else 'match(es)'} found for '{key}' "
+                    f"(requires >= {min_req_matches} for full verification; cross-check against official table/figure)."
                 ),
                 "match_count": len(matches),
+                **({"distinct_pins_found": sorted(distinct_pins)} if allow_pin else {}),
                 "matches": matches,
             }
         else:
