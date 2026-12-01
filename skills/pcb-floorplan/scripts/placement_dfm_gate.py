@@ -378,6 +378,20 @@ def analyze_pcb_placement(
         if attr_node:
             attrs = {str(a).lower() for a in attr_node[1:] if isinstance(a, str)}
 
+        # Flag placeholder 3D model paths (e.g. XXX / TBD / PLACEHOLDER)
+        for mnode in _find_children(node, "model"):
+            if len(mnode) >= 2:
+                mpath = str(mnode[1])
+                if re.search(r"(?:^|[/\\_\-])(?:XXX|TBD|PLACEHOLDER|DUMMY)(?:$|[./\\_\-])", mpath, re.IGNORECASE):
+                    warnings.append(
+                        {
+                            "code": "PLACEHOLDER_3D_MODEL",
+                            "ref": ref or fp_name,
+                            "model": mpath,
+                            "detail": f"Footprint {ref or fp_name} references placeholder 3D model '{mpath}'.",
+                        }
+                    )
+
         raw_pad_dicts: list[dict[str, Any]] = []
         pads: list[PadInfo] = []
         p_xs: list[float] = []

@@ -16,6 +16,7 @@ Place components via declarative geometric/electrical constraints — never by g
 2. **Pure Feasibility, Utilization & Minimal UNSAT Core (`scripts/unsat_check.py`)**:
    - Uses OR-Tools CP-SAT pure feasibility (`num_search_workers=1`, conservative `ceil` bounds) with named assumption literals to return `sufficient_conflict_core` on UNSAT (`exit 3`).
    - Enforces physical non-overlap (`internal_clearance_mm >= 0`) even inside `rigid_blocks` (blocking zero-distance collisions) and pre-gates single-sided courtyard utilization (`>70%` warning, `>85%` early `SINGLE_SIDE_AREA_OVERFLOW` `exit 3`).
+   - **Never blindly retry UNSAT or break single-sided assembly**: Read `sufficient_conflict_core` and resolve the root cause (compact footprint/module choice, smaller keepout, or adjusted board outline) rather than running blind retry loops or spilling parts onto `B.Cu`.
 3. **2D Neumann Green's Function Thermal Surrogate (`scripts/thermal_green2d.py`)**:
    - Evaluates board hotspot temperature $T_{\text{board}}$ (distinct from junction $T_j = T_{\text{board}} + P \cdot \Psi_{JB}$) in milliseconds using $K_0(m r)$ + insulated-edge method of images.
    - Rejects empty/non-positive power specs (`exit 4`) and flags unrealistic convection $h > 25\;\text{W/(m}^2\cdot\text{K)}$ unless explicit forced-air/heatsink cooling metadata is provided.

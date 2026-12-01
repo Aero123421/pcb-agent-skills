@@ -382,8 +382,17 @@ def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
     bx0, by0, bx1, by1 = outline
 
+    fp_count = sum(1 for c in pcb_node.items[1:] if isinstance(c, SNode) and c.tag in ("footprint", "module"))
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    if fp_count > 0 and len(items) == 0:
+        violations.append(
+            {
+                "code": "SILK_MISSING_ALL_LABELS",
+                "footprint_count": fp_count,
+                "detail": "Board has footprints but ZERO visible silkscreen labels (deleting all silkscreen to score 0 collisions is forbidden).",
+            }
+        )
     boxes_by_side: dict[str, list[tuple[SilkItem, tuple[float, float, float, float]]]] = {"F": [], "B": []}
 
     for it in items:
@@ -621,12 +630,28 @@ def run_self_test() -> int:
 
         rc_before, out_before = audit_silkscreen(bad_pcb)
         rc_after, out_after = place_silkscreen(bad_pcb, fixed_pcb)
+
+        # Anti-cheat: populated board with ALL silkscreen deleted MUST fail (exit 3)
+        blank_silk_pcb = root / "blank_silk.kicad_pcb"
+        blank_silk_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 10 10)\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_blank, out_blank = audit_silkscreen(blank_silk_pcb)
+
         ok = (
             rc_before == EXIT_DESIGN_VIOLATION
             and any(v["code"] == "SILK_ON_PAD_OR_MASK" for v in out_before["violations"])
             and rc_after == EXIT_PASS
             and out_after["moved_count"] == 2
             and out_after["post_place_audit"]["violation_count"] == 0
+            and rc_blank == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_MISSING_ALL_LABELS" for v in out_blank["violations"])
         )
         print(
             json.dumps(
@@ -637,6 +662,7 @@ def run_self_test() -> int:
                     "after_rc": rc_after,
                     "moved_count": out_after["moved_count"],
                     "after_violations": out_after["post_place_audit"]["violation_count"],
+                    "zero_silk_cheat_rc": rc_blank,
                 },
                 indent=2,
             )

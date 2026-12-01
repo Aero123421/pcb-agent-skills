@@ -31,6 +31,9 @@ Produce verifiable, diff-clean schematics grounded strictly in primary datasheet
 3. **Deterministic Authoring & Atomic Reload Contract**:
    - Use `kce sch apply --stable-uuids` / `kce pcb update` for surgical native edits (or `SKiDL` for parametric netlists). Pin all external symbol/footprint libraries by Git commit SHA or submodule.
    - Back up before every programmatic edit; immediately reload-check with `LC_ALL=C kicad10-cli sch erc --format json --severity-all` and roll back on parse failure.
+4. **Execution Efficiency & Time-Box Discipline**:
+   - Batch read-only part lookups (`jlc-catalog`) and datasheet extractions in parallel; cap external datasheet fetch retries so part selection never consumes the majority of wall-clock budget.
+   - Prefer targeted incremental diffs with atomic rollback over full-board script regeneration loops, and always reserve the final 15–20% of budget for verification and fabrication package export.
 
 ## Pre-Layout Electrical & DFT Audit Checklist
 

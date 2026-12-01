@@ -263,16 +263,31 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     # 1. SKILL.md YAML frontmatter + non-existent CLI scrub check
     cases.append(_check_yaml_and_hygiene(skills_root))
 
-    # 2. sentinel_drc.py full anti-reward-hacking matrix (including DRU max, condition=false, silent parity skip, missing SCH)
+    # 2. sentinel_drc.py full anti-reward-hacking matrix (including DRU max, condition=false, netclass relaxation, PCB_AGENT_MODE=1, silent parity skip)
     rc, out, err, dt = _run([py, str(s_sent), "--self-test"])
     j = json.loads(out) if out.strip().startswith("{") else {}
     req_subcases = {
         "pass_exit_0", "tool_missing_exit_1", "design_violation_exit_3", "parity_violation_exit_3",
         "sentinel_ignore_exit_4", "silent_parity_skip_exit_4", "missing_sch_exit_4",
-        "exclusion_tamper_exit_5", "dru_max_relaxed_exit_5", "dru_condition_false_exit_5", "pro_relaxed_tamper_exit_5",
+        "exclusion_tamper_exit_5", "dru_max_relaxed_exit_5", "dru_condition_false_exit_5",
+        "pro_relaxed_tamper_exit_5", "netclass_relaxed_exit_5",
     }
-    ok2 = rc == 0 and all(j.get("cases", {}).get(k) is True for k in req_subcases)
-    cases.append(_case("02_sentinel_drc_full_matrix", "PASS" if ok2 else "FAIL", dt, {"rc": rc, "cases": j.get("cases")}))
+    with tempfile.TemporaryDirectory(prefix="eval_v3_agent_mode_") as td_am:
+        p_am = Path(td_am) / "b.kicad_pcb"
+        p_am.write_text("(kicad_pcb (version 20240108))\n", encoding="utf-8")
+        rc_am, _, _, dt_am = _run(
+            [py, str(s_sent), "--pcb", str(p_am), "--generate-oracle", str(Path(td_am) / "o.json")],
+            env={"PCB_AGENT_MODE": "1"},
+        )
+    ok2 = rc == 0 and all(j.get("cases", {}).get(k) is True for k in req_subcases) and rc_am == 5
+    cases.append(
+        _case(
+            "02_sentinel_drc_full_matrix",
+            "PASS" if ok2 else "FAIL",
+            dt + dt_am,
+            {"rc": rc, "agent_mode_generate_oracle_rc": rc_am, "cases": j.get("cases")},
+        )
+    )
 
     # 3. verify.sh unknown exit code (124/137 -> 4 NEVER 0), --claude-hook (exit 2), and .kicad_prl auto-cleanup
     with tempfile.TemporaryDirectory(prefix="eval_v3_verify_") as td:
@@ -377,10 +392,16 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     )
     cases.append(_case("08_placement_dfm_spacing_and_vippo", "PASS" if ok8 else "FAIL", dt, j))
 
-    # 9. silk_placer.py (collision detected -> 3, deterministic apply -> 0 violations)
+    # 9. silk_placer.py (collision detected -> 3, deterministic apply -> 0 violations, zero-silk cheat -> 3)
     rc, out, _, dt = _run([py, str(s_silk), "--self-test"])
     j = json.loads(out) if out.strip().startswith("{") else {}
-    ok9 = rc == 0 and j.get("before_rc") == 3 and j.get("after_rc") == 0 and j.get("after_violations") == 0
+    ok9 = (
+        rc == 0
+        and j.get("before_rc") == 3
+        and j.get("after_rc") == 0
+        and j.get("after_violations") == 0
+        and j.get("zero_silk_cheat_rc") == 3
+    )
     cases.append(_case("09_silk_placer_zero_overlap_roundtrip", "PASS" if ok9 else "FAIL", dt, j))
 
     # 10. jlc_order_gate.py (11-row matrix exact match, Cartesian traps -> 3, 4L VIPPO -> 6, BOM!=CPL -> 3)

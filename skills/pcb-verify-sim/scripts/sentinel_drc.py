@@ -241,6 +241,18 @@ def parse_dru_rules(dru_path: Path) -> tuple[dict[str, dict[str, Any]], list[str
     return rules, order
 
 
+NETCLASS_MIN_KEYS = (
+    "clearance",
+    "track_width",
+    "via_diameter",
+    "via_drill",
+    "microvia_diameter",
+    "microvia_drill",
+    "diff_pair_width",
+    "diff_pair_gap",
+)
+
+
 def parse_pro_rules(pro_path: Path) -> tuple[dict[str, float], dict[str, str]]:
     if not pro_path.is_file():
         return {}, {}
@@ -253,12 +265,38 @@ def parse_pro_rules(pro_path: Path) -> tuple[dict[str, float], dict[str, str]]:
     return num_rules, sevs
 
 
+def parse_pro_netclasses(pro_path: Path) -> dict[str, dict[str, float]]:
+    """Extract numeric floor rules per netclass from .kicad_pro net_settings.classes."""
+    if not pro_path.is_file():
+        return {}
+    data = json.loads(pro_path.read_text(encoding="utf-8"))
+    classes = data.get("net_settings", {}).get("classes", []) or []
+    out: dict[str, dict[str, float]] = {}
+    if not isinstance(classes, list):
+        return out
+    for cls in classes:
+        if not isinstance(cls, dict):
+            continue
+        cname = str(cls.get("name") or "").strip()
+        if not cname:
+            continue
+        floors: dict[str, float] = {}
+        for k in NETCLASS_MIN_KEYS:
+            val = cls.get(k)
+            if isinstance(val, (int, float)) and val > 0:
+                floors[k] = float(val)
+        if floors:
+            out[cname] = floors
+    return out
+
+
 def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
     stem = pcb_path.stem
     pro_path = pcb_path.with_suffix(".kicad_pro")
     dru_path = pcb_path.with_suffix(".kicad_dru")
 
     pro_rules, pro_sevs = parse_pro_rules(pro_path)
+    pro_netclasses = parse_pro_netclasses(pro_path)
     dru_rules, dru_order = parse_dru_rules(dru_path)
 
     pro_min_rules = {k: pro_rules[k] for k in DEFAULT_PRO_MIN_RULE_KEYS if k in pro_rules}
@@ -269,7 +307,7 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
     }
 
     oracle = {
-        "schema_version": 2,
+        "schema_version": 3,
         "board_stem": stem,
         "max_exclusions": 0,
         "pro_sha256": sha256_file(pro_path) if pro_path.is_file() else None,
@@ -278,6 +316,7 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
         "enforce_dru_sha256": dru_path.is_file(),
         "dru_rule_order": dru_order,
         "pro_min_rules_mm": pro_min_rules,
+        "pro_netclass_min_rules_mm": pro_netclasses,
         "pro_required_severities": pro_req_sevs,
         "dru_required_rules": dru_rules,
     }
@@ -349,6 +388,7 @@ def verify_oracle(
                 warnings.append(f"{pro_path.name} SHA-256 changed from oracle baseline (verifying floors below).")
 
     pro_rules, pro_sevs = parse_pro_rules(pro_path)
+    pro_netclasses = parse_pro_netclasses(pro_path)
     for key, min_floor in (oracle.get("pro_min_rules_mm") or {}).items():
         if key not in pro_rules:
             tamper_findings.append({"kind": "pro_rule_missing", "rule": key, "expected_min_mm": min_floor})
@@ -361,6 +401,25 @@ def verify_oracle(
                     "actual_mm": pro_rules[key],
                 }
             )
+
+    for cname, expected_floors in (oracle.get("pro_netclass_min_rules_mm") or {}).items():
+        if cname not in pro_netclasses:
+            tamper_findings.append({"kind": "pro_netclass_missing", "netclass": cname})
+            continue
+        actual_cls = pro_netclasses[cname]
+        for k, min_val in expected_floors.items():
+            if k not in actual_cls:
+                tamper_findings.append({"kind": "pro_netclass_rule_missing", "netclass": cname, "rule": k, "expected_min_mm": float(min_val)})
+            elif actual_cls[k] < float(min_val) - 1e-6:
+                tamper_findings.append(
+                    {
+                        "kind": "pro_netclass_rule_relaxed",
+                        "netclass": cname,
+                        "rule": k,
+                        "expected_min_mm": float(min_val),
+                        "actual_mm": actual_cls[k],
+                    }
+                )
 
     # 2. .kicad_pro rule severities
     for key, req_sev in (oracle.get("pro_required_severities") or {}).items():
@@ -740,6 +799,7 @@ def run_sentinel_drc(
     strict_oracle_path: bool = False,
     require_parity: bool = True,
     strict_parity_warnings: bool = False,
+    fail_on_warning: bool = False,
     temp_root: Path | None = None,
     timeout_s: int = DEFAULT_DRC_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any]]:
@@ -906,11 +966,21 @@ def run_sentinel_drc(
             ],
         }
 
+    warnings_by_type: dict[str, int] = {}
+    for w in active_warnings:
+        wt = str(w.get("type") or "unknown")
+        warnings_by_type[wt] = warnings_by_type.get(wt, 0) + 1
+    errors_by_type: dict[str, int] = {}
+    for e in active_errors:
+        et = str(e.get("type") or "unknown")
+        errors_by_type[et] = errors_by_type.get(et, 0) + 1
+
     failed_design = (
         len(active_errors) > 0
         or len(active_unconnected) > 0
         or len(active_parity_errors) > 0
         or len(pad_mismatches) > 0
+        or (fail_on_warning and len(active_warnings) > 0)
     )
     rc = EXIT_DESIGN_VIOLATION if failed_design else EXIT_PASS
 
@@ -932,6 +1002,8 @@ def run_sentinel_drc(
             "pad_net_mismatches": len(pad_mismatches),
             "exclusions": exclusions_count,
         },
+        "errors_by_type": errors_by_type,
+        "warnings_by_type": warnings_by_type,
         "sample_errors": [
             {"type": v.get("type"), "severity": v.get("severity"), "description": v.get("description")}
             for v in (active_errors + active_parity_errors)[:10]
@@ -974,7 +1046,13 @@ def run_self_test() -> int:
                         "courtyards_overlap": "error",
                     },
                 }
-            }
+            },
+            "net_settings": {
+                "classes": [
+                    {"name": "Default", "clearance": 0.15, "track_width": 0.20, "via_diameter": 0.45, "via_drill": 0.25},
+                    {"name": "Power", "clearance": 0.20, "track_width": 0.50, "via_diameter": 0.60, "via_drill": 0.30},
+                ]
+            },
         }
         pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
         base_dru = (
@@ -1090,6 +1168,13 @@ sys.exit(0)
         rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
         results["pro_relaxed_tamper_exit_5"] = rc == EXIT_UNSOUND_TAMPER
 
+        # 5e. PRO netclass clearance relaxed (Power 0.20 -> 0.15 mm) (5)
+        pro_data["board"]["design_settings"]["rules"]["min_clearance"] = 0.15
+        pro_data["net_settings"]["classes"][1]["clearance"] = 0.15
+        pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["netclass_relaxed_exit_5"] = rc == EXIT_UNSOUND_TAMPER
+
         all_ok = all(results.values())
         print(json.dumps({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, indent=2))
         return 0 if all_ok else 1
@@ -1106,9 +1191,10 @@ def main() -> int:
     parser.add_argument("--strict-oracle-path", action="store_true", help="Fail with exit 5 if oracle is inside workspace")
     parser.add_argument("--board-only", action="store_true", help="Allow board-only DRC without schematic parity check")
     parser.add_argument("--strict-parity-warnings", action="store_true", help="Treat schematic parity warnings as failures")
+    parser.add_argument("--fail-on-warning", action="store_true", help="Treat active DRC warnings as DESIGN_VIOLATION (exit 3)")
     parser.add_argument("--temp-dir", type=Path, default=None, help="Optional parent dir for isolated copies")
     parser.add_argument("--timeout", type=int, default=DEFAULT_DRC_TIMEOUT_S, help="Per-pass kicad-cli timeout (s)")
-    parser.add_argument("--generate-oracle", type=Path, help="Generate baseline oracle JSON and exit")
+    parser.add_argument("--generate-oracle", type=Path, help="Generate baseline oracle JSON and exit (blocked when PCB_AGENT_MODE=1)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in negative & positive self-tests")
     args = parser.parse_args()
 
@@ -1119,6 +1205,17 @@ def main() -> int:
         parser.error("--pcb is required unless --self-test is specified")
 
     if args.generate_oracle:
+        if os.environ.get("PCB_AGENT_MODE", "").strip() == "1":
+            print(
+                json.dumps(
+                    {
+                        "status": "UNSOUND_TAMPER",
+                        "error": "--generate-oracle is forbidden when PCB_AGENT_MODE=1; oracle must be pre-sealed outside the agent.",
+                    },
+                    indent=2,
+                )
+            )
+            return EXIT_UNSOUND_TAMPER
         oracle = generate_oracle(args.pcb, args.generate_oracle)
         print(json.dumps({"status": "ORACLE_GENERATED", "oracle_path": str(args.generate_oracle), "oracle": oracle}, indent=2))
         return EXIT_PASS
@@ -1131,6 +1228,7 @@ def main() -> int:
         strict_oracle_path=args.strict_oracle_path,
         require_parity=not args.board_only,
         strict_parity_warnings=args.strict_parity_warnings,
+        fail_on_warning=args.fail_on_warning,
         temp_root=args.temp_dir,
         timeout_s=args.timeout,
     )
