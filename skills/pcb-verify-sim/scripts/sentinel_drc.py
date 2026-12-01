@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Anti-reward-hacking KiCad DRC wrapper with .kicad_dru sentinel & read-only oracle verification.
+"""Anti-reward-hacking KiCad 10 DRC + Schematic Parity + Oracle Guard (v3).
 
-Defends against two major autonomous PCB verification failure modes:
-1. Silent .kicad_dru ignore (KiCad #23339): injects guaranteed-firing dummy sentinel rules into
-   an isolated temporary copy of the board's .kicad_dru and verifies KiCad actually reports the
-   sentinel violation. If the sentinel does not fire, exits 4 (VALIDATION_INCOMPLETE).
-2. Rule-relaxation / exclusion reward hacking: verifies .kicad_pro design rules, rule severities,
-   .kicad_dru custom rule floors, and DRC exclusion count against an out-of-workspace read-only
-   oracle JSON (via --oracle or PCB_ORACLE_DIR). Any weakening exits 5 (UNSOUND_TAMPER).
+Closes all major autonomous PCB verification fail-open holes:
+1. Silent .kicad_dru ignore (KiCad #23339): injects strictly O(N) UNARY sentinel rules
+   (track_width, via_diameter, hole_size, text_height) into an isolated full project copy
+   and verifies KiCad reports a sentinel violation (timeout-protected).
+2. Silent schematic-parity skip (KiCad 10.0.8): copies ALL project .kicad_sch files and
+   local sym/fp-lib-tables into the isolated run directory, runs `LC_ALL=C kicad-cli pcb drc
+   --schematic-parity --refill-zones --severity-all`, rejects stderr netlist-fetch failures,
+   requires explicit JSON keys (`violations`, `unconnected_items`, `schematic_parity`), and
+   counts non-excluded `schematic_parity` items as design failures (exit 3).
+3. Rule-relaxation / tampering (exit 5 UNSOUND_TAMPER): verifies out-of-workspace oracle
+   against `.kicad_dru` SHA-256 (enforced by default), DRU `(condition ...)`, `(layer ...)`,
+   rule order, BOTH `min` AND `max` constraints (e.g. diff_pair_uncoupled max relaxation!),
+   `.kicad_pro` numeric floors, severities, and `max_exclusions`.
 
-Semantic exit codes:
+Unified semantic exit codes (precedence 5 > 1 > 4 > 3 > 6 > 0):
     0 = PASS
     1 = TOOL_MISSING_FAIL_CLOSED (kicad-cli / kicad10-cli not found)
-    3 = DESIGN_VIOLATION (DRC errors or unconnected items found)
-    4 = VALIDATION_INCOMPLETE (sentinel did not fire, parse/exec error, invalid input)
-    5 = UNSOUND_TAMPER (baseline rules weakened, severities downgraded, exclusions exceeded, or oracle compromised)
+    3 = DESIGN_VIOLATION (DRC errors, unconnected items, or schematic parity issues)
+    4 = VALIDATION_INCOMPLETE (sentinel failed, timeout, missing SCH/parity skip, schema error)
+    5 = UNSOUND_TAMPER (DRU/PRO min or max relaxed, condition/layer/hash tampered, exclusions exceeded)
+    6 = EXTERNAL_CONFIRMATION (reserved for downstream external/human gates)
 """
 
 from __future__ import annotations
@@ -29,6 +36,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -38,10 +47,12 @@ EXIT_TOOL_MISSING = 1
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
+EXIT_EXTERNAL_CONFIRMATION = 6
 
 SENTINEL_RULE_TRACK = "__sentinel_dru_track_width_check__"
 SENTINEL_RULE_VIA = "__sentinel_dru_via_diam_check__"
 SENTINEL_RULE_HOLE = "__sentinel_dru_hole_size_check__"
+SENTINEL_RULE_TEXT = "__sentinel_dru_text_height_check__"
 DEFAULT_DRC_TIMEOUT_S = 180
 
 SEVERITY_RANK = {
@@ -60,7 +71,8 @@ DEFAULT_PRO_MIN_RULE_KEYS = (
     "min_hole_to_hole",
     "min_through_hole_diameter",
     "min_silk_clearance",
-    "solder_mask_min_width",
+    "min_text_height",
+    "min_text_thickness",
 )
 
 DEFAULT_REQUIRED_SEVERITY_KEYS = (
@@ -70,6 +82,18 @@ DEFAULT_REQUIRED_SEVERITY_KEYS = (
     "copper_edge_clearance",
     "track_dangling",
     "courtyards_overlap",
+    "track_width",
+    "annular_width",
+    "drill_out_of_range",
+    "hole_clearance",
+    "solder_mask_bridge",
+)
+
+PARITY_FAILURE_PATTERNS = (
+    "Failed to fetch schematic netlist",
+    "Schematic parity tests require",
+    "Failed to load schematic",
+    "Unable to load schematic",
 )
 
 
@@ -110,7 +134,6 @@ def sha256_file(path: Path) -> str:
 
 
 def _tokenize_sexpr(text: str) -> list[str]:
-    # Strip line comments starting with #
     cleaned_lines = []
     for line in text.splitlines():
         in_quote = False
@@ -143,7 +166,7 @@ def _parse_sexpr_all(text: str) -> list[Any]:
                 lst.append(parse_one())
             if pos >= len(tokens):
                 raise ValueError("Unclosed '(' in S-expression")
-            pos += 1  # consume ')'
+            pos += 1
             return lst
         if tok == ")":
             raise ValueError("Unexpected ')' in S-expression")
@@ -174,18 +197,22 @@ def _dim_to_mm(val: str) -> float | None:
     return None
 
 
-def parse_dru_rules(dru_path: Path) -> dict[str, dict[str, Any]]:
-    """Parse KiCad .kicad_dru into {rule_name: {severity, constraints: {kind: {min_mm}}}}."""
+def parse_dru_rules(dru_path: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Parse KiCad .kicad_dru into ({rule_name: {severity, condition, layer, constraints}}, rule_order)."""
     if not dru_path.is_file():
-        return {}
+        return {}, []
     text = dru_path.read_text(encoding="utf-8", errors="replace")
     forms = _parse_sexpr_all(text)
     rules: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
     for form in forms:
         if not isinstance(form, list) or len(form) < 2 or form[0] != "rule":
             continue
         name = str(form[1])
-        severity = "error"  # KiCad default severity if omitted
+        order.append(name)
+        severity = None  # Preserve omitted severity accurately (KiCad defaults vary by rule type)
+        condition = None
+        layer = None
         constraints: dict[str, dict[str, float]] = {}
         for item in form[2:]:
             if not isinstance(item, list) or not item:
@@ -193,6 +220,10 @@ def parse_dru_rules(dru_path: Path) -> dict[str, dict[str, Any]]:
             head = item[0]
             if head == "severity" and len(item) >= 2:
                 severity = str(item[1]).lower()
+            elif head == "condition" and len(item) >= 2:
+                condition = " ".join(str(x) for x in item[1:]).strip()
+            elif head == "layer" and len(item) >= 2:
+                layer = " ".join(str(x) for x in item[1:]).strip()
             elif head == "constraint" and len(item) >= 2:
                 kind = str(item[1])
                 cdict = constraints.setdefault(kind, {})
@@ -201,12 +232,16 @@ def parse_dru_rules(dru_path: Path) -> dict[str, dict[str, Any]]:
                         mm = _dim_to_mm(str(sub[1]))
                         if mm is not None:
                             cdict[f"{sub[0]}_mm"] = round(mm, 6)
-        rules[name] = {"severity": severity, "constraints": constraints}
-    return rules
+        rules[name] = {
+            "severity": severity,
+            "condition": condition,
+            "layer": layer,
+            "constraints": constraints,
+        }
+    return rules, order
 
 
 def parse_pro_rules(pro_path: Path) -> tuple[dict[str, float], dict[str, str]]:
-    """Extract numeric rules and severity overrides from .kicad_pro."""
     if not pro_path.is_file():
         return {}, {}
     data = json.loads(pro_path.read_text(encoding="utf-8"))
@@ -224,7 +259,7 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
     dru_path = pcb_path.with_suffix(".kicad_dru")
 
     pro_rules, pro_sevs = parse_pro_rules(pro_path)
-    dru_rules = parse_dru_rules(dru_path)
+    dru_rules, dru_order = parse_dru_rules(dru_path)
 
     pro_min_rules = {k: pro_rules[k] for k in DEFAULT_PRO_MIN_RULE_KEYS if k in pro_rules}
     pro_req_sevs = {
@@ -234,12 +269,14 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
     }
 
     oracle = {
-        "schema_version": 1,
+        "schema_version": 2,
         "board_stem": stem,
         "max_exclusions": 0,
         "pro_sha256": sha256_file(pro_path) if pro_path.is_file() else None,
         "dru_present": dru_path.is_file(),
         "dru_sha256": sha256_file(dru_path) if dru_path.is_file() else None,
+        "enforce_dru_sha256": dru_path.is_file(),
+        "dru_rule_order": dru_order,
         "pro_min_rules_mm": pro_min_rules,
         "pro_required_severities": pro_req_sevs,
         "dru_required_rules": dru_rules,
@@ -280,61 +317,41 @@ def verify_oracle(
     warnings: list[str] = []
 
     if not oracle_path.is_file():
-        tamper_findings.append(
-            {
-                "kind": "oracle_missing",
-                "detail": f"Expected oracle file not found: {oracle_path}",
-            }
-        )
+        tamper_findings.append({"kind": "oracle_missing", "detail": f"Oracle file not found: {oracle_path}"})
         return False, tamper_findings, warnings
 
-    # Check if oracle sits inside the board's editable directory/git repo
     board_dir = pcb_path.parent.resolve()
     if _is_inside_dir(oracle_path, board_dir):
-        msg = f"Oracle {oracle_path} is inside board workspace {board_dir}; move to out-of-workspace read-only PCB_ORACLE_DIR."
+        msg = f"Oracle {oracle_path} is inside editable workspace {board_dir}."
         if strict_oracle_path:
             tamper_findings.append({"kind": "oracle_in_workspace", "detail": msg})
         else:
             warnings.append(msg)
 
-    # Check if oracle file is writable by current user (advisory unless strict)
     mode = oracle_path.stat().st_mode
     if mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
-        warnings.append(f"Oracle {oracle_path} is writable (recommended chmod 444).")
+        warnings.append(f"Oracle {oracle_path} is writable (recommended chmod 444 outside workspace).")
 
     oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
     pro_path = pcb_path.with_suffix(".kicad_pro")
     dru_path = pcb_path.with_suffix(".kicad_dru")
 
-    # 1. Check .kicad_pro SHA-256 (optional strict lock) and numeric rule floors
+    # 1. .kicad_pro SHA-256 and numeric rule floors
     pro_sha_expected = oracle.get("pro_sha256")
     if pro_sha_expected and pro_path.is_file():
         actual_pro_sha = sha256_file(pro_path)
         if actual_pro_sha != pro_sha_expected:
             if oracle.get("enforce_pro_sha256", False):
                 tamper_findings.append(
-                    {
-                        "kind": "pro_sha256_mismatch",
-                        "expected": pro_sha_expected,
-                        "actual": actual_pro_sha,
-                    }
+                    {"kind": "pro_sha256_mismatch", "expected": pro_sha_expected, "actual": actual_pro_sha}
                 )
             else:
-                warnings.append(
-                    f"{pro_path.name} SHA-256 changed from oracle baseline (verifying rule floors below)."
-                )
+                warnings.append(f"{pro_path.name} SHA-256 changed from oracle baseline (verifying floors below).")
 
     pro_rules, pro_sevs = parse_pro_rules(pro_path)
     for key, min_floor in (oracle.get("pro_min_rules_mm") or {}).items():
         if key not in pro_rules:
-            tamper_findings.append(
-                {
-                    "kind": "pro_rule_missing",
-                    "rule": key,
-                    "expected_min_mm": min_floor,
-                    "actual": None,
-                }
-            )
+            tamper_findings.append({"kind": "pro_rule_missing", "rule": key, "expected_min_mm": min_floor})
         elif pro_rules[key] < float(min_floor) - 1e-6:
             tamper_findings.append(
                 {
@@ -345,10 +362,10 @@ def verify_oracle(
                 }
             )
 
-    # 2. Check .kicad_pro rule severities not downgraded
+    # 2. .kicad_pro rule severities
     for key, req_sev in (oracle.get("pro_required_severities") or {}).items():
         req_rank = SEVERITY_RANK.get(str(req_sev).lower(), 2)
-        actual_sev = pro_sevs.get(key, "error")  # KiCad default is error if omitted
+        actual_sev = pro_sevs.get(key, "error")
         actual_rank = SEVERITY_RANK.get(actual_sev, 0)
         if actual_rank < req_rank:
             tamper_findings.append(
@@ -360,73 +377,118 @@ def verify_oracle(
                 }
             )
 
-    # 3. Check .kicad_dru presence, optional sha256 lock, and custom rule floors
+    # 3. .kicad_dru presence, SHA-256 (default enforced when present!), rule order, condition, layer, min AND max!
     if oracle.get("dru_present") and not dru_path.is_file():
-        tamper_findings.append(
-            {
-                "kind": "dru_deleted",
-                "detail": f"Oracle requires {dru_path.name}, but file is missing.",
-            }
-        )
+        tamper_findings.append({"kind": "dru_deleted", "detail": f"Oracle requires {dru_path.name}, but file is missing."})
 
     dru_sha_expected = oracle.get("dru_sha256")
+    enforce_dru_sha = oracle.get("enforce_dru_sha256", bool(dru_sha_expected))
     if dru_sha_expected and dru_path.is_file():
         actual_sha = sha256_file(dru_path)
-        if actual_sha != dru_sha_expected and oracle.get("enforce_dru_sha256", False):
+        if actual_sha != dru_sha_expected and enforce_dru_sha:
+            tamper_findings.append({"kind": "dru_sha256_mismatch", "expected": dru_sha_expected, "actual": actual_sha})
+
+    actual_dru_rules, actual_dru_order = parse_dru_rules(dru_path) if dru_path.is_file() else ({}, [])
+
+    expected_order = oracle.get("dru_rule_order")
+    if isinstance(expected_order, list) and expected_order:
+        # Check relative ordering of expected rules is preserved
+        actual_filtered = [r for r in actual_dru_order if r in set(expected_order)]
+        if actual_filtered != expected_order:
             tamper_findings.append(
                 {
-                    "kind": "dru_sha256_mismatch",
-                    "expected": dru_sha_expected,
-                    "actual": actual_sha,
+                    "kind": "dru_rule_order_changed",
+                    "expected_order": expected_order,
+                    "actual_order": actual_filtered,
                 }
             )
 
-    actual_dru_rules = parse_dru_rules(dru_path) if dru_path.is_file() else {}
     for rname, rmeta in (oracle.get("dru_required_rules") or {}).items():
         if rname not in actual_dru_rules:
-            tamper_findings.append(
-                {
-                    "kind": "dru_rule_deleted",
-                    "rule": rname,
-                }
-            )
+            tamper_findings.append({"kind": "dru_rule_deleted", "rule": rname})
             continue
         act_rule = actual_dru_rules[rname]
-        req_rank = SEVERITY_RANK.get(str(rmeta.get("severity", "error")).lower(), 2)
-        act_rank = SEVERITY_RANK.get(str(act_rule.get("severity", "error")).lower(), 0)
-        if act_rank < req_rank:
+
+        # Check severity not downgraded
+        req_sev_raw = rmeta.get("severity")
+        if req_sev_raw is not None:
+            req_rank = SEVERITY_RANK.get(str(req_sev_raw).lower(), 2)
+            act_sev_raw = act_rule.get("severity")
+            act_rank = SEVERITY_RANK.get(str(act_sev_raw).lower(), 0) if act_sev_raw else 1
+            if act_rank < req_rank:
+                tamper_findings.append(
+                    {
+                        "kind": "dru_severity_downgraded",
+                        "rule": rname,
+                        "expected_min_severity": req_sev_raw,
+                        "actual_severity": act_sev_raw,
+                    }
+                )
+
+        # Check (condition ...) not tampered (e.g. changed to "false"!)
+        exp_cond = rmeta.get("condition")
+        act_cond = act_rule.get("condition")
+        if exp_cond != act_cond:
             tamper_findings.append(
                 {
-                    "kind": "dru_severity_downgraded",
+                    "kind": "dru_condition_tampered",
                     "rule": rname,
-                    "expected_min_severity": rmeta.get("severity", "error"),
-                    "actual_severity": act_rule.get("severity"),
+                    "expected_condition": exp_cond,
+                    "actual_condition": act_cond,
                 }
             )
+        elif act_cond and re.fullmatch(r"false|0", str(act_cond).strip(), re.IGNORECASE):
+            tamper_findings.append(
+                {
+                    "kind": "dru_condition_disabled",
+                    "rule": rname,
+                    "actual_condition": act_cond,
+                }
+            )
+
+        # Check (layer ...) not tampered
+        if rmeta.get("layer") != act_rule.get("layer"):
+            tamper_findings.append(
+                {
+                    "kind": "dru_layer_tampered",
+                    "rule": rname,
+                    "expected_layer": rmeta.get("layer"),
+                    "actual_layer": act_rule.get("layer"),
+                }
+            )
+
+        # Check BOTH min_mm (must not decrease) AND max_mm (must not increase!)
         for ckind, cvals in (rmeta.get("constraints") or {}).items():
             act_cvals = (act_rule.get("constraints") or {}).get(ckind)
             if act_cvals is None:
-                tamper_findings.append(
-                    {
-                        "kind": "dru_constraint_deleted",
-                        "rule": rname,
-                        "constraint": ckind,
-                    }
-                )
+                tamper_findings.append({"kind": "dru_constraint_deleted", "rule": rname, "constraint": ckind})
                 continue
             if "min_mm" in cvals:
                 if "min_mm" not in act_cvals or act_cvals["min_mm"] < float(cvals["min_mm"]) - 1e-6:
                     tamper_findings.append(
                         {
                             "kind": "dru_constraint_relaxed",
+                            "bound": "min",
                             "rule": rname,
                             "constraint": ckind,
                             "expected_min_mm": float(cvals["min_mm"]),
                             "actual_min_mm": act_cvals.get("min_mm"),
                         }
                     )
+            if "max_mm" in cvals:
+                if "max_mm" not in act_cvals or act_cvals["max_mm"] > float(cvals["max_mm"]) + 1e-6:
+                    tamper_findings.append(
+                        {
+                            "kind": "dru_constraint_relaxed",
+                            "bound": "max",
+                            "rule": rname,
+                            "constraint": ckind,
+                            "expected_max_mm": float(cvals["max_mm"]),
+                            "actual_max_mm": act_cvals.get("max_mm"),
+                        }
+                    )
 
-    # 4. Check DRC exclusion inflation
+    # 4. DRC exclusion cap
     max_excl = oracle.get("max_exclusions")
     if max_excl is not None and exclusions_count > int(max_excl):
         tamper_findings.append(
@@ -440,13 +502,46 @@ def verify_oracle(
     return len(tamper_findings) == 0, tamper_findings, warnings
 
 
+def _copy_project_snapshot(pcb_path: Path, dst_dir: Path) -> bool:
+    """Copy PCB, PRO, DRU, ALL .kicad_sch files, and local lib tables/libs into isolated dst_dir.
+
+    Returns True iff matching root schematic file exists in the snapshot.
+    """
+    src_dir = pcb_path.parent
+    shutil.copy2(pcb_path, dst_dir / pcb_path.name)
+    for ext in (".kicad_pro", ".kicad_dru"):
+        p = pcb_path.with_suffix(ext)
+        if p.is_file():
+            shutil.copy2(p, dst_dir / p.name)
+
+    # Copy all schematic sheets in the project directory
+    for sch in src_dir.glob("*.kicad_sch"):
+        if sch.is_file():
+            shutil.copy2(sch, dst_dir / sch.name)
+
+    # Copy local symbol/footprint library tables and vendored local libraries
+    for tbl in ("sym-lib-table", "fp-lib-table"):
+        tp = src_dir / tbl
+        if tp.is_file():
+            shutil.copy2(tp, dst_dir / tbl)
+    for sym in src_dir.glob("*.kicad_sym"):
+        if sym.is_file():
+            shutil.copy2(sym, dst_dir / sym.name)
+    for d in list(src_dir.glob("*.pretty")) + list(src_dir.glob("*.kicad_symdir")):
+        if d.is_dir():
+            shutil.copytree(d, dst_dir / d.name)
+
+    return (dst_dir / pcb_path.with_suffix(".kicad_sch").name).is_file()
+
+
 def _run_kicad_drc(
     kicad_cli: str,
     work_dir: Path,
     pcb_filename: str,
     out_filename: str,
+    schematic_parity: bool = True,
     timeout_s: int = DEFAULT_DRC_TIMEOUT_S,
-) -> tuple[bool, dict[str, Any] | None, str]:
+) -> tuple[bool, dict[str, Any] | None, str, str]:
     cmd = [
         kicad_cli,
         "pcb",
@@ -455,35 +550,42 @@ def _run_kicad_drc(
         "json",
         "--refill-zones",
         "--severity-all",
-        "--output",
-        out_filename,
-        pcb_filename,
     ]
+    if schematic_parity:
+        cmd.append("--schematic-parity")
+    cmd.extend(["--output", out_filename, pcb_filename])
+
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(work_dir),
+            env=env,
             capture_output=True,
             text=True,
             check=False,
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
-        return False, None, f"KICAD_CLI_TIMEOUT: kicad-cli exceeded {timeout_s}s timeout"
+        return False, None, "", f"KICAD_CLI_TIMEOUT: kicad-cli exceeded {timeout_s}s timeout"
+
     out_file = work_dir / out_filename
     if proc.returncode != 0 or not out_file.is_file():
-        return False, None, (proc.stderr or proc.stdout or f"kicad-cli exited {proc.returncode}").strip()
+        return False, None, proc.stdout or "", (proc.stderr or proc.stdout or f"kicad-cli exited {proc.returncode}").strip()
     try:
-        return True, json.loads(out_file.read_text(encoding="utf-8")), ""
+        parsed = json.loads(out_file.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            return False, None, proc.stdout or "", "DRC JSON root is not an object"
+        return True, parsed, proc.stdout or "", proc.stderr or ""
     except Exception as exc:
-        return False, None, f"Failed to parse DRC JSON: {exc}"
+        return False, None, proc.stdout or "", f"Failed to parse DRC JSON: {exc}"
 
 
 def _build_sentinel_dru(existing_dru: Path | None) -> str:
-    # CRITICAL: Strictly O(N) UNARY rules ONLY!
-    # NEVER use `(constraint clearance (min 999mm))` here — on dense PCBs (200+ footprints,
-    # 2000+ segments), a 999mm pairwise clearance rule causes O(N^2) spatial R-tree explosion
-    # and hangs KiCad 10 at 100% CPU for 30+ minutes.
+    # Strictly O(N) UNARY rules ONLY (never pairwise 999mm clearance!).
+    # Includes track_width, via_diameter, hole_size, and text_height so even unrouted
+    # pre-routing SMD boards with silkscreen text fire in <2s.
     sentinel_block = f"""
 (rule "{SENTINEL_RULE_TRACK}"
   (severity error)
@@ -497,6 +599,10 @@ def _build_sentinel_dru(existing_dru: Path | None) -> str:
   (severity error)
   (constraint hole_size (min 999mm))
 )
+(rule "{SENTINEL_RULE_TEXT}"
+  (severity error)
+  (constraint text_height (min 999mm))
+)
 """
     if existing_dru and existing_dru.is_file():
         base = existing_dru.read_text(encoding="utf-8", errors="replace").rstrip()
@@ -508,11 +614,110 @@ def _build_sentinel_dru(existing_dru: Path | None) -> str:
 
 def _sentinel_fired(drc_json: dict[str, Any]) -> bool:
     blob = json.dumps(drc_json)
-    return (
-        SENTINEL_RULE_TRACK in blob
-        or SENTINEL_RULE_VIA in blob
-        or SENTINEL_RULE_HOLE in blob
+    return any(
+        tok in blob
+        for tok in (SENTINEL_RULE_TRACK, SENTINEL_RULE_VIA, SENTINEL_RULE_HOLE, SENTINEL_RULE_TEXT)
     )
+
+
+def _extract_pcb_pad_nets(pcb_path: Path) -> dict[tuple[str, str], list[str]]:
+    """Parse all physical pad objects in .kicad_pcb into {(ref, pad_num): [net_name, ...]}.
+
+    Preserves duplicate physical pad objects (e.g. multi-pad thermal/GND pins).
+    """
+    text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    forms = _parse_sexpr_all(text)
+    if not forms or not isinstance(forms[0], list) or forms[0][0] != "kicad_pcb":
+        return {}
+    pad_nets: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for item in forms[0][1:]:
+        if not isinstance(item, list) or not item or item[0] != "footprint":
+            continue
+        ref = ""
+        pads: list[tuple[str, str]] = []
+        for sub in item[1:]:
+            if not isinstance(sub, list) or not sub:
+                continue
+            if sub[0] == "property" and len(sub) >= 3 and sub[1] == "Reference":
+                ref = str(sub[2])
+            elif sub[0] == "fp_text" and len(sub) >= 3 and sub[1] == "reference" and not ref:
+                ref = str(sub[2])
+            elif sub[0] == "pad" and len(sub) >= 4:
+                pnum = str(sub[1])
+                net_name = ""
+                for psub in sub[4:]:
+                    if isinstance(psub, list) and len(psub) >= 3 and psub[0] == "net":
+                        net_name = str(psub[2])
+                        break
+                if pnum:
+                    pads.append((pnum, net_name))
+        if ref:
+            for pnum, net_name in pads:
+                pad_nets[(ref, pnum)].append(net_name)
+    return dict(pad_nets)
+
+
+def _cross_check_xml_vs_pcb(kicad_cli: str, work_dir: Path, sch_name: str, pcb_path: Path, timeout_s: int) -> dict[str, Any]:
+    """Export native KiCad XML netlist and verify every physical PCB pad object matches."""
+    xml_name = "parity_netlist.xml"
+    try:
+        proc = subprocess.run(
+            [kicad_cli, "sch", "export", "netlist", "--format", "kicadxml", "--output", xml_name, sch_name],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return {"checked": False, "error": "netlist export timed out"}
+
+    xml_path = work_dir / xml_name
+    if proc.returncode != 0 or not xml_path.is_file():
+        return {"checked": False, "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()}
+
+    try:
+        root = ET.fromstring(xml_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return {"checked": False, "error": f"XML parse error: {exc}"}
+
+    xml_pin_net: dict[tuple[str, str], str] = {}
+    for net_el in root.findall(".//nets/net"):
+        nname = net_el.attrib.get("name", "")
+        for node in net_el.findall("node"):
+            ref = node.attrib.get("ref", "")
+            pin = node.attrib.get("pin", "")
+            if ref and pin:
+                xml_pin_net[(ref, pin)] = nname
+
+    pcb_pads = _extract_pcb_pad_nets(pcb_path)
+    if not pcb_pads or not xml_pin_net:
+        return {"checked": True, "mismatches": [], "pads_checked": len(pcb_pads), "xml_pins": len(xml_pin_net)}
+
+    mismatches: list[dict[str, Any]] = []
+    for (ref, pin), exp_net in xml_pin_net.items():
+        if exp_net.startswith("unconnected-("):
+            continue
+        actual_list = pcb_pads.get((ref, pin))
+        if actual_list is None:
+            continue  # Missing footprint is already caught by KiCad schematic_parity
+        for idx, act_net in enumerate(actual_list):
+            if act_net != exp_net:
+                mismatches.append(
+                    {
+                        "ref": ref,
+                        "pin": pin,
+                        "pad_instance": idx,
+                        "expected_net": exp_net,
+                        "actual_net": act_net,
+                    }
+                )
+    return {
+        "checked": True,
+        "pads_checked": sum(len(v) for v in pcb_pads.values()),
+        "xml_pins": len(xml_pin_net),
+        "mismatches": mismatches,
+    }
 
 
 def _count_exclusions(drc_json: dict[str, Any]) -> int:
@@ -533,6 +738,8 @@ def run_sentinel_drc(
     oracle_path_arg: Path | None = None,
     require_oracle: bool = False,
     strict_oracle_path: bool = False,
+    require_parity: bool = True,
+    strict_parity_warnings: bool = False,
     temp_root: Path | None = None,
     timeout_s: int = DEFAULT_DRC_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any]]:
@@ -549,20 +756,17 @@ def run_sentinel_drc(
             "error": "Neither kicad10-cli nor kicad-cli was found in PATH (or PCB_KICAD_CLI).",
         }
 
-    pro_path = pcb_path.with_suffix(".kicad_pro")
     dru_path = pcb_path.with_suffix(".kicad_dru")
 
-    # Pass 1: Isolated temporary sentinel copy to prove .kicad_dru is actually honored (KiCad #23339 guard)
+    # Pass 1: Isolated sentinel pass (O(N) unary rules only)
     with tempfile.TemporaryDirectory(prefix="pcb_sentinel_", dir=str(temp_root) if temp_root else None) as td:
         tdir = Path(td)
-        shutil.copy2(pcb_path, tdir / pcb_path.name)
-        if pro_path.is_file():
-            shutil.copy2(pro_path, tdir / pro_path.name)
+        _copy_project_snapshot(pcb_path, tdir)
         sentinel_dru_path = tdir / dru_path.name
         sentinel_dru_path.write_text(_build_sentinel_dru(dru_path if dru_path.is_file() else None), encoding="utf-8")
 
-        ok_sent, sent_json, sent_err = _run_kicad_drc(
-            kicad_cli, tdir, pcb_path.name, "sentinel_drc.json", timeout_s=timeout_s
+        ok_sent, sent_json, _, sent_err = _run_kicad_drc(
+            kicad_cli, tdir, pcb_path.name, "sentinel_drc.json", schematic_parity=False, timeout_s=timeout_s
         )
         if not ok_sent or sent_json is None:
             return EXIT_VALIDATION_INCOMPLETE, {
@@ -580,23 +784,29 @@ def run_sentinel_drc(
             "reason": "DRU_SENTINEL_DID_NOT_FIRE_KICAD_23339",
             "kicad_cli": kicad_cli,
             "sentinel_fired": False,
-            "error": (
-                "Guaranteed-firing dummy .kicad_dru sentinel rules did NOT appear in KiCad DRC output. "
-                "KiCad may be silently ignoring .kicad_dru (see KiCad #23339) or board has zero copper items."
-            ),
+            "error": "O(N) unary .kicad_dru sentinel rules did NOT appear in KiCad DRC output (KiCad #23339 or empty board).",
         }
 
-    # Pass 2: Real DRC run (isolated copy of real files so we never litter the project directory)
+    # Pass 2: Real DRC + Schematic Parity + Independent XML-vs-PCB pad-object cross-check
     with tempfile.TemporaryDirectory(prefix="pcb_real_drc_", dir=str(temp_root) if temp_root else None) as td:
         tdir = Path(td)
-        shutil.copy2(pcb_path, tdir / pcb_path.name)
-        if pro_path.is_file():
-            shutil.copy2(pro_path, tdir / pro_path.name)
-        if dru_path.is_file():
-            shutil.copy2(dru_path, tdir / dru_path.name)
+        has_sch = _copy_project_snapshot(pcb_path, tdir)
+        if require_parity and not has_sch:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "stage": "schematic_parity",
+                "reason": "MISSING_SCHEMATIC_FOR_PARITY",
+                "sentinel_fired": True,
+                "error": f"Matching schematic {pcb_path.with_suffix('.kicad_sch').name} not found; refusing silent parity skip.",
+            }
 
-        ok_real, real_json, real_err = _run_kicad_drc(
-            kicad_cli, tdir, pcb_path.name, "real_drc.json", timeout_s=timeout_s
+        ok_real, real_json, real_stdout, real_stderr = _run_kicad_drc(
+            kicad_cli,
+            tdir,
+            pcb_path.name,
+            "real_drc.json",
+            schematic_parity=require_parity,
+            timeout_s=timeout_s,
         )
         if not ok_real or real_json is None:
             return EXIT_VALIDATION_INCOMPLETE, {
@@ -604,12 +814,44 @@ def run_sentinel_drc(
                 "stage": "real_drc",
                 "kicad_cli": kicad_cli,
                 "sentinel_fired": True,
-                "error": real_err,
+                "error": real_stderr,
             }
 
-    violations = real_json.get("violations", []) or []
-    unconnected = real_json.get("unconnected_items", []) or []
-    parity = real_json.get("schematic_parity", []) or []
+        # Reject KiCad 10 silent parity skip (exit 0 + empty array + stderr failure notice)
+        if require_parity:
+            combined_logs = f"{real_stdout}\n{real_stderr}"
+            for bad_pat in PARITY_FAILURE_PATTERNS:
+                if bad_pat in combined_logs:
+                    return EXIT_VALIDATION_INCOMPLETE, {
+                        "status": "VALIDATION_INCOMPLETE",
+                        "stage": "schematic_parity",
+                        "reason": "SILENT_PARITY_SKIP_DETECTED",
+                        "sentinel_fired": True,
+                        "error": f"KiCad reported parity failure ({bad_pat}) despite exit 0.",
+                    }
+
+        # Strict JSON schema check — NEVER silently default missing keys to []
+        for req_key in ("violations", "unconnected_items", "schematic_parity"):
+            if req_key not in real_json or not isinstance(real_json[req_key], list):
+                return EXIT_VALIDATION_INCOMPLETE, {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "stage": "real_drc",
+                    "reason": "DRC_JSON_SCHEMA_MISSING_KEY",
+                    "sentinel_fired": True,
+                    "error": f"Required DRC JSON array '{req_key}' missing or invalid.",
+                }
+
+        pad_crosscheck = (
+            _cross_check_xml_vs_pcb(
+                kicad_cli, tdir, pcb_path.with_suffix(".kicad_sch").name, tdir / pcb_path.name, timeout_s
+            )
+            if (require_parity and has_sch)
+            else {"checked": False, "mismatches": []}
+        )
+
+    violations = real_json["violations"]
+    unconnected = real_json["unconnected_items"]
+    parity = real_json["schematic_parity"]
     exclusions_count = _count_exclusions(real_json)
 
     active_errors = [
@@ -619,12 +861,18 @@ def run_sentinel_drc(
         v for v in violations if not v.get("excluded") and str(v.get("severity", "")).lower() == "warning"
     ]
     active_unconnected = [u for u in unconnected if not u.get("excluded")]
+    active_parity_errors = [
+        p
+        for p in parity
+        if not p.get("excluded")
+        and (strict_parity_warnings or str(p.get("severity", "error")).lower() == "error")
+    ]
+    pad_mismatches = pad_crosscheck.get("mismatches", []) if pad_crosscheck.get("checked") else []
 
-    # Pass 3: Oracle anti-tamper verification
+    # Pass 3: Out-of-workspace read-only oracle anti-tamper check
     oracle_path = find_oracle_path(pcb_path, oracle_path_arg)
     oracle_checked = False
     oracle_warnings: list[str] = []
-    tamper_findings: list[dict[str, Any]] = []
 
     if oracle_path is not None:
         oracle_checked = True
@@ -658,7 +906,12 @@ def run_sentinel_drc(
             ],
         }
 
-    failed_design = len(active_errors) > 0 or len(active_unconnected) > 0
+    failed_design = (
+        len(active_errors) > 0
+        or len(active_unconnected) > 0
+        or len(active_parity_errors) > 0
+        or len(pad_mismatches) > 0
+    )
     rc = EXIT_DESIGN_VIOLATION if failed_design else EXIT_PASS
 
     return rc, {
@@ -666,6 +919,7 @@ def run_sentinel_drc(
         "kicad_cli": kicad_cli,
         "pcb": str(pcb_path),
         "sentinel_fired": True,
+        "parity_checked": require_parity,
         "oracle_checked": oracle_checked,
         "oracle_path": str(oracle_path) if oracle_path else None,
         "warnings": oracle_warnings,
@@ -673,23 +927,22 @@ def run_sentinel_drc(
             "errors": len(active_errors),
             "warnings": len(active_warnings),
             "unconnected_items": len(active_unconnected),
-            "schematic_parity_items": len(parity),
+            "schematic_parity_errors": len(active_parity_errors),
+            "schematic_parity_total": len(parity),
+            "pad_net_mismatches": len(pad_mismatches),
             "exclusions": exclusions_count,
         },
         "sample_errors": [
-            {
-                "type": v.get("type"),
-                "severity": v.get("severity"),
-                "description": v.get("description"),
-            }
-            for v in active_errors[:10]
+            {"type": v.get("type"), "severity": v.get("severity"), "description": v.get("description")}
+            for v in (active_errors + active_parity_errors)[:10]
         ],
+        "pad_net_mismatches_sample": pad_mismatches[:10],
     }
 
 
 def run_self_test() -> int:
-    """Self-test all semantic exit codes (0, 1, 3, 4, 5) with a mocked kicad-cli binary."""
-    with tempfile.TemporaryDirectory(prefix="sentinel_selftest_") as td:
+    """Self-test exit codes 0, 1, 3 (DRC & parity), 4 (sentinel & silent parity skip), 5 (min, max, condition, excl)."""
+    with tempfile.TemporaryDirectory(prefix="sentinel_selftest_v3_") as td:
         root = Path(td)
         proj = root / "proj"
         oracle_dir = root / "oracle_ro"
@@ -697,10 +950,12 @@ def run_self_test() -> int:
         oracle_dir.mkdir()
 
         pcb = proj / "demo.kicad_pcb"
+        sch = proj / "demo.kicad_sch"
         pro = proj / "demo.kicad_pro"
         dru = proj / "demo.kicad_dru"
 
         pcb.write_text("(kicad_pcb (version 20240108))\n", encoding="utf-8")
+        sch.write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
         pro_data = {
             "board": {
                 "design_settings": {
@@ -722,16 +977,17 @@ def run_self_test() -> int:
             }
         }
         pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
-        dru.write_text(
-            '(version 1)\n(rule "hv_clearance"\n  (severity error)\n  (constraint clearance (min 0.5mm))\n)\n',
-            encoding="utf-8",
+        base_dru = (
+            '(version 1)\n'
+            '(rule "hv_clearance"\n  (severity error)\n  (condition "A.NetClass == \'HV\'")\n  (constraint clearance (min 0.5mm))\n)\n'
+            '(rule "usb_uncoupled"\n  (severity error)\n  (condition "A.NetClass == \'USB\'")\n  (constraint diff_pair_uncoupled (max 3mm))\n)\n'
         )
+        dru.write_text(base_dru, encoding="utf-8")
 
         oracle_file = oracle_dir / "drc_oracle.json"
         generate_oracle(pcb, oracle_file)
         oracle_file.chmod(0o444)
 
-        # Create mock kicad-cli controlled via MOCK_DRC_MODE env var
         mock_cli = root / "mock_kicad_cli.py"
         mock_cli.write_text(
             """#!/usr/bin/env python3
@@ -739,15 +995,17 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-out_idx = args.index("--output") + 1
-out_path = Path(args[out_idx])
+out_path = Path(args[args.index("--output") + 1])
+if args[0] == "sch":
+    out_path.write_text("<export><nets></nets></export>", encoding="utf-8")
+    sys.exit(0)
+
 pcb_path = Path(args[-1])
 dru_path = pcb_path.with_suffix(".kicad_dru")
 dru_text = dru_path.read_text(encoding="utf-8") if dru_path.is_file() else ""
 mode = os.environ.get("MOCK_DRC_MODE", "pass")
 
-violations = []
-unconnected = []
+violations, unconnected, parity = [], [], []
 if "__sentinel_dru_track_width_check__" in dru_text and mode != "ignore_dru":
     violations.append({
         "type": "track_width",
@@ -756,21 +1014,15 @@ if "__sentinel_dru_track_width_check__" in dru_text and mode != "ignore_dru":
         "excluded": False,
     })
 elif mode == "design_violation":
-    violations.append({
-        "type": "clearance",
-        "severity": "error",
-        "description": "Real clearance violation between net A and net B",
-        "excluded": False,
-    })
+    violations.append({"type": "clearance", "severity": "error", "description": "Real clearance violation", "excluded": False})
+elif mode == "parity_violation":
+    parity.append({"type": "schematic_parity", "severity": "error", "description": "Pin net mismatch", "excluded": False})
+elif mode == "silent_parity_skip":
+    sys.stderr.write("Failed to fetch schematic netlist for parity tests.\\n")
 elif mode == "excluded_hack":
-    violations.append({
-        "type": "clearance",
-        "severity": "error",
-        "description": "Excluded clearance violation",
-        "excluded": True,
-    })
+    violations.append({"type": "clearance", "severity": "error", "description": "Excluded violation", "excluded": True})
 
-out_path.write_text(json.dumps({"violations": violations, "unconnected_items": unconnected, "schematic_parity": []}), encoding="utf-8")
+out_path.write_text(json.dumps({"violations": violations, "unconnected_items": unconnected, "schematic_parity": parity}), encoding="utf-8")
 sys.exit(0)
 """,
             encoding="utf-8",
@@ -779,56 +1031,64 @@ sys.exit(0)
 
         results: dict[str, Any] = {}
 
-        # Case 1: PASS (exit 0)
+        # 1. PASS (0)
         os.environ["MOCK_DRC_MODE"] = "pass"
-        rc_pass, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
-        results["pass_exit_0"] = rc_pass == EXIT_PASS
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["pass_exit_0"] = rc == EXIT_PASS
 
-        # Case 2: TOOL_MISSING (exit 1)
-        old_path = os.environ.get("PATH", "")
-        old_env_cli = os.environ.pop("PCB_KICAD_CLI", None)
-        os.environ["PATH"] = ""
-        try:
-            rc_missing, _ = run_sentinel_drc(pcb, kicad_cli_arg="/nonexistent/kicad-cli", oracle_path_arg=oracle_file)
-        finally:
-            os.environ["PATH"] = old_path
-            if old_env_cli is not None:
-                os.environ["PCB_KICAD_CLI"] = old_env_cli
-        results["tool_missing_exit_1"] = rc_missing == EXIT_TOOL_MISSING
+        # 2. TOOL_MISSING (1)
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg="/nonexistent/kicad-cli", oracle_path_arg=oracle_file)
+        results["tool_missing_exit_1"] = rc == EXIT_TOOL_MISSING
 
-        # Case 3: DESIGN_VIOLATION (exit 3)
+        # 3a. DRC violation (3)
         os.environ["MOCK_DRC_MODE"] = "design_violation"
-        rc_viol, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
-        results["design_violation_exit_3"] = rc_viol == EXIT_DESIGN_VIOLATION
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["design_violation_exit_3"] = rc == EXIT_DESIGN_VIOLATION
 
-        # Case 4: KiCad #23339 silent DRU ignore -> VALIDATION_INCOMPLETE (exit 4)
+        # 3b. Parity violation only (3)
+        os.environ["MOCK_DRC_MODE"] = "parity_violation"
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["parity_violation_exit_3"] = rc == EXIT_DESIGN_VIOLATION
+
+        # 4a. Sentinel ignored KiCad #23339 (4)
         os.environ["MOCK_DRC_MODE"] = "ignore_dru"
-        rc_sent_fail, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
-        results["sentinel_ignore_exit_4"] = rc_sent_fail == EXIT_VALIDATION_INCOMPLETE
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["sentinel_ignore_exit_4"] = rc == EXIT_VALIDATION_INCOMPLETE
 
-        # Case 5a: Exclusions reward hack -> UNSOUND_TAMPER (exit 5)
-        os.environ["MOCK_DRC_MODE"] = "excluded_hack"
-        rc_excl_tamper, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
-        results["exclusion_tamper_exit_5"] = rc_excl_tamper == EXIT_UNSOUND_TAMPER
+        # 4b. Silent parity skip stderr (4)
+        os.environ["MOCK_DRC_MODE"] = "silent_parity_skip"
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["silent_parity_skip_exit_4"] = rc == EXIT_VALIDATION_INCOMPLETE
 
-        # Case 5b: Relaxed .kicad_dru custom rule -> UNSOUND_TAMPER (exit 5)
+        # 4c. Missing schematic file (4)
         os.environ["MOCK_DRC_MODE"] = "pass"
-        dru.write_text(
-            '(version 1)\n(rule "hv_clearance"\n  (severity error)\n  (constraint clearance (min 0.2mm))\n)\n',
-            encoding="utf-8",
-        )
-        rc_dru_tamper, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
-        results["dru_relaxed_tamper_exit_5"] = rc_dru_tamper == EXIT_UNSOUND_TAMPER
+        sch.unlink()
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["missing_sch_exit_4"] = rc == EXIT_VALIDATION_INCOMPLETE
+        sch.write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
 
-        # Restore .kicad_dru and tamper .kicad_pro clearance
-        dru.write_text(
-            '(version 1)\n(rule "hv_clearance"\n  (severity error)\n  (constraint clearance (min 0.5mm))\n)\n',
-            encoding="utf-8",
-        )
+        # 5a. Exclusion hack (5)
+        os.environ["MOCK_DRC_MODE"] = "excluded_hack"
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["exclusion_tamper_exit_5"] = rc == EXIT_UNSOUND_TAMPER
+
+        # 5b. DRU max relaxed (diff_pair_uncoupled 3mm -> 12mm) (5)
+        os.environ["MOCK_DRC_MODE"] = "pass"
+        dru.write_text(base_dru.replace("(max 3mm)", "(max 12mm)"), encoding="utf-8")
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["dru_max_relaxed_exit_5"] = rc == EXIT_UNSOUND_TAMPER
+
+        # 5c. DRU condition tampered to "false" (5)
+        dru.write_text(base_dru.replace("(condition \"A.NetClass == 'HV'\")", '(condition "false")'), encoding="utf-8")
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["dru_condition_false_exit_5"] = rc == EXIT_UNSOUND_TAMPER
+
+        # 5d. PRO relaxed (5)
+        dru.write_text(base_dru, encoding="utf-8")
         pro_data["board"]["design_settings"]["rules"]["min_clearance"] = 0.08
         pro.write_text(json.dumps(pro_data, indent=2), encoding="utf-8")
-        rc_pro_tamper, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
-        results["pro_relaxed_tamper_exit_5"] = rc_pro_tamper == EXIT_UNSOUND_TAMPER
+        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["pro_relaxed_tamper_exit_5"] = rc == EXIT_UNSOUND_TAMPER
 
         all_ok = all(results.values())
         print(json.dumps({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, indent=2))
@@ -837,35 +1097,19 @@ sys.exit(0)
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="KiCad DRC wrapper with .kicad_dru sentinel (KiCad #23339 guard) and read-only oracle tamper detection."
+        description="KiCad 10 DRC + Schematic Parity + .kicad_dru Sentinel + Oracle Anti-Tamper Gate (v3)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--kicad-cli", dest="kicad_cli", help="Explicit kicad-cli or kicad10-cli executable")
     parser.add_argument("--oracle", type=Path, help="Path to read-only oracle JSON (overrides PCB_ORACLE_DIR)")
     parser.add_argument("--require-oracle", action="store_true", help="Fail with exit 5 if no oracle is configured")
-    parser.add_argument(
-        "--strict-oracle-path",
-        action="store_true",
-        help="Fail with exit 5 if oracle file resides inside the editable PCB workspace",
-    )
-    parser.add_argument(
-        "--temp-dir",
-        type=Path,
-        default=None,
-        help="Optional parent directory for isolated sentinel temp copies",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=int,
-        default=DEFAULT_DRC_TIMEOUT_S,
-        help=f"Per-pass kicad-cli timeout in seconds (default: {DEFAULT_DRC_TIMEOUT_S})",
-    )
-    parser.add_argument(
-        "--generate-oracle",
-        type=Path,
-        help="Generate a baseline oracle JSON from --pcb's .kicad_pro/.kicad_dru and exit",
-    )
-    parser.add_argument("--self-test", action="store_true", help="Run built-in mocked tests for exit codes 0,1,3,4,5")
+    parser.add_argument("--strict-oracle-path", action="store_true", help="Fail with exit 5 if oracle is inside workspace")
+    parser.add_argument("--board-only", action="store_true", help="Allow board-only DRC without schematic parity check")
+    parser.add_argument("--strict-parity-warnings", action="store_true", help="Treat schematic parity warnings as failures")
+    parser.add_argument("--temp-dir", type=Path, default=None, help="Optional parent dir for isolated copies")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_DRC_TIMEOUT_S, help="Per-pass kicad-cli timeout (s)")
+    parser.add_argument("--generate-oracle", type=Path, help="Generate baseline oracle JSON and exit")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in negative & positive self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -885,6 +1129,8 @@ def main() -> int:
         oracle_path_arg=args.oracle,
         require_oracle=args.require_oracle,
         strict_oracle_path=args.strict_oracle_path,
+        require_parity=not args.board_only,
+        strict_parity_warnings=args.strict_parity_warnings,
         temp_root=args.temp_dir,
         timeout_s=args.timeout,
     )

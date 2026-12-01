@@ -3,12 +3,17 @@
 
 Extracts hardware-critical parameters from PDF datasheets (via `pdftotext -layout`) or cached
 text extracts, attaching exact page numbers, line numbers, and verbatim quotes to every fact.
-Never guesses missing specifications: any ungrounded item is emitted as `status: "CANNOT_VERIFY"`.
+
+Anti-hallucination / anti-reward-hacking rules:
+  - Never guesses missing specifications: ungrounded facts emit `status: "CANNOT_VERIFY"`.
+  - Bare section headings (e.g. "4. Absolute Maximum Ratings") WITHOUT quantitative values +
+    engineering units or a structured pin-table row are REJECTED and cannot satisfy `VERIFIED`.
+  - Image-only/scanned PDFs or unreadable sources fail closed with `CANNOT_VERIFY` (exit 4).
 
 Semantic exit codes:
-    0 = VERIFIED (all required facts grounded with verbatim quotes)
+    0 = VERIFIED (all required facts grounded with verbatim quantitative/pin-table quotes)
     1 = TOOL_MISSING_FAIL_CLOSED (`pdftotext` missing when reading a PDF)
-    4 = VALIDATION_INCOMPLETE (one or more required facts CANNOT_VERIFY under --strict, or scanned PDF)
+    4 = VALIDATION_INCOMPLETE (one or more required facts CANNOT_VERIFY under --strict, or unreadable PDF)
 """
 
 from __future__ import annotations
@@ -29,63 +34,109 @@ EXIT_VERIFIED = 0
 EXIT_TOOL_MISSING = 1
 EXIT_INCOMPLETE = 4
 
+# A quantitative engineering value + unit, ratio, or explicit numeric limit
+QUANTITATIVE_VALUE_RE = re.compile(
+    r"(?:"
+    r"[+-]?\d+(?:\.\d+)?\s*(?:"
+    r"kV|mV|uV|µV|V(?:rms|pk|dc|ac)?|"
+    r"mA|uA|µA|nA|A(?:rms|pk|dc)?|"
+    r"mW|uW|µW|W|"
+    r"°C/W|C/W|K/W|°C|K\b|"
+    r"MΩ|kΩ|mΩ|Ω|MOhm|kOhm|mOhm|Ohm|"
+    r"GHz|MHz|kHz|Hz|"
+    r"ms|us|µs|ns|ps|s\b|"
+    r"ns/V|V/us|V/µs|V/ns|V/ms|"
+    r"uF|µF|nF|pF|mF|F\b|"
+    r"uH|µH|nH|mH|H\b|"
+    r"mm|mil|um|µm|cm|"
+    r"dBm|dBc|dB|ppm|%"
+    r")\b"
+    r"|\b\d+(?:\.\d+)?\s*[*×x]\s*V(?:DD|CC|IN|IO|BAT|BUS)\b"
+    r"|(?:<=|>=|±|<|>|=)\s*[+-]?\d+(?:\.\d+)?\s*(?:V|mV|A|mA|uA|µA|W|mW|°C|C|ns|us|µs|ms|MHz|kHz|Hz|%|mm|Ω|Ohm)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Structured pin-table row: e.g., "1   VDD   PWR   Power supply" or "Pin 4: EN (Input, active high)"
+PIN_TABLE_ROW_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:Pin\s*)?\d{1,3}\s+[A-Z0-9_/+-]{2,20}\s+(?:I/O|IO|IN|OUT|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP)\b"
+    r"|^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+-]{2,20}"
+    r")",
+    re.IGNORECASE,
+)
+
+# Bare heading detector (section titles without quantitative data)
+BARE_HEADING_RE = re.compile(
+    r"^\s*(?:(?:section|chapter|table|page)\s+\d+(?:\.\d+)*\s*[:.\-]?\s*|\d+(?:\.\d+)*\.?\s+)?"
+    r"[A-Za-z][A-Za-z0-9 /&()\-]{2,80}\s*$",
+    re.IGNORECASE,
+)
+
 DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
     "abs_max_ratings": {
-        "description": "Absolute maximum voltage, current, and junction temperature limits",
+        "description": "Absolute maximum voltage, current, power, and junction temperature limits",
+        "require_quantitative": True,
         "patterns": [
             r"absolute\s+maximum\s+rating",
             r"abs\.?\s*max",
-            r"supply\s+voltage.*(?:max|V\b)",
-            r"junction\s+temperature.*(?:°C|C\b)",
-            r"I[_\s]?OL\b.*mA",
+            r"(?:supply|input|drain|collector|pin)\s+voltage",
+            r"junction\s+temperature",
+            r"\b(?:Tj|T_J|V_?DD|V_?CC|V_?IN|I_?MAX|I_?OL|I_?OH)\b",
+        ],
+    },
+    "operating_conditions": {
+        "description": "Recommended operating supply voltage, current, and ambient temperature ranges",
+        "require_quantitative": True,
+        "patterns": [
+            r"recommended\s+operating",
+            r"operating\s+(?:supply|voltage|temperature|range|current)",
+            r"quiescent\s+current|supply\s+current",
         ],
     },
     "logic_thresholds": {
-        "description": "Digital input/output voltage thresholds (V_IH, V_IL, V_OH, V_OL, Schmitt V_T+/V_T-)",
+        "description": "Digital/control input-output thresholds (V_IH, V_IL, V_OH, V_OL, hysteresis, enable threshold)",
+        "require_quantitative": True,
         "patterns": [
-            r"\bV[_\s]?(?:IH|IL|OH|OL|T\+|T-|IT\+|IT-)\b",
-            r"high[- ]level\s+input\s+voltage",
-            r"low[- ]level\s+input\s+voltage",
-            r"positive[- ]going\s+(?:input\s+)?threshold",
+            r"\bV[_\s]?(?:IH|IL|OH|OL|T\+|T-|IT\+|IT-|EN|UVLO|REF)\b",
+            r"(?:high|low)[- ]level\s+(?:input|output)\s+voltage",
+            r"(?:rising|falling|positive[- ]going|negative[- ]going)\s+threshold",
             r"hysteresis",
         ],
     },
-    "slew_rate_limit": {
-        "description": "Maximum input transition rise/fall rate (dt/dv, ns/V)",
+    "timing_slew_limits": {
+        "description": "Input transition slew limits, propagation delay, setup/hold, or switching frequency",
+        "require_quantitative": True,
         "patterns": [
-            r"ns/V",
-            r"(?:Δt/Δv|dt/dv)",
-            r"input\s+transition\s+(?:rise|fall|rate|time)",
-            r"slew\s+rate",
+            r"ns/V|V/us|V/µs|(?:Δt/Δv|dt/dv)",
+            r"(?:rise|fall|propagation|turn[- ]on|turn[- ]off|dead|startup|reset)\s+(?:time|delay|rate)",
+            r"switching\s+frequency|slew\s+rate|clock\s+frequency",
         ],
     },
-    "startup_glitch": {
-        "description": "Power-on / reset pin glitches or transient output pulses during boot",
+    "power_sequencing_reset": {
+        "description": "Power-on reset, enable/sequencing timing, UVLO, or startup transient constraints",
+        "require_quantitative": True,
         "patterns": [
-            r"(?:startup|boot|power[- ]on|reset).{0,40}glitch",
-            r"glitch.{0,40}(?:us|µs|ms|low|high|pulse)",
-            r"active[- ]low\s+(?:startup\s+)?pulse",
+            r"(?:startup|boot|power[- ]on|reset|enable|sequencing).{0,50}(?:delay|time|glitch|pulse|threshold|ms|us|µs|V)",
+            r"under[- ]voltage\s+lockout|\bUVLO\b|\bPOR\b",
+            r"soft[- ]start",
         ],
     },
-    "adc_forbidden_band": {
-        "description": "ADC input voltage restrictions during power-up / CHIP_PU startup window",
+    "pin_configuration": {
+        "description": "Package pin numbering, pin names, and electrical I/O types",
+        "require_quantitative": True,
+        "allow_pin_table": True,
         "patterns": [
-            r"ADC.{0,60}(?:startup|CHIP_PU|power[- ]up|1\.4\s*V|2\.0\s*V|forbidden)",
-            r"CHIP_PU.{0,60}(?:0\.75|5\s*ms|ADC|voltage)",
-        ],
-    },
-    "strapping_pins": {
-        "description": "MCU boot/strapping pin definitions and default internal pull states",
-        "patterns": [
-            r"strapping\s+pin",
-            r"\b(?:GPIO0|GPIO3|GPIO45|GPIO46|BOOT0|MTDO|MTCK)\b.{0,40}(?:boot|strap|pull|VDD_SPI|download)",
-            r"download\s+mode",
+            r"^\s*(?:Pin\s*)?\d{1,3}\s+[A-Z0-9_/+-]{2,20}\s+(?:I/O|IO|IN|OUT|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP)\b",
+            r"^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+-]{2,20}",
+            r"exposed\s+(?:thermal\s+)?pad",
         ],
     },
     "thermal_resistance": {
-        "description": "Thermal resistance (R_thetaJA, R_thetaJC, Psi_JT) and max junction temp",
+        "description": "Thermal resistance (R_thetaJA, R_thetaJC, Psi_JT) and max junction temperature",
+        "require_quantitative": True,
         "patterns": [
-            r"(?:R[_\s]?(?:θ|theta)?JA|R[_\s]?(?:θ|theta)?JC|Ψ[_\s]?JT|Psi[_\s]?JT)",
+            r"(?:R[_\s]?(?:θ|theta)?JA|R[_\s]?(?:θ|theta)?JC|R[_\s]?(?:θ|theta)?JB|Ψ[_\s]?JT|Psi[_\s]?JT)",
             r"thermal\s+resistance",
             r"°C/W|C/W|K/W",
         ],
@@ -149,6 +200,19 @@ def index_pages_and_lines(text: str) -> list[tuple[int, int, str]]:
     return indexed
 
 
+def _is_grounded_evidence_line(line: str, require_quantitative: bool, allow_pin_table: bool) -> bool:
+    if not require_quantitative:
+        return True
+    if QUANTITATIVE_VALUE_RE.search(line):
+        return True
+    if allow_pin_table and PIN_TABLE_ROW_RE.search(line):
+        return True
+    # Explicitly reject bare headings or prose lacking quantitative units/pin table rows
+    if BARE_HEADING_RE.match(line):
+        return False
+    return False
+
+
 def extract_facts(
     source_path: Path,
     part: str | None = None,
@@ -197,22 +261,36 @@ def extract_facts(
 
     for key, fdef in fact_defs.items():
         compiled = [re.compile(pat, re.IGNORECASE) for pat in fdef.get("patterns", [])]
+        req_quant = bool(fdef.get("require_quantitative", True))
+        allow_pin = bool(fdef.get("allow_pin_table", False))
         matches: list[dict[str, Any]] = []
+        rejected_headings: list[dict[str, Any]] = []
         seen_lines: set[int] = set()
+
         for page_num, line_num, line_text in indexed:
             if line_num in seen_lines:
                 continue
             if any(rx.search(line_text) for rx in compiled):
                 seen_lines.add(line_num)
-                matches.append(
-                    {
-                        "page": page_num,
-                        "line": line_num,
-                        "quote": line_text.strip()[:240],
-                    }
-                )
-                if len(matches) >= max_matches_per_fact:
-                    break
+                if _is_grounded_evidence_line(line_text, req_quant, allow_pin):
+                    matches.append(
+                        {
+                            "page": page_num,
+                            "line": line_num,
+                            "quote": line_text.strip()[:240],
+                        }
+                    )
+                    if len(matches) >= max_matches_per_fact:
+                        break
+                elif len(rejected_headings) < 4:
+                    rejected_headings.append(
+                        {
+                            "page": page_num,
+                            "line": line_num,
+                            "quote": line_text.strip()[:160],
+                            "reason": "Matched keyword/heading without quantitative value+unit or pin-table row",
+                        }
+                    )
 
         if matches:
             facts_out[key] = {
@@ -222,12 +300,19 @@ def extract_facts(
                 "matches": matches,
             }
         else:
+            reason = (
+                f"Only heading/non-quantitative text matched '{key}' in {source_path.name}; "
+                "quantitative specification value+unit or pin table required."
+                if rejected_headings
+                else f"No verbatim match found for '{key}' in {source_path.name}; do NOT guess."
+            )
             facts_out[key] = {
                 "status": "CANNOT_VERIFY",
                 "description": fdef.get("description", ""),
-                "reason": f"No verbatim match found for '{key}' in {source_path.name}; do NOT guess.",
+                "reason": reason,
                 "match_count": 0,
                 "matches": [],
+                "rejected_heading_matches": rejected_headings,
             }
 
     missing_required = [
@@ -253,52 +338,74 @@ def extract_facts(
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="ds_facts_test_") as td:
         root = Path(td)
-        complete_txt = root / "ESP32_S3_excerpt.txt"
+        complete_txt = root / "generic_ic_excerpt.txt"
         complete_txt.write_text(
             (
                 "Page 1: Absolute Maximum Ratings\n"
-                "Supply voltage VDD: -0.3 V to 3.6 V (Abs Max); Junction temperature Tj max = 125 °C\n"
-                "Thermal resistance R_thetaJA = 35 °C/W on 4-layer JEDEC PCB\n"
+                "Supply voltage VDD: -0.3 V to 3.6 V; Junction temperature Tj max = 125 °C\n"
+                "Recommended operating voltage range: 2.7 V to 3.6 V, ambient -40 °C to +85 °C\n"
+                "Thermal resistance R_thetaJA = 42 °C/W on 4-layer JEDEC PCB\n"
                 "\f"
-                "Page 2: Electrical Characteristics & Strapping Pins\n"
-                "High-level input voltage V_IH = 0.75 * VDD; Low-level input voltage V_IL = 0.25 * VDD\n"
-                "Maximum input transition rise/fall rate dt/dv <= 8 ns/V at 3.3 V\n"
-                "Strapping pins: GPIO0 internal pull-up (boot mode), GPIO45 VDD_SPI voltage\n"
+                "Page 2: Pin Configuration and Electrical Characteristics\n"
+                "1   VDD    PWR   Main supply input\n"
+                "2   EN     IN    Active-high enable\n"
+                "High-level input voltage V_IH = 0.7 * VDD; Low-level input voltage V_IL = 0.3 * VDD\n"
+                "Maximum input transition rise/fall rate dt/dv <= 10 ns/V at 3.3 V\n"
                 "\f"
-                "Page 3: Startup & ADC Constraints\n"
-                "GPIO1 and GPIO4 exhibit a ~60 us active-low startup glitch during reset release.\n"
-                "ADC input voltage must remain <= 1.4 V or > 2.0 V for 5 ms after CHIP_PU reaches 0.75 * VDD.\n"
+                "Page 3: Power-On Reset and Sequencing\n"
+                "Power-on reset delay time = 15 ms after VDD crosses UVLO threshold 2.55 V.\n"
+            ),
+            encoding="utf-8",
+        )
+
+        # Heading-only document MUST NOT be verified!
+        heading_only_txt = root / "heading_only.txt"
+        heading_only_txt.write_text(
+            (
+                "1. Absolute Maximum Ratings\n"
+                "2. Recommended Operating Conditions\n"
+                "3. Thermal Resistance\n"
+                "4. Pin Configuration\n"
+                "See table below for details.\n"
             ),
             encoding="utf-8",
         )
 
         partial_txt = root / "partial_excerpt.txt"
         partial_txt.write_text(
-            "Absolute Maximum Ratings: VDD max 3.6 V\nThermal resistance R_thetaJA = 85 °C/W\n",
+            "Supply voltage VDD max = 5.5 V\nThermal resistance R_thetaJA = 85 °C/W\n",
             encoding="utf-8",
         )
 
         empty_txt = root / "scanned_empty.txt"
         empty_txt.write_text("   \n\n  ", encoding="utf-8")
 
-        rc_full, out_full = extract_facts(complete_txt, part="ESP32-S3-TEST", strict=True)
+        rc_full, out_full = extract_facts(complete_txt, part="GENERIC-IC-1", strict=True)
+        rc_head, out_head = extract_facts(
+            heading_only_txt,
+            part="HEADING-ONLY",
+            required_keys=["abs_max_ratings", "thermal_resistance"],
+            strict=True,
+        )
         rc_part, out_part = extract_facts(
             partial_txt,
             part="PARTIAL-TEST",
-            required_keys=["abs_max_ratings", "startup_glitch", "adc_forbidden_band"],
+            required_keys=["abs_max_ratings", "power_sequencing_reset"],
             strict=True,
         )
         rc_empty, out_empty = extract_facts(empty_txt, part="SCANNED-TEST", strict=True)
 
-        p3_quotes = out_full["facts"]["startup_glitch"]["matches"]
+        p3_quotes = out_full["facts"]["power_sequencing_reset"]["matches"]
         ok = (
             rc_full == EXIT_VERIFIED
             and out_full["status"] == "VERIFIED"
             and len(p3_quotes) >= 1
             and p3_quotes[0]["page"] == 3
+            and rc_head == EXIT_INCOMPLETE
+            and out_head["facts"]["abs_max_ratings"]["status"] == "CANNOT_VERIFY"
+            and len(out_head["facts"]["abs_max_ratings"]["rejected_heading_matches"]) >= 1
             and rc_part == EXIT_INCOMPLETE
-            and out_part["facts"]["startup_glitch"]["status"] == "CANNOT_VERIFY"
-            and "startup_glitch" in out_part["missing_required_facts"]
+            and "power_sequencing_reset" in out_part["missing_required_facts"]
             and rc_empty == EXIT_INCOMPLETE
             and out_empty["status"] == "CANNOT_VERIFY"
         )
@@ -310,11 +417,15 @@ def run_self_test() -> int:
                         "exit_code": rc_full,
                         "status": out_full["status"],
                         "pages_indexed": out_full["pages_indexed"],
-                        "startup_glitch_page": p3_quotes[0]["page"] if p3_quotes else None,
+                        "sequencing_page": p3_quotes[0]["page"] if p3_quotes else None,
+                    },
+                    "heading_only_rejected_case": {
+                        "exit_code": rc_head,
+                        "status": out_head["status"],
+                        "missing_required_facts": out_head["missing_required_facts"],
                     },
                     "missing_fact_strict_case": {
                         "exit_code": rc_part,
-                        "status": out_part["status"],
                         "missing_required_facts": out_part["missing_required_facts"],
                     },
                     "empty_source_strict_case": {
@@ -330,7 +441,7 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Extract page-cited verbatim datasheet facts with fail-closed CANNOT_VERIFY gate."
+        description="Extract page-cited quantitative verbatim datasheet facts with fail-closed CANNOT_VERIFY gate."
     )
     parser.add_argument("--input", type=Path, help="Path to datasheet PDF or pdftotext cache .txt")
     parser.add_argument("--part", help="Component MPN / identifier")
@@ -349,7 +460,7 @@ def main() -> int:
         help="Exit 4 (VALIDATION_INCOMPLETE) if any required fact is CANNOT_VERIFY",
     )
     parser.add_argument("--out", type=Path, help="Optional output file path for datasheet_facts.json")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in grounding & CANNOT_VERIFY self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in grounding & heading-rejection self-tests")
     args = parser.parse_args()
 
     if args.self_test:

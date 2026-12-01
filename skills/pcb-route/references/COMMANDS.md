@@ -1,8 +1,8 @@
 # PCB Routing Commands Reference
 
-## Atomic Edit Wrapper Pattern
+## 1. Atomic Edit Wrapper Pattern
 
-Use this pattern around every routing import or programmatic `.kicad_pcb` modification:
+Always back up and reload-check after every automated routing import or script edit:
 
 ```bash
 PCB="board.kicad_pcb"
@@ -10,10 +10,7 @@ cp "$PCB" "${PCB}.bak"
 
 # ... run routing step writing to "$PCB" ...
 
-# Reload-check with KiCad CLI (must parse cleanly!)
-if ! kicad-cli pcb drc --refill-zones --format json --output /tmp/drc_reload.json "$PCB" >/dev/null 2>&1; then
-  # Note: exit code 5 from --exit-code-violations is normal; here we omit --exit-code-violations
-  # so non-zero specifically means parse/load/CLI failure.
+if ! LC_ALL=C kicad10-cli pcb drc --refill-zones --format json --output /tmp/drc_reload.json "$PCB" >/dev/null 2>&1; then
   echo "ERROR: KiCad failed to reload $PCB — rolling back" >&2
   mv "${PCB}.bak" "$PCB"
   exit 1
@@ -21,25 +18,25 @@ fi
 rm -f "${PCB}.bak"
 ```
 
-## Stage 1: Critical Planes, Diff Pairs & Length Matching (`KiCadRoutingTools`)
+## 2. Stage 1: Critical Nets, Diff Pairs & Length Matching (`KiCadRoutingTools`)
 
-> **WARNING (`.kicad_pro` Silent Tampering)**: `KiCadRoutingTools` defaults to `--escalation fab`, which silently weakens `.kicad_pro` clearance/via/drill/annular rules! Always pass `--escalation none` and verify `.kicad_pro` via `sentinel_drc.py` against `PCB_ORACLE_DIR`.
+> **WARNING (`.kicad_pro` Tampering Guard)**: `KiCadRoutingTools` defaults to `--escalation fab`, which silently relaxes `.kicad_pro` clearance/via/drill/annular rules! Always pass `--escalation none` and verify `.kicad_pro` via `sentinel_drc.py` against `PCB_ORACLE_DIR`.
 
 ```bash
-# Rust 45-degree A* routing for critical nets (explicitly disabling fab rule escalation!)
-krt-route board.kicad_pcb --escalation none --nets "USB_D_P,USB_D_N,CLK_24M" --diff-pair --dubins
+# Rust 45-degree A* routing for critical diff pairs & clocks (escalation disabled!)
+krt-route board.kicad_pcb --escalation none --nets "DIFF_P,DIFF_N,CLK_MAIN" --diff-pair --dubins
 
 # Length / delay matching with trombone meanders
-krt-route board.kicad_pcb --escalation none --length-match --group "DDR_DATA" --tolerance-mm 0.25 --trombone
+krt-route board.kicad_pcb --escalation none --length-match --group "BUS_DATA" --tolerance-mm 0.25 --trombone
 
-# Dense escape fallback with finer grid rung
+# Dense fine-pitch escape fallback
 KRT_REPO="$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools"
 krt-python "$KRT_REPO/py_router/finer_grid_rung.py" board.kicad_pcb --component U1 --grid-step-mm 0.05
 ```
 
-## Stage 2: Bulk General Nets
+## 3. Stage 2: Bulk General Nets
 
-### Option A: `TraceMaker` (Primary — Fast, Fewest Vias, Zero `.kicad_pro` Tampering)
+### Primary: `TraceMaker` (Fast, Low Via Count, Zero `.kicad_pro` Mutation)
 ```bash
 tracemaker route board.kicad_pcb \
   --output board_routed.kicad_pcb \
@@ -48,19 +45,19 @@ tracemaker route board.kicad_pcb \
   --split-cost 4
 ```
 
-### Option B: `Freerouting v2.6.0` Native CLI (`freerouting-cli`, Specctra Fallback)
+### Fallback: `kce pcb dsn` + `Freerouting v2.6.0` (`freerouting-cli`)
 
-**Preflight check for KiCad 10 multi-netclass DSN token-split bug:**
+Export Specctra DSN using **`kce pcb dsn`** (KiCad CLI does not provide a Specctra DSN export subcommand), then inspect `(class ...)` tokens for KiCad 10 multi-netclass token splitting:
+
 ```bash
-# Inspect exported Specctra DSN for split/malformed class tokens before routing
-kicad10-cli pcb export specctra-dsn --output /tmp/board.dsn board.kicad_pcb
+# 1. Export Specctra DSN via kce
+kce pcb dsn board.kicad_pcb --output /tmp/board.dsn
+
+# 2. Preflight: verify every (class ...) name is a single unsplit token
 grep -n -E '^\s*\(class ' /tmp/board.dsn
-# Confirm no netclass name contains spaces or split composite tokens (e.g. "ClassA, ClassB" unquoted).
-# If present, assign explicit single-token netclasses in KiCad before exporting DSN.
-```
 
-Run Freerouting deterministically (use v2.6.0 flags; **disable fanout & optimizer on partially-routed boards** to avoid 60–90 s hang with empty `.ses`):
-```bash
+# 3. Route deterministically with Freerouting v2.6.0
+#    ALWAYS disable fanout & optimizer on partially-routed boards to prevent 60-90s hangs!
 freerouting-cli \
   -de /tmp/board.dsn \
   -do /tmp/board.ses \
@@ -68,39 +65,32 @@ freerouting-cli \
   --router.autorouter.max_passes=5 \
   --router.fanout.enabled=false \
   --router.optimizer.enabled=false
-
-# Import Specctra session back into KiCad PCB via kicad10-python / pcbnew script, then reload-check!
 ```
 
-## Stage 3: Return-Path Audit & Zone-Refill DRC
+## 4. Stage 3: Return-Path Audit, Copper Hygiene & Zone-Refill DRC
 
-### Return-Path Continuity Audit
 ```bash
+# Return-path continuity audit over L2 GND plane
 tracemaker return-paths board.kicad_pcb --ref-layer In1.Cu --format json --output /tmp/return_paths.json
 jq '{splits: .split_crossings, missing_stitch_vias: .missing_return_vias}' /tmp/return_paths.json
-```
-Check manually/programmatically for every high-speed net (USB, SPI, clocks, SW node):
-- Continuous L2 GND plane directly beneath signal trace (no cutouts, thermal slots, or power-plane splits).
-- GND stitching via within <= 2 mm of every signal layer transition.
 
-### Copper Hygiene Check (`KRT check_weird.py` + `TraceMaker drc`)
-```bash
+# Copper hygiene check (require stacked-copper=0, dangling-end=0, dangling-via=0, soft-joint=0)
 KRT_REPO="$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools"
 krt-python "$KRT_REPO/py_router/check_weird.py" board.kicad_pcb
-# Require: stacked-copper=0, dangling-end=0, dangling-via=0, zero-length segments=0
-tracemaker drc board.kicad_pcb --json
-# Require: 0 items_not_allowed (no vias inside vias_no keepouts)
-```
 
-### Zone-Refill DRC
-```bash
-kicad-cli pcb drc \
+# TraceMaker DRC (require 0 items_not_allowed)
+tracemaker drc board.kicad_pcb --json
+
+# Zone-refill DRC + schematic parity check
+LC_ALL=C kicad10-cli pcb drc \
   --refill-zones \
+  --schematic-parity \
   --severity-all \
   --format json \
   --output /tmp/drc_post_route.json \
   board.kicad_pcb
 
-jq '{violations: (.violations | length), unconnected: (.unconnected_items | length)}' /tmp/drc_post_route.json
+jq '{violations: (.violations | length), unconnected: (.unconnected_items | length), parity: (.schematic_parity | length)}' /tmp/drc_post_route.json
 ```
-Always hand off to `pcb-verify-sim` (`sentinel_drc.py` / `verify.sh`) before declaring routing complete.
+
+Always finish by running `pcb-verify-sim`'s `scripts/verify.sh` before declaring routing complete.

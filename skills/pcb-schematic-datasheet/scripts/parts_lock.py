@@ -1,0 +1,740 @@
+#!/usr/bin/env python3
+"""Single-source-of-truth parts lock validator (`parts.lock.json`) for 0->1 PCB authoring.
+
+Validates component lock entries BEFORE schematic/PCB generation to prevent the most expensive
+0->1 hardware failures:
+  1. Symbol vs footprint pin-number & pin-count mismatch (e.g. 8-pin IC mapped to 16-pin footprint).
+  2. Unverified LCSC/JLCPCB part numbers, Economic-incompatible 0201/01005 passives, and stale
+     offline catalog metadata (>30 days old).
+  3. Capacitor voltage derating violations (< 1.5x rated/working error; < 2.0x warning) and lossy
+     dielectrics (Y5V/Z5U).
+  4. Optional KiCad 10 `.kicad_symdir/` -> project-local packed `.kicad_sym` normalization via
+     `kicad-sym-pack`.
+
+Semantic exit codes:
+    0 = PASS (all lock entries valid, pin-matched, and derated)
+    1 = TOOL_MISSING_FAIL_CLOSED (requested `--pack-symbols` without `kicad-sym-pack`)
+    3 = DESIGN_VIOLATION (pin/pad mismatch, under-derated cap, forbidden package/dielectric)
+    4 = VALIDATION_INCOMPLETE (malformed lock JSON, missing symbol/footprint file, parse error)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+EXIT_PASS = 0
+EXIT_TOOL_MISSING = 1
+EXIT_DESIGN_VIOLATION = 3
+EXIT_VALIDATION_INCOMPLETE = 4
+
+FORBIDDEN_ECONOMIC_PACKAGES = {"0201", "01005", "008004"}
+LOSSY_DIELECTRICS = {"Y5V", "Z5U", "Y5U"}
+PRECISION_CAP_ROLES = {"timing", "oscillator", "rf", "filter", "pll", "crystal"}
+
+
+# ---------------------------------------------------------------------------
+# Minimal iterative S-expression parser for KiCad .kicad_sym & .kicad_mod
+# ---------------------------------------------------------------------------
+
+def parse_sexpr(text: str) -> list[Any]:
+    tokens: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t\r\n":
+            i += 1
+        elif c in "()":
+            tokens.append(c)
+            i += 1
+        elif c == '"':
+            j = i + 1
+            buf = []
+            while j < n:
+                ch = text[j]
+                if ch == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                elif ch == '"':
+                    j += 1
+                    break
+                else:
+                    buf.append(ch)
+                    j += 1
+            tokens.append('"' + "".join(buf) + '"')
+            i = j
+        else:
+            j = i
+            while j < n and text[j] not in " \t\r\n()":
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+
+    root: list[Any] = []
+    stack: list[list[Any]] = [root]
+    for tok in tokens:
+        if tok == "(":
+            node: list[Any] = []
+            stack[-1].append(node)
+            stack.append(node)
+        elif tok == ")":
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            if tok.startswith('"') and tok.endswith('"') and len(tok) >= 2:
+                stack[-1].append(tok[1:-1])
+            else:
+                stack[-1].append(tok)
+    return root
+
+
+def _collect_pins_from_symbol_node(sym_node: list[Any]) -> set[str]:
+    pins: set[str] = set()
+    stack = list(sym_node[2:])
+    while stack:
+        item = stack.pop()
+        if not isinstance(item, list) or not item:
+            continue
+        head = item[0]
+        if head == "pin":
+            for child in item[1:]:
+                if isinstance(child, list) and len(child) >= 2 and child[0] == "number":
+                    num = str(child[1]).strip()
+                    if num:
+                        pins.add(num)
+        elif head == "symbol":
+            stack.extend(item[2:])
+    return pins
+
+
+def extract_symbol_pins(sym_file: Path, symbol_name: str) -> tuple[set[str] | None, str | None]:
+    """Extract unique pin numbers for `symbol_name` in `.kicad_sym`, resolving `(extends ...)`."""
+    if not sym_file.is_file():
+        return None, f"Symbol library file not found: {sym_file}"
+    try:
+        tree = parse_sexpr(sym_file.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return None, f"Failed to parse symbol file {sym_file}: {exc}"
+
+    # Map top-level symbol name -> node and optional extends parent
+    sym_nodes: dict[str, list[Any]] = {}
+    extends_map: dict[str, str] = {}
+    for top in tree:
+        if not isinstance(top, list) or not top or top[0] != "kicad_symbol_lib":
+            continue
+        for child in top[1:]:
+            if isinstance(child, list) and len(child) >= 2 and child[0] == "symbol":
+                sname = str(child[1])
+                sym_nodes[sname] = child
+                for sub in child[2:]:
+                    if isinstance(sub, list) and len(sub) >= 2 and sub[0] == "extends":
+                        extends_map[sname] = str(sub[1])
+
+    # Match exact name or short name after "Lib:"
+    target = symbol_name
+    if target not in sym_nodes and ":" in target:
+        short = target.split(":", 1)[1]
+        if short in sym_nodes:
+            target = short
+    if target not in sym_nodes:
+        # Also try matching suffix ":<symbol_name>"
+        for k in sym_nodes:
+            if k.endswith(":" + target):
+                target = k
+                break
+    if target not in sym_nodes:
+        return None, f"Symbol '{symbol_name}' not found in {sym_file}"
+
+    visited: set[str] = set()
+    cur: str | None = target
+    pins: set[str] = set()
+    while cur is not None:
+        if cur in visited:
+            return None, f"Cyclic (extends ...) chain detected for symbol '{symbol_name}'"
+        visited.add(cur)
+        node = sym_nodes.get(cur)
+        if node is None:
+            return None, f"Parent symbol '{cur}' referenced by (extends ...) not found in {sym_file}"
+        pins |= _collect_pins_from_symbol_node(node)
+        cur = extends_map.get(cur)
+
+    return pins, None
+
+
+def extract_footprint_pads(fp_file: Path) -> tuple[set[str] | None, int, str | None]:
+    """Return (unique_numbered_pads, unnumbered_mechanical_pad_count, error)."""
+    if not fp_file.is_file():
+        return None, 0, f"Footprint file not found: {fp_file}"
+    try:
+        tree = parse_sexpr(fp_file.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return None, 0, f"Failed to parse footprint {fp_file}: {exc}"
+
+    numbered: set[str] = set()
+    unnumbered = 0
+    for top in tree:
+        if not isinstance(top, list) or not top or top[0] not in ("footprint", "module"):
+            continue
+        for child in top[1:]:
+            if isinstance(child, list) and len(child) >= 2 and child[0] == "pad":
+                pnum = str(child[1]).strip()
+                if pnum:
+                    numbered.add(pnum)
+                else:
+                    unnumbered += 1
+    return numbered, unnumbered, None
+
+
+def _resolve_path(raw_path: str | None, project_dir: Path | None) -> Path | None:
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if p.is_absolute():
+        return p
+    if project_dir is not None:
+        cand = project_dir / p
+        if cand.exists():
+            return cand
+    return p
+
+
+def _query_jlc_catalog(lcsc_codes: list[str]) -> tuple[dict[str, dict[str, Any]], str | None]:
+    if not lcsc_codes:
+        return {}, None
+    jlc_bin = shutil.which("jlc-catalog")
+    if not jlc_bin and (Path.home() / ".local/bin/jlc-catalog").is_file():
+        jlc_bin = str(Path.home() / ".local/bin/jlc-catalog")
+    if not jlc_bin:
+        return {}, "jlc-catalog not installed; offline tier/freshness check skipped"
+    proc = subprocess.run(
+        [jlc_bin, "lookup", "--json", *sorted(set(lcsc_codes))],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return {}, f"jlc-catalog lookup failed (rc={proc.returncode}): {(proc.stderr or '').strip()[:200]}"
+    try:
+        data = json.loads(proc.stdout)
+    except Exception as exc:
+        return {}, f"jlc-catalog returned invalid JSON: {exc}"
+    by_code = {str(r.get("lcsc", "")).upper(): r for r in data.get("results", []) if isinstance(r, dict)}
+    return by_code, data.get("stale_warning")
+
+
+def validate_parts_lock(
+    lock_data: Any,
+    project_dir: Path | None = None,
+    use_catalog: bool = True,
+    strict_tier: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    if not isinstance(lock_data, dict) or not isinstance(lock_data.get("parts"), list):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": "parts.lock.json must be a JSON object with a 'parts' array.",
+        }
+
+    assembly_tier = str(lock_data.get("assembly_tier", "economic")).strip().lower()
+    parts = lock_data["parts"]
+    if not parts:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": "parts.lock.json 'parts' array is empty.",
+        }
+
+    violations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    incomplete: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
+
+    lcsc_codes = []
+    for p in parts:
+        if isinstance(p, dict) and p.get("lcsc") and not p.get("dnp"):
+            lcsc_codes.append(str(p["lcsc"]).strip().upper())
+
+    catalog_map: dict[str, dict[str, Any]] = {}
+    catalog_note: str | None = None
+    if use_catalog and lcsc_codes:
+        catalog_map, catalog_note = _query_jlc_catalog(lcsc_codes)
+        if catalog_note:
+            warnings.append({"code": "CATALOG_FRESHNESS_NOTE", "detail": catalog_note})
+
+    part_reports: list[dict[str, Any]] = []
+
+    for idx, entry in enumerate(parts):
+        if not isinstance(entry, dict):
+            incomplete.append({"index": idx, "code": "INVALID_ENTRY", "detail": "Part entry must be a JSON object"})
+            continue
+
+        ref = str(entry.get("ref") or "").strip()
+        mpn = str(entry.get("mpn") or "").strip()
+        dnp = bool(entry.get("dnp", False))
+        pkg = str(entry.get("package") or "").strip()
+        lcsc = str(entry.get("lcsc") or "").strip().upper()
+
+        if not ref:
+            incomplete.append({"index": idx, "code": "MISSING_REF", "detail": "Part entry missing 'ref'"})
+            continue
+        if ref in seen_refs:
+            violations.append({"ref": ref, "code": "DUPLICATE_REF", "detail": f"Duplicate ref '{ref}' in parts.lock.json"})
+        seen_refs.add(ref)
+
+        if not mpn and not dnp:
+            incomplete.append({"ref": ref, "code": "MISSING_MPN", "detail": f"Populated part '{ref}' missing 'mpn'"})
+
+        # 1. Package compatibility with JLCPCB Economic PCBA
+        pkg_norm = re.sub(r"[^0-9A-Za-z]", "", pkg).upper()
+        if not dnp and assembly_tier == "economic" and pkg_norm in FORBIDDEN_ECONOMIC_PACKAGES:
+            violations.append(
+                {
+                    "ref": ref,
+                    "code": "ECONOMIC_FORBIDDEN_PACKAGE",
+                    "package": pkg,
+                    "detail": f"Package '{pkg}' is ineligible for JLCPCB Economic PCBA (use >=0402 or switch to Standard).",
+                }
+            )
+
+        # 2. LCSC catalog lookup & tier check
+        cat_info = None
+        if lcsc and not dnp:
+            if not re.match(r"^C\d{4,}$", lcsc):
+                violations.append(
+                    {
+                        "ref": ref,
+                        "code": "INVALID_LCSC_FORMAT",
+                        "lcsc": lcsc,
+                        "detail": f"LCSC code '{lcsc}' must match C<digits> (e.g. C25804).",
+                    }
+                )
+            elif use_catalog:
+                cat = catalog_map.get(lcsc)
+                expected_tier = str(entry.get("expected_tier") or "").strip().lower()
+                if cat:
+                    cat_info = {
+                        "tier": cat.get("tier"),
+                        "mfr": cat.get("mfr"),
+                        "package": cat.get("package"),
+                        "unit_price_min_qty_usd": cat.get("unit_price_min_qty_usd"),
+                        "moq": cat.get("moq"),
+                        "attrition_qty": cat.get("attrition_qty"),
+                        "is_stale_over_30d": bool(cat.get("is_stale_over_30d", False)),
+                    }
+                    if cat.get("is_stale_over_30d"):
+                        warnings.append(
+                            {
+                                "ref": ref,
+                                "code": "CATALOG_STALE_OVER_30D",
+                                "lcsc": lcsc,
+                                "age_days": cat.get("age_days"),
+                                "detail": f"Offline catalog row for {lcsc} is {cat.get('age_days')}d old; re-verify live stock/tier before ordering.",
+                            }
+                        )
+                    if expected_tier and expected_tier != str(cat.get("tier", "")).lower():
+                        issue = {
+                            "ref": ref,
+                            "code": "CATALOG_TIER_MISMATCH",
+                            "lcsc": lcsc,
+                            "expected_tier": expected_tier,
+                            "actual_tier": cat.get("tier"),
+                            "detail": f"{lcsc} catalog tier is '{cat.get('tier')}', expected '{expected_tier}'.",
+                        }
+                        if strict_tier:
+                            violations.append(issue)
+                        else:
+                            warnings.append(issue)
+                else:
+                    # Absence from Basic+Preferred offline subset means Extended (or out-of-stock/0201)
+                    if expected_tier in ("basic", "preferred"):
+                        issue = {
+                            "ref": ref,
+                            "code": "EXPECTED_BASIC_OR_PREFERRED_NOT_IN_CATALOG",
+                            "lcsc": lcsc,
+                            "expected_tier": expected_tier,
+                            "detail": f"{lcsc} not found in offline Basic+Preferred catalog; likely Extended ($3.07 feeder fee) or low stock.",
+                        }
+                        if strict_tier:
+                            violations.append(issue)
+                        else:
+                            warnings.append(issue)
+
+        # 3. Symbol vs Footprint pin/pad cross-check
+        sym_file_raw = entry.get("symbol_file")
+        sym_name = str(entry.get("symbol") or "").strip()
+        fp_file_raw = entry.get("footprint_file")
+        sym_pins: set[str] | None = None
+        fp_pads: set[str] | None = None
+        mech_pads = 0
+
+        if sym_file_raw and sym_name:
+            sf = _resolve_path(str(sym_file_raw), project_dir)
+            if sf is None:
+                incomplete.append({"ref": ref, "code": "MISSING_SYMBOL_FILE", "detail": f"Cannot resolve symbol_file '{sym_file_raw}'"})
+            else:
+                sym_pins, serr = extract_symbol_pins(sf, sym_name)
+                if serr:
+                    incomplete.append({"ref": ref, "code": "SYMBOL_PARSE_ERROR", "detail": serr})
+
+        if fp_file_raw:
+            ff = _resolve_path(str(fp_file_raw), project_dir)
+            if ff is None:
+                incomplete.append({"ref": ref, "code": "MISSING_FOOTPRINT_FILE", "detail": f"Cannot resolve footprint_file '{fp_file_raw}'"})
+            else:
+                fp_pads, mech_pads, ferr = extract_footprint_pads(ff)
+                if ferr:
+                    incomplete.append({"ref": ref, "code": "FOOTPRINT_PARSE_ERROR", "detail": ferr})
+
+        if entry.get("expected_pin_count") is not None and sym_pins is not None:
+            exp_cnt = int(entry["expected_pin_count"])
+            if len(sym_pins) != exp_cnt:
+                violations.append(
+                    {
+                        "ref": ref,
+                        "code": "SYMBOL_PIN_COUNT_MISMATCH",
+                        "expected": exp_cnt,
+                        "actual": len(sym_pins),
+                        "detail": f"Symbol '{sym_name}' has {len(sym_pins)} unique pins, expected {exp_cnt}.",
+                    }
+                )
+
+        if sym_pins is not None and fp_pads is not None:
+            # Explicit allowed NC / mechanical numbered pads (must be documented in lock)
+            allowed_extra = {str(x).strip() for x in entry.get("allowed_extra_pads", []) or []}
+            pin_map = {str(k).strip(): str(v).strip() for k, v in (entry.get("pin_map") or {}).items()}
+            mapped_sym_pins = {pin_map.get(p, p) for p in sym_pins}
+
+            missing_in_fp = sorted(mapped_sym_pins - fp_pads)
+            extra_in_fp = sorted(fp_pads - mapped_sym_pins - allowed_extra)
+
+            if missing_in_fp or extra_in_fp:
+                violations.append(
+                    {
+                        "ref": ref,
+                        "code": "FOOTPRINT_PIN_MISMATCH",
+                        "symbol_pin_count": len(mapped_sym_pins),
+                        "footprint_pad_count": len(fp_pads),
+                        "missing_in_footprint": missing_in_fp,
+                        "extra_in_footprint": extra_in_fp,
+                        "detail": (
+                            f"Symbol/footprint mismatch on {ref}: symbol has {len(mapped_sym_pins)} pins, "
+                            f"footprint has {len(fp_pads)} numbered pads (missing={missing_in_fp}, extra={extra_in_fp})."
+                        ),
+                    }
+                )
+
+        # 4. Capacitor voltage derating & dielectric discipline
+        is_cap = (str(entry.get("category") or "").lower() == "capacitor") or bool(re.match(r"^C\d+", ref))
+        if is_cap and not dnp:
+            wv = entry.get("working_voltage_v")
+            rv = entry.get("rated_voltage_v")
+            diel = str(entry.get("dielectric") or "").strip().upper()
+            role = str(entry.get("role") or "").strip().lower()
+            if wv is not None and rv is not None:
+                wv_f, rv_f = float(wv), float(rv)
+                if wv_f > 0:
+                    ratio = rv_f / wv_f
+                    if ratio < 1.5 - 1e-9:
+                        violations.append(
+                            {
+                                "ref": ref,
+                                "code": "CAP_VOLTAGE_DERATING_INSUFFICIENT",
+                                "working_voltage_v": wv_f,
+                                "rated_voltage_v": rv_f,
+                                "ratio": round(ratio, 3),
+                                "detail": f"Capacitor {ref} rated {rv_f}V on {wv_f}V rail ({ratio:.2f}x < 1.5x minimum derating).",
+                            }
+                        )
+                    elif ratio < 2.0 - 1e-9:
+                        warnings.append(
+                            {
+                                "ref": ref,
+                                "code": "CAP_VOLTAGE_DERATING_MARGINAL",
+                                "working_voltage_v": wv_f,
+                                "rated_voltage_v": rv_f,
+                                "ratio": round(ratio, 3),
+                                "detail": f"Capacitor {ref} derating is {ratio:.2f}x; >=2.0x recommended to limit MLCC DC-bias loss.",
+                            }
+                        )
+            if diel in LOSSY_DIELECTRICS and not bool(entry.get("allow_lossy_dielectric", False)):
+                violations.append(
+                    {
+                        "ref": ref,
+                        "code": "LOSSY_CAP_DIELECTRIC",
+                        "dielectric": diel,
+                        "detail": f"Capacitor {ref} uses lossy dielectric '{diel}'; use C0G/NP0 or X7R/X5R.",
+                    }
+                )
+            if role in PRECISION_CAP_ROLES and diel and diel not in ("C0G", "NP0", "COG"):
+                warnings.append(
+                    {
+                        "ref": ref,
+                        "code": "PRECISION_CAP_NOT_C0G",
+                        "role": role,
+                        "dielectric": diel,
+                        "detail": f"Capacitor {ref} has precision role '{role}' with dielectric '{diel}'; C0G/NP0 strongly recommended.",
+                    }
+                )
+
+        part_reports.append(
+            {
+                "ref": ref,
+                "mpn": mpn,
+                "lcsc": lcsc or None,
+                "dnp": dnp,
+                "symbol_pins": len(sym_pins) if sym_pins is not None else None,
+                "footprint_pads": len(fp_pads) if fp_pads is not None else None,
+                "mechanical_pads": mech_pads,
+                "catalog": cat_info,
+            }
+        )
+
+    if incomplete:
+        rc = EXIT_VALIDATION_INCOMPLETE
+        status = "VALIDATION_INCOMPLETE"
+    elif violations:
+        rc = EXIT_DESIGN_VIOLATION
+        status = "DESIGN_VIOLATION"
+    else:
+        rc = EXIT_PASS
+        status = "PASS"
+
+    return rc, {
+        "status": status,
+        "assembly_tier": assembly_tier,
+        "parts_checked": len(parts),
+        "violation_count": len(violations),
+        "incomplete_count": len(incomplete),
+        "warning_count": len(warnings),
+        "violations": violations,
+        "incomplete": incomplete,
+        "warnings": warnings,
+        "parts": part_reports,
+    }
+
+
+def _pack_symbols_via_cli(sources: list[Path], symbols: list[str], output: Path) -> tuple[int, dict[str, Any]]:
+    packer = shutil.which("kicad-sym-pack")
+    if not packer and (Path.home() / ".local/bin/kicad-sym-pack").is_file():
+        packer = str(Path.home() / ".local/bin/kicad-sym-pack")
+    if not packer:
+        return EXIT_TOOL_MISSING, {"status": "TOOL_MISSING_FAIL_CLOSED", "error": "kicad-sym-pack not found in PATH"}
+    cmd = [packer, "--output", str(output)]
+    for s in sources:
+        cmd.extend(["--source", str(s)])
+    for sym in symbols:
+        cmd.extend(["--symbol", sym])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+    if proc.returncode != 0:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": f"kicad-sym-pack failed: {(proc.stderr or proc.stdout).strip()[:400]}",
+        }
+    return EXIT_PASS, {"status": "PASS", "packed_symbol_lib": str(output), "stdout": proc.stdout.strip()}
+
+
+def _write_test_sym(path: Path) -> None:
+    path.write_text(
+        """(kicad_symbol_lib (version 20231120)
+  (symbol "Base8Pin"
+    (symbol "Base8Pin_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "P1") (number "1"))
+      (pin input line (at 0 -2.54 0) (length 2.54) (name "P2") (number "2"))
+      (pin input line (at 0 -5.08 0) (length 2.54) (name "P3") (number "3"))
+      (pin power_in line (at 0 -7.62 0) (length 2.54) (name "GND") (number "4"))
+      (pin output line (at 10 0 180) (length 2.54) (name "P5") (number "5"))
+      (pin output line (at 10 -2.54 180) (length 2.54) (name "P6") (number "6"))
+      (pin output line (at 10 -5.08 180) (length 2.54) (name "P7") (number "7"))
+      (pin power_in line (at 10 -7.62 180) (length 2.54) (name "VDD") (number "8"))
+    )
+  )
+  (symbol "Derived8Pin"
+    (extends "Base8Pin")
+  )
+  (symbol "Cap2Pin"
+    (symbol "Cap2Pin_1_1"
+      (pin passive line (at 0 2.54 270) (length 1.27) (name "~") (number "1"))
+      (pin passive line (at 0 -2.54 90) (length 1.27) (name "~") (number "2"))
+    )
+  )
+)
+""",
+        encoding="utf-8",
+    )
+
+
+def _write_test_fp(path: Path, n_pads: int) -> None:
+    pads = "\n".join(
+        f'  (pad "{i}" smd rect (at {i * 1.27:.2f} 0) (size 0.6 1.5) (layers "F.Cu" "F.Paste" "F.Mask"))'
+        for i in range(1, n_pads + 1)
+    )
+    path.write_text(f'(footprint "TestFP_{n_pads}" (layer "F.Cu")\n{pads}\n)\n', encoding="utf-8")
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="parts_lock_test_") as td:
+        root = Path(td)
+        sym_lib = root / "local.kicad_sym"
+        fp8 = root / "SOIC8.kicad_mod"
+        fp16 = root / "SOIC16.kicad_mod"
+        fp2 = root / "C_0603.kicad_mod"
+        _write_test_sym(sym_lib)
+        _write_test_fp(fp8, 8)
+        _write_test_fp(fp16, 16)
+        _write_test_fp(fp2, 2)
+
+        # Case 1: Clean 8-pin inherited symbol + 8-pin footprint + properly derated X7R cap
+        clean_lock = {
+            "assembly_tier": "economic",
+            "parts": [
+                {
+                    "ref": "U1",
+                    "mpn": "GENERIC-AMP-8",
+                    "package": "SOIC-8",
+                    "symbol": "Derived8Pin",
+                    "symbol_file": str(sym_lib),
+                    "footprint_file": str(fp8),
+                    "expected_pin_count": 8,
+                },
+                {
+                    "ref": "C1",
+                    "mpn": "GENERIC-100N-25V-X7R",
+                    "package": "0603",
+                    "category": "capacitor",
+                    "working_voltage_v": 5.0,
+                    "rated_voltage_v": 25.0,
+                    "dielectric": "X7R",
+                    "symbol": "Cap2Pin",
+                    "symbol_file": str(sym_lib),
+                    "footprint_file": str(fp2),
+                },
+            ],
+        }
+        rc_clean, out_clean = validate_parts_lock(clean_lock, project_dir=root, use_catalog=False)
+
+        # Case 2: 8-pin symbol mapped to 16-pin footprint -> MUST exit 3
+        mismatch_lock = {
+            "assembly_tier": "economic",
+            "parts": [
+                {
+                    "ref": "U1",
+                    "mpn": "GENERIC-AMP-8",
+                    "package": "SOIC-16",
+                    "symbol": "Derived8Pin",
+                    "symbol_file": str(sym_lib),
+                    "footprint_file": str(fp16),
+                }
+            ],
+        }
+        rc_mismatch, out_mismatch = validate_parts_lock(mismatch_lock, project_dir=root, use_catalog=False)
+
+        # Case 3: Under-derated 6.3V Y5V 0201 capacitor on 5V rail -> MUST exit 3 with 3 violations
+        bad_cap_lock = {
+            "assembly_tier": "economic",
+            "parts": [
+                {
+                    "ref": "C2",
+                    "mpn": "BAD-CAP",
+                    "package": "0201",
+                    "category": "capacitor",
+                    "working_voltage_v": 5.0,
+                    "rated_voltage_v": 6.3,
+                    "dielectric": "Y5V",
+                }
+            ],
+        }
+        rc_cap, out_cap = validate_parts_lock(bad_cap_lock, project_dir=root, use_catalog=False)
+
+        # Case 4: Missing footprint file -> MUST exit 4
+        missing_lock = {
+            "assembly_tier": "economic",
+            "parts": [
+                {
+                    "ref": "U2",
+                    "mpn": "GENERIC-IC",
+                    "symbol": "Derived8Pin",
+                    "symbol_file": str(sym_lib),
+                    "footprint_file": str(root / "does_not_exist.kicad_mod"),
+                }
+            ],
+        }
+        rc_missing, _ = validate_parts_lock(missing_lock, project_dir=root, use_catalog=False)
+
+        cap_codes = {v["code"] for v in out_cap["violations"]}
+        ok = (
+            rc_clean == EXIT_PASS
+            and rc_mismatch == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "FOOTPRINT_PIN_MISMATCH" for v in out_mismatch["violations"])
+            and rc_cap == EXIT_DESIGN_VIOLATION
+            and {"ECONOMIC_FORBIDDEN_PACKAGE", "CAP_VOLTAGE_DERATING_INSUFFICIENT", "LOSSY_CAP_DIELECTRIC"}.issubset(cap_codes)
+            and rc_missing == EXIT_VALIDATION_INCOMPLETE
+        )
+        print(
+            json.dumps(
+                {
+                    "self_test": "PASS" if ok else "FAIL",
+                    "clean_rc": rc_clean,
+                    "pin_mismatch_rc": rc_mismatch,
+                    "bad_cap_rc": rc_cap,
+                    "bad_cap_codes": sorted(cap_codes),
+                    "missing_file_rc": rc_missing,
+                },
+                indent=2,
+            )
+        )
+        return 0 if ok else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate parts.lock.json (symbol-footprint pin match, LCSC catalog, cap derating)."
+    )
+    parser.add_argument("--lock", type=Path, help="Path to parts.lock.json")
+    parser.add_argument("--project-dir", type=Path, help="Project directory for resolving relative library paths")
+    parser.add_argument("--no-catalog", action="store_true", help="Skip offline jlc-catalog lookup")
+    parser.add_argument("--strict-tier", action="store_true", help="Fail (exit 3) if expected_tier mismatches offline catalog")
+    parser.add_argument("--pack-symbols", type=Path, help="Optional output packed .kicad_sym built via kicad-sym-pack")
+    parser.add_argument("--sym-source", type=Path, action="append", default=[], help="Source .kicad_symdir or .kicad_sym for --pack-symbols")
+    parser.add_argument("--sym-name", action="append", default=[], help="Symbol name to pack (repeatable)")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in pin-mismatch & derating self-tests")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.pack_symbols:
+        rc, out = _pack_symbols_via_cli(args.sym_source, args.sym_name, args.pack_symbols)
+        print(json.dumps(out, indent=2))
+        if rc != EXIT_PASS or not args.lock:
+            return rc
+
+    if not args.lock:
+        parser.error("--lock is required unless --self-test or --pack-symbols is specified")
+
+    try:
+        lock_data = json.loads(args.lock.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read lock JSON: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
+
+    pdir = args.project_dir or args.lock.parent
+    rc, result = validate_parts_lock(
+        lock_data,
+        project_dir=pdir,
+        use_catalog=not args.no_catalog,
+        strict_tier=args.strict_tier,
+    )
+    print(json.dumps(result, indent=2))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

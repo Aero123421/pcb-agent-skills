@@ -72,4 +72,4 @@ echo "Installed ${#SKILLS[@]} PCB skills (mode=$MODE):"
 ls -la "$CLAUDE_DIR"/pcb-* "$CODEX_DIR"/pcb-*
 echo ""
 echo "Note: Global ~/.claude/settings.json and ~/.codex/config.toml were NOT modified."
-echo "See skills/pcb-verify-sim/references/HOOKS_AND_CI.md for project-level Stop/FileChanged hooks."
+echo "See skills/pcb-verify-sim/references/HOOKS_AND_CI.md for project-level Stop/PostToolUse hooks."

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Diagnostic checker for the headless PCB toolchain used by pcb-agent-skills.
+# Diagnostic checker for the headless PCB toolchain used by pcb-agent-skills v3.
 
 set -uo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
@@ -11,12 +11,12 @@ check_bin() {
   local path
   path="$(command -v "$bin" 2>/dev/null || true)"
   if [[ -n "$path" ]]; then
-    printf "  [OK]       %-22s -> %s\n" "$label" "$path"
+    printf "  [OK]       %-24s -> %s\n" "$label" "$path"
   elif [[ "$required" == "required" ]]; then
-    printf "  [MISSING!] %-22s (REQUIRED)\n" "$label"
+    printf "  [MISSING!] %-24s (REQUIRED)\n" "$label"
     MISSING_REQ=$((MISSING_REQ + 1))
   else
-    printf "  [optional] %-22s (not installed)\n" "$label"
+    printf "  [optional] %-24s (not installed)\n" "$label"
   fi
 }
 
@@ -27,6 +27,8 @@ check_bin "kicad10-cli / kicad-cli" "kicad-cli" "required"
 check_bin "pcb-python (solver env)" "pcb-python" "required"
 check_bin "ngspice" "ngspice" "required"
 check_bin "pdftotext" "pdftotext" "required"
+check_bin "jlc-catalog" "jlc-catalog" "optional"
+check_bin "kicad-sym-pack" "kicad-sym-pack" "optional"
 check_bin "jq" "jq" "optional"
 
 echo "=== Floorplan, Routing & Analysis Tools ==="
@@ -43,16 +45,16 @@ check_bin "freerouting-cli" "freerouting-cli" "optional"
 check_bin "gmsh" "gmsh" "optional"
 check_bin "pcb-thermal" "pcb-thermal" "optional"
 
-echo "=== Python Solver Packages ==="
+echo "=== Python Solver & Geometry Packages ==="
 PY_BIN="$(command -v pcb-python 2>/dev/null || command -v python3)"
 "$PY_BIN" - <<'PYEOF'
-for mod in ("ortools", "scipy", "numpy", "yaml", "shapely"):
+for mod in ("ortools", "scipy", "numpy", "yaml", "shapely", "gerbonara", "rtree"):
     try:
         m = __import__(mod)
         ver = getattr(m, "__version__", "ok")
-        print(f"  [OK]       {mod:22s} -> {ver}")
+        print(f"  [OK]       {mod:24s} -> {ver}")
     except ImportError:
-        print(f"  [missing]  {mod:22s}")
+        print(f"  [missing]  {mod:24s}")
 PYEOF
 
 echo ""

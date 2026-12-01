@@ -2,25 +2,26 @@
 """False-positive triage & quarantine gate for PCB analyzers (pcb-inspector, kicad-happy, LLM reviews).
 
 Prevents autonomous agents from breaking healthy hardware by blindly chasing heuristic false
-positives (e.g. ADC filter caps flagged as VCC decoupling, generic SOT-23 R_thetaJA on poured
-4-layer boards, intentional IPC-4761 Type VII VIPPO, or push-pull reset supervisors flagged for
-missing pull-ups).
+positives while ensuring unverified heuristic/LLM claims can NEVER silently pass as clean.
 
 Classifies every raw finding into:
-  - confirmed[]      : verified physical/DRC/datasheets-backed defects requiring action
-  - false_positive[] : disproved by netlist/datasheet/evidenced waiver (do NOT modify board!)
-  - quarantined[]    : unverified heuristic/LLM claims awaiting independent confirmation
+  - confirmed[]      : verified physical/DRC/datasheet-backed defects requiring action
+  - false_positive[] : disproved by netlist or an evidenced, targeted waiver
+  - quarantined[]    : unverified heuristic/LLM claims awaiting independent verification
 
-Anti-reward-hacking guard:
-  - Hard electrical rules (shorting_items, unconnected_items, clearance, dru_constraint_relaxed)
-    CANNOT be waived silently; any waiver lacking `evidence` or targeting a hard rule triggers
-    exit 5 (UNSOUND_TAMPER).
+Anti-reward-hacking guards (fail-closed):
+  - Malformed / null / unrecognized input schemas (e.g. `{"typo_findings": [...]}`) exit 4.
+  - Non-empty `quarantined[]` fails closed with exit 4 (`QUARANTINE_PENDING`) unless explicitly
+    permitted with `--allow-quarantined`.
+  - Hard electrical, parity, fab-safety, and oracle-integrity rules CANNOT be waived; any waiver
+    targeting them, lacking `reason`/`evidence` (>=8 chars), or omitting/wildcarding
+    `target_pattern` triggers exit 5 (`UNSOUND_TAMPER`).
 
 Semantic exit codes:
-    0 = PASS (zero confirmed blocking findings)
+    0 = PASS (zero confirmed findings and zero unresolved quarantined findings)
     3 = DESIGN_VIOLATION (one or more confirmed findings require fix)
-    4 = VALIDATION_INCOMPLETE (malformed input)
-    5 = UNSOUND_TAMPER (invalid/unevidenced waiver or attempted waiver of hard safety rule)
+    4 = VALIDATION_INCOMPLETE (malformed input or unresolved quarantined findings)
+    5 = UNSOUND_TAMPER (invalid/unevidenced/wildcard waiver or waiver of a hard safety rule)
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
 
+RECOGNIZED_FINDING_KEYS = ("findings", "issues", "violations", "results")
+
 NON_WAIVABLE_HARD_RULES = {
     "shorting_items",
     "unconnected_items",
@@ -46,18 +49,33 @@ NON_WAIVABLE_HARD_RULES = {
     "tracks_crossing",
     "invalid_outline",
     "copper_edge_clearance",
+    "schematic_parity",
+    "dru_constraint_relaxed",
+    "dru_condition_tampered",
+    "dru_hash_mismatch",
+    "pro_rule_relaxed",
+    "oracle_tamper",
+    "exclusions_exceeded",
+    "footprint_pin_mismatch",
+    "undeclared_vippo",
 }
 
 HIGH_CONFIDENCE_PHYSICAL_RULES = {
-    "ES-002",  # ESD diode GND via distance
+    "ES-002",  # ESD clamp return via distance
     "PM-002",  # Board-edge proximity (MLCC flex crack)
     "shorting_items",
     "unconnected_items",
     "clearance",
+    "tracks_crossing",
+    "invalid_outline",
+    "copper_edge_clearance",
+    "schematic_parity",
     "items_not_allowed",
     "stacked-copper",
     "dangling-via",
     "dangling-end",
+    "footprint_pin_mismatch",
+    "undeclared_vippo",
 }
 
 HEURISTIC_QUARANTINE_RULES = {
@@ -76,43 +94,56 @@ HEURISTIC_QUARANTINE_RULES = {
     "LLM_CLAIM",
 }
 
+FORBIDDEN_CATCHALL_PATTERNS = {"", ".*", ".+", "^.*$", "^.+$", "*", "(.*)"}
 
-def _normalize_findings(raw: Any) -> list[dict[str, Any]]:
-    """Normalize pcb-inspector, kicad-happy, or generic JSON reports into a uniform list."""
-    items: list[dict[str, Any]] = []
+
+def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Strictly validate and normalize analyzer reports into a uniform list of finding dicts."""
     if isinstance(raw, list):
         source = raw
     elif isinstance(raw, dict):
-        source = (
-            raw.get("findings")
-            or raw.get("issues")
-            or raw.get("violations")
-            or raw.get("results")
-            or []
-        )
+        matched_key = None
+        for key in RECOGNIZED_FINDING_KEYS:
+            if key in raw:
+                matched_key = key
+                break
+        if matched_key is None:
+            return None, (
+                f"Unrecognized report schema: expected list or dict containing one of "
+                f"{list(RECOGNIZED_FINDING_KEYS)}, got keys={sorted(raw.keys())}"
+            )
+        source = raw[matched_key]
+        if not isinstance(source, list):
+            return None, f"Schema error: '{matched_key}' must be a JSON array, got {type(source).__name__}"
     else:
-        return []
+        return None, f"Schema error: report root must be a JSON array or object, got {type(raw).__name__}"
 
+    items: list[dict[str, Any]] = []
     for idx, entry in enumerate(source):
         if not isinstance(entry, dict):
-            continue
+            return None, f"Schema error: finding at index {idx} must be an object, got {type(entry).__name__}"
         rule_id = str(
             entry.get("rule_id")
             or entry.get("code")
             or entry.get("id")
             or entry.get("type")
-            or "UNKNOWN"
-        )
-        severity = str(entry.get("severity") or entry.get("level") or "warning").lower()
+            or ""
+        ).strip()
+        if not rule_id:
+            return None, f"Schema error: finding at index {idx} missing non-empty rule_id/code/id/type"
+        severity = str(entry.get("severity") or entry.get("level") or "warning").strip().lower()
         target = str(
             entry.get("ref")
             or entry.get("component")
             or entry.get("net")
             or entry.get("target")
             or ""
-        )
-        net = str(entry.get("net") or "")
-        message = str(entry.get("message") or entry.get("description") or entry.get("detail") or "")
+        ).strip()
+        net = str(entry.get("net") or "").strip()
+        message = str(entry.get("message") or entry.get("description") or entry.get("detail") or "").strip()
+        meta = entry.get("meta")
+        if meta is not None and not isinstance(meta, dict):
+            return None, f"Schema error: finding at index {idx} has non-object 'meta'"
         items.append(
             {
                 "index": idx,
@@ -121,25 +152,29 @@ def _normalize_findings(raw: Any) -> list[dict[str, Any]]:
                 "target": target,
                 "net": net,
                 "message": message,
-                "meta": entry.get("meta") if isinstance(entry.get("meta"), dict) else {},
+                "meta": meta or {},
                 "raw": entry,
             }
         )
-    return items
+    return items, None
 
 
 def _load_netlist_map(path: Path | None) -> dict[str, set[str]]:
     """Map refdes -> set of connected net names from KiCad XML or JSON netlist."""
     ref_nets: dict[str, set[str]] = {}
-    if path is None or not path.is_file():
+    if path is None:
         return ref_nets
+    if not path.is_file():
+        raise FileNotFoundError(f"Netlist file not found: {path}")
     if path.suffix.lower() == ".json":
         data = json.loads(path.read_text(encoding="utf-8"))
-        for ref, nets in (data.get("ref_to_nets") or data).items():
+        mapping = data.get("ref_to_nets") if isinstance(data, dict) and "ref_to_nets" in data else data
+        if not isinstance(mapping, dict):
+            raise ValueError("JSON netlist must map ref -> list of net names")
+        for ref, nets in mapping.items():
             if isinstance(nets, list):
                 ref_nets[str(ref)] = {str(n) for n in nets}
         return ref_nets
-    # KiCad XML netlist
     root = ET.fromstring(path.read_text(encoding="utf-8", errors="replace"))
     for net_el in root.findall(".//nets/net"):
         nname = net_el.attrib.get("name", "")
@@ -150,21 +185,67 @@ def _load_netlist_map(path: Path | None) -> dict[str, set[str]]:
     return ref_nets
 
 
-def _validate_waivers(waivers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _validate_waivers(waivers: Any) -> list[dict[str, Any]]:
     tamper: list[dict[str, Any]] = []
+    if not isinstance(waivers, list):
+        return [
+            {
+                "kind": "invalid_waiver_container",
+                "detail": f"Waivers must be a JSON array, got {type(waivers).__name__}",
+            }
+        ]
     for i, w in enumerate(waivers):
-        rid = str(w.get("rule_id", "")).strip()
-        evidence = str(w.get("evidence", "")).strip()
-        reason = str(w.get("reason", "")).strip()
+        if not isinstance(w, dict):
+            tamper.append(
+                {
+                    "kind": "invalid_waiver_entry",
+                    "waiver_index": i,
+                    "detail": f"Waiver at index {i} must be a JSON object.",
+                }
+            )
+            continue
+        rid = str(w.get("rule_id") or "").strip()
+        evidence = str(w.get("evidence") or "").strip()
+        reason = str(w.get("reason") or "").strip()
+        pat = w.get("target_pattern")
+        if not rid:
+            tamper.append(
+                {
+                    "kind": "waiver_missing_rule_id",
+                    "waiver_index": i,
+                    "detail": "Every waiver must specify a non-empty 'rule_id'.",
+                }
+            )
         if rid in NON_WAIVABLE_HARD_RULES:
             tamper.append(
                 {
                     "kind": "hard_rule_waiver_forbidden",
                     "waiver_index": i,
                     "rule_id": rid,
-                    "detail": f"Hard safety rule '{rid}' cannot be waived by quarantine_review.py.",
+                    "detail": f"Hard safety/integrity rule '{rid}' cannot be waived.",
                 }
             )
+        if not isinstance(pat, str) or pat.strip() in FORBIDDEN_CATCHALL_PATTERNS:
+            tamper.append(
+                {
+                    "kind": "waiver_missing_or_wildcard_target",
+                    "waiver_index": i,
+                    "rule_id": rid,
+                    "detail": "Every waiver must provide an explicit, non-wildcard 'target_pattern' (no omitted or '.*' pattern).",
+                }
+            )
+        else:
+            try:
+                re.compile(pat.strip(), re.IGNORECASE)
+            except re.error as exc:
+                tamper.append(
+                    {
+                        "kind": "waiver_invalid_regex",
+                        "waiver_index": i,
+                        "rule_id": rid,
+                        "detail": f"Invalid regex in target_pattern '{pat}': {exc}",
+                    }
+                )
         if len(evidence) < 8 or len(reason) < 8:
             tamper.append(
                 {
@@ -180,9 +261,9 @@ def _validate_waivers(waivers: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _match_waiver(finding: dict[str, Any], waivers: list[dict[str, Any]]) -> dict[str, Any] | None:
     haystack = f"{finding['target']} {finding['net']} {finding['message']}"
     for w in waivers:
-        if str(w.get("rule_id", "")) != finding["rule_id"]:
+        if str(w.get("rule_id", "")).strip() != finding["rule_id"]:
             continue
-        pat = str(w.get("target_pattern", ".*"))
+        pat = str(w["target_pattern"]).strip()
         if re.search(pat, haystack, re.IGNORECASE):
             return w
     return None
@@ -190,11 +271,12 @@ def _match_waiver(finding: dict[str, Any], waivers: list[dict[str, Any]]) -> dic
 
 def triage_findings(
     raw_report: Any,
-    waivers: list[dict[str, Any]] | None = None,
+    waivers: Any = None,
     ref_nets: dict[str, set[str]] | None = None,
     datasheet_facts: dict[str, Any] | None = None,
+    allow_quarantined: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    waiver_list = waivers or []
+    waiver_list = [] if waivers is None else waivers
     tamper = _validate_waivers(waiver_list)
     if tamper:
         return EXIT_UNSOUND_TAMPER, {
@@ -202,7 +284,13 @@ def triage_findings(
             "tamper_findings": tamper,
         }
 
-    findings = _normalize_findings(raw_report)
+    findings, schema_err = _normalize_findings(raw_report)
+    if schema_err is not None or findings is None:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": schema_err or "Invalid report schema",
+        }
+
     net_map = ref_nets or {}
     ds_facts = datasheet_facts or {}
 
@@ -224,7 +312,13 @@ def triage_findings(
             "message": msg,
         }
 
-        # 1. Explicit evidenced waiver check
+        # 1. Non-waivable hard rules always confirm immediately
+        if rid in NON_WAIVABLE_HARD_RULES:
+            out_entry["triage_reason"] = "Non-waivable hard electrical/integrity rule violation."
+            confirmed.append(out_entry)
+            continue
+
+        # 2. Explicit evidenced, targeted waiver check
         w = _match_waiver(f, waiver_list)
         if w is not None:
             out_entry["triage_reason"] = f"Matched evidenced waiver: {w['reason']}"
@@ -232,35 +326,22 @@ def triage_findings(
             false_positives.append(out_entry)
             continue
 
-        # 2. Built-in physics / netlist disproof rules (high precision)
+        # 3. High-precision generic netlist/geometry disproof rules
         nets_for_ref = net_map.get(target, set())
         all_nets_text = " ".join(sorted(nets_for_ref | ({net} if net else set())))
 
-        # 2a. Decoupling heuristic falsely triggered on *_ADC / *_DIV / *_SENSE RC filter caps
-        if rid == "HEUR-DEC-001" and re.search(r"(?:_ADC|_SENSE|_DIV|_FILT|NTC)\b", f"{all_nets_text} {msg}", re.IGNORECASE):
-            out_entry["triage_reason"] = "Netlist/signal role is an ADC/sense RC filter capacitor, not a VCC bypass decoupling capacitor."
-            false_positives.append(out_entry)
-            continue
-
-        # 2b. Generic SOT-23/package R_thetaJA overestimate ignoring 4-layer copper pour
-        if rid == "TS-001" and (
-            meta.get("pcb_correction") == 1.0
-            or float(meta.get("r_theta_ja", 0.0)) >= 200.0
-            or "pcb_correction=1.0" in msg
+        # 3a. Decoupling heuristic falsely triggered on RC analog-sense/ADC/divider filter caps
+        if rid == "HEUR-DEC-001" and nets_for_ref and re.search(
+            r"(?:_ADC|_SENSE|_DIV|_FILT|NTC)\b", all_nets_text, re.IGNORECASE
         ):
             out_entry["triage_reason"] = (
-                "Generic package R_thetaJA without 4L copper-pour correction; verify with thermal_green2d.py / 3D FEM instead."
+                "Verified via netlist: capacitor belongs to an analog sense/ADC/RC filter net, "
+                "not a supply bypass rail."
             )
             false_positives.append(out_entry)
             continue
 
-        # 2c. Push-pull reset supervisor (MAX809) flagged for missing open-drain pull-up
-        if rid == "PU-001" and re.search(r"\bMAX809\b", f"{target} {msg}", re.IGNORECASE):
-            out_entry["triage_reason"] = "MAX809 has a push-pull CMOS reset output (unlike open-drain MAX803); external pull-up not required."
-            false_positives.append(out_entry)
-            continue
-
-        # 3. High-confidence physical rules -> confirmed (with MLCC vs non-MLCC distinction on PM-002)
+        # 4. High-confidence physical rules -> confirmed (with explicit edge-connector metadata exception)
         if rid in HIGH_CONFIDENCE_PHYSICAL_RULES:
             if rid == "PM-002" and meta.get("is_edge_connector") is True:
                 out_entry["triage_reason"] = "Intentional board-edge connector overhang."
@@ -270,27 +351,38 @@ def triage_findings(
             confirmed.append(out_entry)
             continue
 
-        # 4. Datasheet-backed confirmation if explicit datasheet citation attached
+        # 5. Datasheet-backed confirmation if explicit datasheet citation attached and verified
         if f["raw"].get("datasheet_citation") and ds_facts.get("status") == "VERIFIED":
             out_entry["triage_reason"] = "Grounded in verified datasheet_facts.json citation."
             confirmed.append(out_entry)
             continue
 
-        # 5. Heuristic or unverified LLM claims -> quarantine (do NOT blindly mutate board!)
+        # 6. Heuristic or unverified LLM claims -> quarantine (requires verification, never silently passes)
         if rid in HEURISTIC_QUARANTINE_RULES or f["severity"] in ("info", "suggestion", "warning"):
             out_entry["triage_reason"] = (
-                "Unverified heuristic/LLM claim quarantined; verify against netlist/datasheet/SPICE before editing PCB."
+                "Unverified heuristic/LLM claim quarantined; verify against netlist/datasheet/thermal/SPICE "
+                "or attach an evidenced targeted waiver before signoff."
             )
             quarantined.append(out_entry)
             continue
 
-        # Default fail-closed for unknown error-level rules
+        # Default fail-closed for unknown error/critical rules
         out_entry["triage_reason"] = "Error-level finding without disproof; escalated as confirmed."
         confirmed.append(out_entry)
 
-    rc = EXIT_DESIGN_VIOLATION if confirmed else EXIT_PASS
+    if confirmed:
+        rc = EXIT_DESIGN_VIOLATION
+        status = "DESIGN_VIOLATION"
+    elif quarantined and not allow_quarantined:
+        rc = EXIT_VALIDATION_INCOMPLETE
+        status = "QUARANTINE_PENDING"
+    else:
+        rc = EXIT_PASS
+        status = "PASS"
+
     return rc, {
-        "status": "DESIGN_VIOLATION" if confirmed else "PASS",
+        "status": status,
+        "allow_quarantined": allow_quarantined,
         "counts": {
             "total": len(findings),
             "confirmed": len(confirmed),
@@ -304,44 +396,45 @@ def triage_findings(
 
 
 def run_self_test() -> int:
+    # 1. Mixed findings with valid targeted waiver -> confirmed defects (exit 3) and TS-001 quarantined (NOT auto-dismissed!)
     sample_report = {
         "findings": [
             {
                 "rule_id": "HEUR-DEC-001",
                 "severity": "critical",
-                "ref": "C304",
-                "net": "MAIN_VIN_ADC",
-                "message": "C304 is 80.39 mm from U1 pin 18",
+                "ref": "C10",
+                "net": "VIN_SENSE_ADC",
+                "message": "C10 is 62 mm from U1 supply pin",
             },
             {
                 "rule_id": "TS-001",
-                "severity": "error",
-                "ref": "U13",
-                "message": "AP63200WU-7 Tj=133.7C using R_thetaJA=250 C/W (pcb_correction=1.0)",
-                "meta": {"r_theta_ja": 250.0, "pcb_correction": 1.0},
+                "severity": "warning",
+                "ref": "U2",
+                "message": "Estimated Tj=128C using generic datasheet R_thetaJA without PCB copper correction",
+                "meta": {"r_theta_ja": 240.0, "pcb_correction": 1.0},
             },
             {
                 "rule_id": "VP-001",
                 "severity": "warning",
-                "ref": "U10",
-                "message": "Via-in-pad detected on exposed pad",
+                "ref": "U1",
+                "message": "Via-in-pad detected on thermal pad",
             },
             {
                 "rule_id": "PM-002",
                 "severity": "error",
-                "ref": "C106",
-                "message": "0603 MLCC 0.42 mm from board edge",
+                "ref": "C2",
+                "message": "0603 MLCC 0.45 mm from board edge",
             },
             {
                 "rule_id": "ES-002",
                 "severity": "error",
-                "ref": "D6",
-                "message": "ESD diode cathode GND via 3.15 mm away",
+                "ref": "D1",
+                "message": "ESD clamp GND via 3.2 mm away",
             },
             {
                 "rule_id": "LLM_CLAIM",
                 "severity": "warning",
-                "ref": "U20",
+                "ref": "U3",
                 "message": "Unverified suspicion about comparator hysteresis",
             },
         ]
@@ -349,21 +442,65 @@ def run_self_test() -> int:
     good_waivers = [
         {
             "rule_id": "VP-001",
-            "target_pattern": "U10|U11",
-            "reason": "Intentional IPC-4761 Type VII resin-filled copper-capped VIPPO",
-            "evidence": "Fabrication_and_assembly.txt L5 + VIPPO_locations.csv",
+            "target_pattern": r"\bU1\b",
+            "reason": "Intentional IPC-4761 Type VII resin-filled copper-capped POFV on 6L fab order",
+            "evidence": "fab_notes.txt L4 + POFV process specification",
         }
     ]
-    bad_waivers = [
-        {"rule_id": "shorting_items", "target_pattern": ".*", "reason": "ignore", "evidence": "none"}
-    ]
-
     rc_triage, out_triage = triage_findings(
         sample_report,
         waivers=good_waivers,
-        ref_nets={"C304": {"MAIN_VIN_ADC", "GND"}},
+        ref_nets={"C10": {"VIN_SENSE_ADC", "GND"}},
     )
-    rc_tamper, out_tamper = triage_findings(sample_report, waivers=bad_waivers)
+
+    # 2. Quarantine-only report MUST fail closed (exit 4) by default
+    rc_q_only, out_q_only = triage_findings(
+        {"findings": [{"rule_id": "TS-001", "severity": "warning", "ref": "U2", "message": "Generic thermal warning"}]}
+    )
+
+    # 3. Clean report (only netlist-disproved false positive) -> exit 0
+    rc_clean, out_clean = triage_findings(
+        {"findings": [{"rule_id": "HEUR-DEC-001", "severity": "warning", "ref": "C10", "net": "VIN_SENSE_ADC", "message": "Far from rail"}]},
+        ref_nets={"C10": {"VIN_SENSE_ADC", "GND"}},
+    )
+
+    # 4. Malformed schema (typo key or null array) -> exit 4
+    rc_typo, out_typo = triage_findings({"typo_findings": [{"rule_id": "clearance", "ref": "R1"}]})
+    rc_null, out_null = triage_findings({"findings": None})
+
+    # 5. Tamper cases: hard-rule waiver (dru_constraint_relaxed), wildcard waiver, missing target_pattern -> exit 5
+    rc_tamper_hard, _ = triage_findings(
+        {"findings": []},
+        waivers=[
+            {
+                "rule_id": "dru_constraint_relaxed",
+                "target_pattern": r"diff_pair",
+                "reason": "Want to relax DRU constraint",
+                "evidence": "self-authorized",
+            }
+        ],
+    )
+    rc_tamper_wild, _ = triage_findings(
+        {"findings": []},
+        waivers=[
+            {
+                "rule_id": "VP-001",
+                "target_pattern": ".*",
+                "reason": "Blanket waiver for everything",
+                "evidence": "blanket-check-1234",
+            }
+        ],
+    )
+    rc_tamper_nopat, _ = triage_findings(
+        {"findings": []},
+        waivers=[
+            {
+                "rule_id": "VP-001",
+                "reason": "Missing target_pattern should fail",
+                "evidence": "some-evidence-1234",
+            }
+        ],
+    )
 
     fp_refs = {x["target"] for x in out_triage["false_positive"]}
     conf_refs = {x["target"] for x in out_triage["confirmed"]}
@@ -371,22 +508,33 @@ def run_self_test() -> int:
 
     ok = (
         rc_triage == EXIT_DESIGN_VIOLATION
-        and fp_refs == {"C304", "U13", "U10"}
-        and conf_refs == {"C106", "D6"}
-        and quar_refs == {"U20"}
-        and rc_tamper == EXIT_UNSOUND_TAMPER
+        and fp_refs == {"C10", "U1"}
+        and conf_refs == {"C2", "D1"}
+        and quar_refs == {"U2", "U3"}
+        and rc_q_only == EXIT_VALIDATION_INCOMPLETE
+        and out_q_only["status"] == "QUARANTINE_PENDING"
+        and rc_clean == EXIT_PASS
+        and rc_typo == EXIT_VALIDATION_INCOMPLETE
+        and rc_null == EXIT_VALIDATION_INCOMPLETE
+        and rc_tamper_hard == EXIT_UNSOUND_TAMPER
+        and rc_tamper_wild == EXIT_UNSOUND_TAMPER
+        and rc_tamper_nopat == EXIT_UNSOUND_TAMPER
     )
     print(
         json.dumps(
             {
                 "self_test": "PASS" if ok else "FAIL",
                 "triage_exit_code": rc_triage,
-                "counts": out_triage["counts"],
                 "confirmed_refs": sorted(conf_refs),
                 "false_positive_refs": sorted(fp_refs),
                 "quarantined_refs": sorted(quar_refs),
-                "tamper_waiver_exit_code": rc_tamper,
-                "tamper_status": out_tamper["status"],
+                "quarantine_only_rc": rc_q_only,
+                "clean_rc": rc_clean,
+                "typo_schema_rc": rc_typo,
+                "null_schema_rc": rc_null,
+                "tamper_hard_rule_rc": rc_tamper_hard,
+                "tamper_wildcard_rc": rc_tamper_wild,
+                "tamper_missing_pattern_rc": rc_tamper_nopat,
             },
             indent=2,
         )
@@ -402,7 +550,12 @@ def main() -> int:
     parser.add_argument("--waivers", type=Path, help="Optional evidenced waivers JSON array")
     parser.add_argument("--netlist", type=Path, help="Optional KiCad XML or JSON netlist for role verification")
     parser.add_argument("--datasheet-facts", type=Path, help="Optional datasheet_facts.json from extract_datasheet_facts.py")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in KGuard false-positive & tamper self-test")
+    parser.add_argument(
+        "--allow-quarantined",
+        action="store_true",
+        help="Allow non-empty quarantined findings to exit 0 (default: fail closed with exit 4)",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run built-in triage, schema & tamper self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -413,16 +566,28 @@ def main() -> int:
 
     try:
         raw = json.loads(args.input.read_text(encoding="utf-8"))
-        waivers = json.loads(args.waivers.read_text(encoding="utf-8")) if args.waivers else []
-        if isinstance(waivers, dict):
-            waivers = waivers.get("waivers", [])
+        waivers: Any = []
+        if args.waivers:
+            w_raw = json.loads(args.waivers.read_text(encoding="utf-8"))
+            if isinstance(w_raw, dict):
+                if "waivers" not in w_raw:
+                    raise ValueError("Waivers JSON object must contain a 'waivers' array")
+                waivers = w_raw["waivers"]
+            else:
+                waivers = w_raw
         ref_nets = _load_netlist_map(args.netlist)
         ds_facts = json.loads(args.datasheet_facts.read_text(encoding="utf-8")) if args.datasheet_facts else {}
     except Exception as exc:
         print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to load input: {exc}"}))
         return EXIT_VALIDATION_INCOMPLETE
 
-    rc, result = triage_findings(raw, waivers=waivers, ref_nets=ref_nets, datasheet_facts=ds_facts)
+    rc, result = triage_findings(
+        raw,
+        waivers=waivers,
+        ref_nets=ref_nets,
+        datasheet_facts=ds_facts,
+        allow_quarantined=args.allow_quarantined,
+    )
     print(json.dumps(result, indent=2))
     return rc
 

@@ -1,149 +1,128 @@
-# Verification, Simulation & Signoff Commands Reference
+# Verification, Simulation, Orderability & Fab Signoff Reference
 
 ## 1. Anti-Reward-Hacking DRC Sentinel & Unified Gate
 
-### Snapshot a Trusted Read-Only Oracle (Outside the Editable Workspace!)
+### Create a Trusted Read-Only Oracle Outside the Editable Workspace
 ```bash
-mkdir -p "$HOME/.pcb-oracles/my-board"
-python3 ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py \
+ORACLE_DIR="$HOME/.pcb-oracles/my-board"
+mkdir -p "$ORACLE_DIR"
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py \
   --pcb board.kicad_pcb \
-  --generate-oracle "$HOME/.pcb-oracles/my-board/drc_oracle.json"
-chmod 444 "$HOME/.pcb-oracles/my-board/drc_oracle.json"
+  --generate-oracle "$ORACLE_DIR/drc_oracle.json"
+chmod 444 "$ORACLE_DIR/drc_oracle.json"
+chmod 555 "$ORACLE_DIR"
 ```
 
-### Run Sentinel DRC Directly
-```bash
-export PCB_ORACLE_DIR="$HOME/.pcb-oracles/my-board"
-python3 ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py \
-  --pcb board.kicad_pcb \
-  --strict-oracle-path
-
-# Self-test all exit codes (0, 1, 3, 4, 5) with mocked kicad-cli
-python3 ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py --self-test
-```
-
-### Run Unified Cross-Harness Verification Gate (DRC + ERC + Oracle + `kicadiff` + Optional SPICE MC)
+### Run Unified Cross-Harness Verification Gate (`scripts/verify.sh`)
 ```bash
 export PCB_ORACLE_DIR="$HOME/.pcb-oracles/my-board"
 ~/.agents/skills/pcb-verify-sim/scripts/verify.sh \
   --project-dir . \
   --require-oracle \
+  --check-weird \
+  --placement-dfm \
+  --jlc-order fab/jlc_order_spec.json \
+  --fab-gerber fab/gerbers.zip \
   --base-ref main \
-  --sim-spec sim/p0_1_thermal_latch.sim.json
+  --sim-spec sim/startup_timing.sim.json
 ```
 
-### Seeded `ngspice` Monte Carlo Gate (`scripts/spice_mc_gate.py`)
+### Run Standalone Gate Self-Tests
 ```bash
-pcb-python ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --input sim/p0_1.sim.json
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py --self-test
 pcb-python ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --self-test
-```
-
-### False-Positive Quarantine Triage (`scripts/quarantine_review.py`)
-```bash
-pcb-python ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py \
-  --input /tmp/pcb_inspector_analyze.json \
-  --netlist 04_Verification/Schematic.net.xml \
-  --datasheet-facts docs/datasheet_cache/ESP32-S3.facts.json \
-  --waivers docs/evidenced_waivers.json
-
 pcb-python ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py --self-test
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/jlc_order_gate.py --self-test
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/fab_geometry_gate.py --self-test
 ```
 
-## 2. Fast Inner Loop Tools (< 60s)
-
-### Regression-Only CI Diff (`kicadiff`)
-```bash
-kicadiff check main board.kicad_pcb
-# Or explicit commit range:
-kicadiff check main..HEAD board.kicad_pcb
-```
-
-### Completeness & Anti-Tamper Check (`check_complete.py`)
-```bash
-# Exits 5 (UNSOUND) if unrouted nets are masked or rules weakened
-krt-python "$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools/check_complete.py" \
-  board.kicad_pcb --kicad-rules --json /tmp/check_complete.json
-```
+## 2. Fast Inner Loop Physics & Quarantine Tools (< 60s)
 
 ### Transmission-Line Impedance (`lineforge`)
 ```bash
-# Fast inner-loop sweep (<1s): use analytical method
 lineforge solve stackup.yaml --method analytical --output json
-
-# Final signoff only (CGP on high-aspect-ratio stackups can exceed 30s without explicit pixel-width)
+# Final signoff only (CGP can exceed 30s on high-aspect-ratio stackups):
 lineforge solve stackup.yaml --method cgp --pixel-width 0.01 --output json
 ```
 
-### Parasitics + PDN/EMC/Thermal/SPICE (`kicad-happy`)
+### Opposite-Corner SPICE Monte Carlo (`scripts/spice_mc_gate.py`)
+```bash
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --input sim/startup_timing.sim.json
+```
+
+### Fail-Closed False-Positive Quarantine (`scripts/quarantine_review.py`)
+```bash
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py \
+  --input /tmp/pcb_inspector_analyze.json \
+  --netlist /tmp/netlist.xml \
+  --datasheet-facts docs/datasheet_cache/ic_datasheet.facts.json \
+  --waivers docs/evidenced_waivers.json
+```
+
+### Parasitics, EMC, Thermal & Visual Inspection (`kicad-happy`, `pcb-inspector`, `kicadiff`)
 ```bash
 kicad-happy pcb board.kicad_pcb --output /tmp/kicad_happy_pcb.json
 kicad-happy emc board.kicad_pcb --output /tmp/kicad_happy_emc.json
-kicad-happy spice board.kicad_sch --output /tmp/kicad_happy_spice.json
 kicad-happy thermal board.kicad_pcb --output /tmp/kicad_happy_thermal.json
-```
+kicad-happy spice board.kicad_sch --output /tmp/kicad_happy_spice.json
 
-### Circuit Simulation (`dsh-kicad` + `ngspice` / `Xyce`)
-```bash
-dsh-kicad export-sim board.kicad_sch --output sim/board.sim.json
-ngspice -b sim/power_stage.cir -o /tmp/ngspice.log
-# Or high-scale/parallel SPICE:
-Xyce sim/power_stage.cir -l /tmp/xyce.log
-```
-
-### Spatial Heuristics & Raytrace VLM Inspection (`pcb-inspector`)
-```bash
-# Layer 2 spatial/geometric heuristics (fast)
 pcb-inspector analyze board.kicad_pcb
-# Layer 3 multimodal visual review / full 3-layer check
 pcb-inspector vision board.kicad_pcb
-pcb-inspector check board.kicad_pcb
+kicadiff check main board.kicad_pcb
 ```
 
-## 3. Heavy Outer Batch (Pre-PR / Release)
+## 3. Heavy Outer Batch (Pre-Release)
 
-### Full-Wave EM (`gerber2ems` / `openEMS` or `pcb-em-lab`) -> `PyBERT` Eye/COM Gate
 ```bash
-# 1. Export Gerbers & drill files
-kicad10-cli pcb export gerbers --output /tmp/fab/ board.kicad_pcb
-kicad10-cli pcb export drill --output /tmp/fab/ board.kicad_pcb
-
-# 2. Run openEMS via gerber2ems (build container on demand from ~/.local/share/pcb-tools/repos/gerber2ems)
-gerber2ems -a  # geometry + simulation + S-parameter post-processing
-
-# 3. Evaluate eye height/width & COM numeric gate in PyBERT
+# Full-wave EM -> PyBERT COM/eye gate
+LC_ALL=C kicad10-cli pcb export gerbers --output /tmp/fab/ board.kicad_pcb
+LC_ALL=C kicad10-cli pcb export drill --output /tmp/fab/ board.kicad_pcb
+gerber2ems -a
 pcb-python -m pybert --channel ems/results/S_parameters/diff_pair.s4p --com-min-db 3.0
-```
 
-### 3D Thermal FEM (`pcb-thermal`: Gmsh + ElmerFEM)
-```bash
-# Build CPU ElmerFEM container on demand (~15-30 min):
-# PCB_THERMAL_ENGINE=docker pcb-thermal build --profile cpu --jobs 8
+# 3D Thermal FEM (Gmsh + ElmerFEM)
 pcb-thermal run board.kicad_pcb --power-map thermal_spec.json --output /tmp/thermal_fem/
 ```
 
-## 4. Mandatory Fab Signoff Gate (Gerber X2 + JLCDFM + Human Checklist)
+## 4. Fabrication Package, JLCPCB 11-Row Matrix & Real-Gerber Geometry Gate
 
-1. Verify `.gbrjob` layer numbers match actual Gerber X2 `%TF.FileFunction` film headers (`L1/L2/L3/L4` on 4-layer boards — zero `L5`/`L7` drift):
+### Export JLCPCB Package via `kce`
 ```bash
-pcb-python -c '
-import json, zipfile, sys
-with zipfile.ZipFile(sys.argv[1]) as zf:
-    jname = [n for n in zf.namelist() if n.endswith(".gbrjob")][0]
-    job = json.loads(zf.read(jname))
-    print("LayerNumber:", job["GeneralSpecs"]["LayerNumber"])
-    for a in job["FilesAttributes"]:
-        if a["FileFunction"].startswith("Copper,"):
-            print(" ", a["Path"], "->", a["FileFunction"])
-' Gerber_4L_RevC.zip
+kce fab package board.kicad_pcb --preset jlcpcb --require-lcsc --rotation-fix --output fab/
 ```
-2. Export production package (Gerbers, Excellon drill, BOM, CPL/pick-and-place, IPC-2581 / IPC-D-356).
-3. Upload to **JLCDFM** (or target fab CAM tool) and verify:
-   - [ ] Zero solder-mask slivers / solder-mask bridges on fine-pitch IC pads
-   - [ ] Zero silkscreen-on-pad clipping or obscured pin-1 / diode polarity markers
-   - [ ] Copper-to-edge clearance and MLCC edge clearance ($\ge 1.5\;\text{mm}$ inward) pass
-   - [ ] THT finished-hole `−0.08 mm` tolerance stack passes (e.g., JST XH 0.64 mm square pin = 0.905 mm diagonal $\Rightarrow \ge \varnothing 1.00\;\text{mm}$ nominal drill)
-   - [ ] Stencil thickness specified with conservative rectangular area ratio $\ge 0.66$ on finest UQFN/QFN pads (e.g., `100 µm` vs `125 µm`) + quantitative X-ray void/bridge criteria
-   - [ ] NPTH / plated slot tolerances and annular ring widths meet fab capability
-   - [ ] Controlled-impedance stackup matches fab dielectric table & coupon notes
-   - [ ] CPL component rotations & pin-1 orientations visually verified against assembly preview
-   - [ ] Human signoff recorded in PR / release notes before ordering
+
+### JLCPCB Official 11-Row Economic PCBA Matrix (Row-Wise Exact Match ONLY!)
+
+| Row | Layers | Thickness | Allowed Mask Colors | Allowed Finishes | Qty Range |
+|---:|---:|---:|---|---|---|
+| 1 | 2L | `0.8 mm` | `green` | `HASL_leaded`, `HASL_lead_free` | `2..30` |
+| 2 | 2L | `1.0 mm` | `green`, `black` | `HASL_leaded`, `HASL_lead_free` | `2..30` |
+| 3 | 2L | `1.2 mm` | `green`, `black` | `HASL_leaded`, `HASL_lead_free` | `2..30` |
+| 4 | 2L | `1.6 mm` | `green` | `HASL_leaded`, `HASL_lead_free`, `ENIG` | `2..50` |
+| 5 | 2L | `1.6 mm` | `black` | `HASL_leaded`, `HASL_lead_free` | `2..50` |
+| 6 | 2L | `1.6 mm` | `blue`, `purple` | `HASL_leaded`, `HASL_lead_free` | `5..30` |
+| 7 | 2L | `1.6 mm` | `red`, `white` | `HASL_leaded` ONLY | `5..30` |
+| 8 | 4L | `1.0 mm` | `green` | `HASL_leaded`, `HASL_lead_free` | `2..30` |
+| 9 | 4L | `1.2 mm` | `green` | `HASL_leaded`, `HASL_lead_free` | `2..50` |
+| 10 | 4L | `1.6 mm` | `green` | `HASL_leaded`, `HASL_lead_free`, `ENIG` | `2..50` |
+| 11 | 6L | `1.6 mm` | `green` | `ENIG` ONLY | `2..30` |
+
+Economic hard exclusions: double-sided assembly, `2 oz` copper, `V-cut`, `matte_black`/`matte_green`/`yellow` mask, `OSP`, `0201`/`01005`, IC pitch `< 0.4 mm`, BGA pitch `< 0.5 mm`, reflow `< 260 °C`, Standard-only parts, 4L VIPPO.
+
+### Run Orderability & Real-Gerber Geometry Gates
+```bash
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/jlc_order_gate.py --input fab/jlc_order_spec.json
+pcb-python ~/.agents/skills/pcb-verify-sim/scripts/fab_geometry_gate.py \
+  --gerber fab/gerbers.zip \
+  --copper-oz 1.0 \
+  --mask-color green
+```
+
+### Mandatory JLCDFM + Human Fab Signoff Checklist
+- [ ] `fab_geometry_gate.py` passed (`.gbrjob` == Gerber X2 `L1..LN`, mask dams `>= 0.10/0.13/0.20 mm`, 0 silk-on-mask-opening, silk `>= 1.00 mm / 0.15 mm`).
+- [ ] `jlc_order_gate.py` passed (`BOM == CPL == populated` Ref-set, live stock/tier re-verified, any 4L VIPPO quote resolved).
+- [ ] Uploaded Gerber ZIP + BOM + CPL to **JLCDFM** / fab CAM viewer with zero critical CAM flags.
+- [ ] THT finished-hole `±0.08 mm` tolerance stack and stencil area ratio ($\ge 0.66$) verified.
+- [ ] Controlled-impedance stackup matches target fab dielectric table & coupon notes.
+- [ ] CPL component rotations and pin-1 / polarity markers visually confirmed in 3D assembly preview.
+- [ ] Human signoff recorded before submitting order.

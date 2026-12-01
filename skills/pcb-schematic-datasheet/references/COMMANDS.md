@@ -1,118 +1,140 @@
 # Schematic & Datasheet Commands Reference
 
-## 1. Datasheet PDF Grounding & Citation Cache (`scripts/extract_datasheet_facts.py`)
+## 1. Quantitative Datasheet Grounding (`scripts/extract_datasheet_facts.py`)
 
-Extract verbatim page-cited facts directly into structured `datasheet_facts.json` (fails closed `exit 4` under `--strict` if any required fact is `CANNOT_VERIFY` or the PDF is scanned/unreadable):
+Extracts page-cited verbatim facts into `datasheet_facts.json` and rejects bare section headings lacking quantitative values+units or pin-table rows (`--strict` exits `4` on `CANNOT_VERIFY` or scanned PDFs):
 
 ```bash
 pcb-python ~/.agents/skills/pcb-schematic-datasheet/scripts/extract_datasheet_facts.py \
-  --input docs/datasheets/ESP32-S3.pdf \
-  --part ESP32-S3-WROOM-1-N8R2 \
-  --require abs_max_ratings,logic_thresholds,startup_glitch,adc_forbidden_band,strapping_pins \
+  --input docs/datasheets/ic_datasheet.pdf \
+  --part GENERIC-IC-MPN \
+  --require abs_max_ratings,operating_conditions,logic_thresholds,pin_configuration,thermal_resistance \
   --strict \
-  --out docs/datasheet_cache/ESP32-S3.facts.json
+  --out docs/datasheet_cache/ic_datasheet.facts.json
 
-# Built-in self-test (verifies page-cited extraction + strict CANNOT_VERIFY blocking)
 pcb-python ~/.agents/skills/pcb-schematic-datasheet/scripts/extract_datasheet_facts.py --self-test
 ```
 
-Manual `pdftotext -layout` extraction when inspecting full pin tables:
+Manual `pdftotext -layout` extraction for full pin-table audits:
 
 ```bash
 mkdir -p docs/datasheet_cache
-pdftotext -layout docs/datasheets/STM32G431.pdf docs/datasheet_cache/STM32G431.txt
+pdftotext -layout docs/datasheets/ic_datasheet.pdf docs/datasheet_cache/ic_datasheet.txt
+grep -n -C 3 -E "Absolute Maximum|Pin Configuration|Thermal Resistance|Recommended Operating" docs/datasheet_cache/ic_datasheet.txt
 
-# Search with page breaks (\f) or line numbers for verbatim citations
-grep -n -C 3 -E "Absolute maximum|Pin definitions|VREF|BOOT0" docs/datasheet_cache/STM32G431.txt
+# Reject scanned/image-only PDFs (<100 non-whitespace chars)
+test "$(pdftotext docs/datasheets/ic_datasheet.pdf - | tr -d '[:space:]' | wc -c)" -gt 100 \
+  || echo "CANNOT_VERIFY: PDF has no extractable text layer"
 ```
 
-Check if a PDF is a scanned image (no extractable text -> trigger `CANNOT VERIFY` until OCR'd and human-checked):
+## 2. Offline Part Selection (`jlc-catalog`) & Symbol Packing (`kicad-sym-pack`)
 
 ```bash
-test "$(pdftotext docs/datasheets/part.pdf - | tr -d '[:space:]' | wc -c)" -gt 100 || echo "CANNOT VERIFY: PDF has no extractable text layer"
+# Fast offline Basic+Preferred SQLite lookup (~0.02 s; always note >30d staleness warning)
+jlc-catalog search "10k 0603"
+jlc-catalog lookup --json C25804 C14663
+jlc-catalog audit
+
+# Normalize KiCad 10 .kicad_symdir/ or library symbols (resolving extends) into a single project-local .kicad_sym
+kicad-sym-pack \
+  --source /usr/share/kicad/symbols/Device.kicad_sym \
+  --symbol R --symbol C \
+  --output libs/project_local.kicad_sym
 ```
 
-Citation format to embed in design notes / PR review:
-```text
-[CITE] docs/datasheets/TPS54302.pdf p.4 (cache L182): "VIN: -0.3 V to 30 V (Abs Max)"
-[CITE] docs/datasheets/TPS54302.pdf p.12 (cache L540): "V_FB = 0.596 V typical"
-```
+## 3. Single-Source Parts Lock Gate (`scripts/parts_lock.py`)
 
-## 2. Circuit-as-Code & Native KiCad Schematic Updates
+Validates `parts.lock.json` BEFORE schematic/PCB authoring: checks symbol-vs-footprint pin/pad count & numbering (resolving `(extends ...)`), capacitor voltage derating (`>= 1.5x` hard / `>= 2.0x` recommended), dielectric (`C0G`/`X7R` vs forbidden `Y5V`/`Z5U`), Economic package eligibility (`>= 0402`), and `jlc-catalog` tier/staleness:
 
-### `kce` (Native `.kicad_sch` edits with stable UUIDs)
 ```bash
-# Always backup and pass --stable-uuids
+pcb-python ~/.agents/skills/pcb-schematic-datasheet/scripts/parts_lock.py \
+  --lock parts.lock.json \
+  --project-dir .
+
+pcb-python ~/.agents/skills/pcb-schematic-datasheet/scripts/parts_lock.py --self-test
+```
+
+### `parts.lock.json` Minimal Schema
+```json
+{
+  "assembly_tier": "economic",
+  "parts": [
+    {
+      "ref": "U1",
+      "mpn": "EXAMPLE-IC-8P",
+      "lcsc": "C123456",
+      "package": "SOIC-8",
+      "symbol": "ExampleIC",
+      "symbol_file": "libs/project_local.kicad_sym",
+      "footprint_file": "libs/project_local.pretty/SOIC-8.kicad_mod",
+      "expected_pin_count": 8
+    },
+    {
+      "ref": "C1",
+      "mpn": "EXAMPLE-100N-25V-X7R",
+      "lcsc": "C14663",
+      "package": "0603",
+      "category": "capacitor",
+      "working_voltage_v": 5.0,
+      "rated_voltage_v": 25.0,
+      "dielectric": "X7R",
+      "role": "bypass",
+      "symbol": "C",
+      "symbol_file": "libs/project_local.kicad_sym",
+      "footprint_file": "libs/project_local.pretty/C_0603.kicad_mod"
+    }
+  ]
+}
+```
+
+## 4. Deterministic Schematic Authoring & Atomic Reload
+
+### `kce` (Native `.kicad_sch` Edits with Stable UUIDs)
+```bash
 cp board.kicad_sch board.kicad_sch.bak
-kce sch update --stable-uuids --input changes.json board.kicad_sch
+kce sch apply --stable-uuids --input changes.json board.kicad_sch
 
 # Atomic reload-check immediately after edit
-kicad-cli sch erc --format json --output /tmp/erc.json board.kicad_sch || {
+if ! LC_ALL=C kicad10-cli sch erc --format json --severity-all --output /tmp/erc.json board.kicad_sch; then
   mv board.kicad_sch.bak board.kicad_sch
   exit 1
-}
+fi
 rm -f board.kicad_sch.bak
+
+# Sync schematic netlist/footprints forward into PCB
+kce pcb update board.kicad_pcb
 ```
 
-### `atopile`
+### `SKiDL` (Parametric Netlist Generation)
 ```bash
-ato create project my-board
-ato install <package>@<pinned-version>
-ato build
+pcb-python generate_netlist.py  # emits deterministic KiCad XML/netlist
 ```
 
-### `SKiDL`
-```bash
-python3 generate_netlist.py  # emits deterministic KiCad netlist / XML
-```
-
-## 3. Offline `jlcparts` & Git-Pinned Libraries
+## 5. Pre-Layout Multi-Stage Electrical, KLC & Firmware Audit
 
 ```bash
-# Query local offline jlcparts SQLite / index (no mutable network fetches during CI)
-jlcparts search --offline --category "MLCC" --package "0402" --voltage ">=16V" --dielectric "X7R"
-
-# Pin external KiCad symbol/footprint libraries via Git submodules or explicit commit SHA
-git submodule status libs/
-# Verify no unpinned floating refs
-```
-
-## 4. Pre-Layout Multi-Stage Electrical Audit
-
-### KiCad ERC (JSON + exit on violations)
-```bash
-kicad-cli sch erc \
+# 1. KiCad ERC (JSON + exit on violations)
+LC_ALL=C kicad10-cli sch erc \
   --format json \
   --severity-all \
   --exit-code-violations \
   --output /tmp/erc_report.json \
   board.kicad_sch
-```
 
-### `kicad-happy` Pre-Layout Audit
-Checks absolute max ratings, capacitor voltage/DC-bias derating, regulator output calculation, and 2-pin short/rail errors:
-```bash
+# 2. kicad-happy electrical & BOM audit
 kicad-happy sch board.kicad_sch --output /tmp/kicad_happy_sch.json
-# Also available: kicad-happy bom, kicad-happy cross, kicad-happy spice
-jq '{abs_max: .abs_max_violations, derating: .capacitor_derating, regulators: .regulators, shorts: .two_pin_shorts}' /tmp/kicad_happy_sch.json
+kicad-happy bom board.kicad_sch --output /tmp/kicad_happy_bom.json
+
+# 3. KiCad Library Convention (KLC) check on local symbols & footprints
+pcb-python -m klc_check.check_symbol libs/project_local.kicad_sym
+pcb-python -m klc_check.check_footprint libs/project_local.pretty/*.kicad_mod
+
+# 4. Export machine-readable KiCad XML netlist for firmware pinout cross-check
+LC_ALL=C kicad10-cli sch export netlist --format kicadxml --output /tmp/netlist.xml board.kicad_sch
 ```
 
-### KiCad Library Convention (KLC) Check
-```bash
-python3 -m klc_check.check_symbol libs/custom.kicad_sym
-python3 -m klc_check.check_footprint libs/custom.pretty/*.kicad_mod
-```
-
-### Firmware-vs-Schematic Pinout Cross-Check
-```bash
-# Export machine-readable KiCad netlist
-kicad-cli sch export netlist --format kicadxml --output /tmp/netlist.xml board.kicad_sch
-
-# Compare MCU netlist pins against firmware pin header / devicetree
-# Verify:
-# 1. Power/GND/VDDA/VBAT pins match datasheet & decoupling present
-# 2. UART TX->RX / RX->TX crossover is correct
-# 3. I2C SDA/SCL have pull-ups to the right IO rail
-# 4. Boot/strapping pins (BOOT0, GPIO0, etc.) have deterministic default states
-# 5. SWD/JTAG debug header pinout & target VTref match probe standard
-```
+Firmware cross-check items:
+1. Power/GND/analog-supply pins match datasheet & low-ESL decoupling present.
+2. UART TX/RX crossover, SPI MISO/MOSI/CS, and I2C pull-ups match target rail & firmware pin map.
+3. Boot/strapping/reset/enable pins have deterministic default pull states and timing.
+4. Debug header (SWD/JTAG) and DFT test points are exposed on accessible rails/signals.

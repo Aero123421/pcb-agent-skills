@@ -1,44 +1,47 @@
 ---
 name: pcb-floorplan
-description: Neuro-symbolic PCB floorplanning and placement using relational constraints (intent.json/groups.json), critical-20% anchor locking, rigid subcircuit protection (replicate[], BlockGroupDef, LayoutSync, bounded kce legalize), OR-Tools CP-SAT UNSAT conflict core analysis (unsat_check.py), 2D Neumann Green's function thermal surrogate (thermal_green2d.py), and multi-stage placement (py_placer, bga_fanout, tracemaker-place).
+description: "Neuro-symbolic PCB floorplanning, placement, and silkscreen automation: relational constraints (intent.json/groups.json), critical-20% anchor locking, rigid subcircuit protection, OR-Tools CP-SAT feasibility & UNSAT conflict cores (unsat_check.py), 2D Neumann Green's function thermal surrogate (thermal_green2d.py), physical/DFM/VIPPO/package-pair spacing gate (placement_dfm_gate.py), deterministic zero-overlap silkscreen placement (silk_placer.py), and multi-stage placement."
 ---
 
-# PCB Neuro-Symbolic Floorplanning & Placement
+# PCB Neuro-Symbolic Floorplanning, Placement & Silkscreen (0->1 Stage 3)
 
-Place components by emitting declarative geometric/electrical constraints — **never** by guessing raw `(x, y)` coordinates for dense boards — then verify feasibility, thermal budget, and routability deterministically.
+Place components via declarative geometric/electrical constraints — never by guessing raw `(x, y)` coordinates on dense boards — then mechanically verify feasibility, thermal budget, DFM spacing, VIPPO hygiene, and zero-overlap silkscreen before routing.
 
 ## Core Principles
 
-1. **Neuro-Symbolic Separation**:
-   - The LLM authors `intent.json` / `groups.json` (board outline, keepouts, edge-locked connectors, proximity groups, rigid blocks, clearances, power dissipation).
-   - Deterministic solvers (`unsat_check.py`, `thermal_green2d.py`, `py_placer`, `kce pcb legalize`) compute and validate coordinates.
-2. **Critical 20% Lock, Edge-Stress Keepouts & Rigid Subcircuit Protection**:
-   - First lock the critical 20%: board-edge connectors, mounting holes, antennas, crystals/oscillators, hot-loop buck/boost stages, and central MCU/BGA anchors.
-   - Add perimeter edge-stress keepouts ($\ge 1.5\;\text{mm}$ inward from `Edge.Cuts`) for all **MLCC ceramic capacitors** to prevent depaneling flex cracks; place TVS/ESD clamps immediately adjacent to external connector pins.
-   - Protect sensitive/replicated subcircuits using `replicate[]`, `BlockGroupDef`, and `LayoutSync` so placement optimization never tears apart matched analog/power topologies.
-   - Always bound automated legalization: `kce pcb legalize --max-move 5 --strict` (prevents silent component teleportation).
-3. **Pure Feasibility & Minimal UNSAT Core (`scripts/unsat_check.py`)**:
-   - Runs OR-Tools CP-SAT in **pure feasibility mode** (NO objective function, `num_search_workers=1`) with named assumption literals on every constraint.
-   - Automatically exempts intra-`rigid_block` component pairs from global `default_clearance_mm` overlap checks so tight buck/analog hot-loops with verified relative offsets do not trigger false UNSAT.
-   - On UNSAT, `SufficientAssumptionsForInfeasibility()` returns the minimal conflicting constraint IDs — fix those specific constraints in `intent.json` instead of randomly nudging parts.
-4. **Fast Thermal Surrogate (`scripts/thermal_green2d.py`)**:
-   - Closed-form 2D Neumann Green's function ($K_0(m r)$ + method of images on insulated board edges) with effective FR-4/copper planar conductivity $k_{\text{eff}}$.
-   - Evaluates hotspots and $\Delta T$ in milliseconds before committing to routing or 3D FEM.
-5. **Multi-Stage Placement Pipeline (Placer Role Split)**:
-   - **Global & Refinement Placement (`tracemaker-place --mode routable`)**: Primary fast global/refinement placer (<2 s, large HPWL and crossing reductions). **Explicit Caveat**: `tracemaker-place` does **NOT** enforce full 3D mechanical/enclosure height envelopes — always follow with a 3D STEP/courtyard Z-height check against the enclosure!
-   - **Fine-Pitch Escape & Multi-Seed SA (`py_placer/place_simple.py` + `bga_fanout.py` + `place_fanout_clearance.py`)**: Use when 12-seed SA + Rust A* `--quick 2` routability scoring or dense BGA/QFN escape validation is needed.
-   - **Surgical Single-Part Legality Gate (`krt-place` / `place_pose.py --snap`)**: Reserve for final single-component moves (~50 s on 200+ part boards); atomically refuses keepout/fiducial overlaps (`exit 4`) rather than silently violating rules.
+1. **Neuro-Symbolic Separation & Critical-20% Anchors**:
+   - Author `intent.json` / `groups.json` (board outline, keepouts, edge-locked connectors, mounting holes, antennas, crystals, power hot loops, rigid blocks, clearances) and let deterministic solvers compute and validate poses.
+   - Lock the critical 20% first: board-edge connectors, symmetric mounting holes, RF keepouts, clocks, switching stages, and central IC/BGA anchors.
+   - Protect matched/replicated subcircuits with `rigid_blocks`, `replicate[]`, `BlockGroupDef`, and `LayoutSync`; bound legalization with `kce pcb legalize --max-move 5 --strict`.
+2. **Pure Feasibility, Utilization & Minimal UNSAT Core (`scripts/unsat_check.py`)**:
+   - Uses OR-Tools CP-SAT pure feasibility (`num_search_workers=1`, conservative `ceil` bounds) with named assumption literals to return `sufficient_conflict_core` on UNSAT (`exit 3`).
+   - Enforces physical non-overlap (`internal_clearance_mm >= 0`) even inside `rigid_blocks` (blocking zero-distance collisions) and pre-gates single-sided courtyard utilization (`>70%` warning, `>85%` early `SINGLE_SIDE_AREA_OVERFLOW` `exit 3`).
+3. **2D Neumann Green's Function Thermal Surrogate (`scripts/thermal_green2d.py`)**:
+   - Evaluates board hotspot temperature $T_{\text{board}}$ (distinct from junction $T_j = T_{\text{board}} + P \cdot \Psi_{JB}$) in milliseconds using $K_0(m r)$ + insulated-edge method of images.
+   - Rejects empty/non-positive power specs (`exit 4`) and flags unrealistic convection $h > 25\;\text{W/(m}^2\cdot\text{K)}$ unless explicit forced-air/heatsink cooling metadata is provided.
+4. **Physical & DFM/DFA Placement Gate (`scripts/placement_dfm_gate.py`)**:
+   - Directly audits `.kicad_pcb` for:
+     - **Assembly Side Policy**: Enforces single-sided placement (`--max-assembly-sides 1`) for Economic PCBA unless double-sided Standard PCBA is explicitly selected.
+     - **JLCPCB 2026-09-09 Package-Pair Spacing**: Enforces exact body/pad minimums (e.g. `0402-0402: 0.15 mm`, `0402-QFN: 1.00 mm`, `QFN-QFN: 1.00 mm`, `QFP-QFP: 1.25 mm`, `BGA-BGA: 2.00 mm`).
+     - **MLCC Edge Stress**: `< 1.5 mm` from `Edge.Cuts` fails (`exit 3`); `< 5.0 mm` warns to orient parallel to nearest edge.
+     - **0402 Tombstone Symmetry & Mounting-Hole Keepouts**: Flags asymmetric pad/trace thermal loads on 0402 passives and blocks pad intrusion into mounting-hole screw-head keepouts.
+     - **Undeclared VIPPO Detector**: Detects vias landing inside exposed SMD pads from **BOTH** standalone `(via ...)` objects **AND** footprint-internal `(pad ... thru_hole ...)` thermal drills (`exit 3` unless `--allow-vippo` is intentionally declared and funded).
+     - **Large Exposed Pad Paste**: Warns when EP `> 4.0 mm^2` exceeds `75%` solder paste coverage (use `50–70%` segmented window-pane apertures).
+5. **Deterministic Zero Silkscreen-on-Pad (`scripts/silk_placer.py`)**:
+   - Enforces zero overlap with solder-mask openings (`+0.20 mm` buffer), `>= 0.50 mm` edge inset, `>= 1.00 mm` font height, `>= 0.15 mm` stroke width, readable `0°/90°` orientation only, and `0.10 mm` grid snapping prioritized by `rating/polarity/Pin1 > block/connector > RefDes`.
+6. **Multi-Stage Placement Pipeline**:
+   - `tracemaker-place --mode routable` for fast global/refinement placement (**always** follow with 3D STEP enclosure Z-height check), `py_placer` + `bga_fanout.py` for dense BGA/QFN escape channels, and `krt-place` / `kce pcb legalize --max-move 5 --strict` for bounded surgical fixes.
 
 ## Workflow & Scripts
 
 | Step | Tool / Script | Output & Gate |
 |---|---|---|
-| 1. Author intent | `intent.json`, `groups.json`, `thermal_spec.json` | Declarative constraints only; critical 20% locked |
-| 2. Feasibility & UNSAT core | `scripts/unsat_check.py --input intent.json` | Pure JSON (`SAT` exit `0` / `UNSAT` + `conflict_core` exit `3`) |
-| 3. Thermal screening | `scripts/thermal_green2d.py --input thermal_spec.json` | Pure JSON (`delta_t_c`, `hotspots`; exit `0` pass / `3` over-temp) |
-| 4. Multi-stage placement | `py_placer` + `bga_fanout.py` + `place_fanout_clearance.py` (or `tracemaker-place --mode routable` + 3D height check) | Routable placement with verified escape channels |
-| 5. Bounded legalize | `kce pcb legalize --max-move 5 --strict` + `LayoutSync` | Zero courtyard overlaps; rigid blocks intact |
+| 1. Feasibility & Area | `scripts/unsat_check.py --input intent.json` | `SAT` (`0`) / `UNSAT` + `sufficient_conflict_core` (`3`) |
+| 2. Thermal Surrogate | `scripts/thermal_green2d.py --input thermal_spec.json` | `t_board_est_c` hotspots (`0` pass / `3` over-temp / `4` invalid) |
+| 3. Global & Legalize | `tracemaker-place --mode routable` + `kce pcb legalize --max-move 5 --strict` | Routable placement; rigid blocks intact; STEP Z-height verified |
+| 4. Physical DFM Gate | `scripts/placement_dfm_gate.py --pcb board.kicad_pcb` | 0 spacing/edge/VIPPO/mounting-hole violations (`0` pass / `3` fail) |
+| 5. Clean Silkscreen | `scripts/silk_placer.py --pcb board.kicad_pcb --apply` | 0 silk-on-pad/edge/text collisions, `0°/90°` only (`0` pass) |
 
 ## Reference
 
-See [COMMANDS.md](references/COMMANDS.md) for `intent.json` and `thermal_spec.json` schemas, exact CLI flags, interpreter selection (`PCB_TOOLS_PYTHON`), and 3D height check commands.
+See [COMMANDS.md](references/COMMANDS.md) for JSON schemas, full JLCPCB package-pair spacing table, universal DFM/DFA/DFT rules (THT thermal reliefs & `±0.08 mm` hole tolerance), and the 3 generic board archetypes (`High-Power Switching`, `High-Voltage / Galvanically Isolated`, `Multi-RF & Low-Noise Analog`).

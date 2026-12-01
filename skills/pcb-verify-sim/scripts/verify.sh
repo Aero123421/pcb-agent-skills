@@ -1,32 +1,31 @@
 #!/usr/bin/env bash
-# Unified Cross-Harness PCB Verification Gate (fail-closed, anti-reward-hacking).
-# Usable by Claude Code Stop/FileChanged hooks (--claude-hook -> exit 2 on failure),
-# Codex, agy, Git pre-commit, and worktree CI.
+# Unified Cross-Harness PCB Verification Gate v3 (fail-closed, anti-reward-hacking).
 #
-# Semantic Exit Codes (standard mode):
-#   0 = PASS
-#   1 = TOOL_MISSING_FAIL_CLOSED
-#   3 = DESIGN_VIOLATION
-#   4 = VALIDATION_INCOMPLETE (parse error or .kicad_dru sentinel failed to fire)
-#   5 = UNSOUND_TAMPER (oracle rule relaxation, exclusion inflation, or check_complete tamper)
-# Claude Hook Mode (--claude-hook):
-#   0 = PASS
-#   2 = BLOCK & FORCE FIX (any non-zero verification failure, with actionable summary on stderr)
+# Unified Semantic Exit Code Precedence:
+#   5 (UNSOUND_TAMPER) > 1 (TOOL_MISSING) > 4 (VALIDATION_INCOMPLETE) > 3 (DESIGN_VIOLATION) > 6 (EXTERNAL_CONFIRMATION) > 0 (PASS)
+# CRITICAL: Any unknown non-zero child exit code (2, 124, 127, 137, etc.) is mapped to 4 (VALIDATION_INCOMPLETE), NEVER 0!
+# Claude Code Hook Mode (--claude-hook): maps any non-zero failure (except 0) to exit 2 with stderr feedback.
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILLS_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PROJECT_DIR="."
 PCB_FILE=""
 SCH_FILE=""
 ORACLE_FILE=""
 BASE_REF=""
 SIM_SPEC=""
+JLC_ORDER_SPEC=""
+FAB_GERBER=""
 CLAUDE_HOOK=0
 REQUIRE_ORACLE=0
 ALLOW_IN_WORKSPACE_ORACLE=0
+BOARD_ONLY=0
 REQUIRE_CHECK_COMPLETE=0
 SKIP_CHECK_COMPLETE=0
+RUN_CHECK_WEIRD=0
+RUN_PLACEMENT_DFM=0
 REQUIRE_KICADIFF=0
 SKIP_ERC=0
 
@@ -41,13 +40,18 @@ Options:
   --oracle FILE                 Explicit read-only oracle JSON (overrides PCB_ORACLE_DIR)
   --require-oracle              Fail closed (exit 5) if no oracle is configured
   --allow-in-workspace-oracle   Allow oracle inside project dir (NOT recommended for agents)
+  --board-only                  Skip schematic parity requirement (board-only mode)
   --base-ref REF                Git base ref for kicadiff regression check (e.g. main)
-  --sim-spec FILE               Optional .sim.json spec to run ngspice Monte Carlo gate (spice_mc_gate.py)
+  --sim-spec FILE               Optional .sim.json spec for ngspice Monte Carlo gate
+  --check-weird                 Run KRT py_router/check_weird.py copper hygiene gate
+  --placement-dfm               Run placement_dfm_gate.py on board
+  --jlc-order FILE              Run jlc_order_gate.py with order_spec.json
+  --fab-gerber FILE             Run fab_geometry_gate.py on Gerber ZIP
   --require-check-complete      Fail closed (exit 1) if check_complete.py is unavailable
-  --skip-check-complete         Skip check_complete.py for fast inner-loop ERC+Sentinel-DRC
+  --skip-check-complete         Skip check_complete.py for fast inner-loop verification
   --require-kicadiff            Fail closed (exit 1) if kicadiff is unavailable
   --skip-erc                    Skip schematic ERC even if .kicad_sch exists
-  --claude-hook                 Map any non-zero failure to exit code 2 (Claude Code Stop/FileChanged)
+  --claude-hook                 Map any non-zero failure to exit code 2 (Claude Code Stop hook)
   -h, --help                    Show this help
 EOF
 }
@@ -60,8 +64,13 @@ while [[ $# -gt 0 ]]; do
     --oracle) ORACLE_FILE="$2"; shift 2 ;;
     --require-oracle) REQUIRE_ORACLE=1; shift ;;
     --allow-in-workspace-oracle) ALLOW_IN_WORKSPACE_ORACLE=1; shift ;;
+    --board-only) BOARD_ONLY=1; shift ;;
     --base-ref) BASE_REF="$2"; shift 2 ;;
     --sim-spec) SIM_SPEC="$2"; shift 2 ;;
+    --check-weird) RUN_CHECK_WEIRD=1; shift ;;
+    --placement-dfm) RUN_PLACEMENT_DFM=1; shift ;;
+    --jlc-order) JLC_ORDER_SPEC="$2"; shift 2 ;;
+    --fab-gerber) FAB_GERBER="$2"; shift 2 ;;
     --require-check-complete) REQUIRE_CHECK_COMPLETE=1; shift ;;
     --skip-check-complete) SKIP_CHECK_COMPLETE=1; shift ;;
     --require-kicadiff) REQUIRE_KICADIFF=1; shift ;;
@@ -74,7 +83,6 @@ done
 
 PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
 
-# Resolve Python interpreter cleanly (preferring pcb-python from pcb-tools)
 resolve_python() {
   if [[ -n "${PCB_TOOLS_PYTHON:-}" && -x "${PCB_TOOLS_PYTHON}" ]]; then
     echo "$PCB_TOOLS_PYTHON"
@@ -96,7 +104,6 @@ if [[ -z "$PYTHON_BIN" ]]; then
   exit 1
 fi
 
-# Resolve kicad-cli / kicad10-cli (also checking ~/.local/bin)
 resolve_kicad_cli() {
   if [[ -n "${PCB_KICAD_CLI:-}" && -x "${PCB_KICAD_CLI}" ]]; then
     echo "$PCB_KICAD_CLI"
@@ -115,7 +122,6 @@ resolve_kicad_cli() {
 
 KICAD_CLI="$(resolve_kicad_cli)"
 
-# Auto-discover board & schematic if not explicitly provided
 if [[ -z "$PCB_FILE" ]]; then
   PCB_FILE="$(find "$PROJECT_DIR" -maxdepth 2 -name '*.kicad_pcb' ! -name '*-backups*' | sort | head -n 1 || true)"
 fi
@@ -125,34 +131,41 @@ if [[ -z "$SCH_FILE" && -n "$PCB_FILE" ]]; then
     SCH_FILE="$CAND_SCH"
   fi
 fi
-if [[ -z "$SCH_FILE" ]]; then
-  SCH_FILE="$(find "$PROJECT_DIR" -maxdepth 2 -name '*.kicad_sch' ! -name '*-backups*' | sort | head -n 1 || true)"
-fi
 
-# Precedence helper: 5 (TAMPER) > 1 (TOOL_MISSING) > 4 (INCOMPLETE) > 3 (VIOLATION) > 0 (PASS)
+# Normalize any child exit code: unknown non-zero ALWAYS maps to 4 (VALIDATION_INCOMPLETE), NEVER 0!
+normalize_rc() {
+  case "$1" in
+    0|1|3|4|5|6) echo "$1" ;;
+    *) echo 4 ;;
+  esac
+}
+
+# Precedence: 5 (TAMPER) > 1 (TOOL_MISSING) > 4 (INCOMPLETE) > 3 (VIOLATION) > 6 (EXTERNAL_CONFIRMATION) > 0 (PASS)
 severity_rank() {
   case "$1" in
-    5) echo 4 ;;
-    1) echo 3 ;;
-    4) echo 2 ;;
-    3) echo 1 ;;
-    *) echo 0 ;;
+    5) echo 5 ;;
+    1) echo 4 ;;
+    4) echo 3 ;;
+    3) echo 2 ;;
+    6) echo 1 ;;
+    0) echo 0 ;;
+    *) echo 3 ;;
   esac
 }
 
 FINAL_RC=0
 update_rc() {
-  local cand="$1"
-  if [[ "$(severity_rank "$cand")" -gt "$(severity_rank "$FINAL_RC")" ]]; then
-    FINAL_RC="$cand"
+  local norm
+  norm="$(normalize_rc "$1")"
+  if [[ "$(severity_rank "$norm")" -gt "$(severity_rank "$FINAL_RC")" ]]; then
+    FINAL_RC="$norm"
   fi
 }
 
-TMP_DIR="$(mktemp -d -t pcb_verify_XXXXXX)"
+TMP_DIR="$(mktemp -d -t pcb_verify_v3_XXXXXX)"
 ERC_LOCAL_PATH=""
 CREATED_PRLS=()
 
-# Track pre-existing .kicad_prl files so KiCad CLI side-effects never pollute git status
 for f in "$PCB_FILE" "$SCH_FILE"; do
   if [[ -n "$f" ]]; then
     prl="${f%.*}.kicad_prl"
@@ -171,9 +184,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ---------------------------------------------------------------------------
-# Stage 1: Sentinel DRC + Oracle Anti-Tamper Check
-# ---------------------------------------------------------------------------
+# Stage 1: Sentinel DRC + Parity + Oracle
 DRC_OUT="$TMP_DIR/drc.json"
 DRC_RC=0
 if [[ -z "$PCB_FILE" || ! -f "$PCB_FILE" ]]; then
@@ -185,19 +196,21 @@ else
   [[ -n "$ORACLE_FILE" ]] && DRC_ARGS+=(--oracle "$ORACLE_FILE")
   [[ "$REQUIRE_ORACLE" -eq 1 ]] && DRC_ARGS+=(--require-oracle)
   [[ "$ALLOW_IN_WORKSPACE_ORACLE" -eq 0 ]] && DRC_ARGS+=(--strict-oracle-path)
+  [[ "$BOARD_ONLY" -eq 1 ]] && DRC_ARGS+=(--board-only)
 
   "$PYTHON_BIN" "$SCRIPT_DIR/sentinel_drc.py" "${DRC_ARGS[@]}" > "$DRC_OUT" 2>"$TMP_DIR/drc.stderr"
   DRC_RC=$?
 fi
 update_rc "$DRC_RC"
 
-# ---------------------------------------------------------------------------
-# Stage 2: Schematic ERC (JSON)
-# ---------------------------------------------------------------------------
+# Stage 2: Schematic ERC
 ERC_OUT="$TMP_DIR/erc.json"
 ERC_RC=0
-if [[ "$SKIP_ERC" -eq 1 || -z "$SCH_FILE" || ! -f "$SCH_FILE" ]]; then
-  echo '{"status":"SKIPPED","reason":"No schematic file or --skip-erc set"}' > "$ERC_OUT"
+if [[ "$SKIP_ERC" -eq 1 || "$BOARD_ONLY" -eq 1 ]]; then
+  echo '{"status":"SKIPPED","reason":"--skip-erc or --board-only set"}' > "$ERC_OUT"
+elif [[ -z "$SCH_FILE" || ! -f "$SCH_FILE" ]]; then
+  echo '{"status":"VALIDATION_INCOMPLETE","error":"Matching .kicad_sch not found"}' > "$ERC_OUT"
+  ERC_RC=4
 elif [[ -z "$KICAD_CLI" ]]; then
   echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"kicad-cli / kicad10-cli not found"}' > "$ERC_OUT"
   ERC_RC=1
@@ -208,12 +221,12 @@ else
   if [[ -w "$SCH_DIR" ]]; then
     ERC_LOCAL_NAME=".pcb_verify_erc_tmp_$$.json"
     ERC_LOCAL_PATH="$SCH_DIR/$ERC_LOCAL_NAME"
-    (cd "$SCH_DIR" && "$KICAD_CLI" sch erc --format json --severity-all --output "$ERC_LOCAL_NAME" "$SCH_NAME") >"$TMP_DIR/erc.stdout" 2>"$TMP_DIR/erc.stderr"
+    (cd "$SCH_DIR" && LC_ALL=C "$KICAD_CLI" sch erc --format json --severity-all --output "$ERC_LOCAL_NAME" "$SCH_NAME") >"$TMP_DIR/erc.stdout" 2>"$TMP_DIR/erc.stderr"
     CLI_RC=$?
     [[ -f "$ERC_LOCAL_PATH" ]] && mv "$ERC_LOCAL_PATH" "$ERC_RAW"
     ERC_LOCAL_PATH=""
   else
-    (cd "$SCH_DIR" && "$KICAD_CLI" sch erc --format json --severity-all --output "$ERC_RAW" "$SCH_NAME") >"$TMP_DIR/erc.stdout" 2>"$TMP_DIR/erc.stderr"
+    (cd "$SCH_DIR" && LC_ALL=C "$KICAD_CLI" sch erc --format json --severity-all --output "$ERC_RAW" "$SCH_NAME") >"$TMP_DIR/erc.stdout" 2>"$TMP_DIR/erc.stderr"
     CLI_RC=$?
   fi
   if [[ "$CLI_RC" -ne 0 || ! -f "$ERC_RAW" ]]; then
@@ -225,11 +238,16 @@ else
 import json, sys
 from pathlib import Path
 raw = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if "sheets" not in raw or not isinstance(raw["sheets"], list):
+    Path(sys.argv[2]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": "ERC JSON missing 'sheets' array"}), encoding="utf-8")
+    sys.exit(4)
 errors = 0
 warnings = 0
-for sheet in raw.get("sheets", []) or []:
+exclusions = 0
+for sheet in raw["sheets"]:
     for v in sheet.get("violations", []) or []:
         if v.get("excluded"):
+            exclusions += 1
             continue
         sev = str(v.get("severity", "error")).lower()
         if sev == "error":
@@ -237,7 +255,7 @@ for sheet in raw.get("sheets", []) or []:
         elif sev == "warning":
             warnings += 1
 status = "DESIGN_VIOLATION" if errors > 0 else "PASS"
-Path(sys.argv[2]).write_text(json.dumps({"status": status, "errors": errors, "warnings": warnings}), encoding="utf-8")
+Path(sys.argv[2]).write_text(json.dumps({"status": status, "errors": errors, "warnings": warnings, "exclusions": exclusions}), encoding="utf-8")
 sys.exit(3 if errors > 0 else 0)
 PYEOF
     ERC_RC=$?
@@ -245,23 +263,19 @@ PYEOF
 fi
 update_rc "$ERC_RC"
 
-# ---------------------------------------------------------------------------
-# Stage 3: check_complete.py (Anti-Tamper / Unrouted Completeness)
-# ---------------------------------------------------------------------------
+# Stage 3: check_complete.py
 CC_OUT="$TMP_DIR/check_complete.json"
 CC_RC=0
 CHECK_COMPLETE_BIN=""
 for cand in \
   "$(command -v check_complete.py 2>/dev/null || true)" \
   "$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools/check_complete.py" \
-  "$HOME/.local/share/pcb-tools/bin/check_complete.py" \
-  "$PROJECT_DIR/scripts/check_complete.py"; do
+  "$HOME/.local/share/pcb-tools/bin/check_complete.py"; do
   if [[ -n "$cand" && -f "$cand" ]]; then
     CHECK_COMPLETE_BIN="$cand"
     break
   fi
 done
-
 KRT_PYTHON_BIN="$PYTHON_BIN"
 if command -v krt-python >/dev/null 2>&1; then
   KRT_PYTHON_BIN="$(command -v krt-python)"
@@ -280,61 +294,116 @@ from pathlib import Path
 rc = int(sys.argv[1])
 stdout = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
 stderr = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
-status = {0: "PASS", 3: "DESIGN_VIOLATION", 4: "VALIDATION_INCOMPLETE", 5: "UNSOUND_TAMPER"}.get(rc, "DESIGN_VIOLATION")
+status = {0: "PASS", 3: "DESIGN_VIOLATION", 4: "VALIDATION_INCOMPLETE", 5: "UNSOUND_TAMPER"}.get(rc, "VALIDATION_INCOMPLETE")
 Path(sys.argv[4]).write_text(json.dumps({"status": status, "exit_code": rc, "stdout": stdout[:1000], "stderr": stderr[:1000]}), encoding="utf-8")
 PYEOF
 elif [[ "$REQUIRE_CHECK_COMPLETE" -eq 1 ]]; then
-  echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"check_complete.py requested via --require-check-complete but not found"}' > "$CC_OUT"
+  echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"check_complete.py not found"}' > "$CC_OUT"
   CC_RC=1
 else
-  echo '{"status":"SKIPPED","reason":"check_complete.py not installed (optional unless --require-check-complete)"}' > "$CC_OUT"
+  echo '{"status":"SKIPPED","reason":"check_complete.py not installed"}' > "$CC_OUT"
 fi
 update_rc "$CC_RC"
 
-# ---------------------------------------------------------------------------
-# Stage 4: kicadiff Regression-Only CI Gate (when --base-ref provided)
-# ---------------------------------------------------------------------------
+# Stage 4: Optional KRT check_weird.py copper hygiene
+CW_OUT="$TMP_DIR/check_weird.json"
+CW_RC=0
+if [[ "$RUN_CHECK_WEIRD" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
+  CW_BIN="$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools/py_router/check_weird.py"
+  if [[ -f "$CW_BIN" ]]; then
+    "$KRT_PYTHON_BIN" "$CW_BIN" "$PCB_FILE" >"$TMP_DIR/cw.stdout" 2>"$TMP_DIR/cw.stderr"
+    "$PYTHON_BIN" - "$TMP_DIR/cw.stdout" "$CW_OUT" <<'PYEOF'
+import json, re, sys
+from pathlib import Path
+txt = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+counts = {}
+for k in ("stacked-copper", "dangling-end", "dangling-via", "soft-joint", "redundant-cycle", "removable-segment"):
+    m = re.search(rf"{re.escape(k)}:\s*(\d+)", txt)
+    if m:
+        counts[k] = int(m.group(1))
+fatal = sum(counts.get(k, 0) for k in ("stacked-copper", "dangling-end", "dangling-via", "soft-joint"))
+status = "DESIGN_VIOLATION" if fatal > 0 else "PASS"
+Path(sys.argv[2]).write_text(json.dumps({"status": status, "fatal_count": fatal, "counts": counts}), encoding="utf-8")
+sys.exit(3 if fatal > 0 else 0)
+PYEOF
+    CW_RC=$?
+  else
+    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"check_weird.py not found"}' > "$CW_OUT"
+    CW_RC=1
+  fi
+else
+  echo '{"status":"SKIPPED","reason":"--check-weird not set"}' > "$CW_OUT"
+fi
+update_rc "$CW_RC"
+
+# Stage 5: Optional placement_dfm_gate.py
+PDFM_OUT="$TMP_DIR/placement_dfm.json"
+PDFM_RC=0
+if [[ "$RUN_PLACEMENT_DFM" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
+  "$PYTHON_BIN" "$SKILLS_ROOT/pcb-floorplan/scripts/placement_dfm_gate.py" --pcb "$PCB_FILE" > "$PDFM_OUT" 2>"$TMP_DIR/pdfm.stderr"
+  PDFM_RC=$?
+else
+  echo '{"status":"SKIPPED","reason":"--placement-dfm not set"}' > "$PDFM_OUT"
+fi
+update_rc "$PDFM_RC"
+
+# Stage 6: Optional jlc_order_gate.py
+JLC_OUT="$TMP_DIR/jlc_order.json"
+JLC_RC=0
+if [[ -n "$JLC_ORDER_SPEC" ]]; then
+  "$PYTHON_BIN" "$SCRIPT_DIR/jlc_order_gate.py" --input "$JLC_ORDER_SPEC" > "$JLC_OUT" 2>"$TMP_DIR/jlc.stderr"
+  JLC_RC=$?
+else
+  echo '{"status":"SKIPPED","reason":"--jlc-order not set"}' > "$JLC_OUT"
+fi
+update_rc "$JLC_RC"
+
+# Stage 7: Optional fab_geometry_gate.py
+FABG_OUT="$TMP_DIR/fab_geom.json"
+FABG_RC=0
+if [[ -n "$FAB_GERBER" ]]; then
+  "$PYTHON_BIN" "$SCRIPT_DIR/fab_geometry_gate.py" --gerber "$FAB_GERBER" > "$FABG_OUT" 2>"$TMP_DIR/fabg.stderr"
+  FABG_RC=$?
+else
+  echo '{"status":"SKIPPED","reason":"--fab-gerber not set"}' > "$FABG_OUT"
+fi
+update_rc "$FABG_RC"
+
+# Stage 8: Optional kicadiff regression gate
 KD_OUT="$TMP_DIR/kicadiff.json"
 KD_RC=0
 KICADIFF_BIN="$(command -v kicadiff 2>/dev/null || true)"
 [[ -z "$KICADIFF_BIN" && -x "$HOME/.local/bin/kicadiff" ]] && KICADIFF_BIN="$HOME/.local/bin/kicadiff"
-
 if [[ -n "$BASE_REF" ]]; then
   if [[ -n "$KICADIFF_BIN" && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
     (cd "$PROJECT_DIR" && "$KICADIFF_BIN" check "$BASE_REF" "$PCB_FILE") >"$TMP_DIR/kd.stdout" 2>"$TMP_DIR/kd.stderr"
-    KD_RC=$?
-    "$PYTHON_BIN" - "$KD_RC" "$TMP_DIR/kd.stdout" "$TMP_DIR/kd.stderr" "$KD_OUT" <<'PYEOF'
+    KD_RAW=$?
+    "$PYTHON_BIN" - "$KD_RAW" "$TMP_DIR/kd.stdout" "$TMP_DIR/kd.stderr" "$KD_OUT" <<'PYEOF'
 import json, sys
 from pathlib import Path
 rc = int(sys.argv[1])
 stdout = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
 stderr = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
-try:
-    payload = json.loads(stdout) if stdout else {}
-except Exception:
-    payload = {"raw_stdout": stdout[:1000]}
-payload["exit_code"] = rc
-if "status" not in payload:
-    payload["status"] = "PASS" if rc == 0 else "DESIGN_VIOLATION"
+payload = {"exit_code": rc, "status": "PASS" if rc == 0 else ("DESIGN_VIOLATION" if rc == 1 else "VALIDATION_INCOMPLETE"), "raw_stdout": stdout[:1000]}
 if stderr:
     payload["stderr"] = stderr[:1000]
 Path(sys.argv[4]).write_text(json.dumps(payload), encoding="utf-8")
 PYEOF
-    [[ "$KD_RC" -ne 0 ]] && KD_RC=3
+    if [[ "$KD_RAW" -eq 0 ]]; then KD_RC=0
+    elif [[ "$KD_RAW" -eq 1 ]]; then KD_RC=3
+    else KD_RC=4; fi
   elif [[ "$REQUIRE_KICADIFF" -eq 1 ]]; then
-    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"kicadiff requested via --require-kicadiff but not found"}' > "$KD_OUT"
+    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"kicadiff not found"}' > "$KD_OUT"
     KD_RC=1
   else
-    echo '{"status":"SKIPPED","reason":"kicadiff not installed (optional unless --require-kicadiff)"}' > "$KD_OUT"
+    echo '{"status":"SKIPPED","reason":"kicadiff not installed"}' > "$KD_OUT"
   fi
 else
   echo '{"status":"SKIPPED","reason":"--base-ref not provided"}' > "$KD_OUT"
 fi
 update_rc "$KD_RC"
 
-# ---------------------------------------------------------------------------
-# Stage 5: ngspice Monte Carlo Gate (when --sim-spec provided)
-# ---------------------------------------------------------------------------
+# Stage 9: Optional ngspice Monte Carlo gate
 SIM_OUT="$TMP_DIR/spice_mc.json"
 SIM_RC=0
 if [[ -n "$SIM_SPEC" ]]; then
@@ -345,27 +414,51 @@ else
 fi
 update_rc "$SIM_RC"
 
-# ---------------------------------------------------------------------------
-# Aggregate Final JSON Report
-# ---------------------------------------------------------------------------
-"$PYTHON_BIN" - "$FINAL_RC" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$KD_OUT" "$SIM_OUT" <<'PYEOF'
+# Aggregate with fail-closed JSON integrity check (parse error ALWAYS escalates to exit 4!)
+AGG_RC=0
+"$PYTHON_BIN" - "$FINAL_RC" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" \
+  "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" "$SIM_OUT" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
-final_rc = int(sys.argv[1])
+rank = {5: 5, 1: 4, 4: 3, 3: 2, 6: 1, 0: 0}
 status_map = {
     0: "PASS",
     1: "TOOL_MISSING_FAIL_CLOSED",
     3: "DESIGN_VIOLATION",
     4: "VALIDATION_INCOMPLETE",
     5: "UNSOUND_TAMPER",
+    6: "EXTERNAL_CONFIRMATION",
+}
+stage_status_rc = {
+    "UNSOUND_TAMPER": 5,
+    "TOOL_MISSING_FAIL_CLOSED": 1,
+    "VALIDATION_INCOMPLETE": 4,
+    "CANNOT_VERIFY": 4,
+    "DESIGN_VIOLATION": 3,
+    "EXTERNAL_CONFIRMATION": 6,
 }
 
-def load_json(p: str):
+final_rc = int(sys.argv[1])
+if final_rc not in rank:
+    final_rc = 4
+
+names = [
+    "sentinel_drc", "schematic_erc", "check_complete", "check_weird",
+    "placement_dfm", "jlc_order", "fab_geometry", "kicadiff", "spice_mc",
+]
+stages = {}
+for name, path in zip(names, sys.argv[5:]):
     try:
-        return json.loads(Path(p).read_text(encoding="utf-8"))
+        obj = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("stage JSON is not an object")
     except Exception as exc:
-        return {"status": "VALIDATION_INCOMPLETE", "parse_error": str(exc)}
+        obj = {"status": "VALIDATION_INCOMPLETE", "parse_error": str(exc)}
+    stages[name] = obj
+    cand = stage_status_rc.get(str(obj.get("status", "")), 0)
+    if rank[cand] > rank[final_rc]:
+        final_rc = cand
 
 report = {
     "status": status_map.get(final_rc, "VALIDATION_INCOMPLETE"),
@@ -373,20 +466,16 @@ report = {
     "project_dir": sys.argv[2],
     "pcb": sys.argv[3] or None,
     "schematic": sys.argv[4] or None,
-    "stages": {
-        "sentinel_drc": load_json(sys.argv[5]),
-        "schematic_erc": load_json(sys.argv[6]),
-        "check_complete": load_json(sys.argv[7]),
-        "kicadiff": load_json(sys.argv[8]),
-        "spice_mc": load_json(sys.argv[9]),
-    },
+    "stages": stages,
 }
 print(json.dumps(report, indent=2))
+sys.exit(final_rc)
 PYEOF
+AGG_RC=$?
 
-if [[ "$CLAUDE_HOOK" -eq 1 && "$FINAL_RC" -ne 0 ]]; then
-  echo "PCB verification gate FAILED (semantic exit=$FINAL_RC). Inspect JSON output above and fix violations/tampering before stopping." >&2
+if [[ "$CLAUDE_HOOK" -eq 1 && "$AGG_RC" -ne 0 ]]; then
+  echo "PCB verification gate FAILED (semantic exit=$AGG_RC). Fix violations/tampering/incomplete checks before stopping." >&2
   exit 2
 fi
 
-exit "$FINAL_RC"
+exit "$AGG_RC"

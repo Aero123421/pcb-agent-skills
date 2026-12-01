@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
-"""Deterministic ngspice Monte Carlo verification gate for dsh-kicad compatible .sim.json specs.
+"""Deterministic ngspice Monte Carlo & extreme-corner verification gate for .sim.json specs.
 
-Executes seeded Monte Carlo + optional worst-case corner sweeps in ngspice batch mode, parses
-`.meas` outputs, evaluates numeric min/max + yield_min_pct assertions, and emits pure JSON.
+Executes seeded Monte Carlo + full opposite-direction extreme corner sweeps in ngspice batch mode,
+parses `.meas` outputs, evaluates BOTH per-assertion yield AND run-level simultaneous joint yield
+across all assertions, and emits pure JSON.
+
+Key v3 guarantees:
+  - When `include_corners: true`:
+      * For k <= 5 parameters: enumerates ALL 2^k Cartesian min/max corners + nominal, catching
+        opposite-direction worst cases (e.g. R_top=max & R_bot=min in a voltage divider or
+        R=min & VT=max in a timing circuit) that naive all-min/all-max corners miss.
+      * For k > 5 parameters: runs nominal, all-min, all-max, plus every one-at-a-time min/max
+        corner (2k + 3 runs).
+  - Computes run-level `joint_yield` (fraction of runs passing ALL assertions simultaneously).
+    Split failures across different runs cannot hide behind individual assertion yields.
 
 Semantic exit codes:
-    0 = PASS (all assertions meet yield_min_pct)
+    0 = PASS (all per-assertion yields and joint yield meet required thresholds)
     1 = TOOL_MISSING_FAIL_CLOSED (`ngspice` not found)
-    3 = DESIGN_VIOLATION (one or more assertions failed yield/limit)
+    3 = DESIGN_VIOLATION (one or more assertions or joint yield failed)
     4 = VALIDATION_INCOMPLETE (invalid spec, simulation failure, or unparseable measurement)
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import random
@@ -61,6 +73,32 @@ def _param_corners(pdef: dict[str, Any]) -> tuple[float, float, float]:
     tol_pct = float(pdef.get("tol_pct", 0.0))
     span = abs(nom) * (tol_pct / 100.0)
     return nom - span, nom, nom + span
+
+
+def _build_corner_sets(params_cfg: dict[str, dict[str, Any]]) -> list[tuple[str, dict[str, float]]]:
+    if not params_cfg:
+        return []
+    keys = sorted(params_cfg.keys())
+    bounds = {k: _param_corners(params_cfg[k]) for k in keys}
+    nom_set = {k: bounds[k][1] for k in keys}
+    corners: list[tuple[str, dict[str, float]]] = [("corner_nom", nom_set)]
+
+    if len(keys) <= 5:
+        # Full 2^k Cartesian extreme corners (includes all opposite-direction combinations)
+        for idx, bits in enumerate(itertools.product((0, 2), repeat=len(keys))):
+            pset = {k: bounds[k][b] for k, b in zip(keys, bits)}
+            corners.append((f"corner_{idx:02d}", pset))
+    else:
+        corners.append(("corner_all_min", {k: bounds[k][0] for k in keys}))
+        corners.append(("corner_all_max", {k: bounds[k][2] for k in keys}))
+        for k in keys:
+            p_lo = dict(nom_set)
+            p_lo[k] = bounds[k][0]
+            corners.append((f"corner_oat_{k}_min", p_lo))
+            p_hi = dict(nom_set)
+            p_hi[k] = bounds[k][2]
+            corners.append((f"corner_oat_{k}_max", p_hi))
+    return corners
 
 
 def _build_analysis_cmd(analysis: dict[str, Any]) -> str:
@@ -111,7 +149,6 @@ def _build_cir(spec: dict[str, Any], param_values: dict[str, float]) -> str:
 
 def _parse_measurements(stdout: str, names: list[str]) -> dict[str, float | None]:
     found: dict[str, float | None] = {n: None for n in names}
-    # ngspice `.meas` prints lines like: `v_therm_final       =  3.300000e+00`
     num_re = r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
     for name in names:
         pat = re.compile(rf"^\s*{re.escape(name)}\s*=\s*{num_re}", re.IGNORECASE | re.MULTILINE)
@@ -135,7 +172,7 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
         }
 
     mc = spec.get("monte_carlo", {}) or {}
-    runs = max(1, int(mc.get("runs", 1)))
+    runs = max(0, int(mc.get("runs", 1)))
     seed = int(mc.get("seed", 42))
     params_cfg: dict[str, dict[str, Any]] = mc.get("params", {}) or {}
     include_corners = bool(mc.get("include_corners", False))
@@ -153,14 +190,16 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
     run_param_sets: list[tuple[str, dict[str, float]]] = []
 
     if include_corners and params_cfg:
-        run_param_sets.append(("corner_min", {k: _param_corners(v)[0] for k, v in params_cfg.items()}))
-        run_param_sets.append(("corner_nom", {k: _param_corners(v)[1] for k, v in params_cfg.items()}))
-        run_param_sets.append(("corner_max", {k: _param_corners(v)[2] for k, v in params_cfg.items()}))
+        run_param_sets.extend(_build_corner_sets(params_cfg))
 
     for i in range(runs):
         run_param_sets.append((f"mc_{i:03d}", {k: _sample_param(rng, v) for k, v in params_cfg.items()}))
 
+    if not run_param_sets:
+        run_param_sets.append(("nominal", {}))
+
     metric_samples: dict[str, list[float]] = {n: [] for n in meas_names}
+    run_records: list[tuple[str, dict[str, float] | None]] = []
     run_errors: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="spice_mc_") as td:
@@ -185,6 +224,7 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
                 )
             except subprocess.TimeoutExpired:
                 run_errors.append({"run": label, "error": f"ngspice timed out after {timeout_s}s"})
+                run_records.append((label, None))
                 continue
 
             combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -199,10 +239,12 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
                         "tail": combined.strip()[-300:],
                     }
                 )
+                run_records.append((label, None))
                 continue
 
-            for k, v in parsed.items():
-                assert v is not None
+            clean_rec = {k: float(v) for k, v in parsed.items() if v is not None}
+            run_records.append((label, clean_rec))
+            for k, v in clean_rec.items():
                 metric_samples[k].append(v)
 
     total_runs = len(run_param_sets)
@@ -235,19 +277,21 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
 
     assertion_results = []
     any_failed = False
+    parsed_assertions: list[tuple[str, float | None, float | None, float]] = []
     for a in assertions:
         metric = str(a["metric"])
         lo = float(a["min"]) if "min" in a and a["min"] is not None else None
         hi = float(a["max"]) if "max" in a and a["max"] is not None else None
         yield_min = float(a.get("yield_min_pct", 100.0))
-        vals = metric_samples.get(metric, [])
+        parsed_assertions.append((metric, lo, hi, yield_min))
+
         pass_cnt = 0
-        for v in vals:
-            ok_lo = True if lo is None else (v >= lo)
-            ok_hi = True if hi is None else (v <= hi)
-            if ok_lo and ok_hi:
+        for _, rec in run_records:
+            if rec is None or metric not in rec:
+                continue
+            v = rec[metric]
+            if (lo is None or v >= lo) and (hi is None or v <= hi):
                 pass_cnt += 1
-        # Failed simulation runs count as failures toward yield
         yield_pct = round(100.0 * pass_cnt / total_runs, 2)
         passed = yield_pct >= yield_min - 1e-9
         if not passed:
@@ -266,6 +310,32 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
             }
         )
 
+    # Run-level simultaneous joint yield across ALL assertions
+    joint_pass_cnt = 0
+    failed_runs_sample: list[str] = []
+    for label, rec in run_records:
+        if rec is None:
+            if len(failed_runs_sample) < 5:
+                failed_runs_sample.append(label)
+            continue
+        all_ok = True
+        for metric, lo, hi, _ in parsed_assertions:
+            v = rec.get(metric)
+            if v is None or (lo is not None and v < lo) or (hi is not None and v > hi):
+                all_ok = False
+                break
+        if all_ok:
+            joint_pass_cnt += 1
+        elif len(failed_runs_sample) < 5:
+            failed_runs_sample.append(label)
+
+    joint_yield_pct = round(100.0 * joint_pass_cnt / total_runs, 2)
+    default_joint_min = min(y for _, _, _, y in parsed_assertions)
+    joint_yield_min = float(spec.get("joint_yield_min_pct", default_joint_min))
+    joint_passed = joint_yield_pct >= joint_yield_min - 1e-9
+    if not joint_passed:
+        any_failed = True
+
     rc = EXIT_DESIGN_VIOLATION if any_failed else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if any_failed else "PASS",
@@ -277,76 +347,105 @@ def run_monte_carlo(spec: dict[str, Any], ngspice_bin: str | None = None, timeou
         "failed_sim_runs": len(run_errors),
         "metrics": metrics_summary,
         "assertions": assertion_results,
+        "joint_yield": {
+            "pass_count": joint_pass_cnt,
+            "total_runs": total_runs,
+            "yield_pct": joint_yield_pct,
+            "yield_min_pct": joint_yield_min,
+            "passed": joint_passed,
+            "failed_runs_sample": failed_runs_sample,
+        },
     }
 
 
-def _p0_1_spec(name: str, r210: float, c204: float) -> dict[str, Any]:
-    """KGuard P0-1 thermal-latch startup race behavioral SPICE model.
-
-    Models LOGIC_PG rising at t=1ms, R124+R210 charging C204 into Schmitt threshold VT_POS
-    generating THERM_START_CLK, CPU EN releasing at 14.66ms with a 60us active-low boot glitch
-    at t=15.36ms. A behavioral latch integrates clear vs clock ordering: if THERM_START_CLK fires
-    before the 15.36ms glitch, the glitch clears THERM_Q permanently to 0V; if THERM_START_CLK
-    fires strictly after the glitch, THERM_Q arms cleanly to 3.3V!
-    """
+def _generic_startup_race_spec(name: str, r_delay: float, c_delay: float) -> dict[str, Any]:
+    """Generic RC power-sequencing latch behavioral SPICE model (zero project hardcoding)."""
     netlist = """
 Vdd vdd 0 3.3
-* LOGIC_PG releases at t=1ms (10u rise)
-Vlogic_pg logic_pg 0 PULSE(0 3.3 1m 10u 10u 100m 200m)
-* R124 (10k) + R210 charging C204
-R124 logic_pg n_mid 10k
-R210 n_mid n_rc {R210}
-C204 n_rc 0 {C204} IC=0
+Vpg pg_in 0 PULSE(0 3.3 1m 10u 10u 100m 200m)
+Rpre pg_in n_mid 10k
+Rdel n_mid n_rc {R_DELAY}
+Cdel n_rc 0 {C_DELAY} IC=0
 
-* THERM_START_CLK rises crisply once n_rc crosses Schmitt threshold VT_POS
-Bclk therm_clk 0 V = 3.3 * (0.5 + 0.5 * tanh((V(n_rc) - {VT_POS}) / 0.002))
+Bclk clk_out 0 V = 3.3 * (0.5 + 0.5 * tanh((V(n_rc) - {VT_POS}) / 0.002))
+Vclr clr_n 0 PULSE(3.3 0 15.0m 2u 2u 60u 200m)
 
-* Active-low 60us ESP32-S3 GPIO1 startup glitch on /CLR at t=15.36ms (after 14.66ms CPU_EN release)
-Vclr_glitch clr_n 0 PULSE(3.3 0 15.36m 2u 2u 60u 200m)
+Rps clk_out clk_del 20k
+Cps clk_del 0 100n IC=0
+Bset set_i 0 V = 3.3 * (0.5 + 0.5 * tanh((V(clk_out) - 1.65) / 0.1)) * (0.5 + 0.5 * tanh((1.65 - V(clk_del)) / 0.1))
 
-* Rising-edge one-shot via RC-delayed clock (~1.4ms smooth set pulse)
-Rdel therm_clk clk_del 20k
-Cdel clk_del 0 100n IC=0
-Bset set_i 0 V = 3.3 * (0.5 + 0.5 * tanh((V(therm_clk) - 1.65) / 0.1)) * (0.5 + 0.5 * tanh((1.65 - V(clk_del)) / 0.1))
-
-* Smooth C-infinity behavioral RS latch for U21 THERM_Q (tau_set=100us, tau_clr=10us, well-resolved by tmax=50u)
-Clatch therm_q 0 100n IC=0
-Rleak therm_q 0 100Meg
-Bset_drv 0 therm_q I = ((3.3 - V(therm_q)) / 1000) * (0.5 + 0.5 * tanh((V(set_i) - 1.65) / 0.1)) * (0.5 + 0.5 * tanh((V(clr_n) - 1.65) / 0.1))
-Bclr_drv therm_q 0 I = (V(therm_q) / 100) * (0.5 + 0.5 * tanh((1.65 - V(clr_n)) / 0.1))
+Clatch q_out 0 100n IC=0
+Rleak q_out 0 100Meg
+Bset_drv 0 q_out I = ((3.3 - V(q_out)) / 1000) * (0.5 + 0.5 * tanh((V(set_i) - 1.65) / 0.1)) * (0.5 + 0.5 * tanh((V(clr_n) - 1.65) / 0.1))
+Bclr_drv q_out 0 I = (V(q_out) / 100) * (0.5 + 0.5 * tanh((1.65 - V(clr_n)) / 0.1))
 """
     return {
         "name": name,
         "analysis": {"type": "tran", "step": "20u", "stop": "80m", "tmax": "50u", "uic": True},
         "netlist": netlist,
         "monte_carlo": {
-            "runs": 8,
+            "runs": 6,
             "seed": 42,
             "include_corners": True,
             "params": {
-                "R210": {"nominal": r210, "tol_pct": 1.0, "dist": "uniform"},
-                "C204": {"nominal": c204, "tol_pct": 20.0, "dist": "uniform"},
+                "R_DELAY": {"nominal": r_delay, "tol_pct": 1.0, "dist": "uniform"},
+                "C_DELAY": {"nominal": c_delay, "tol_pct": 20.0, "dist": "uniform"},
                 "VT_POS": {"min": 1.65, "max": 2.15, "dist": "uniform"},
             },
         },
         "measurements": [
-            {"name": "t_clk", "spice_meas": "meas tran t_clk WHEN v(therm_clk)=1.65 RISE=1"},
-            {"name": "v_therm_final", "spice_meas": "meas tran v_therm_final FIND v(therm_q) AT=78m"},
+            {"name": "t_clk", "spice_meas": "meas tran t_clk WHEN v(clk_out)=1.65 RISE=1"},
+            {"name": "v_q_final", "spice_meas": "meas tran v_q_final FIND v(q_out) AT=78m"},
         ],
         "assertions": [
             {
-                "metric": "v_therm_final",
+                "metric": "v_q_final",
                 "min": 2.5,
                 "yield_min_pct": 100.0,
-                "description": "U21 THERM_Q must remain HIGH (>=2.5V) after 15.36ms ESP32 startup glitch",
+                "description": "Latch output must remain HIGH (>=2.5V) after 15ms boot pulse",
             },
             {
                 "metric": "t_clk",
-                "min": 0.020,
+                "min": 0.018,
                 "max": 0.075,
                 "yield_min_pct": 100.0,
-                "description": "THERM_START_CLK must arm cleanly between 20ms and 75ms (strictly after glitch)",
+                "description": "Delayed clock must arm cleanly between 18ms and 75ms",
             },
+        ],
+    }
+
+
+def _opposite_corner_divider_spec() -> dict[str, Any]:
+    """Voltage divider where all-min/all-max cancel out (ratio=0.5), while opposite corners hit 0.475/0.525."""
+    netlist = """
+Vin vin 0 DC 10.0
+Rtop vin vout {R_TOP}
+Rbot vout 0 {R_BOT}
+"""
+    return {
+        "name": "opposite_corner_divider_test",
+        "analysis": {"type": "tran", "step": "1u", "stop": "10u"},
+        "netlist": netlist,
+        "monte_carlo": {
+            "runs": 0,
+            "seed": 1,
+            "include_corners": True,
+            "params": {
+                "R_TOP": {"nominal": 10000.0, "tol_pct": 5.0},
+                "R_BOT": {"nominal": 10000.0, "tol_pct": 5.0},
+            },
+        },
+        "measurements": [
+            {"name": "vout_dc", "spice_meas": "meas tran vout_dc FIND v(vout) AT=5u"},
+        ],
+        "assertions": [
+            {
+                "metric": "vout_dc",
+                "min": 4.90,
+                "max": 5.10,
+                "yield_min_pct": 100.0,
+                "description": "Tight +/-2% window that all-min/all-max pass (5.00V) but opposite corners fail (4.75V/5.25V)",
+            }
         ],
     }
 
@@ -356,37 +455,39 @@ def run_self_test() -> int:
         print(json.dumps({"self_test": "FAIL", "error": "ngspice not found in PATH"}))
         return EXIT_TOOL_MISSING
 
-    rc_base, out_base = run_monte_carlo(_p0_1_spec("kguard_p0_1_revc_baseline", r210=47e3, c204=100e-9))
-    rc_fix, out_fix = run_monte_carlo(_p0_1_spec("kguard_p0_1_revd_fix", r210=100e3, c204=470e-9))
+    rc_base, out_base = run_monte_carlo(_generic_startup_race_spec("rc_startup_baseline", r_delay=47e3, c_delay=100e-9))
+    rc_fix, out_fix = run_monte_carlo(_generic_startup_race_spec("rc_startup_fixed", r_delay=100e3, c_delay=470e-9))
+    rc_opp, out_opp = run_monte_carlo(_opposite_corner_divider_spec())
 
     ok = (
         rc_base == EXIT_DESIGN_VIOLATION
-        and out_base["assertions"][0]["yield_pct"] == 0.0
+        and out_base["joint_yield"]["yield_pct"] == 0.0
         and rc_fix == EXIT_PASS
-        and out_fix["assertions"][0]["yield_pct"] == 100.0
-        and out_fix["assertions"][1]["yield_pct"] == 100.0
+        and out_fix["joint_yield"]["yield_pct"] == 100.0
+        and out_fix["total_runs"] == (1 + 8 + 6)  # nominal + 2^3 corners + 6 MC runs
+        and rc_opp == EXIT_DESIGN_VIOLATION
+        and out_opp["metrics"]["vout_dc"]["min"] < 4.80
+        and out_opp["metrics"]["vout_dc"]["max"] > 5.20
     )
     print(
         json.dumps(
             {
                 "self_test": "PASS" if ok else "FAIL",
-                "revc_baseline_case": {
+                "baseline_case": {
                     "exit_code": rc_base,
-                    "status": out_base["status"],
-                    "t_clk_range_ms": [
-                        round(out_base["metrics"]["t_clk"]["min"] * 1e3, 2),
-                        round(out_base["metrics"]["t_clk"]["max"] * 1e3, 2),
-                    ],
-                    "v_therm_yield_pct": out_base["assertions"][0]["yield_pct"],
+                    "joint_yield_pct": out_base["joint_yield"]["yield_pct"],
                 },
-                "revd_fix_case": {
+                "fixed_case": {
                     "exit_code": rc_fix,
-                    "status": out_fix["status"],
-                    "t_clk_range_ms": [
-                        round(out_fix["metrics"]["t_clk"]["min"] * 1e3, 2),
-                        round(out_fix["metrics"]["t_clk"]["max"] * 1e3, 2),
+                    "total_runs": out_fix["total_runs"],
+                    "joint_yield_pct": out_fix["joint_yield"]["yield_pct"],
+                },
+                "opposite_corner_divider_case": {
+                    "exit_code": rc_opp,
+                    "vout_range_v": [
+                        out_opp["metrics"]["vout_dc"]["min"],
+                        out_opp["metrics"]["vout_dc"]["max"],
                     ],
-                    "v_therm_yield_pct": out_fix["assertions"][0]["yield_pct"],
                 },
             },
             indent=2,
@@ -397,12 +498,12 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Seeded ngspice Monte Carlo verification gate for .sim.json specs."
+        description="Seeded ngspice Monte Carlo & opposite-corner verification gate for .sim.json specs."
     )
     parser.add_argument("--input", type=Path, help="Path to .sim.json specification")
     parser.add_argument("--ngspice", help="Optional explicit ngspice binary path")
     parser.add_argument("--timeout", type=int, default=30, help="Per-run ngspice timeout in seconds (default: 30)")
-    parser.add_argument("--self-test", action="store_true", help="Run live ngspice KGuard P0-1 baseline vs fix self-test")
+    parser.add_argument("--self-test", action="store_true", help="Run generic ngspice startup + opposite-corner self-tests")
     args = parser.parse_args()
 
     if args.self_test:
