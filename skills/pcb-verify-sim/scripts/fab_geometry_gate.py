@@ -478,6 +478,18 @@ def audit_gerbers(
         }
 
     n_copper = len(copper_layers)
+    if n_copper == 0:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "code": "FAB_PACKAGE_NO_COPPER_LAYERS",
+            "gerber_source": str(gerber_path),
+            "copper_layers_found": 0,
+            "has_profile": has_profile,
+            "error": (
+                "Gerber package contains 0 copper layers (e.g. Edge.Cuts-only archive); "
+                "refusing vacuous PASS on non-manufacturable package."
+            ),
+        }
     if "Bot" in copper_layers and f"L{n_copper}" not in copper_layers:
         copper_layers[f"L{n_copper}"] = copper_layers.pop("Bot")
 
@@ -739,8 +751,9 @@ def audit_gerbers(
     drills_audited = 0
 
     outer_cu_tags = [t for t in ("L1", f"L{n_copper}") if t in copper_layers]
+    plated_hole_geoms: list[Any] = []
+    layer_cu_geoms: dict[str, tuple[list[Any], Any]] = {}
     if drill_files and outer_cu_tags:
-        layer_cu_geoms: dict[str, tuple[list[Any], Any]] = {}
         for ltag in outer_cu_tags:
             cu_geoms, _ = _composite_polarity_geoms(copper_layers[ltag][1].objects)
             cidx = rtree_index.Index()
@@ -782,6 +795,7 @@ def audit_gerbers(
                 else:
                     continue
 
+                plated_hole_geoms.append(hole_geom)
                 drills_audited += 1
                 req_r = min_via_ring if (hole_kind == "round" and dia <= 0.35) else min_ring
                 hb = hole_geom.bounds
@@ -841,6 +855,84 @@ def audit_gerbers(
             }
         )
 
+    # 6. Gerber + drill floating copper-pour island connectivity check (catches orphaned bypass-cap GND islands!)
+    floating_islands: list[dict[str, Any]] = []
+    if n_copper >= 2 and outer_cu_tags:
+        hole_idx = rtree_index.Index()
+        for hi, hg in enumerate(plated_hole_geoms):
+            hole_idx.insert(hi, hg.bounds)
+
+        for ltag in outer_cu_tags:
+            fname, gf = copper_layers[ltag]
+            dark_regions = [o for o in gf.objects if isinstance(o, Region) and getattr(o, "polarity_dark", True)]
+            if not dark_regions:
+                continue
+            cu_geoms = layer_cu_geoms[ltag][0] if ltag in layer_cu_geoms else _composite_polarity_geoms(gf.objects)[0]
+            if not cu_geoms:
+                continue
+            region_geoms, _ = _composite_polarity_geoms(
+                [o for o in gf.objects if isinstance(o, Region) or not getattr(o, "polarity_dark", True)]
+            )
+            if not region_geoms:
+                continue
+            region_union = unary_union(region_geoms)
+
+            # Collect dark Flash pads (SMD pads vs via pads) for distinguishing 0/1-pad stranded islands from multi-pad local pours
+            flash_objs = [o for o in gf.objects if isinstance(o, Flash) and getattr(o, "polarity_dark", True)]
+            flash_geoms, _ = _composite_polarity_geoms(flash_objs) if flash_objs else ([], False)
+            flash_idx = rtree_index.Index()
+            for fi, fg in enumerate(flash_geoms):
+                flash_idx.insert(fi, fg.bounds)
+
+            merged = unary_union(cu_geoms)
+            polys = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+            for poly in polys:
+                if poly.is_empty or poly.area < 0.05:
+                    continue
+                if not poly.intersects(region_union):
+                    continue
+                pb = poly.bounds
+                # Count plated holes/vias intersecting this copper island
+                via_hits = 0
+                for hi in hole_idx.intersection(pb):
+                    if poly.intersects(plated_hole_geoms[hi]):
+                        via_hits += 1
+                        break
+                if via_hits > 0:
+                    continue
+                # Count distinct flashed pads inside this island (exclude pads if <=1: dead island or stranded single-pad island!)
+                pad_hits = 0
+                for fi in flash_idx.intersection(pb):
+                    if poly.intersects(flash_geoms[fi]):
+                        pad_hits += 1
+                        if pad_hits >= 2:
+                            break
+                if pad_hits <= 1:
+                    c = poly.centroid
+                    floating_islands.append(
+                        {
+                            "layer": ltag,
+                            "file": fname,
+                            "area_mm2": round(float(poly.area), 4),
+                            "centroid_mm": [round(float(c.x), 3), round(float(c.y), 3)],
+                            "plated_vias_connected": 0,
+                            "pads_connected": pad_hits,
+                        }
+                    )
+
+    if floating_islands:
+        violations.append(
+            {
+                "code": "FLOATING_COPPER_POUR_ISLAND",
+                "count": len(floating_islands),
+                "samples": floating_islands[:12],
+                "detail": (
+                    f"Detected {len(floating_islands)} floating outer-layer copper pour island(s) with 0 plated vias/PTHs "
+                    "and <=1 pad (e.g. stranded bypass-cap GND island or ungrounded dead copper). Stitch with a via or remove island."
+                ),
+            }
+        )
+
     rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if violations else "PASS",
@@ -851,6 +943,7 @@ def audit_gerbers(
         "copper_layers_found": n_copper,
         "board_bbox_area_mm2": board_area_mm2,
         "drills_audited": drills_audited,
+        "floating_copper_islands_count": len(floating_islands),
         "has_profile": has_profile,
         "gbrjob_present": gbrjob is not None,
         "zone_layer_stats": zone_layer_stats,
@@ -972,6 +1065,28 @@ def run_self_test() -> int:
         _make_gerber_zip(slot_ok_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, drill_file_text=drl, extra_cu_pads=cu_good)
         _make_gerber_zip(slot_thin_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, drill_file_text=drl, extra_cu_pads=cu_thin)
 
+        # 8. Copper-less Edge.Cuts-only Gerber ZIP MUST fail closed (exit 4, FAB_PACKAGE_NO_COPPER_LAYERS)!
+        edge_only_zip = root / "edge_only.zip"
+        with zipfile.ZipFile(edge_only_zip, "w") as zf:
+            zf.writestr(
+                "board-Edge_Cuts.gbr",
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n%ADD10C,0.10*%\nG01*\nD10*\n"
+                "X0Y0D02*\nX10000000Y0D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\nM02*\n",
+            )
+        rc_edge_only, out_edge_only = audit_gerbers(edge_only_zip, copper_oz=1.0, mask_color="green")
+
+        # 9. Floating single-pad F.Cu copper pour island (0 vias connected) MUST fail with FLOATING_COPPER_POUR_ISLAND (exit 3)!
+        island_zip = root / "floating_island_4l.zip"
+        island_cu = (
+            "%ADD20C,0.60*%\nD20*\nX8000000Y6000000D03*\n"
+            "G36*\nX1000000Y2000000D02*\nX2500000Y2000000D01*\nX2500000Y3500000D01*\nX1000000Y3500000D01*\nX1000000Y2000000D01*\nG37*\n"
+            "%ADD22R,0.60X0.60*%\nD22*\nX1750000Y2750000D03*\n"
+        )
+        drl_one_via = "M48\nMETRIC,TZ\nT1C0.300\n%\nT1\nX8.0Y6.0\nM30\n"
+        _make_gerber_zip(island_zip, gbrjob_layers=4, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False, drill_file_text=drl_one_via, extra_cu_pads=island_cu)
+        rc_island, out_island = audit_gerbers(island_zip, copper_oz=1.0, mask_color="green")
+        island_codes = {v["code"] for v in out_island["violations"]}
+
         rc_clean, _ = audit_gerbers(clean_zip, copper_oz=1.0, mask_color="green")
         rc_lshape, out_lshape = audit_gerbers(lshape_zip, copper_oz=1.0, mask_color="green")
         l2_area = out_lshape["zone_layer_stats"]["L2"]["region_area_mm2"]
@@ -997,6 +1112,10 @@ def run_self_test() -> int:
             and out_slot_ok["drills_audited"] == 2
             and rc_slot_thin == EXIT_DESIGN_VIOLATION
             and "PTH_ANNULAR_RING_INSUFFICIENT" in thin_codes
+            and rc_edge_only == EXIT_VALIDATION_INCOMPLETE
+            and out_edge_only.get("code") == "FAB_PACKAGE_NO_COPPER_LAYERS"
+            and rc_island == EXIT_DESIGN_VIOLATION
+            and "FLOATING_COPPER_POUR_ISLAND" in island_codes
         )
         print(
             json.dumps(
@@ -1010,22 +1129,24 @@ def run_self_test() -> int:
                     "bad_rc": rc_bad,
                     "slot_and_small_drill_ok_rc": rc_slot_ok,
                     "slot_and_small_drill_thin_rc": rc_slot_thin,
+                    "edge_only_no_copper_rc": rc_edge_only,
+                    "floating_island_rc": rc_island,
                 },
                 indent=2,
             )
         )
-        return 0 if ok else 1
+        return 0 if ok else EXIT_VALIDATION_INCOMPLETE
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Real-Gerber manufacturing geometry, zone-fill & stackup gate (v4.1)."
+        description="Real-Gerber manufacturing geometry, zone-fill, copper-island & stackup gate (v5.1)."
     )
     parser.add_argument("--gerber", type=Path, help="Path to Gerber .zip archive or extracted directory")
     parser.add_argument("--pcb", type=Path, help="Optional .kicad_pcb to cross-check declared zone layers against shipped Gerbers")
     parser.add_argument("--copper-oz", type=float, default=1.0, help="Outer copper weight in oz (default: 1.0)")
     parser.add_argument("--mask-color", default="green", help="Solder mask color (default: green)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v4.1 polygon, slot, zone-fill & LPC self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 polygon, slot, zone-fill, copper-island & LPC self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -1042,6 +1163,16 @@ def main() -> int:
     )
     print(json.dumps(res, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
 
 
 if __name__ == "__main__":

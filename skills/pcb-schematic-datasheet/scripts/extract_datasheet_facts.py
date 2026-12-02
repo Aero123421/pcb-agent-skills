@@ -57,14 +57,14 @@ QUANTITATIVE_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Page footer / header noise detector (blocks e.g. "AP2112 ... 1 of 18 ... June 2017" from matching pin tables!)
+# Page footer / header noise detector (blocks e.g. "GENERIC-IC ... 1 of 18 ... June 2017" from matching pin tables!)
 PAGE_FOOTER_NOISE_RE = re.compile(
     r"(?:"
     r"\b\d{1,3}\s+of\s+\d{1,3}\b"
     r"|\bpage\s+\d{1,3}\b"
     r"|©|\bcopyright\b"
     r"|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:19|20)\d\d\b"
-    r"|\brev(?:ision)?\.?\s*[a-z0-9.\-]+\b"
+    r"|\brev(?:ision)?\.?\s+(?:[0-9][a-z0-9.\-]*|[a-z])\b"
     r"|\bwww\.[a-z0-9.\-]+"
     r")",
     re.IGNORECASE,
@@ -224,12 +224,17 @@ def extract_text_from_source(path: Path) -> tuple[int, str | None, str]:
         pdftotext = shutil.which("pdftotext")
         if not pdftotext:
             return EXIT_TOOL_MISSING, None, "pdftotext not found in PATH (install poppler-utils)"
-        proc = subprocess.run(
-            [pdftotext, "-layout", str(path), "-"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [pdftotext, "-layout", str(path), "-"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return EXIT_INCOMPLETE, None, "pdftotext timed out after 120s"
         if proc.returncode != 0:
             return EXIT_INCOMPLETE, None, f"pdftotext failed: {(proc.stderr or '').strip()}"
         text = proc.stdout
@@ -341,7 +346,14 @@ def extract_facts(
         rejected_headings: list[dict[str, Any]] = []
         seen_lines: set[int] = set()
 
-        for page_num, line_num, line_text in indexed:
+        THERMAL_UNIT_RE = re.compile(r"(?:°\s*C|C|K)\s*/\s*W\b", re.IGNORECASE)
+        THERMAL_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+        THERMAL_PARAM_RE = re.compile(
+            r"(?:R[_\s]?(?:θ|theta|Θ)?J[ABC]|Ψ[_\s]?J[TB]|Psi[_\s]?J[TB]|junction[- ]to[- ](?:ambient|case|board))",
+            re.IGNORECASE,
+        )
+
+        for idx, (page_num, line_num, line_text) in enumerate(indexed):
             if line_num in seen_lines:
                 continue
             if any(rx.search(line_text) for rx in compiled):
@@ -358,6 +370,48 @@ def extract_facts(
                     )
                     if len(matches) >= max_matches_per_fact:
                         break
+                elif key == "thermal_resistance" and not BARE_HEADING_RE.match(line_text):
+                    # Multi-line table support for R_thetaJA / R_thetaJC spanning adjacent lines on the same page
+                    # Case A: param/description on line i, value + °C/W (or number) on line i+1/i+2
+                    # Case B: column header with °C/W on lines i-3..i-1, param + numeric value on line i
+                    joined_quote = None
+                    if THERMAL_PARAM_RE.search(line_text):
+                        for off in (1, 2):
+                            if idx + off < len(indexed):
+                                p2, l2, t2 = indexed[idx + off]
+                                if p2 == page_num and not PAGE_FOOTER_NOISE_RE.search(t2):
+                                    combined = f"{line_text.strip()} | {t2.strip()}"
+                                    if QUANTITATIVE_VALUE_RE.search(combined) and THERMAL_UNIT_RE.search(combined):
+                                        joined_quote = combined[:240]
+                                        seen_lines.add(l2)
+                                        break
+                        if joined_quote is None and THERMAL_NUM_RE.search(line_text):
+                            for off in (1, 2, 3):
+                                if idx - off >= 0:
+                                    p0, _, t0 = indexed[idx - off]
+                                    if p0 == page_num and THERMAL_UNIT_RE.search(t0):
+                                        joined_quote = f"{t0.strip()} | {line_text.strip()}"[:240]
+                                        break
+                    if joined_quote is not None:
+                        matches.append(
+                            {
+                                "page": page_num,
+                                "line": line_num,
+                                "quote": joined_quote,
+                                "multiline": True,
+                            }
+                        )
+                        if len(matches) >= max_matches_per_fact:
+                            break
+                    elif len(rejected_headings) < 4:
+                        rejected_headings.append(
+                            {
+                                "page": page_num,
+                                "line": line_num,
+                                "quote": line_text.strip()[:160],
+                                "reason": "Matched keyword/heading or page footer without quantitative value+unit or valid pin-table row",
+                            }
+                        )
                 elif len(rejected_headings) < 4:
                     rejected_headings.append(
                         {
@@ -489,6 +543,25 @@ def run_self_test() -> int:
         )
         rc_empty, out_empty = extract_facts(empty_txt, part="SCANNED-TEST", strict=True)
 
+        # Multi-line thermal resistance table (R_thetaJA label on line 1, value+°C/W on line 2; and header-unit table)
+        multiline_th_txt = root / "multiline_thermal.txt"
+        multiline_th_txt.write_text(
+            (
+                "Thermal Information\n"
+                "Symbol   Parameter                                   QFN-24   Unit\n"
+                "R_thetaJA  Junction-to-ambient thermal resistance\n"
+                "                                                     46.5     °C/W\n"
+                "R_thetaJC  Junction-to-case thermal resistance       18.2\n"
+            ),
+            encoding="utf-8",
+        )
+        rc_ml, out_ml = extract_facts(
+            multiline_th_txt,
+            part="ML-THERMAL-TEST",
+            required_keys=["thermal_resistance"],
+            strict=True,
+        )
+
         p3_quotes = out_full["facts"]["power_sequencing_reset"]["matches"]
         ok = (
             rc_full == EXIT_VERIFIED
@@ -502,6 +575,8 @@ def run_self_test() -> int:
             and "power_sequencing_reset" in out_part["missing_required_facts"]
             and rc_empty == EXIT_INCOMPLETE
             and out_empty["status"] == "CANNOT_VERIFY"
+            and rc_ml == EXIT_VERIFIED
+            and out_ml["facts"]["thermal_resistance"]["status"] == "VERIFIED"
         )
         print(
             json.dumps(
@@ -526,14 +601,19 @@ def run_self_test() -> int:
                         "exit_code": rc_empty,
                         "status": out_empty["status"],
                     },
+                    "multiline_thermal_case": {
+                        "exit_code": rc_ml,
+                        "status": out_ml["status"],
+                        "match_count": out_ml["facts"]["thermal_resistance"]["match_count"],
+                    },
                 },
                 indent=2,
             )
         )
-        return 0 if ok else 1
+        return 0 if ok else EXIT_INCOMPLETE
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
         description="Extract page-cited quantitative verbatim datasheet facts with fail-closed CANNOT_VERIFY gate."
     )
@@ -585,6 +665,16 @@ def main() -> int:
         args.out.write_text(payload + "\n", encoding="utf-8")
     print(payload)
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_INCOMPLETE
 
 
 if __name__ == "__main__":

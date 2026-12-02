@@ -1,37 +1,42 @@
 #!/usr/bin/env python3
-"""Universal geometric EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb files (v5.0.0).
+"""Universal geometric EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb files (v5.1.0).
 
-Directly parses `.kicad_pcb` copper geometry (pads, segments, arcs, vias, zones,
-and stackup layers — supporting both KiCad 8/9 2-arg and KiCad 10 1-arg net syntax)
-to mechanically audit five universal EMC/SI failure modes:
+Directly parses `.kicad_pcb` copper geometry (pads, segments, arcs, vias, filled zones,
+and physical stackup layers — supporting both KiCad 8/9 2-arg and KiCad 10 1-arg net
+syntax) with strict fail-closed validation (ZERO vacuous PASS on empty, corrupt,
+unrouted, or typo-ridden inputs) to mechanically audit universal EMC/SI failure modes:
 
   1. ESD Physical Pass-Through Order (`ESD_TVS_BYPASSED`):
-     Constructs the real per-layer copper + via topology graph for each declared
-     protection net and subtracts the TVS pad copper. If any path still links the
-     connector pad to the downstream IC pad without traversing the TVS pad, exits 3.
+     Constructs the per-layer copper + via topology graph for each declared protection
+     net and subtracts TVS pad copper. Any surviving connector -> IC path exits 3.
   2. Unshielded Adjacent-Layer Broadside Crosstalk & Kelvin-vs-Switching Projection
      Overlap (`BROADSIDE_CROSSTALK_OVERLAP`, `KELVIN_SW_PROJECTION_OVERLAP`):
-     Detects parallel copper overlap across adjacent signal layers lacking an
-     intervening solid reference plane, and detects ANY XY projection overlap
-     (pads + traces + vias) between declared sensitive nets and aggressor nets.
-  3. Differential Pair Same-Layer, Parallel Coupling Ratio & Skew
+     Unions parallel intersecting copper polygons across unshielded adjacent signal
+     layers (immune to segment-split double counting) and checks full XY copper
+     projection (pads + traces + vias + filled zones) between sensitive and aggressor nets.
+  3. Differential Pair Same-Layer, Symmetric Parallel Coupling & Skew
      (`DIFF_PAIR_SPLIT_LAYER`, `DIFF_PAIR_LOW_COUPLING`, `DIFF_PAIR_SKEW`):
      Enforces identical routing layers (no split layers or reference-plane intrusion),
-     minimum parallel coupling ratio, and maximum length skew.
-  4. Switching Node Antenna Length & High-Speed Layer-Transition Stitch Via Distance
+     P/N-symmetric 1-to-1 clamped parallel coupling ratio, and maximum length skew.
+  4. Switching Node Radiating Area/Length & Layer-Span-Verified Stitch Vias
      (`SW_NODE_TOO_LONG`, `MISSING_STITCH_VIA`):
-     Enforces maximum routed length (and optional area) on switching nodes and
-     maximum Euclidean distance from high-speed signal vias to nearest reference via.
+     Includes pads + traces + vias + filled zones in SW copper area and verifies
+     reference stitch vias actually span/overlap the signal via's copper layers.
   5. Analog Rail Digital Leakage & High-Speed ESD Parasitic Capacitance
-     (`AVDD_DIGITAL_LEAKAGE`, `ESD_CAPACITANCE_EXCEEDED`):
-     Detects digital/clock/switching components directly tied to declared analog
-     power rails and flags high-speed ESD diodes exceeding their capacitance limit.
+     (`AVDD_DIGITAL_LEAKAGE`, `ESD_CAPACITANCE_EXCEEDED`).
+  6. Same-Layer 3W Clock/Aggressor-to-Sensitive Spacing (`CLOCK_3W_SPACING_VIOLATION`):
+     Checks copper edge-to-edge clearance >= max(3W, min_spacing_mm) on same-layer
+     clock/aggressor vs sensitive/analog traces.
+  7. Return-Path Detour & Plane-Split Void Crossing (`RETURN_PATH_DETOUR`):
+     Checks high-speed/clock/diff traces for unbacked reference-plane split crossings
+     and reference-layer transitions lacking a stitch via within max(2.0 mm, lambda_knee/20).
 
 Unified Semantic Exit Codes:
-    0 = PASS (zero EMC/SI violations)
+    0 = PASS (zero EMC/SI violations on non-empty, validated routed board)
     1 = TOOL_MISSING (required geometric dependency e.g. shapely missing)
     3 = DESIGN_VIOLATION (one or more EMC/SI violations detected)
-    4 = VALIDATION_INCOMPLETE (missing/unparseable PCB, spec, or parts lock)
+    4 = VALIDATION_INCOMPLETE / INTERNAL_ERROR (missing/corrupt/empty/unrouted PCB,
+        unknown spec keys, undeclared/nonexistent nets, or uncaught exception)
     5 = UNSOUND_TAMPER (reserved for contract consistency)
 """
 
@@ -71,11 +76,72 @@ except ImportError:
     sys.exit(EXIT_TOOL_MISSING)
 
 
+# Strict schema allowlists to reject typos fail-closed (exit 4)
+ALLOWED_SPEC_TOP_KEYS: set[str] = {
+    "esd_nets",
+    "esd_components",
+    "max_esd_pf",
+    "sensitive_nets",
+    "analog_nets",
+    "aggressor_nets",
+    "clock_nets",
+    "clock_spacing_mult",
+    "min_clock_spacing_mm",
+    "switching_nets",
+    "diff_pairs",
+    "high_speed_nets",
+    "analog_rails",
+    "digital_aggressor_refs",
+    "allowed_analog_refs",
+    "reference_nets",
+    "reference_layers",
+    "broadside_layer_pairs",
+    "edge_rate_ns",
+    "er_eff",
+    "max_return_detour_mm",
+    "max_sw_len_mm",
+    "max_stitch_mm",
+    "min_diff_coupling",
+    "max_broadside_mm2",
+    "description",
+    "notes",
+    "schema_version",
+}
+
+ALLOWED_ESD_NET_KEYS: set[str] = {
+    "net",
+    "connector_ref",
+    "tvs_ref",
+    "ic_ref",
+    "downstream_ref",
+    "series_r_ref",
+    "max_esd_pf",
+    "capacitance_pf",
+    "max_tvs_gnd_via_mm",
+    "notes",
+}
+
+ALLOWED_DIFF_PAIR_KEYS: set[str] = {
+    "p",
+    "n",
+    "name",
+    "max_skew_mm",
+    "target_gap_mm",
+    "min_coupling",
+    "edge_rate_ns",
+    "notes",
+}
+
+ALLOWED_SW_NET_KEYS: set[str] = {"net", "max_len_mm", "max_area_mm2", "notes"}
+ALLOWED_ESD_COMP_KEYS: set[str] = {"ref", "capacitance_pf", "max_esd_pf", "notes"}
+
+
 # ---------------------------------------------------------------------------
-# KiCad 9/10 S-Expression Parser & Geometry Model
+# Strict KiCad 9/10 S-Expression Parser & Geometry Model
 # ---------------------------------------------------------------------------
 
-def parse_sexpr(text: str) -> list[Any]:
+def parse_sexpr_strict(text: str) -> list[Any]:
+    """Fail-closed S-expression parser rejecting unbalanced parens & unterminated strings."""
     tokens: list[str] = []
     i = 0
     n = len(text)
@@ -92,6 +158,7 @@ def parse_sexpr(text: str) -> list[Any]:
         elif c == '"':
             j = i + 1
             buf: list[str] = []
+            closed = False
             while j < n:
                 ch = text[j]
                 if ch == "\\" and j + 1 < n:
@@ -99,10 +166,13 @@ def parse_sexpr(text: str) -> list[Any]:
                     j += 2
                 elif ch == '"':
                     j += 1
+                    closed = True
                     break
                 else:
                     buf.append(ch)
                     j += 1
+            if not closed:
+                raise ValueError(f"Unterminated string literal at offset {i}")
             tokens.append('"' + "".join(buf) + '"')
             i = j
         else:
@@ -120,10 +190,13 @@ def parse_sexpr(text: str) -> list[Any]:
             stack[-1].append(node)
             stack.append(node)
         elif tok == ")":
-            if len(stack) > 1:
-                stack.pop()
+            if len(stack) <= 1:
+                raise ValueError("Unexpected extra closing parenthesis ')'")
+            stack.pop()
         else:
             stack[-1].append(tok)
+    if len(stack) != 1:
+        raise ValueError(f"Unclosed parenthesis in S-expression (remaining depth={len(stack) - 1})")
     return root
 
 
@@ -146,7 +219,6 @@ def _find_children(node: list[Any], tag: str) -> list[list[Any]]:
 
 
 def _parse_net_node(net_node: list[Any] | None, id_to_name: dict[int, str]) -> str:
-    """Supports both KiCad 8/9 `(net <id> "<name>")` and KiCad 10 `(net "<name>")` or `(net <id>)`."""
     if not net_node or len(net_node) < 2:
         return ""
     if len(net_node) >= 3:
@@ -179,7 +251,7 @@ class PadObj:
     x: float
     y: float
     layers: list[str]
-    geom: Any  # shapely Polygon
+    geom: Any
     is_thru: bool
 
 
@@ -193,9 +265,9 @@ class SegmentObj:
     y2: float
     width: float
     length: float
-    angle_deg: float  # normalized [0, 180)
+    angle_deg: float
     line: LineString
-    geom: Any  # buffered shapely Polygon
+    geom: Any
 
 
 @dataclass
@@ -206,7 +278,7 @@ class ViaObj:
     size: float
     drill: float
     layers: list[str]
-    geom: Any  # circular shapely Polygon
+    geom: Any
 
 
 @dataclass
@@ -214,6 +286,8 @@ class ZoneObj:
     net: str
     layer: str
     area_mm2: float
+    filled_geom: Any  # union of filled_polygon(s); empty if unfilled
+    is_filled: bool
 
 
 @dataclass
@@ -221,11 +295,13 @@ class BoardModel:
     copper_layers: list[str] = field(default_factory=list)
     layer_types: dict[str, str] = field(default_factory=dict)
     id_to_net: dict[int, str] = field(default_factory=dict)
+    all_nets: set[str] = field(default_factory=set)
     pads: list[PadObj] = field(default_factory=list)
     segments: list[SegmentObj] = field(default_factory=list)
     vias: list[ViaObj] = field(default_factory=list)
     zones: list[ZoneObj] = field(default_factory=list)
     fp_values: dict[str, str] = field(default_factory=dict)
+    footprint_count: int = 0
     board_area_mm2: float = 0.0
 
 
@@ -261,7 +337,6 @@ def _make_pad_polygon(shape: str, sx: float, sy: float, wx: float, wy: float, ro
 
 
 def _discretize_arc(x1: float, y1: float, xm: float, ym: float, x2: float, y2: float, steps: int = 12) -> list[tuple[float, float]]:
-    # 3-point circumcircle arc discretization; falls back to 2-segment polyline if collinear
     ax, ay, bx, by, cx, cy = x1, y1, xm, ym, x2, y2
     d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
     if abs(d) < 1e-9:
@@ -273,16 +348,12 @@ def _discretize_arc(x1: float, y1: float, xm: float, ym: float, x2: float, y2: f
     am = math.atan2(by - uy, bx - ux)
     a2 = math.atan2(cy - uy, cx - ux)
 
-    def _norm_a(a: float) -> float:
-        return a % (2.0 * math.pi)
-
-    na1, nam, na2 = _norm_a(a1), _norm_a(am), _norm_a(a2)
+    na1 = a1 % (2.0 * math.pi)
+    nam = am % (2.0 * math.pi)
+    na2 = a2 % (2.0 * math.pi)
     ccw_span = (na2 - na1) % (2.0 * math.pi)
     ccw_mid = (nam - na1) % (2.0 * math.pi)
-    if ccw_mid <= ccw_span:
-        delta = ccw_span
-    else:
-        delta = -(2.0 * math.pi - ccw_span)
+    delta = ccw_span if ccw_mid <= ccw_span else -(2.0 * math.pi - ccw_span)
 
     pts: list[tuple[float, float]] = []
     for k in range(steps + 1):
@@ -293,17 +364,15 @@ def _discretize_arc(x1: float, y1: float, xm: float, ym: float, x2: float, y2: f
 
 def parse_board(pcb_path: Path) -> BoardModel:
     text = pcb_path.read_text(encoding="utf-8", errors="strict")
-    tree = parse_sexpr(text)
-    root = next((n for n in tree if isinstance(n, list) and n and _unquote(n[0]) == "kicad_pcb"), None)
-    if root is None:
-        raise ValueError("Missing top-level (kicad_pcb ...) S-expression")
+    tree = parse_sexpr_strict(text)
+    roots = [n for n in tree if isinstance(n, list) and n and _unquote(n[0]) == "kicad_pcb"]
+    if len(roots) != 1:
+        raise ValueError(f"Expected exactly 1 top-level (kicad_pcb ...) root, found {len(roots)}")
+    root = roots[0]
 
     bm = BoardModel()
 
-    # 1. Layers (physical top-to-bottom stackup order: F.Cu -> In1.Cu -> In2.Cu -> ... -> B.Cu)
-    # Note: KiCad 9/10 assigns numeric layer ID 2 to B.Cu and 4/6/... to In1.Cu/In2.Cu,
-    # so numeric ID order is NOT physical stackup order! Read (setup (stackup ...)) first,
-    # and fall back to canonical physical ordering (F.Cu, In1.Cu..In30.Cu, B.Cu).
+    # 1. Physical top-to-bottom copper layer stackup order
     layers_node = _find_child(root, "layers")
     cu_names: list[str] = []
     if layers_node:
@@ -352,11 +421,14 @@ def parse_board(pcb_path: Path) -> BoardModel:
     for net_n in _find_children(root, "net"):
         if len(net_n) >= 3:
             try:
-                bm.id_to_net[int(str(net_n[1]))] = _unquote(net_n[2])
+                nname = _unquote(net_n[2])
+                bm.id_to_net[int(str(net_n[1]))] = nname
+                if nname:
+                    bm.all_nets.add(nname)
             except ValueError:
                 pass
 
-    # 3. Edge.Cuts bounding box (for zone-fill coverage heuristic)
+    # 3. Edge.Cuts bounding box
     ex_xs: list[float] = []
     ex_ys: list[float] = []
     for tag in ("gr_line", "gr_rect", "gr_arc"):
@@ -374,14 +446,14 @@ def parse_board(pcb_path: Path) -> BoardModel:
     if ex_xs and ex_ys:
         bm.board_area_mm2 = max(0.0, (max(ex_xs) - min(ex_xs)) * (max(ex_ys) - min(ex_ys)))
 
-    # 4. Footprints & Pads
-    for fp in _find_children(root, "footprint"):
+    # 4. Footprints & Pads (KiCad 9/10 serialized pad coords already mirror B.Cu — NO double-Y negation!)
+    fps = _find_children(root, "footprint")
+    bm.footprint_count = len(fps)
+    for fp in fps:
         at_n = _find_child(fp, "at")
         fx = float(at_n[1]) if at_n and len(at_n) >= 3 else 0.0
         fy = float(at_n[2]) if at_n and len(at_n) >= 3 else 0.0
         frot = float(at_n[3]) if at_n and len(at_n) >= 4 else 0.0
-        fp_lyr_n = _find_child(fp, "layer")
-        fp_on_back = bool(fp_lyr_n and len(fp_lyr_n) >= 2 and _unquote(fp_lyr_n[1]) == "B.Cu")
 
         ref = ""
         val = ""
@@ -415,15 +487,9 @@ def parse_board(pcb_path: Path) -> BoardModel:
             px = float(pat[1]) if pat and len(pat) >= 3 else 0.0
             py = float(pat[2]) if pat and len(pat) >= 3 else 0.0
             prot = float(pat[3]) if pat and len(pat) >= 4 else frot
-            # KiCad footprint coordinate transform: counter-clockwise in screen-down Y -> +rot rotates (x,y) by -rot
-            if fp_on_back:
-                px_t = px
-                py_t = -py
-            else:
-                px_t = px
-                py_t = py
-            wx = fx + px_t * cos_r + py_t * sin_r
-            wy = fy - px_t * sin_r + py_t * cos_r
+            # Exact KiCad board_item.cpp rotation (identical for F.Cu & B.Cu serialized coordinates)
+            wx = fx + px * cos_r + py * sin_r
+            wy = fy - px * sin_r + py * cos_r
 
             sz_n = _find_child(pad, "size")
             sx = float(sz_n[1]) if sz_n and len(sz_n) >= 3 else 0.5
@@ -434,6 +500,8 @@ def parse_board(pcb_path: Path) -> BoardModel:
             if not cu_lyrs:
                 continue
             net_name = _parse_net_node(_find_child(pad, "net"), bm.id_to_net)
+            if net_name:
+                bm.all_nets.add(net_name)
             poly = _make_pad_polygon(pshape, sx, sy, wx, wy, prot)
             bm.pads.append(
                 PadObj(
@@ -461,6 +529,8 @@ def parse_board(pcb_path: Path) -> BoardModel:
         w = max(float(wn[1]), 0.01)
         lyr = _unquote(ln[1])
         net_name = _parse_net_node(_find_child(seg, "net"), bm.id_to_net)
+        if net_name:
+            bm.all_nets.add(net_name)
         length = math.hypot(x2 - x1, y2 - y1)
         if length < 1e-6:
             continue
@@ -482,7 +552,7 @@ def parse_board(pcb_path: Path) -> BoardModel:
             )
         )
 
-    # 6. Arcs (discretized into short segments for unified topology/coupling/length math)
+    # 6. Arcs
     for arc in _find_children(root, "arc"):
         st = _find_child(arc, "start")
         md = _find_child(arc, "mid")
@@ -497,6 +567,8 @@ def parse_board(pcb_path: Path) -> BoardModel:
         w = max(float(wn[1]), 0.01)
         lyr = _unquote(ln[1])
         net_name = _parse_net_node(_find_child(arc, "net"), bm.id_to_net)
+        if net_name:
+            bm.all_nets.add(net_name)
         for (ax, ay), (bx, by) in zip(pts[:-1], pts[1:]):
             length = math.hypot(bx - ax, by - ay)
             if length < 1e-6:
@@ -531,6 +603,8 @@ def parse_board(pcb_path: Path) -> BoardModel:
         vsize = float(sz_n[1]) if sz_n and len(sz_n) >= 2 else 0.6
         vdrill = float(dr_n[1]) if dr_n and len(dr_n) >= 2 else 0.3
         net_name = _parse_net_node(_find_child(via, "net"), bm.id_to_net)
+        if net_name:
+            bm.all_nets.add(net_name)
         if ly_n and len(ly_n) >= 3:
             l_a, l_b = _unquote(ly_n[1]), _unquote(ly_n[2])
             if l_a in bm.copper_layers and l_b in bm.copper_layers:
@@ -552,33 +626,144 @@ def parse_board(pcb_path: Path) -> BoardModel:
             )
         )
 
-    # 8. Zones (for reference plane detection)
+    # 8. Copper Zones (store real filled_polygon geometry; exclude keepout rule areas)
     for zn in _find_children(root, "zone"):
+        if _find_child(zn, "keepout") is not None:
+            continue
         nn = _find_child(zn, "net_name")
         net_name = _unquote(nn[1]) if nn and len(nn) >= 2 else _parse_net_node(_find_child(zn, "net"), bm.id_to_net)
+        if net_name:
+            bm.all_nets.add(net_name)
         ln = _find_child(zn, "layer")
         lyrs = [_unquote(ln[1])] if ln and len(ln) >= 2 else []
         if not lyrs:
             lsn = _find_child(zn, "layers")
             if lsn:
                 lyrs = _expand_copper_layers([_unquote(x) for x in lsn[1:]], bm.copper_layers)
-        area = 0.0
-        for pnode in _find_children(zn, "filled_polygon") or _find_children(zn, "polygon"):
+        filled_nodes = _find_children(zn, "filled_polygon")
+        filled_polys: list[Any] = []
+        for pnode in filled_nodes:
             pts_n = _find_child(pnode, "pts")
             if pts_n:
-                coords = []
-                for xy in _find_children(pts_n, "xy"):
-                    if len(xy) >= 3:
-                        coords.append((float(xy[1]), float(xy[2])))
+                coords = [(float(xy[1]), float(xy[2])) for xy in _find_children(pts_n, "xy") if len(xy) >= 3]
                 if len(coords) >= 3:
                     try:
-                        area += Polygon(coords).area
+                        p = Polygon(coords)
+                        if not p.is_valid:
+                            p = p.buffer(0)
+                        if not p.is_empty:
+                            filled_polys.append(p)
                     except Exception:
                         pass
+        fgeom = unary_union(filled_polys) if filled_polys else Polygon()
+        farea = float(fgeom.area) if not fgeom.is_empty else 0.0
         for lyr in lyrs:
-            bm.zones.append(ZoneObj(net=net_name, layer=lyr, area_mm2=area))
+            bm.zones.append(ZoneObj(net=net_name, layer=lyr, area_mm2=farea, filled_geom=fgeom, is_filled=bool(filled_polys)))
 
     return bm
+
+
+def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> list[str]:
+    """Fail-closed validation of emc_spec.json keys, types, and declared net/ref existence."""
+    errors: list[str] = []
+    if not isinstance(spec, dict):
+        return [f"EMC spec root must be a JSON object (dict), got {type(spec).__name__}"]
+
+    unknown_top = sorted(set(spec.keys()) - ALLOWED_SPEC_TOP_KEYS)
+    if unknown_top:
+        errors.append(f"Unknown top-level key(s) in emc_spec.json: {unknown_top}")
+
+    # Validate nested list schemas
+    def _check_list_of_dicts(key: str, allowed_keys: set[str]) -> None:
+        if key not in spec:
+            return
+        val = spec[key]
+        if not isinstance(val, list):
+            errors.append(f"Spec key '{key}' must be a list")
+            return
+        for idx, item in enumerate(val):
+            if not isinstance(item, dict):
+                errors.append(f"Spec '{key}[{idx}]' must be an object")
+                continue
+            unk = sorted(set(item.keys()) - allowed_keys)
+            if unk:
+                errors.append(f"Unknown key(s) in '{key}[{idx}]': {unk}")
+
+    _check_list_of_dicts("esd_nets", ALLOWED_ESD_NET_KEYS)
+    _check_list_of_dicts("diff_pairs", ALLOWED_DIFF_PAIR_KEYS)
+    _check_list_of_dicts("esd_components", ALLOWED_ESD_COMP_KEYS)
+
+    if "switching_nets" in spec:
+        swv = spec["switching_nets"]
+        if not isinstance(swv, list):
+            errors.append("Spec key 'switching_nets' must be a list")
+        else:
+            for idx, item in enumerate(swv):
+                if isinstance(item, dict):
+                    unk = sorted(set(item.keys()) - ALLOWED_SW_NET_KEYS)
+                    if unk:
+                        errors.append(f"Unknown key(s) in 'switching_nets[{idx}]': {unk}")
+                elif not isinstance(item, str):
+                    errors.append(f"Spec 'switching_nets[{idx}]' must be str or object")
+
+    for lkey in (
+        "sensitive_nets",
+        "analog_nets",
+        "aggressor_nets",
+        "clock_nets",
+        "high_speed_nets",
+        "analog_rails",
+        "digital_aggressor_refs",
+        "allowed_analog_refs",
+        "reference_nets",
+        "reference_layers",
+    ):
+        if lkey in spec and not isinstance(spec[lkey], list):
+            errors.append(f"Spec key '{lkey}' must be a list")
+
+    if errors:
+        return errors
+
+    # Verify every declared net exists in PCB!
+    def _has_net(target: str) -> bool:
+        return any(_net_matches(actual, target) for actual in bm.all_nets)
+
+    declared_nets: list[tuple[str, str]] = []
+    for item in spec.get("esd_nets", []):
+        if item.get("net"):
+            declared_nets.append(("esd_nets", str(item["net"])))
+    for k in ("sensitive_nets", "analog_nets", "aggressor_nets", "clock_nets", "high_speed_nets", "analog_rails"):
+        for nm in spec.get(k, []):
+            declared_nets.append((k, str(nm)))
+    for item in spec.get("switching_nets", []):
+        nm = str(item["net"]) if isinstance(item, dict) else str(item)
+        if nm:
+            declared_nets.append(("switching_nets", nm))
+    for dp in spec.get("diff_pairs", []):
+        for k in ("p", "n"):
+            if dp.get(k):
+                declared_nets.append(("diff_pairs", str(dp[k])))
+
+    missing_nets = sorted({f"{src}:{nm}" for src, nm in declared_nets if nm and not _has_net(nm)})
+    if missing_nets:
+        errors.append(f"Declared net(s) do not exist in PCB: {missing_nets}")
+
+    # Verify declared ESD component refs exist in PCB footprints
+    all_refs = set(bm.fp_values.keys()) | {p.ref for p in bm.pads if p.ref}
+    missing_refs: list[str] = []
+    for item in spec.get("esd_components", []):
+        r = str(item.get("ref", "")).strip()
+        if r and r not in all_refs:
+            missing_refs.append(f"esd_components:{r}")
+    for item in spec.get("esd_nets", []):
+        for rk in ("connector_ref", "tvs_ref", "ic_ref", "downstream_ref"):
+            r = str(item.get(rk, "")).strip()
+            if r and r not in all_refs:
+                missing_refs.append(f"esd_nets.{rk}:{r}")
+    if missing_refs:
+        errors.append(f"Declared component ref(s) do not exist in PCB: {sorted(set(missing_refs))}")
+
+    return errors
 
 
 def _detect_reference_layers(bm: BoardModel, spec: dict[str, Any]) -> set[str]:
@@ -592,9 +777,8 @@ def _detect_reference_layers(bm: BoardModel, spec: dict[str, Any]) -> set[str]:
     for lyr, ltype in bm.layer_types.items():
         if ltype == "power":
             ref_lyrs.add(lyr)
-    # Also detect inner copper layers dominated by a reference-net zone and minimal signal tracks
     for lyr in bm.copper_layers[1:-1]:
-        z_area = sum(z.area_mm2 for z in bm.zones if z.layer == lyr and _norm_net(z.net).upper() in ref_nets)
+        z_area = sum(z.area_mm2 for z in bm.zones if z.layer == lyr and z.is_filled and _norm_net(z.net).upper() in ref_nets)
         sig_segs = sum(1 for s in bm.segments if s.layer == lyr and _norm_net(s.net).upper() not in ref_nets)
         if z_area > 0 and sig_segs == 0 and (bm.board_area_mm2 <= 0 or z_area >= 0.35 * bm.board_area_mm2):
             ref_lyrs.add(lyr)
@@ -629,6 +813,7 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
         net_pads = [p for p in bm.pads if _net_matches(p.net, net)]
         net_segs = [s for s in bm.segments if _net_matches(s.net, net)]
         net_vias = [v for v in bm.vias if _net_matches(v.net, net)]
+        net_zones = [z for z in bm.zones if _net_matches(z.net, net) and z.is_filled and not z.filled_geom.is_empty]
 
         conn_pads = [p for p in net_pads if p.ref == conn_ref]
         tvs_pads = [p for p in net_pads if p.ref == tvs_ref]
@@ -651,10 +836,6 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
             continue
 
         def _is_reachable(subtract_tvs: bool) -> bool:
-            # Build layer-wise copper shapes (buffered slightly by 0.005 mm for touch continuity)
-            # Nodes: ('seg', idx), ('pad', idx), ('via', idx)
-            # When subtract_tvs=True, subtract TVS pad polygons (+0.005 mm) from all non-TVS copper on TVS layers
-            # and omit TVS pad nodes completely.
             tvs_cut_by_layer: dict[str, Any] = {}
             if subtract_tvs:
                 by_l: dict[str, list[Any]] = defaultdict(list)
@@ -664,7 +845,6 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
                 for lyr, geoms in by_l.items():
                     tvs_cut_by_layer[lyr] = unary_union(geoms)
 
-            # Build connected components of physical copper shapes per layer, then link across layers via vias & thru pads
             layer_shapes: dict[str, list[tuple[str, Any]]] = defaultdict(list)
 
             def _add_clipped(lyr: str, tag: str, geom: Any) -> None:
@@ -673,11 +853,7 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
                     g = g.difference(tvs_cut_by_layer[lyr])
                 if g.is_empty:
                     return
-                if g.geom_type == "MultiPolygon":
-                    for sub in g.geoms:
-                        if not sub.is_empty and sub.area > 1e-6:
-                            layer_shapes[lyr].append((tag, sub))
-                elif g.geom_type == "GeometryCollection":
+                if g.geom_type in ("MultiPolygon", "GeometryCollection"):
                     for sub in g.geoms:
                         if not sub.is_empty and getattr(sub, "area", 0.0) > 1e-6:
                             layer_shapes[lyr].append((tag, sub))
@@ -687,26 +863,22 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
             for idx, p in enumerate(net_pads):
                 if subtract_tvs and p.ref == tvs_ref:
                     continue
-                tag = f"pad:{idx}"
                 for lyr in p.layers:
-                    _add_clipped(lyr, tag, p.geom)
-
+                    _add_clipped(lyr, f"pad:{idx}", p.geom)
             for idx, s in enumerate(net_segs):
                 _add_clipped(s.layer, f"seg:{idx}", s.geom)
-
             for idx, v in enumerate(net_vias):
-                tag = f"via:{idx}"
                 for lyr in v.layers:
-                    _add_clipped(lyr, tag, v.geom)
+                    _add_clipped(lyr, f"via:{idx}", v.geom)
+            for idx, z in enumerate(net_zones):
+                _add_clipped(z.layer, f"zone:{idx}", z.filled_geom)
 
-            # Build adjacency graph over (lyr, shape_idx) + cross-layer links for vias and thru-hole pads
             adj: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
             tag_nodes: dict[str, list[tuple[str, int]]] = defaultdict(list)
             for lyr, items in layer_shapes.items():
                 n_it = len(items)
                 for i in range(n_it):
-                    node_i = (lyr, i)
-                    tag_nodes[items[i][0]].append(node_i)
+                    tag_nodes[items[i][0]].append((lyr, i))
                 for i in range(n_it):
                     gi = items[i][1].buffer(0.002)
                     for j in range(i + 1, n_it):
@@ -714,9 +886,11 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
                             adj[(lyr, i)].add((lyr, j))
                             adj[(lyr, j)].add((lyr, i))
 
-            # Link cross-layer nodes belonging to the same via or thru-hole pad
             for tag, nodes in tag_nodes.items():
-                if len(nodes) > 1 and (tag.startswith("via:") or (tag.startswith("pad:") and net_pads[int(tag.split(":")[1])].is_thru)):
+                if len(nodes) > 1 and (
+                    tag.startswith("via:")
+                    or (tag.startswith("pad:") and net_pads[int(tag.split(":")[1])].is_thru)
+                ):
                     for a in nodes:
                         for b in nodes:
                             if a != b:
@@ -730,7 +904,6 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
                 starts.extend(tag_nodes.get(f"pad:{ci}", []))
             for ii in ic_idxs:
                 goals.update(tag_nodes.get(f"pad:{ii}", []))
-
             if not starts or not goals:
                 return False
 
@@ -746,10 +919,7 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
                         q.append(nxt)
             return False
 
-        connected_with_tvs = _is_reachable(subtract_tvs=False)
-        still_connected_without_tvs = _is_reachable(subtract_tvs=True)
-
-        if not connected_with_tvs:
+        if not _is_reachable(subtract_tvs=False):
             violations.append(
                 {
                     "code": "ESD_TVS_BYPASSED",
@@ -760,7 +930,7 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
                     "detail": f"Net '{net}' has no continuous copper path from {conn_ref} to {ic_ref}.",
                 }
             )
-        elif still_connected_without_tvs:
+        elif _is_reachable(subtract_tvs=True):
             violations.append(
                 {
                     "code": "ESD_TVS_BYPASSED",
@@ -779,10 +949,11 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
 
 
 # ---------------------------------------------------------------------------
-# Check 2: Broadside Crosstalk & Kelvin-vs-SW Projection Overlap
+# Check 2: Broadside Crosstalk (Union-Deduplicated) & Kelvin-vs-SW Projection
 # ---------------------------------------------------------------------------
 
 def _net_full_xy_copper(bm: BoardModel, net_name: str) -> Any:
+    """Full XY copper projection including pads, segments, arcs, vias, AND filled zones."""
     geoms: list[Any] = []
     for p in bm.pads:
         if _net_matches(p.net, net_name):
@@ -793,6 +964,9 @@ def _net_full_xy_copper(bm: BoardModel, net_name: str) -> Any:
     for v in bm.vias:
         if _net_matches(v.net, net_name):
             geoms.append(v.geom)
+    for z in bm.zones:
+        if _net_matches(z.net, net_name) and z.is_filled and not z.filled_geom.is_empty:
+            geoms.append(z.filled_geom)
     return unary_union(geoms) if geoms else Polygon()
 
 
@@ -809,7 +983,7 @@ def check_broadside_and_kelvin_sw(
         for x in spec.get("reference_nets", ["GND", "PGND", "AGND", "DGND", "VSS"])
     }
 
-    # 2A: Sensitive (Kelvin / analog) vs Aggressor (SW / high-dv/dt) full copper XY projection (pads + traces + vias)
+    # 2A: Sensitive (Kelvin / analog) vs Aggressor (SW / high-dv/dt) full copper XY projection (pads + traces + zones)
     sensitive_nets = [str(x) for x in spec.get("sensitive_nets", [])]
     aggressor_nets = [str(x) for x in spec.get("aggressor_nets", [])]
     if not aggressor_nets and spec.get("switching_nets"):
@@ -842,12 +1016,12 @@ def check_broadside_and_kelvin_sw(
                         "bbox_mm": [round(bx1, 3), round(by1, 3), round(bx2, 3), round(by2, 3)],
                         "detail": (
                             f"Sensitive net '{sn}' overlaps aggressor net '{an}' in XY copper projection "
-                            f"(pads+traces) by {area:.4f} mm^2 (> {max_broadside_mm2:.4f} mm^2)."
+                            f"(pads+traces+zones) by {area:.4f} mm^2 (> {max_broadside_mm2:.4f} mm^2)."
                         ),
                     }
                 )
 
-    # 2B: Unshielded adjacent-layer broadside parallel crosstalk (auto-detects adjacent signal layers without GND between)
+    # 2B: Unshielded adjacent-layer broadside parallel crosstalk (UNION-deduplicated so split segments never double-count!)
     if "broadside_layer_pairs" in spec and isinstance(spec["broadside_layer_pairs"], list):
         adj_pairs = [(str(a), str(b)) for a, b in spec["broadside_layer_pairs"]]
     else:
@@ -856,7 +1030,6 @@ def check_broadside_and_kelvin_sw(
             if l_a not in ref_layers and l_b not in ref_layers:
                 adj_pairs.append((l_a, l_b))
 
-    # Build diff-pair mate set so intentional broadside-coupled diff pairs (if ever declared) aren't false positives
     diff_mates: set[tuple[str, str]] = set()
     for dp in spec.get("diff_pairs", []):
         if isinstance(dp, dict) and dp.get("p") and dp.get("n"):
@@ -873,35 +1046,37 @@ def check_broadside_and_kelvin_sw(
     for l_a, l_b in adj_pairs:
         sa_list = segs_by_layer.get(l_a, [])
         sb_list = segs_by_layer.get(l_b, [])
-        pair_overlap: dict[tuple[str, str], float] = defaultdict(float)
+        pair_polys: dict[tuple[str, str], list[Any]] = defaultdict(list)
         for sa in sa_list:
             for sb in sb_list:
                 if _net_matches(sa.net, sb.net):
                     continue
                 if (_norm_net(sa.net), _norm_net(sb.net)) in diff_mates:
                     continue
-                # Only count parallel / near-parallel broadside runs (ignore 90-deg orthogonal crossings!)
                 if _angle_diff_deg(sa.angle_deg, sb.angle_deg) > 20.0:
                     continue
                 if not sa.geom.intersects(sb.geom):
                     continue
-                area = float(sa.geom.intersection(sb.geom).area)
-                if area > 1e-6:
+                inter = sa.geom.intersection(sb.geom)
+                if not inter.is_empty and inter.area > 1e-6:
                     key = tuple(sorted((sa.net, sb.net)))
-                    pair_overlap[key] += area
-        for (na, nb), total_area in sorted(pair_overlap.items()):
-            if total_area > max_broadside_mm2:
+                    pair_polys[key].append(inter)
+
+        for (na, nb), polys in sorted(pair_polys.items()):
+            # Take geometric UNION of all parallel intersections so split traces NEVER double-count!
+            union_area = float(unary_union(polys).area)
+            if union_area > max_broadside_mm2:
                 broadside_hits += 1
                 violations.append(
                     {
                         "code": "BROADSIDE_CROSSTALK_OVERLAP",
                         "layers": [l_a, l_b],
                         "nets": [na, nb],
-                        "parallel_overlap_area_mm2": round(total_area, 6),
+                        "parallel_overlap_area_mm2": round(union_area, 6),
                         "limit_mm2": max_broadside_mm2,
                         "detail": (
                             f"Unshielded adjacent signal layers {l_a}/{l_b} have parallel broadside overlap "
-                            f"between '{na}' and '{nb}' of {total_area:.4f} mm^2 (> {max_broadside_mm2:.4f} mm^2)."
+                            f"between '{na}' and '{nb}' of {union_area:.4f} mm^2 (> {max_broadside_mm2:.4f} mm^2)."
                         ),
                     }
                 )
@@ -915,48 +1090,84 @@ def check_broadside_and_kelvin_sw(
 
 
 # ---------------------------------------------------------------------------
-# Check 3: Differential Pair Same-Layer, Coupling Ratio & Length Skew
+# Check 3: Differential Pair Same-Layer, P/N-Symmetric Coupling & Skew
 # ---------------------------------------------------------------------------
 
-def _calc_diff_coupling_ratio(
-    segs_p: list[SegmentObj],
-    segs_n: list[SegmentObj],
+def _directional_clamped_coupled_len(
+    src_segs: list[SegmentObj],
+    mate_segs: list[SegmentObj],
     target_gap_mm: float | None,
 ) -> float:
-    len_p = sum(s.length for s in segs_p)
-    len_n = sum(s.length for s in segs_n)
-    denom = min(len_p, len_n)
-    if denom <= 1e-6:
-        return 0.0
+    """Computes coupled length from src -> mate while clamping each mate segment's matched interval
+    via 1D projection union so a folded meander cannot reuse the same straight mate segment twice."""
+    mate_by_layer: dict[str, list[tuple[int, SegmentObj]]] = defaultdict(list)
+    for idx, sm in enumerate(mate_segs):
+        mate_by_layer[sm.layer].append((idx, sm))
 
-    n_by_layer: dict[str, list[SegmentObj]] = defaultdict(list)
-    for sn in segs_n:
-        n_by_layer[sn.layer].append(sn)
+    # Track matched length on src directly AND matched projection intervals [t0, t1] on each mate segment
+    src_coupled = 0.0
+    mate_intervals: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    step_mm = 0.10
 
-    coupled_len = 0.0
-    step_mm = 0.15
-    for sp in segs_p:
-        mates = n_by_layer.get(sp.layer, [])
+    for sp in src_segs:
+        mates = mate_by_layer.get(sp.layer, [])
         if not mates:
             continue
         n_steps = max(1, int(math.ceil(sp.length / step_mm)))
         ds = sp.length / n_steps
         for k in range(n_steps):
-            frac = (k + 0.5) / n_steps
-            pt = sp.line.interpolate(frac, normalized=True)
-            is_coupled = False
-            for sn in mates:
+            pt = sp.line.interpolate((k + 0.5) / n_steps, normalized=True)
+            best_mate_idx: int | None = None
+            best_edge_gap = float("inf")
+            for midx, sn in mates:
                 if _angle_diff_deg(sp.angle_deg, sn.angle_deg) > 15.0:
                     continue
                 c2c = pt.distance(sn.line)
                 edge_gap = c2c - 0.5 * (sp.width + sn.width)
                 max_gap = (target_gap_mm * 1.5) if target_gap_mm else max(0.50, 2.5 * max(sp.width, sn.width))
-                if edge_gap <= max_gap:
-                    is_coupled = True
-                    break
-            if is_coupled:
-                coupled_len += ds
-    return min(1.0, coupled_len / denom)
+                if edge_gap <= max_gap and edge_gap < best_edge_gap:
+                    best_edge_gap = edge_gap
+                    best_mate_idx = midx
+            if best_mate_idx is not None:
+                src_coupled += ds
+                sn_best = mate_segs[best_mate_idx]
+                proj = sn_best.line.project(pt)
+                t0 = max(0.0, proj - 0.5 * ds)
+                t1 = min(sn_best.length, proj + 0.5 * ds)
+                if t1 > t0:
+                    mate_intervals[best_mate_idx].append((t0, t1))
+
+    # Compute merged (deduplicated) unique length consumed on mate segments
+    unique_mate_len = 0.0
+    for intervals in mate_intervals.values():
+        intervals.sort()
+        cur_a, cur_b = intervals[0]
+        for a, b in intervals[1:]:
+            if a <= cur_b + 1e-6:
+                cur_b = max(cur_b, b)
+            else:
+                unique_mate_len += cur_b - cur_a
+                cur_a, cur_b = a, b
+        unique_mate_len += cur_b - cur_a
+
+    # Clamp by unique mate length so folded meanders never inflate coupling beyond mate length
+    return min(src_coupled, unique_mate_len)
+
+
+def _calc_diff_coupling_ratio_symmetric(
+    segs_p: list[SegmentObj],
+    segs_n: list[SegmentObj],
+    target_gap_mm: float | None,
+) -> float:
+    """Strictly P/N-symmetric coupling ratio, invariant under swapping P <-> N, reversing direction, or splitting."""
+    len_p = sum(s.length for s in segs_p)
+    len_n = sum(s.length for s in segs_n)
+    denom = max(len_p, len_n)
+    if min(len_p, len_n) <= 1e-6 or denom <= 1e-6:
+        return 0.0
+    c_pn = _directional_clamped_coupled_len(segs_p, segs_n, target_gap_mm)
+    c_np = _directional_clamped_coupled_len(segs_n, segs_p, target_gap_mm)
+    return min(1.0, min(c_pn, c_np) / denom)
 
 
 def check_diff_pairs(
@@ -988,7 +1199,7 @@ def check_diff_pairs(
         len_p = sum(s.length for s in segs_p)
         len_n = sum(s.length for s in segs_n)
         skew = abs(len_p - len_n)
-        coupling = _calc_diff_coupling_ratio(segs_p, segs_n, target_gap)
+        coupling = _calc_diff_coupling_ratio_symmetric(segs_p, segs_n, target_gap)
 
         summaries.append(
             {
@@ -1003,7 +1214,6 @@ def check_diff_pairs(
             }
         )
 
-        # 3A: Layer split or reference-plane intrusion
         intruded = sorted((set(lyrs_p) | set(lyrs_n)) & ref_layers)
         if lyrs_p != lyrs_n or intruded:
             violations.append(
@@ -1021,7 +1231,6 @@ def check_diff_pairs(
                 }
             )
 
-        # 3B: Coupling ratio
         if coupling < min_cpl:
             violations.append(
                 {
@@ -1031,13 +1240,12 @@ def check_diff_pairs(
                     "coupling_ratio": round(coupling, 4),
                     "min_required": min_cpl,
                     "detail": (
-                        f"Diff pair ({p_net}, {n_net}) parallel coupling ratio {coupling:.3f} "
+                        f"Diff pair ({p_net}, {n_net}) symmetric parallel coupling ratio {coupling:.3f} "
                         f"< required minimum {min_cpl:.3f}."
                     ),
                 }
             )
 
-        # 3C: Length skew
         if skew > max_skew:
             violations.append(
                 {
@@ -1059,8 +1267,21 @@ def check_diff_pairs(
 
 
 # ---------------------------------------------------------------------------
-# Check 4: SW Node Antenna Length & High-Speed Stitch Via Distance
+# Check 4: SW Radiating Area (Pads+Traces+Zones) & Layer-Span Stitch Vias
 # ---------------------------------------------------------------------------
+
+def _via_bridges_signal_span(sig_via: ViaObj, ref_via: ViaObj, ref_layers: set[str]) -> bool:
+    """True only when ref_via spans copper layers that overlap sig_via's span (rejects disjoint blind/buried vias!)."""
+    s_set = set(sig_via.layers)
+    r_set = set(ref_via.layers)
+    if not (s_set & r_set):
+        return False
+    # If reference layers exist within the signal via's span, ref_via must contact at least one of them
+    ref_in_span = s_set & ref_layers
+    if ref_in_span and not (r_set & ref_in_span):
+        return False
+    return True
+
 
 def check_sw_and_stitch_vias(
     bm: BoardModel,
@@ -1070,8 +1291,9 @@ def check_sw_and_stitch_vias(
     max_stitch_mm: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     violations: list[dict[str, Any]] = []
+    ref_layers = _detect_reference_layers(bm, spec)
 
-    # 4A: Switching node total trace length / area
+    # 4A: Switching node length + FULL radiating copper area (pads + traces + vias + filled zones!)
     sw_entries = spec.get("switching_nets", [])
     sw_summaries: list[dict[str, Any]] = []
     for item in sw_entries:
@@ -1087,12 +1309,19 @@ def check_sw_and_stitch_vias(
             continue
         segs = [s for s in bm.segments if _net_matches(s.net, net)]
         total_len = sum(s.length for s in segs)
-        cu_union = unary_union([s.geom for s in segs]) if segs else Polygon()
-        trace_area = float(cu_union.area) if not cu_union.is_empty else 0.0
+        trace_union = unary_union([s.geom for s in segs]) if segs else Polygon()
+        trace_area = float(trace_union.area) if not trace_union.is_empty else 0.0
+        full_cu = _net_full_xy_copper(bm, net)
+        total_cu_area = float(full_cu.area) if not full_cu.is_empty else 0.0
         sw_summaries.append(
-            {"net": net, "trace_length_mm": round(total_len, 3), "trace_area_mm2": round(trace_area, 3)}
+            {
+                "net": net,
+                "trace_length_mm": round(total_len, 3),
+                "trace_area_mm2": round(trace_area, 3),
+                "total_copper_area_mm2": round(total_cu_area, 3),
+            }
         )
-        if total_len > lim_len or (lim_area is not None and trace_area > lim_area):
+        if total_len > lim_len or (lim_area is not None and total_cu_area > lim_area):
             violations.append(
                 {
                     "code": "SW_NODE_TOO_LONG",
@@ -1100,16 +1329,21 @@ def check_sw_and_stitch_vias(
                     "trace_length_mm": round(total_len, 3),
                     "max_len_mm": lim_len,
                     "trace_area_mm2": round(trace_area, 3),
+                    "total_copper_area_mm2": round(total_cu_area, 3),
                     "max_area_mm2": lim_area,
                     "detail": (
-                        f"Switching node '{net}' routed length {total_len:.2f} mm (limit {lim_len:.2f} mm) / "
-                        f"area {trace_area:.2f} mm^2 exceeds antenna limit."
+                        f"Switching node '{net}' length {total_len:.2f} mm (limit {lim_len:.2f} mm) / "
+                        f"total radiating copper area (pads+traces+zones) {total_cu_area:.2f} mm^2 exceeds limit."
                     ),
                 }
             )
 
-    # 4B: High-speed signal via -> nearest reference (GND) via distance
+    # 4B: High-speed signal via -> nearest layer-span-compatible reference (GND) via
     hs_nets: list[str] = [str(x) for x in spec.get("high_speed_nets", []) if str(x).strip()]
+    for cn in spec.get("clock_nets", []):
+        cs = str(cn).strip()
+        if cs and cs not in hs_nets:
+            hs_nets.append(cs)
     for dp in spec.get("diff_pairs", []):
         if isinstance(dp, dict):
             for k in ("p", "n"):
@@ -1127,30 +1361,36 @@ def check_sw_and_stitch_vias(
         sig_vias = [v for v in bm.vias if _net_matches(v.net, net)]
         for sv in sig_vias:
             vias_checked += 1
-            if not ref_vias:
+            valid_ref_vias = [rv for rv in ref_vias if _via_bridges_signal_span(sv, rv, ref_layers)]
+            if not valid_ref_vias:
                 violations.append(
                     {
                         "code": "MISSING_STITCH_VIA",
                         "net": net,
                         "via_at": [round(sv.x, 3), round(sv.y, 3)],
+                        "via_layers": sv.layers,
                         "nearest_ref_via_mm": None,
                         "max_stitch_mm": max_stitch_mm,
-                        "detail": f"High-speed via on '{net}' at ({sv.x:.2f}, {sv.y:.2f}) has 0 reference-net vias on board.",
+                        "detail": (
+                            f"High-speed via on '{net}' at ({sv.x:.2f}, {sv.y:.2f}) spanning {sv.layers} "
+                            f"has 0 layer-span-compatible reference-net vias."
+                        ),
                     }
                 )
                 continue
-            min_d = min(math.hypot(sv.x - rv.x, sv.y - rv.y) for rv in ref_vias)
+            min_d = min(math.hypot(sv.x - rv.x, sv.y - rv.y) for rv in valid_ref_vias)
             if min_d > max_stitch_mm:
                 violations.append(
                     {
                         "code": "MISSING_STITCH_VIA",
                         "net": net,
                         "via_at": [round(sv.x, 3), round(sv.y, 3)],
+                        "via_layers": sv.layers,
                         "nearest_ref_via_mm": round(min_d, 3),
                         "max_stitch_mm": max_stitch_mm,
                         "detail": (
                             f"High-speed via on '{net}' at ({sv.x:.2f}, {sv.y:.2f}) is {min_d:.2f} mm from "
-                            f"nearest reference via (> {max_stitch_mm:.2f} mm limit)."
+                            f"nearest layer-compatible reference via (> {max_stitch_mm:.2f} mm limit)."
                         ),
                     }
                 )
@@ -1188,10 +1428,15 @@ def _index_parts_lock(parts_lock: dict[str, Any] | None) -> dict[str, dict[str, 
 
 def _is_passive_ref(ref: str) -> bool:
     u = ref.upper()
-    return any(u.startswith(p) and (len(u) == len(p) or u[len(p)].isdigit()) for p in ("C", "R", "L", "FB", "TP", "J", "H"))
+    return any(
+        u.startswith(p) and (len(u) == len(p) or u[len(p)].isdigit())
+        for p in ("C", "R", "L", "FB", "TP", "J", "H")
+    )
 
 
-def _is_digital_aggressor(ref: str, spec: dict[str, Any], lock_by_ref: dict[str, dict[str, Any]], fp_val: str) -> tuple[bool, str]:
+def _is_digital_aggressor(
+    ref: str, spec: dict[str, Any], lock_by_ref: dict[str, dict[str, Any]], fp_val: str
+) -> tuple[bool, str]:
     explicit_dig = {str(x) for x in spec.get("digital_aggressor_refs", [])}
     if ref in explicit_dig:
         return True, "declared in spec.digital_aggressor_refs"
@@ -1208,7 +1453,6 @@ def _is_digital_aggressor(ref: str, spec: dict[str, Any], lock_by_ref: dict[str,
         return True, f"parts.lock domain={domain!r}"
     if any(k in role for k in ("clock", "oscillator", "switching", "buck", "digital_core", "mcu_digital")):
         return True, f"parts.lock role={role!r}"
-    # Fallback generic value check only for obvious clock oscillator / switching keywords on non-passive refs
     if not _is_passive_ref(ref):
         v_low = fp_val.lower()
         if any(k in v_low for k in ("oscillator", "clk_gen", "clock_buf")):
@@ -1224,7 +1468,6 @@ def check_analog_and_esd_cap(
     violations: list[dict[str, Any]] = []
     lock_by_ref = _index_parts_lock(parts_lock)
 
-    # 5A: Analog power rail digital leakage
     analog_rails = [str(x) for x in spec.get("analog_rails", []) if str(x).strip()]
     analog_checked = 0
     for rail in analog_rails:
@@ -1246,12 +1489,10 @@ def check_analog_and_esd_cap(
                     }
                 )
 
-    # 5B: High-speed ESD parasitic capacitance check
     default_max_pf = spec.get("max_esd_pf")
     esd_checks: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, float]] = set()
 
-    # From spec.esd_components
     for item in spec.get("esd_components", []):
         if isinstance(item, dict) and item.get("ref"):
             ref = str(item["ref"])
@@ -1267,7 +1508,6 @@ def check_analog_and_esd_cap(
                 esd_checks.append({"ref": ref, "capacitance_pf": float(cap_pf), "max_esd_pf": float(lim_pf)})
                 seen_pairs.add((ref, float(lim_pf)))
 
-    # From spec.esd_nets (if tvs_ref has capacitance_pf in spec or parts.lock)
     for item in spec.get("esd_nets", []):
         if isinstance(item, dict) and item.get("tvs_ref"):
             ref = str(item["tvs_ref"])
@@ -1309,6 +1549,193 @@ def check_analog_and_esd_cap(
     }
 
 
+# ---------------------------------------------------------------------------
+# Check 6 (v5.1): Same-Layer 3W Clock/Aggressor-to-Sensitive Spacing
+# ---------------------------------------------------------------------------
+
+def check_same_layer_3w_spacing(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    clock_nets = [str(x) for x in spec.get("clock_nets", []) if str(x).strip()]
+    agg_nets = [str(x) for x in spec.get("aggressor_nets", []) if str(x).strip()]
+    victims = [str(x) for x in (list(spec.get("sensitive_nets", [])) + list(spec.get("analog_nets", []))) if str(x).strip()]
+    sources = list(dict.fromkeys(clock_nets + agg_nets))
+    if not sources or not victims:
+        return violations, {"pairs_checked": 0, "violations": 0}
+
+    mult = float(spec.get("clock_spacing_mult", 3.0))
+    min_floor = float(spec.get("min_clock_spacing_mm", 0.0))
+
+    src_segs = [s for s in bm.segments if any(_net_matches(s.net, sn) for sn in sources)]
+    vic_segs = [s for s in bm.segments if any(_net_matches(s.net, vn) for vn in victims)]
+
+    worst_by_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
+    pairs_checked = 0
+    for sa in src_segs:
+        req_gap = max(mult * sa.width, min_floor)
+        for sv in vic_segs:
+            if sa.layer != sv.layer or _net_matches(sa.net, sv.net):
+                continue
+            pairs_checked += 1
+            c2c = sa.line.distance(sv.line)
+            edge_gap = c2c - 0.5 * (sa.width + sv.width)
+            if edge_gap < req_gap - 1e-6:
+                key = (sa.layer, sa.net, sv.net)
+                cur = worst_by_pair.get(key)
+                if cur is None or edge_gap < cur["edge_gap_mm"]:
+                    worst_by_pair[key] = {
+                        "code": "CLOCK_3W_SPACING_VIOLATION",
+                        "layer": sa.layer,
+                        "aggressor_net": sa.net,
+                        "sensitive_net": sv.net,
+                        "edge_gap_mm": round(max(0.0, edge_gap), 4),
+                        "required_gap_mm": round(req_gap, 4),
+                        "aggressor_width_mm": round(sa.width, 3),
+                        "multiplier": mult,
+                        "detail": (
+                            f"Same-layer {mult:.1f}W violation on {sa.layer}: '{sa.net}' (w={sa.width:.2f} mm) "
+                            f"is {max(0.0, edge_gap):.3f} mm from sensitive net '{sv.net}' (< {req_gap:.3f} mm)."
+                        ),
+                    }
+
+    violations.extend(worst_by_pair[k] for k in sorted(worst_by_pair))
+    return violations, {"pairs_checked": pairs_checked, "violations": len(violations)}
+
+
+# ---------------------------------------------------------------------------
+# Check 7 (v5.1): Return-Path Detour (Plane-Split Crossings & Transitions)
+# ---------------------------------------------------------------------------
+
+def _compute_return_detour_limit_mm(spec: dict[str, Any], max_stitch_mm: float) -> float:
+    if spec.get("max_return_detour_mm") is not None:
+        return float(spec["max_return_detour_mm"])
+    if spec.get("edge_rate_ns") is not None:
+        tr_ns = max(float(spec["edge_rate_ns"]), 0.01)
+        er_eff = max(float(spec.get("er_eff", 4.2)), 1.0)
+        v_p_mm_per_ns = 299.792 / math.sqrt(er_eff)
+        lambda_knee_mm = v_p_mm_per_ns * (tr_ns / 0.35)
+        return max(max_stitch_mm, round(lambda_knee_mm / 20.0, 3))
+    return max_stitch_mm
+
+
+def check_return_path_detour(
+    bm: BoardModel,
+    spec: dict[str, Any],
+    *,
+    max_stitch_mm: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    ref_layers = _detect_reference_layers(bm, spec)
+    ref_nets = {
+        _norm_net(x).upper()
+        for x in spec.get("reference_nets", ["GND", "PGND", "AGND", "DGND", "VSS"])
+    }
+    detour_limit_mm = _compute_return_detour_limit_mm(spec, max_stitch_mm)
+
+    target_nets: list[str] = []
+    for k in ("high_speed_nets", "clock_nets"):
+        for nm in spec.get(k, []):
+            s = str(nm).strip()
+            if s and s not in target_nets:
+                target_nets.append(s)
+    for dp in spec.get("diff_pairs", []):
+        if isinstance(dp, dict):
+            for k in ("p", "n"):
+                s = str(dp.get(k, "")).strip()
+                if s and s not in target_nets:
+                    target_nets.append(s)
+
+    if not target_nets or not ref_layers:
+        return violations, {"nets_checked": 0, "detour_limit_mm": detour_limit_mm, "violations": 0}
+
+    # Build filled reference-plane polygon per reference layer
+    ref_poly_by_layer: dict[str, Any] = {}
+    for lyr in ref_layers:
+        polys = [
+            z.filled_geom
+            for z in bm.zones
+            if z.layer == lyr and z.is_filled and not z.filled_geom.is_empty and _norm_net(z.net).upper() in ref_nets
+        ]
+        if polys:
+            ref_poly_by_layer[lyr] = unary_union(polys)
+
+    ref_vias = [v for v in bm.vias if _norm_net(v.net).upper() in ref_nets]
+
+    def _adjacent_ref_layers(sig_lyr: str) -> list[str]:
+        if sig_lyr not in bm.copper_layers:
+            return []
+        idx = bm.copper_layers.index(sig_lyr)
+        adj: list[str] = []
+        for nidx in (idx - 1, idx + 1):
+            if 0 <= nidx < len(bm.copper_layers):
+                cand = bm.copper_layers[nidx]
+                if cand in ref_poly_by_layer:
+                    adj.append(cand)
+        return adj
+
+    for net in target_nets:
+        segs = [s for s in bm.segments if _net_matches(s.net, net)]
+        # 7A: Check plane-split / void crossing on adjacent filled reference plane
+        void_cross_len = 0.0
+        void_layers: set[str] = set()
+        for seg in segs:
+            adj_refs = _adjacent_ref_layers(seg.layer)
+            if not adj_refs:
+                continue
+            ref_union = unary_union([ref_poly_by_layer[rl] for rl in adj_refs])
+            unbacked = seg.line.difference(ref_union)
+            if not unbacked.is_empty and unbacked.length > 1e-4:
+                void_cross_len += float(unbacked.length)
+                void_layers.add(seg.layer)
+        if void_cross_len > detour_limit_mm:
+            violations.append(
+                {
+                    "code": "RETURN_PATH_DETOUR",
+                    "net": net,
+                    "kind": "reference_plane_split_crossing",
+                    "layers": sorted(void_layers),
+                    "unbacked_length_mm": round(void_cross_len, 3),
+                    "limit_mm": round(detour_limit_mm, 3),
+                    "detail": (
+                        f"High-speed/clock/diff net '{net}' crosses reference-plane void/split for "
+                        f"{void_cross_len:.2f} mm (> {detour_limit_mm:.2f} mm limit)."
+                    ),
+                }
+            )
+
+        # 7B: Check reference-layer change at vias (if net routes on multiple layers with different reference planes)
+        net_layers = {s.layer for s in segs}
+        if len(net_layers) > 1:
+            sig_vias = [v for v in bm.vias if _net_matches(v.net, net)]
+            for sv in sig_vias:
+                valid_rv = [rv for rv in ref_vias if _via_bridges_signal_span(sv, rv, ref_layers)]
+                min_d = min((math.hypot(sv.x - rv.x, sv.y - rv.y) for rv in valid_rv), default=None)
+                if min_d is None or min_d > detour_limit_mm:
+                    violations.append(
+                        {
+                            "code": "RETURN_PATH_DETOUR",
+                            "net": net,
+                            "kind": "unbridged_layer_transition",
+                            "via_at": [round(sv.x, 3), round(sv.y, 3)],
+                            "nearest_stitch_via_mm": round(min_d, 3) if min_d is not None else None,
+                            "limit_mm": round(detour_limit_mm, 3),
+                            "detail": (
+                                f"Layer transition via on '{net}' at ({sv.x:.2f}, {sv.y:.2f}) lacks a "
+                                f"bridging reference via within {detour_limit_mm:.2f} mm."
+                            ),
+                        }
+                    )
+
+    return violations, {
+        "nets_checked": len(target_nets),
+        "detour_limit_mm": round(detour_limit_mm, 3),
+        "violations": len(violations),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Board Evaluation Entry Point (Strict Fail-Closed)
+# ---------------------------------------------------------------------------
+
 def evaluate_board(
     pcb_path: Path,
     *,
@@ -1334,14 +1761,49 @@ def evaluate_board(
             "error": f"Failed to parse .kicad_pcb: {exc}",
         }
 
-    cfg = spec if isinstance(spec, dict) else {}
-    v1, s1 = check_esd_pass_through(bm, cfg)
-    v2, s2 = check_broadside_and_kelvin_sw(bm, cfg, max_broadside_mm2=max_broadside_mm2)
-    v3, s3 = check_diff_pairs(bm, cfg, min_diff_coupling=min_diff_coupling)
-    v4, s4 = check_sw_and_stitch_vias(bm, cfg, max_sw_len_mm=max_sw_len_mm, max_stitch_mm=max_stitch_mm)
-    v5, s5 = check_analog_and_esd_cap(bm, cfg, parts_lock)
+    # Fail closed on empty or unrouted boards (ZERO vacuous PASS!)
+    if bm.footprint_count == 0:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "pcb": str(pcb_path),
+            "error": "Empty PCB (0 footprints); refusing vacuous EMC/SI PASS.",
+        }
+    if len(bm.segments) == 0:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "pcb": str(pcb_path),
+            "error": "Unrouted PCB (0 copper segments); refusing vacuous EMC/SI PASS.",
+        }
 
-    all_v = v1 + v2 + v3 + v4 + v5
+    cfg: dict[str, Any] = {}
+    if spec is not None:
+        schema_errs = validate_spec_schema_and_targets(bm, spec)
+        if schema_errs:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "pcb": str(pcb_path),
+                "error": "; ".join(schema_errs),
+                "validation_errors": schema_errs,
+            }
+        cfg = spec
+
+    sw_lim = float(cfg.get("max_sw_len_mm", max_sw_len_mm))
+    st_lim = float(cfg.get("max_stitch_mm", max_stitch_mm))
+    dc_lim = float(cfg.get("min_diff_coupling", min_diff_coupling))
+    bs_lim = float(cfg.get("max_broadside_mm2", max_broadside_mm2))
+
+    v1, s1 = check_esd_pass_through(bm, cfg)
+    v2, s2 = check_broadside_and_kelvin_sw(bm, cfg, max_broadside_mm2=bs_lim)
+    v3, s3 = check_diff_pairs(bm, cfg, min_diff_coupling=dc_lim)
+    v4, s4 = check_sw_and_stitch_vias(bm, cfg, max_sw_len_mm=sw_lim, max_stitch_mm=st_lim)
+    v5, s5 = check_analog_and_esd_cap(bm, cfg, parts_lock)
+    v6, s6 = check_same_layer_3w_spacing(bm, cfg)
+    v7, s7 = check_return_path_detour(bm, cfg, max_stitch_mm=st_lim)
+
+    all_v = v1 + v2 + v3 + v4 + v5 + v6 + v7
     rc = EXIT_DESIGN_VIOLATION if all_v else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if all_v else "PASS",
@@ -1356,22 +1818,35 @@ def evaluate_board(
             "diff_pairs": s3,
             "sw_and_stitch_vias": s4,
             "analog_and_esd_cap": s5,
+            "same_layer_3w_spacing": s6,
+            "return_path_detour": s7,
         },
     }
 
 
 # ---------------------------------------------------------------------------
-# Built-in Self-Tests (PASS + Defect-Injection FAIL for all 5 EMC/SI gates)
+# Built-in Adversarial Self-Tests (v5.1.0)
 # ---------------------------------------------------------------------------
 
-def _fp_block(ref: str, val: str, x: float, y: float, pads: list[tuple[str, float, float, float, float, str]]) -> str:
+def _fp_block(
+    ref: str,
+    val: str,
+    x: float,
+    y: float,
+    pads: list[tuple[str, float, float, float, float, str]],
+    *,
+    layer: str = "F.Cu",
+    rot: float = 0.0,
+) -> str:
     pad_lines = []
+    mask_l = "B.Mask" if layer == "B.Cu" else "F.Mask"
+    paste_l = "B.Paste" if layer == "B.Cu" else "F.Paste"
     for pnum, px, py, sx, sy, net in pads:
         pad_lines.append(
-            f'    (pad "{pnum}" smd rect (at {px} {py}) (size {sx} {sy}) (layers "F.Cu" "F.Paste" "F.Mask") (net "{net}"))'
+            f'    (pad "{pnum}" smd rect (at {px} {py}) (size {sx} {sy}) (layers "{layer}" "{paste_l}" "{mask_l}") (net "{net}"))'
         )
     return (
-        f'  (footprint "Generic:FP" (layer "F.Cu") (at {x} {y})\n'
+        f'  (footprint "Generic:FP" (layer "{layer}") (at {x} {y} {rot})\n'
         f'    (property "Reference" "{ref}")\n'
         f'    (property "Value" "{val}")\n'
         + "\n".join(pad_lines)
@@ -1383,25 +1858,45 @@ def _build_synthetic_pcb(
     *,
     esd_bypass: bool = False,
     broadside_parallel: bool = False,
+    broadside_split_seg: bool = False,
     kelvin_sw_overlap: bool = False,
+    kelvin_sw_zone_overlap: bool = False,
     diff_split_layer: bool = False,
     diff_low_coupling: bool = False,
     diff_skew: bool = False,
     sw_too_long: bool = False,
     missing_stitch: bool = False,
+    disjoint_blind_stitch: bool = False,
     digital_on_avdd: bool = False,
+    clock_3w_close: bool = False,
+    plane_split_detour: bool = False,
 ) -> str:
-    # 4-layer board: F.Cu (signal), In1.Cu (power/GND), In2.Cu (signal), B.Cu (signal)
-    # Note In2.Cu & B.Cu are adjacent signal layers with NO GND plane between them!
+    # 4-layer board: F.Cu (0), In1.Cu (power GND, id=4), In2.Cu (id=6), B.Cu (id=2 -> tests KiCad 9/10 non-monotone IDs!)
+    if plane_split_detour:
+        # Cut a 6 mm wide vertical split in In1.Cu GND at x=22..28 right beneath DP_P/DP_N (x=20..30)!
+        gnd_zone = (
+            '  (zone (net_name "GND") (layer "In1.Cu")\n'
+            '    (polygon (pts (xy 0 0) (xy 60 0) (xy 60 40) (xy 0 40)))\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 22 0) (xy 22 40) (xy 0 40)))\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 28 0) (xy 60 0) (xy 60 40) (xy 28 40)))\n'
+            '  )\n'
+        )
+    else:
+        gnd_zone = (
+            '  (zone (net_name "GND") (layer "In1.Cu")\n'
+            '    (polygon (pts (xy 0 0) (xy 60 0) (xy 60 40) (xy 0 40)))\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 60 0) (xy 60 40) (xy 0 40)))\n'
+            '  )\n'
+        )
+
     parts: list[str] = [
         '(kicad_pcb (version 20241229) (generator "pcbnew")\n',
-        '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n',
+        '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (4 "In1.Cu" power) (6 "In2.Cu" signal))\n',
         '  (gr_rect (start 0 0) (end 60 40) (layer "Edge.Cuts"))\n',
-        '  (zone (net_name "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 60 0) (xy 60 40) (xy 0 40)))'
-        '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 60 0) (xy 60 40) (xy 0 40))))\n',
+        gnd_zone,
     ]
 
-    # 1. ESD chain: J1(10,10) -> D1(15,10) -> U1(22,10) on net "IO_ESD"
+    # 1. ESD chain: J1 -> D1 -> U1 on IO_ESD
     parts.append(_fp_block("J1", "CONN", 10, 10, [("1", 0, 0, 1.0, 1.0, "IO_ESD")]))
     parts.append(_fp_block("D1", "TVS", 15, 10, [("1", 0, 0, 1.0, 1.0, "IO_ESD"), ("2", 0, 2, 1.0, 1.0, "GND")]))
     parts.append(_fp_block("U1", "IC_HOST", 22, 10, [("1", 0, 0, 1.0, 1.0, "IO_ESD")]))
@@ -1409,7 +1904,6 @@ def _build_synthetic_pcb(
         parts.append('  (segment (start 10 10) (end 15 10) (width 0.25) (layer "F.Cu") (net "IO_ESD"))\n')
         parts.append('  (segment (start 15 10) (end 22 10) (width 0.25) (layer "F.Cu") (net "IO_ESD"))\n')
     else:
-        # Tee branch at x=12 goes around D1 directly to U1, stub goes up to D1 -> bypass!
         parts.append('  (segment (start 10 10) (end 12 10) (width 0.25) (layer "F.Cu") (net "IO_ESD"))\n')
         parts.append('  (segment (start 12 10) (end 15 10) (width 0.25) (layer "F.Cu") (net "IO_ESD"))\n')
         parts.append('  (segment (start 12 10) (end 12 7) (width 0.25) (layer "F.Cu") (net "IO_ESD"))\n')
@@ -1420,36 +1914,54 @@ def _build_synthetic_pcb(
     parts.append(_fp_block("L1", "IND", 40, 10, [("1", 0, 0, 3.0, 3.0, "SW_NODE")]))
     sw_end_x = 58.0 if sw_too_long else 46.0
     parts.append(f'  (segment (start 40 10) (end {sw_end_x} 10) (width 0.6) (layer "F.Cu") (net "SW_NODE"))\n')
+    if kelvin_sw_zone_overlap:
+        parts.append(
+            '  (zone (net_name "SW_NODE") (layer "F.Cu")\n'
+            '    (polygon (pts (xy 37 15) (xy 43 15) (xy 43 17) (xy 37 17)))\n'
+            '    (filled_polygon (layer "F.Cu") (pts (xy 37 15) (xy 43 15) (xy 43 17) (xy 37 17)))\n'
+            '  )\n'
+        )
     if kelvin_sw_overlap:
-        # Route KELVIN_S directly underneath L1.1 pad on In2.Cu -> XY pad-to-trace projection overlap!
         parts.append('  (segment (start 38 10) (end 42 10) (width 0.2) (layer "In2.Cu") (net "KELVIN_S"))\n')
     else:
         parts.append('  (segment (start 38 16) (end 42 16) (width 0.2) (layer "In2.Cu") (net "KELVIN_S"))\n')
 
-    # 2B. Unshielded adjacent signal layers In2.Cu & B.Cu broadside parallel vs orthogonal
+    # 2B. Unshielded adjacent In2.Cu / B.Cu broadside
     parts.append('  (segment (start 5 30) (end 15 30) (width 0.2) (layer "In2.Cu") (net "SIG_X"))\n')
     if broadside_parallel:
-        parts.append('  (segment (start 5 30) (end 15 30) (width 0.2) (layer "B.Cu") (net "SIG_Y"))\n')
+        if broadside_split_seg:
+            parts.append('  (segment (start 5 30) (end 10 30) (width 0.2) (layer "B.Cu") (net "SIG_Y"))\n')
+            parts.append('  (segment (start 10 30) (end 15 30) (width 0.2) (layer "B.Cu") (net "SIG_Y"))\n')
+        else:
+            parts.append('  (segment (start 5 30) (end 15 30) (width 0.2) (layer "B.Cu") (net "SIG_Y"))\n')
     else:
-        # Orthogonal 90-degree crossing -> zero parallel broadside violation!
         parts.append('  (segment (start 10 25) (end 10 35) (width 0.2) (layer "B.Cu") (net "SIG_Y"))\n')
 
     # 3. Diff pair (DP_P, DP_N)
     dp_n_layer = "B.Cu" if diff_split_layer else "F.Cu"
-    dp_n_y = 24.0 if diff_low_coupling else 20.5  # width=0.25 -> gap=0.25 mm when y=20.5 vs 3.75 mm when y=24.0
+    dp_n_y = 24.0 if diff_low_coupling else 20.5
     dp_n_end_x = 34.0 if diff_skew else 30.0
     parts.append('  (segment (start 20 20) (end 30 20) (width 0.25) (layer "F.Cu") (net "DP_P"))\n')
     parts.append(f'  (segment (start 20 {dp_n_y}) (end {dp_n_end_x} {dp_n_y}) (width 0.25) (layer "{dp_n_layer}") (net "DP_N"))\n')
 
     # 4. High-speed signal via & GND stitch via
-    parts.append('  (via (at 30 20) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net "DP_P"))\n')
-    gnd_via_x = 36.0 if missing_stitch else 31.0  # 6.0 mm (>2.0) vs 1.0 mm (<=2.0)
-    parts.append(f'  (via (at {gnd_via_x} 20) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net "GND"))\n')
+    if disjoint_blind_stitch:
+        parts.append('  (via (at 30 20) (size 0.5) (drill 0.25) (layers "F.Cu" "In1.Cu") (net "DP_P"))\n')
+        parts.append('  (via (at 30.5 20) (size 0.5) (drill 0.25) (layers "In2.Cu" "B.Cu") (net "GND"))\n')
+    else:
+        parts.append('  (via (at 30 20) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net "DP_P"))\n')
+        gnd_via_x = 36.0 if missing_stitch else 31.0
+        parts.append(f'  (via (at {gnd_via_x} 20) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net "GND"))\n')
 
-    # 5. Analog rail AVDD + analog amp U2 + optional digital clock IC U3
+    # 5. Analog rail AVDD + U2 + U3
     parts.append(_fp_block("U2", "AFE_AMP", 50, 30, [("1", 0, 0, 0.8, 0.8, "AVDD")]))
     u3_pwr = "AVDD" if digital_on_avdd else "DVDD"
     parts.append(_fp_block("U3", "CLK_GEN", 55, 30, [("1", 0, 0, 0.8, 0.8, u3_pwr)]))
+
+    # 6. Same-layer 3W clock spacing test (CLK_MAIN width=0.2 -> 3W=0.60 mm required vs ANALOG_IN)
+    parts.append('  (segment (start 40 35) (end 50 35) (width 0.2) (layer "F.Cu") (net "CLK_MAIN"))\n')
+    ana_y = 35.40 if clock_3w_close else 36.50  # edge_gap = 0.20 mm (<0.60) vs 1.30 mm (>=0.60)
+    parts.append(f'  (segment (start 40 {ana_y}) (end 50 {ana_y}) (width 0.2) (layer "F.Cu") (net "ANALOG_IN"))\n')
 
     parts.append(")\n")
     return "".join(parts)
@@ -1458,8 +1970,9 @@ def _build_synthetic_pcb(
 def run_self_test() -> tuple[int, dict[str, Any]]:
     base_spec: dict[str, Any] = {
         "esd_nets": [{"net": "IO_ESD", "connector_ref": "J1", "tvs_ref": "D1", "ic_ref": "U1", "max_esd_pf": 3.0}],
-        "sensitive_nets": ["KELVIN_S"],
+        "sensitive_nets": ["KELVIN_S", "ANALOG_IN"],
         "aggressor_nets": ["SW_NODE"],
+        "clock_nets": ["CLK_MAIN"],
         "switching_nets": ["SW_NODE"],
         "diff_pairs": [{"p": "DP_P", "n": "DP_N", "max_skew_mm": 0.5, "target_gap_mm": 0.25}],
         "high_speed_nets": ["DP_P"],
@@ -1469,39 +1982,131 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
     clean_lock = {"parts": [{"ref": "D1", "capacitance_pf": 1.2}, {"ref": "U3", "domain": "digital"}]}
     bad_cap_lock = {"parts": [{"ref": "D1", "capacitance_pf": 15.0}, {"ref": "U3", "domain": "digital"}]}
 
-    cases: list[tuple[str, dict[str, bool], dict[str, Any], int, set[str]]] = [
-        ("clean_board_all_5_pass", {}, clean_lock, EXIT_PASS, set()),
-        ("inject_esd_tvs_bypass", {"esd_bypass": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"ESD_TVS_BYPASSED"}),
-        ("inject_broadside_parallel", {"broadside_parallel": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"BROADSIDE_CROSSTALK_OVERLAP"}),
-        ("inject_kelvin_sw_pad_overlap", {"kelvin_sw_overlap": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"KELVIN_SW_PROJECTION_OVERLAP"}),
-        ("inject_diff_split_and_coupling", {"diff_split_layer": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"DIFF_PAIR_SPLIT_LAYER", "DIFF_PAIR_LOW_COUPLING"}),
-        ("inject_diff_low_coupling", {"diff_low_coupling": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"DIFF_PAIR_LOW_COUPLING"}),
-        ("inject_diff_skew", {"diff_skew": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"DIFF_PAIR_SKEW"}),
-        ("inject_sw_too_long", {"sw_too_long": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"SW_NODE_TOO_LONG"}),
-        ("inject_missing_stitch_via", {"missing_stitch": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"MISSING_STITCH_VIA"}),
-        ("inject_avdd_digital_leakage", {"digital_on_avdd": True}, clean_lock, EXIT_DESIGN_VIOLATION, {"AVDD_DIGITAL_LEAKAGE"}),
-        ("inject_esd_cap_exceeded", {}, bad_cap_lock, EXIT_DESIGN_VIOLATION, {"ESD_CAPACITANCE_EXCEEDED"}),
-    ]
-
     results: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="emc_si_selftest_") as td_str:
-        td = Path(td_str)
-        for name, pcb_kwargs, lock_data, expected_rc, expected_codes in cases:
-            p_path = td / f"{name}.kicad_pcb"
-            p_path.write_text(_build_synthetic_pcb(**pcb_kwargs), encoding="utf-8")
-            rc, rep = evaluate_board(p_path, spec=base_spec, parts_lock=lock_data)
-            got_codes = {v["code"] for v in rep.get("violations", [])}
-            passed = (rc == expected_rc) and (expected_codes == got_codes)
-            results.append(
-                {
+    try:
+        with tempfile.TemporaryDirectory(prefix="emc_si_selftest_") as td_str:
+            td = Path(td_str)
+
+            # Standard defect injection cases
+            cases: list[tuple[str, dict[str, bool], dict[str, Any], dict[str, Any], int, set[str]]] = [
+                ("clean_board_all_7_pass", {}, base_spec, clean_lock, EXIT_PASS, set()),
+                ("inject_esd_tvs_bypass", {"esd_bypass": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"ESD_TVS_BYPASSED"}),
+                ("inject_broadside_parallel", {"broadside_parallel": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"BROADSIDE_CROSSTALK_OVERLAP"}),
+                ("inject_kelvin_sw_pad_overlap", {"kelvin_sw_overlap": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"KELVIN_SW_PROJECTION_OVERLAP"}),
+                ("inject_kelvin_sw_zone_overlap", {"kelvin_sw_zone_overlap": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"KELVIN_SW_PROJECTION_OVERLAP"}),
+                ("inject_diff_split_and_coupling", {"diff_split_layer": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"DIFF_PAIR_SPLIT_LAYER", "DIFF_PAIR_LOW_COUPLING"}),
+                ("inject_diff_low_coupling", {"diff_low_coupling": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"DIFF_PAIR_LOW_COUPLING"}),
+                ("inject_diff_skew", {"diff_skew": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"DIFF_PAIR_SKEW"}),
+                ("inject_sw_too_long", {"sw_too_long": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"SW_NODE_TOO_LONG"}),
+                ("inject_missing_stitch_via", {"missing_stitch": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"MISSING_STITCH_VIA"}),
+                ("inject_disjoint_blind_stitch_via", {"disjoint_blind_stitch": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"MISSING_STITCH_VIA"}),
+                ("inject_avdd_digital_leakage", {"digital_on_avdd": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"AVDD_DIGITAL_LEAKAGE"}),
+                ("inject_esd_cap_exceeded", {}, base_spec, bad_cap_lock, EXIT_DESIGN_VIOLATION, {"ESD_CAPACITANCE_EXCEEDED"}),
+                ("inject_clock_3w_spacing", {"clock_3w_close": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"CLOCK_3W_SPACING_VIOLATION"}),
+                ("inject_return_path_plane_split", {"plane_split_detour": True}, base_spec, clean_lock, EXIT_DESIGN_VIOLATION, {"RETURN_PATH_DETOUR"}),
+            ]
+            for name, pcb_kw, sp, lk, exp_rc, exp_codes in cases:
+                p_path = td / f"{name}.kicad_pcb"
+                p_path.write_text(_build_synthetic_pcb(**pcb_kw), encoding="utf-8")
+                rc, rep = evaluate_board(p_path, spec=sp, parts_lock=lk)
+                got_codes = {v["code"] for v in rep.get("violations", [])}
+                results.append({
                     "name": name,
-                    "passed": passed,
+                    "passed": (rc == exp_rc and exp_codes == got_codes),
                     "rc": rc,
-                    "expected_rc": expected_rc,
                     "got_codes": sorted(got_codes),
-                    "expected_codes": sorted(expected_codes),
-                }
+                })
+
+            # Adversarial Test A: Empty PCB (0 footprints) -> MUST fail closed exit 4 (NEVER 0 PASS!)
+            p_empty = td / "empty.kicad_pcb"
+            p_empty.write_text('(kicad_pcb (version 20241229))\n', encoding="utf-8")
+            rc_e, _ = evaluate_board(p_empty)
+            results.append({"name": "fail_closed_empty_pcb_exit4", "passed": rc_e == EXIT_VALIDATION_INCOMPLETE, "rc": rc_e})
+
+            # Adversarial Test B: Unbalanced S-expr -> MUST fail closed exit 4
+            p_bad = td / "corrupt.kicad_pcb"
+            p_bad.write_text('(kicad_pcb (version 20241229))\n)\n', encoding="utf-8")
+            rc_b, _ = evaluate_board(p_bad)
+            results.append({"name": "fail_closed_corrupt_sexpr_exit4", "passed": rc_b == EXIT_VALIDATION_INCOMPLETE, "rc": rc_b})
+
+            # Adversarial Test C: Unknown/typo spec key -> MUST fail closed exit 4
+            p_clean = td / "clean_ref.kicad_pcb"
+            p_clean.write_text(_build_synthetic_pcb(), encoding="utf-8")
+            typo_spec = dict(base_spec, esd_net_typo=[])
+            rc_t, _ = evaluate_board(p_clean, spec=typo_spec, parts_lock=clean_lock)
+            results.append({"name": "fail_closed_unknown_spec_key_exit4", "passed": rc_t == EXIT_VALIDATION_INCOMPLETE, "rc": rc_t})
+
+            # Adversarial Test D: Nonexistent declared net in spec -> MUST fail closed exit 4
+            ghost_spec = dict(base_spec, switching_nets=["DOES_NOT_EXIST_NET"])
+            rc_g, _ = evaluate_board(p_clean, spec=ghost_spec, parts_lock=clean_lock)
+            results.append({"name": "fail_closed_nonexistent_net_exit4", "passed": rc_g == EXIT_VALIDATION_INCOMPLETE, "rc": rc_g})
+
+            # Adversarial Test E: B.Cu pad coordinate transform (parent (10,20), pad (1,2) -> 0deg:(11,22), 90deg:(12,19))
+            p_bcu = td / "bcu_pads.kicad_pcb"
+            p_bcu.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))\n'
+                + _fp_block("U_B0", "TEST", 10, 20, [("1", 1, 2, 0.5, 0.5, "N1")], layer="B.Cu", rot=0)
+                + _fp_block("U_B90", "TEST", 10, 20, [("1", 1, 2, 0.5, 0.5, "N1")], layer="B.Cu", rot=90)
+                + '  (segment (start 0 0) (end 1 0) (width 0.2) (layer "B.Cu") (net "N1"))\n)\n',
+                encoding="utf-8",
             )
+            bm_b = parse_board(p_bcu)
+            b0 = next(p for p in bm_b.pads if p.ref == "U_B0")
+            b90 = next(p for p in bm_b.pads if p.ref == "U_B90")
+            bcu_ok = (
+                math.isclose(b0.x, 11.0, abs_tol=1e-4)
+                and math.isclose(b0.y, 22.0, abs_tol=1e-4)
+                and math.isclose(b90.x, 12.0, abs_tol=1e-4)
+                and math.isclose(b90.y, 19.0, abs_tol=1e-4)
+            )
+            results.append({"name": "bcu_pad_coords_no_double_y_inversion", "passed": bcu_ok, "b0": [round(b0.x, 3), round(b0.y, 3)], "b90": [round(b90.x, 3), round(b90.y, 3)]})
+
+            # Adversarial Test F: Broadside split-segment union invariance (single vs split must yield identical area!)
+            p_bs1 = td / "bs_single.kicad_pcb"
+            p_bs2 = td / "bs_split.kicad_pcb"
+            p_bs1.write_text(_build_synthetic_pcb(broadside_parallel=True, broadside_split_seg=False), encoding="utf-8")
+            p_bs2.write_text(_build_synthetic_pcb(broadside_parallel=True, broadside_split_seg=True), encoding="utf-8")
+            _, rep_bs1 = evaluate_board(p_bs1, spec=base_spec, parts_lock=clean_lock)
+            _, rep_bs2 = evaluate_board(p_bs2, spec=base_spec, parts_lock=clean_lock)
+            a1 = next(v["parallel_overlap_area_mm2"] for v in rep_bs1["violations"] if v["code"] == "BROADSIDE_CROSSTALK_OVERLAP")
+            a2 = next(v["parallel_overlap_area_mm2"] for v in rep_bs2["violations"] if v["code"] == "BROADSIDE_CROSSTALK_OVERLAP")
+            results.append({"name": "broadside_split_segment_union_invariance", "passed": math.isclose(a1, a2, abs_tol=1e-4), "a1": a1, "a2": a2})
+
+            # Adversarial Test G: Symmetric P/N coupling ratio invariance on folded meander vs straight line
+            p_sym = td / "pn_sym.kicad_pcb"
+            p_sym.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))\n'
+                + _fp_block("U1", "IC", 0, 0, [("1", 0, 0, 0.5, 0.5, "P"), ("2", 0, 0.4, 0.5, 0.5, "N")])
+                + '  (segment (start 0 0) (end 10 0) (width 0.1) (layer "F.Cu") (net "P"))\n'
+                + '  (segment (start 10 0) (end 10 0.2) (width 0.1) (layer "F.Cu") (net "P"))\n'
+                + '  (segment (start 10 0.2) (end 0 0.2) (width 0.1) (layer "F.Cu") (net "P"))\n'
+                + '  (segment (start 0 0.4) (end 10 0.4) (width 0.1) (layer "F.Cu") (net "N"))\n)\n',
+                encoding="utf-8",
+            )
+            sp_pn = {"diff_pairs": [{"p": "P", "n": "N", "target_gap_mm": 0.3, "max_skew_mm": 50.0}]}
+            sp_np = {"diff_pairs": [{"p": "N", "n": "P", "target_gap_mm": 0.3, "max_skew_mm": 50.0}]}
+            _, r_pn = evaluate_board(p_sym, spec=sp_pn)
+            _, r_np = evaluate_board(p_sym, spec=sp_np)
+            c_pn = r_pn["checks"]["diff_pairs"]["pairs"][0]["coupling_ratio"]
+            c_np = r_np["checks"]["diff_pairs"]["pairs"][0]["coupling_ratio"]
+            results.append({"name": "diff_pair_coupling_pn_swap_symmetry", "passed": math.isclose(c_pn, c_np, abs_tol=1e-4) and c_pn < 0.6, "c_pn": c_pn, "c_np": c_np})
+
+            # Adversarial Test H: SW copper area includes pads (3x3=9 mm^2 pad exceeds 6 mm^2 limit even when trace < 6 mm^2)
+            sw_pad_spec = dict(base_spec, switching_nets=[{"net": "SW_NODE", "max_len_mm": 20.0, "max_area_mm2": 6.0}])
+            rc_swp, rep_swp = evaluate_board(p_clean, spec=sw_pad_spec, parts_lock=clean_lock)
+            got_swp = {v["code"] for v in rep_swp.get("violations", [])}
+            results.append({"name": "sw_area_includes_pad_copper", "passed": rc_swp == EXIT_DESIGN_VIOLATION and "SW_NODE_TOO_LONG" in got_swp, "rc": rc_swp})
+
+    except Exception as exc:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "self_test": True,
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": f"Uncaught exception in self-test: {type(exc).__name__}: {exc}",
+            "tests": results,
+        }
 
     all_passed = all(r["passed"] for r in results)
     return (EXIT_PASS if all_passed else EXIT_DESIGN_VIOLATION), {
@@ -1515,108 +2120,123 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Mechanical 5-pillar EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb boards (v5.0.0)."
+        description="Mechanical EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb boards (v5.1.0)."
     )
     p.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     p.add_argument("--spec", type=Path, help="Optional path to emc_spec.json")
     p.add_argument("--parts-lock", type=Path, help="Optional path to parts.lock.json")
     p.add_argument("--max-sw-len-mm", type=float, default=15.0, help="Max switching-node routed length mm (default: 15.0)")
     p.add_argument("--max-stitch-mm", type=float, default=2.0, help="Max high-speed via to GND stitch via distance mm (default: 2.0)")
-    p.add_argument("--min-diff-coupling", type=float, default=0.50, help="Minimum diff-pair parallel coupling ratio (default: 0.50)")
+    p.add_argument("--min-diff-coupling", type=float, default=0.50, help="Minimum diff-pair symmetric parallel coupling ratio (default: 0.50)")
     p.add_argument("--max-broadside-mm2", type=float, default=0.05, help="Max broadside / Kelvin-SW overlap area mm^2 (default: 0.05)")
-    p.add_argument("--self-test", action="store_true", help="Run built-in 5-pillar PASS/FAIL self-tests and exit")
+    p.add_argument("--self-test", action="store_true", help="Run built-in adversarial PASS/FAIL self-tests and exit")
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    if args.self_test:
-        rc, report = run_self_test()
+    try:
+        args = parse_args(argv)
+        if args.self_test:
+            rc, report = run_self_test()
+            print(json.dumps(report, indent=2))
+            return rc
+
+        if not args.pcb:
+            print(
+                json.dumps(
+                    {
+                        "status": "VALIDATION_INCOMPLETE",
+                        "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                        "error": "--pcb is required unless --self-test is set",
+                    },
+                    indent=2,
+                )
+            )
+            return EXIT_VALIDATION_INCOMPLETE
+
+        spec_data: dict[str, Any] | None = None
+        if args.spec:
+            if not args.spec.exists():
+                print(
+                    json.dumps(
+                        {
+                            "status": "VALIDATION_INCOMPLETE",
+                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                            "error": f"EMC spec file not found: {args.spec}",
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_VALIDATION_INCOMPLETE
+            try:
+                spec_data = json.loads(args.spec.read_text(encoding="utf-8"))
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "status": "VALIDATION_INCOMPLETE",
+                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                            "error": f"Invalid JSON in --spec {args.spec}: {exc}",
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_VALIDATION_INCOMPLETE
+
+        lock_data: dict[str, Any] | None = None
+        if args.parts_lock:
+            if not args.parts_lock.exists():
+                print(
+                    json.dumps(
+                        {
+                            "status": "VALIDATION_INCOMPLETE",
+                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                            "error": f"Parts lock file not found: {args.parts_lock}",
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_VALIDATION_INCOMPLETE
+            try:
+                lock_data = json.loads(args.parts_lock.read_text(encoding="utf-8"))
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "status": "VALIDATION_INCOMPLETE",
+                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                            "error": f"Invalid JSON in --parts-lock {args.parts_lock}: {exc}",
+                        },
+                        indent=2,
+                    )
+                )
+                return EXIT_VALIDATION_INCOMPLETE
+
+        rc, report = evaluate_board(
+            args.pcb,
+            spec=spec_data,
+            parts_lock=lock_data,
+            max_sw_len_mm=args.max_sw_len_mm,
+            max_stitch_mm=args.max_stitch_mm,
+            min_diff_coupling=args.min_diff_coupling,
+            max_broadside_mm2=args.max_broadside_mm2,
+        )
         print(json.dumps(report, indent=2))
         return rc
-
-    if not args.pcb:
+    except SystemExit:
+        raise
+    except Exception as exc:
         print(
             json.dumps(
                 {
                     "status": "VALIDATION_INCOMPLETE",
                     "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": "--pcb is required unless --self-test is set",
+                    "error": f"Uncaught internal error: {type(exc).__name__}: {exc}",
                 },
                 indent=2,
             )
         )
         return EXIT_VALIDATION_INCOMPLETE
-
-    spec_data: dict[str, Any] | None = None
-    if args.spec:
-        if not args.spec.exists():
-            print(
-                json.dumps(
-                    {
-                        "status": "VALIDATION_INCOMPLETE",
-                        "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                        "error": f"EMC spec file not found: {args.spec}",
-                    },
-                    indent=2,
-                )
-            )
-            return EXIT_VALIDATION_INCOMPLETE
-        try:
-            spec_data = json.loads(args.spec.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print(
-                json.dumps(
-                    {
-                        "status": "VALIDATION_INCOMPLETE",
-                        "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                        "error": f"Invalid JSON in --spec {args.spec}: {exc}",
-                    },
-                    indent=2,
-                )
-            )
-            return EXIT_VALIDATION_INCOMPLETE
-
-    lock_data: dict[str, Any] | None = None
-    if args.parts_lock:
-        if not args.parts_lock.exists():
-            print(
-                json.dumps(
-                    {
-                        "status": "VALIDATION_INCOMPLETE",
-                        "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                        "error": f"Parts lock file not found: {args.parts_lock}",
-                    },
-                    indent=2,
-                )
-            )
-            return EXIT_VALIDATION_INCOMPLETE
-        try:
-            lock_data = json.loads(args.parts_lock.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print(
-                json.dumps(
-                    {
-                        "status": "VALIDATION_INCOMPLETE",
-                        "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                        "error": f"Invalid JSON in --parts-lock {args.parts_lock}: {exc}",
-                    },
-                    indent=2,
-                )
-            )
-            return EXIT_VALIDATION_INCOMPLETE
-
-    rc, report = evaluate_board(
-        args.pcb,
-        spec=spec_data,
-        parts_lock=lock_data,
-        max_sw_len_mm=args.max_sw_len_mm,
-        max_stitch_mm=args.max_stitch_mm,
-        min_diff_coupling=args.min_diff_coupling,
-        max_broadside_mm2=args.max_broadside_mm2,
-    )
-    print(json.dumps(report, indent=2))
-    return rc
 
 
 if __name__ == "__main__":

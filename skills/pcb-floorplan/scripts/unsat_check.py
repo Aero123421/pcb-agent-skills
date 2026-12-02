@@ -65,6 +65,72 @@ def _fmt_num(val: float) -> str:
     return "0" if s in ("", "-0") else s
 
 
+def _finite_float(val: Any, *, name: str = "value", lo: float | None = None, hi: float | None = None, strict_lo: bool = False) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {val!r}") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    if lo is not None:
+        if (strict_lo and f <= lo) or (not strict_lo and f < lo):
+            op = ">" if strict_lo else ">="
+            raise ValueError(f"{name} must be {op} {lo}, got {f}")
+    if hi is not None and f > hi:
+        raise ValueError(f"{name} must be <= {hi}, got {f}")
+    return f
+
+
+def _find_nonfinite_path(obj: Any, path: str = "$") -> str | None:
+    """Recursively reject NaN/Infinity anywhere in parsed JSON specs (fail closed)."""
+    if isinstance(obj, bool) or obj is None:
+        return None
+    if isinstance(obj, float):
+        return None if math.isfinite(obj) else path
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            bad = _find_nonfinite_path(v, f"{path}.{k}")
+            if bad is not None:
+                return bad
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            bad = _find_nonfinite_path(v, f"{path}[{idx}]")
+            if bad is not None:
+                return bad
+    return None
+
+
+def _rotated_bbox_wh(w: float, h: float, rot_deg: float) -> tuple[float, float]:
+    """Axis-aligned bounding box (width, height) of a w x h rectangle rotated by rot_deg."""
+    r = rot_deg % 360.0
+    if abs(r) < 1e-6 or abs(r - 180.0) < 1e-6:
+        return w, h
+    if abs(r - 90.0) < 1e-6 or abs(r - 270.0) < 1e-6:
+        return h, w
+    rad = math.radians(r)
+    c, s = abs(math.cos(rad)), abs(math.sin(rad))
+    return w * c + h * s, w * s + h * c
+
+
+def _normalize_layer_list(raw: Any, default_layers: list[str]) -> list[str]:
+    if raw is None:
+        return list(default_layers)
+    if not isinstance(raw, list):
+        raise ValueError(f"layers must be a JSON list of layer names, got {type(raw).__name__}")
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
+def _layer_matches_keepout(layer: str, ko_layers: list[str]) -> bool:
+    up = {l.upper() for l in ko_layers}
+    if "ALL" in up or "*.CU" in up or "ALL_COPPER" in up:
+        return True
+    if "F&B.CU" in up and layer in ("F.Cu", "B.Cu"):
+        return True
+    return layer in ko_layers
+
+
 def _load_ortools():
     try:
         from ortools.sat.python import cp_model  # type: ignore
@@ -182,29 +248,39 @@ def check_courtyard_utilization(spec: dict[str, Any]) -> tuple[bool, dict[str, A
     usable_base = max(0.0, (usable_box[2] - usable_box[0]) * (usable_box[3] - usable_box[1]))
 
     keepout_rects_by_layer: dict[str, list[tuple[float, float, float, float]]] = {}
+    all_layer_keepouts: list[tuple[float, float, float, float]] = []
     for ko in spec.get("keepouts", []):
-        kx0 = float(ko["x_min_mm"])
-        ky0 = float(ko["y_min_mm"])
-        kw = float(ko["width_mm"])
-        kh = float(ko["height_mm"])
+        kx0 = _finite_float(ko["x_min_mm"], name="keepout.x_min_mm")
+        ky0 = _finite_float(ko["y_min_mm"], name="keepout.y_min_mm")
+        kw = _finite_float(ko["width_mm"], name="keepout.width_mm")
+        kh = _finite_float(ko["height_mm"], name="keepout.height_mm")
         if kw <= 0.0 or kh <= 0.0:
             continue
         rect = (kx0, ky0, kx0 + kw, ky0 + kh)
-        for lay in ko.get("layers", ["F.Cu", "B.Cu"]):
-            keepout_rects_by_layer.setdefault(str(lay), []).append(rect)
+        klays = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
+        if bool(ko.get("all_layers", False)) or _layer_matches_keepout("__ANY__", klays):
+            all_layer_keepouts.append(rect)
+        else:
+            for lay in klays:
+                if lay.upper() == "F&B.CU":
+                    keepout_rects_by_layer.setdefault("F.Cu", []).append(rect)
+                    keepout_rects_by_layer.setdefault("B.Cu", []).append(rect)
+                else:
+                    keepout_rects_by_layer.setdefault(lay, []).append(rect)
 
     comp_area_by_layer: dict[str, float] = {}
     for c in spec.get("components", []):
         lay = str(c.get("layer", "F.Cu"))
-        cw = float(c.get("courtyard_width_mm", c["width_mm"]))
-        ch = float(c.get("courtyard_height_mm", c["height_mm"]))
+        cw = _finite_float(c.get("courtyard_width_mm", c["width_mm"]), name="courtyard_width_mm", lo=0.0, strict_lo=True)
+        ch = _finite_float(c.get("courtyard_height_mm", c["height_mm"]), name="courtyard_height_mm", lo=0.0, strict_lo=True)
         comp_area_by_layer[lay] = comp_area_by_layer.get(lay, 0.0) + cw * ch
 
     report: dict[str, Any] = {}
     overflow = False
     warnings: list[str] = []
     for lay, used in comp_area_by_layer.items():
-        ko_union_area = _union_clipped_rect_area(keepout_rects_by_layer.get(lay, []), usable_box)
+        layer_kos = keepout_rects_by_layer.get(lay, []) + all_layer_keepouts
+        ko_union_area = _union_clipped_rect_area(layer_kos, usable_box)
         usable = max(1e-6, usable_base - ko_union_area)
         ratio = used / usable
         report[lay] = {
@@ -298,8 +374,10 @@ def evaluate_cutline_capacity(
         edge_clr = float(rb.get("edge_clearance_mm", spec["board"].get("edge_keepout_mm", 0.3)))
         if not (math.isfinite(edge_clr) and edge_clr >= 0.0):
             raise ValueError(f"edge_clearance_mm must be >= 0, got {edge_clr}")
-        warn_thr = float(rb.get("warn_utilization", 0.85))
-        fail_thr = float(rb.get("fail_utilization", 1.00))
+        warn_thr = _finite_float(rb.get("warn_utilization", 0.85), name="warn_utilization", lo=0.0, hi=1.0, strict_lo=True)
+        fail_thr = _finite_float(rb.get("fail_utilization", 1.00), name="fail_utilization", lo=0.0, hi=1.0, strict_lo=True)
+        if warn_thr > fail_thr:
+            raise ValueError(f"warn_utilization ({warn_thr}) must be <= fail_utilization ({fail_thr})")
         n_samples = int(rb.get("sample_cutlines", 9))
         if n_samples < 1 or n_samples > 200:
             raise ValueError("sample_cutlines must be in 1..200")
@@ -353,8 +431,10 @@ def evaluate_cutline_capacity(
         pose = poses.get(ref)
         if not pose:
             continue
-        cw = float(c["width_mm"])
-        ch = float(c["height_mm"])
+        cw_raw = float(c["width_mm"])
+        ch_raw = float(c["height_mm"])
+        rot_deg = float(pose.get("rotation_deg", c.get("rotation_deg", 0.0)))
+        cw, ch = _rotated_bbox_wh(cw_raw, ch_raw, rot_deg)
         is_tht = bool(c.get("through_hole", False)) or bool(c.get("block_routing_all_layers", False))
         explicit_block = c.get("block_routing")
         # Fixed or large components (>=6mm) block routing on their own layer; THT blocks all layers
@@ -473,6 +553,11 @@ def evaluate_cutline_capacity(
         for idx, yp in enumerate(_dedup(y_positions)):
             evaluated.append(_eval_one_cutline("y", yp, None, f"auto_y_{idx}"))
 
+    if not evaluated:
+        return EXIT_INCOMPLETE, {
+            "error": "routing_budget declared but neither 'nets' nor 'net_crossings' produced any cutlines to evaluate (NO_CUTLINES_EVALUATED).",
+        }
+
     overflows = [c for c in evaluated if c["overflow"]]
     warns = [c for c in evaluated if c["warning"]]
 
@@ -514,6 +599,194 @@ def evaluate_cutline_capacity(
     return (EXIT_UNSAT if overflows else EXIT_SAT), report
 
 
+def evaluate_escape_ring_capacity(
+    spec: dict[str, Any],
+    poses: dict[str, dict[str, Any]],
+) -> tuple[int, dict[str, Any] | None]:
+    """Fine-pitch IC local perimeter escape-ring capacity gate (ESCAPE_RING_OVERFLOW).
+
+    Evaluates components that declare `pin_count` or `signal_pin_count` (especially fine-pitch
+    <= 0.65 mm or >= 24-pin packages) to verify that the perimeter escape ring around the package
+    has enough unobstructed routing channel capacity across available signal layers.
+    """
+    candidates = [
+        c for c in spec.get("components", [])
+        if c.get("pin_count") is not None or c.get("signal_pin_count") is not None
+    ]
+    if not candidates:
+        return EXIT_SAT, None
+
+    rb = spec.get("routing_budget") if isinstance(spec.get("routing_budget"), dict) else {}
+    try:
+        raw_sig_names = rb.get("signal_layer_names")
+        if isinstance(raw_sig_names, list) and raw_sig_names:
+            sig_layer_names = [str(x) for x in raw_sig_names]
+            sig_layers = len(sig_layer_names)
+        else:
+            sig_layers = int(rb.get("signal_layers", 2))
+            if sig_layers < 1:
+                raise ValueError("signal_layers must be >= 1")
+            sig_layer_names = _default_signal_layers(sig_layers)
+        if rb.get("min_pitch_mm") is not None:
+            pitch_mm = _finite_float(rb["min_pitch_mm"], name="min_pitch_mm", lo=0.0, strict_lo=True)
+        else:
+            tw = _finite_float(rb.get("track_width_mm", 0.15), name="track_width_mm", lo=0.0, strict_lo=True)
+            cl = _finite_float(rb.get("clearance_mm", 0.15), name="clearance_mm", lo=0.0, strict_lo=True)
+            pitch_mm = tw + cl
+        via_eff = _finite_float(rb.get("via_blocking_factor", 0.85), name="via_blocking_factor", lo=0.0, hi=1.0, strict_lo=True)
+        edge_clr = _finite_float(rb.get("edge_clearance_mm", spec["board"].get("edge_keepout_mm", 0.3)), name="edge_clearance_mm", lo=0.0)
+        warn_thr = _finite_float(rb.get("escape_warn_utilization", rb.get("warn_utilization", 0.85)), name="escape_warn_utilization", lo=0.0, hi=1.0, strict_lo=True)
+        fail_thr = _finite_float(rb.get("escape_fail_utilization", rb.get("fail_utilization", 1.00)), name="escape_fail_utilization", lo=0.0, hi=1.0, strict_lo=True)
+    except Exception as exc:
+        return EXIT_INCOMPLETE, {"error": f"Invalid escape-ring routing parameter: {exc}"}
+
+    board = spec["board"]
+    ox = float(board.get("origin_x_mm", 0.0))
+    oy = float(board.get("origin_y_mm", 0.0))
+    bw = float(board["width_mm"])
+    bh = float(board["height_mm"])
+    bx0, by0 = ox + edge_clr, oy + edge_clr
+    bx1, by1 = ox + bw - edge_clr, oy + bh - edge_clr
+
+    # Collect obstacles per layer (keepouts + other placed components)
+    keepout_obs: list[tuple[float, float, float, float, set[str]]] = []
+    for ko in spec.get("keepouts", []):
+        kx0 = float(ko["x_min_mm"])
+        ky0 = float(ko["y_min_mm"])
+        kw = float(ko["width_mm"])
+        kh = float(ko["height_mm"])
+        if kw <= 0.0 or kh <= 0.0:
+            continue
+        klays = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
+        blays = {l for l in sig_layer_names if bool(ko.get("all_layers", False)) or _layer_matches_keepout(l, klays)}
+        if blays:
+            keepout_obs.append((kx0, ky0, kx0 + kw, ky0 + kh, blays))
+
+    comp_obs: list[tuple[str, float, float, float, float, set[str]]] = []
+    for oc in spec.get("components", []):
+        oref = str(oc["ref"])
+        op = poses.get(oref)
+        if not op:
+            continue
+        ow, oh = _rotated_bbox_wh(float(oc["width_mm"]), float(oc["height_mm"]), float(op.get("rotation_deg", oc.get("rotation_deg", 0.0))))
+        is_tht = bool(oc.get("through_hole", False)) or bool(oc.get("block_routing_all_layers", False))
+        olay = str(oc.get("layer", "F.Cu"))
+        blays = set(sig_layer_names) if is_tht else ({olay} & set(sig_layer_names))
+        if blays:
+            px, py = float(op["x_mm"]), float(op["y_mm"])
+            comp_obs.append((oref, px - ow / 2.0, py - oh / 2.0, px + ow / 2.0, py + oh / 2.0, blays))
+
+    checked: list[dict[str, Any]] = []
+    overflows: list[dict[str, Any]] = []
+    warns: list[dict[str, Any]] = []
+
+    for c in candidates:
+        ref = str(c["ref"])
+        pose = poses.get(ref)
+        if not pose:
+            continue
+        try:
+            pin_count = int(c["pin_count"]) if c.get("pin_count") is not None else int(c["signal_pin_count"])
+            if pin_count < 1:
+                raise ValueError(f"pin_count on {ref} must be >= 1")
+            if c.get("signal_pin_count") is not None:
+                req_pins = int(c["signal_pin_count"])
+                if req_pins < 0:
+                    raise ValueError(f"signal_pin_count on {ref} must be >= 0")
+            else:
+                req_pins = int(math.ceil(pin_count * 0.75))
+            pin_pitch = _finite_float(c["pitch_mm"], name=f"{ref}.pitch_mm", lo=0.0, strict_lo=True) if c.get("pitch_mm") is not None else None
+            ring_mm = _finite_float(c.get("escape_ring_mm", 2.0), name=f"{ref}.escape_ring_mm", lo=0.1)
+        except Exception as exc:
+            return EXIT_INCOMPLETE, {"error": f"Invalid escape-ring metadata on {ref}: {exc}"}
+
+        # Skip coarse low-pin-count packages unless signal_pin_count was explicitly specified
+        if c.get("signal_pin_count") is None and pin_count < 24 and (pin_pitch is None or pin_pitch > 0.65):
+            continue
+
+        cw, ch = _rotated_bbox_wh(float(c["width_mm"]), float(c["height_mm"]), float(pose.get("rotation_deg", c.get("rotation_deg", 0.0))))
+        px, py = float(pose["x_mm"]), float(pose["y_mm"])
+        rx0, ry0 = px - cw / 2.0 - ring_mm, py - ch / 2.0 - ring_mm
+        rx1, ry1 = px + cw / 2.0 + ring_mm, py + ch / 2.0 + ring_mm
+
+        obs_for_ref = keepout_obs + [(x0, y0, x1, y1, bl) for oref, x0, y0, x1, y1, bl in comp_obs if oref != ref]
+        # Evaluate 4 perimeter edges of the escape ring on each signal layer
+        total_tracks = 0.0
+        passable_by_layer: dict[str, float] = {}
+        for lay in sig_layer_names:
+            edge_passable = 0.0
+            # Left & Right vertical edges (at x=rx0, x=rx1, spanning [ry0, ry1])
+            for ex in (rx0, rx1):
+                if bx0 <= ex <= bx1:
+                    lo_e, hi_e = max(ry0, by0), min(ry1, by1)
+                    if hi_e > lo_e:
+                        ints = [(y0, y1) for x0, y0, x1, y1, bl in obs_for_ref if lay in bl and x0 - 1e-6 <= ex <= x1 + 1e-6]
+                        blk = _merged_interval_length(ints, lo_e, hi_e)
+                        edge_passable += max(0.0, (hi_e - lo_e) - blk)
+            # Bottom & Top horizontal edges (at y=ry0, y=ry1, spanning [rx0, rx1])
+            for ey in (ry0, ry1):
+                if by0 <= ey <= by1:
+                    lo_e, hi_e = max(rx0, bx0), min(rx1, bx1)
+                    if hi_e > lo_e:
+                        ints = [(x0, x1) for x0, y0, x1, y1, bl in obs_for_ref if lay in bl and y0 - 1e-6 <= ey <= y1 + 1e-6]
+                        blk = _merged_interval_length(ints, lo_e, hi_e)
+                        edge_passable += max(0.0, (hi_e - lo_e) - blk)
+            passable_by_layer[lay] = round(edge_passable, 3)
+            # Non-component layers require fanout vias, slightly reducing effective ring capacity
+            layer_eff = 1.0 if lay == str(c.get("layer", "F.Cu")) else via_eff
+            total_tracks += math.floor((edge_passable + 1e-9) / pitch_mm) * layer_eff
+
+        cap_tracks = round(total_tracks, 2)
+        if cap_tracks <= 0.0:
+            util = float("inf") if req_pins > 0 else 0.0
+        else:
+            util = req_pins / cap_tracks
+        is_ovf = util > fail_thr + 1e-9
+        is_warn = (warn_thr + 1e-9) < util <= (fail_thr + 1e-9)
+        entry = {
+            "ref": ref,
+            "pin_count": pin_count,
+            "required_escape_tracks": req_pins,
+            "pitch_mm": pin_pitch,
+            "escape_ring_mm": ring_mm,
+            "capacity_tracks": cap_tracks,
+            "passable_perimeter_by_layer_mm": passable_by_layer,
+            "utilization": round(util, 4) if math.isfinite(util) else None,
+            "utilization_infinite": not math.isfinite(util),
+            "overflow": is_ovf,
+            "warning": is_warn,
+            "code": "ESCAPE_RING_OVERFLOW" if is_ovf else None,
+        }
+        checked.append(entry)
+        if is_ovf:
+            overflows.append(entry)
+        elif is_warn:
+            warns.append(entry)
+
+    if not checked:
+        return EXIT_SAT, None
+
+    recommendations: list[str] = []
+    if overflows:
+        refs = ", ".join(e["ref"] for e in overflows[:5])
+        recommendations = [
+            f"Clear passives/keepouts around fine-pitch IC(s) {refs} to widen the local escape ring.",
+            f"Add routing layers (currently {sig_layers} signal layer(s)) or tighten trace/space pitch (< {pitch_mm} mm) within fab capability.",
+            "Rotate or shift the IC away from board edges/keepouts so all 4 perimeter sides can fan out.",
+        ]
+
+    report = {
+        "status": "ESCAPE_RING_OVERFLOW" if overflows else ("WARNING" if warns else "PASS"),
+        "checked_count": len(checked),
+        "overflow_count": len(overflows),
+        "warning_count": len(warns),
+        "components": checked,
+        "overflows": overflows,
+        "recommendations": recommendations,
+    }
+    return (EXIT_UNSAT if overflows else EXIT_SAT), report
+
+
 # ---------------------------------------------------------------------------
 # CP-SAT Feasibility Solver + Stage-2 Deterministic Pose Polish
 # ---------------------------------------------------------------------------
@@ -523,6 +796,17 @@ def solve_feasibility(
     grid_mm: float = 0.1,
     timeout_s: float = 15.0,
 ) -> tuple[int, dict[str, Any]]:
+    if not isinstance(spec, dict):
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Input spec must be a JSON object."}
+    bad_nf = _find_nonfinite_path(spec)
+    if bad_nf is not None:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Non-finite number (NaN/Inf) rejected at {bad_nf}."}
+    try:
+        grid_mm = _finite_float(grid_mm, name="grid_mm", lo=0.0, strict_lo=True)
+        timeout_s = _finite_float(timeout_s, name="timeout_s", lo=0.0, strict_lo=True)
+    except ValueError as exc:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+
     cp_model = _load_ortools()
     if cp_model is None:
         return EXIT_TOOL_MISSING, {
@@ -532,57 +816,98 @@ def solve_feasibility(
         }
 
     board = spec.get("board")
-    if not isinstance(board, dict) or float(board.get("width_mm", 0)) <= 0 or float(board.get("height_mm", 0)) <= 0:
+    if not isinstance(board, dict):
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Valid positive board width_mm/height_mm required."}
+    try:
+        bw_mm = _finite_float(board.get("width_mm"), name="board.width_mm", lo=0.0, strict_lo=True)
+        bh_mm = _finite_float(board.get("height_mm"), name="board.height_mm", lo=0.0, strict_lo=True)
+        ox_mm = _finite_float(board.get("origin_x_mm", 0.0), name="board.origin_x_mm")
+        oy_mm = _finite_float(board.get("origin_y_mm", 0.0), name="board.origin_y_mm")
+        edge_ko_mm = _finite_float(board.get("edge_keepout_mm", 0.0), name="board.edge_keepout_mm", lo=0.0)
+    except ValueError as exc:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
 
     comps = spec.get("components", [])
-    if not comps:
+    if not isinstance(comps, list) or not comps:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "components list is empty."}
 
     seen_refs: set[str] = set()
-    default_clr_val = float(spec.get("default_clearance_mm", 0.0))
-    if not math.isfinite(default_clr_val) or default_clr_val < 0.0:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid default_clearance_mm={default_clr_val}"}
-    for c in comps:
+    try:
+        default_clr_val = _finite_float(spec.get("default_clearance_mm", 0.0), name="default_clearance_mm", lo=0.0)
+    except ValueError as exc:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+
+    for idx, c in enumerate(comps):
+        if not isinstance(c, dict):
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"components[{idx}] must be an object."}
         ref = str(c.get("ref") or "").strip()
         if not ref:
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Component entry missing 'ref'."}
         if ref in seen_refs:
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Duplicate component ref '{ref}'."}
         seen_refs.add(ref)
-        cw_v, ch_v = float(c.get("width_mm", 0)), float(c.get("height_mm", 0))
-        if not (math.isfinite(cw_v) and math.isfinite(ch_v) and cw_v > 0 and ch_v > 0):
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid width/height on {ref}."}
-        clr_c = float(c.get("clearance_mm", default_clr_val))
-        if not (math.isfinite(clr_c) and clr_c >= 0.0):
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid clearance_mm={clr_c} on {ref}."}
+        try:
+            _finite_float(c.get("width_mm"), name=f"{ref}.width_mm", lo=0.0, strict_lo=True)
+            _finite_float(c.get("height_mm"), name=f"{ref}.height_mm", lo=0.0, strict_lo=True)
+            _finite_float(c.get("clearance_mm", default_clr_val), name=f"{ref}.clearance_mm", lo=0.0)
+            _finite_float(c.get("rotation_deg", 0.0), name=f"{ref}.rotation_deg")
+            if c.get("fixed"):
+                _finite_float(c.get("x_mm"), name=f"{ref}.x_mm")
+                _finite_float(c.get("y_mm"), name=f"{ref}.y_mm")
+            if c.get("edge_margin_mm") is not None:
+                _finite_float(c.get("edge_margin_mm"), name=f"{ref}.edge_margin_mm", lo=0.0)
+        except ValueError as exc:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
         edge_v = c.get("edge")
         if edge_v is not None and edge_v not in ("left", "right", "top", "bottom"):
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Unknown edge '{edge_v}' on {ref}."}
 
     comp_refs = seen_refs
-    for grp in spec.get("groups", []):
+    for idx, ko in enumerate(spec.get("keepouts", [])):
+        if not isinstance(ko, dict) or not str(ko.get("id") or "").strip():
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"keepouts[{idx}] missing 'id'."}
+        try:
+            _finite_float(ko.get("x_min_mm"), name=f"keepouts[{idx}].x_min_mm")
+            _finite_float(ko.get("y_min_mm"), name=f"keepouts[{idx}].y_min_mm")
+            _finite_float(ko.get("width_mm"), name=f"keepouts[{idx}].width_mm", lo=0.0)
+            _finite_float(ko.get("height_mm"), name=f"keepouts[{idx}].height_mm", lo=0.0)
+            _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
+        except ValueError as exc:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+    for idx, grp in enumerate(spec.get("groups", [])):
+        if not isinstance(grp, dict) or not str(grp.get("id") or "").strip():
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"groups[{idx}] missing 'id'."}
         for m in grp.get("members", []):
             if str(m) not in comp_refs:
                 return EXIT_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
                     "error": f"Group '{grp.get('id')}' references unknown component '{m}'.",
                 }
-    for blk in spec.get("rigid_blocks", []):
+    for idx, blk in enumerate(spec.get("rigid_blocks", [])):
+        if not isinstance(blk, dict) or not str(blk.get("id") or "").strip():
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"rigid_blocks[{idx}] missing 'id'."}
         if str(blk.get("anchor")) not in comp_refs:
             return EXIT_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
                 "error": f"Rigid block '{blk.get('id')}' references unknown anchor '{blk.get('anchor')}'.",
             }
-        for m in blk.get("members", []):
-            if str(m.get("ref")) not in comp_refs:
+        for midx, m in enumerate(blk.get("members", [])):
+            if not isinstance(m, dict) or str(m.get("ref")) not in comp_refs:
                 return EXIT_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
-                    "error": f"Rigid block '{blk.get('id')}' references unknown member '{m.get('ref')}'.",
+                    "error": f"Rigid block '{blk.get('id')}' references unknown member '{m.get('ref') if isinstance(m, dict) else m}'.",
                 }
+            try:
+                _finite_float(m.get("dx_mm"), name=f"rigid_blocks[{idx}].members[{midx}].dx_mm")
+                _finite_float(m.get("dy_mm"), name=f"rigid_blocks[{idx}].members[{midx}].dy_mm")
+            except ValueError as exc:
+                return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
 
     # Courtyard density pre-gate
-    density_ok, density_info = check_courtyard_utilization(spec)
+    try:
+        density_ok, density_info = check_courtyard_utilization(spec)
+    except ValueError as exc:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
     if not density_ok and not spec.get("allow_high_density_override", False):
         return EXIT_UNSAT, {
             "status": "SINGLE_SIDE_AREA_OVERFLOW",
@@ -591,12 +916,12 @@ def solve_feasibility(
         }
 
     scale = max(1, int(round(1.0 / grid_mm)))
-    ox = _mm_to_units_round(float(board.get("origin_x_mm", 0.0)), scale)
-    oy = _mm_to_units_round(float(board.get("origin_y_mm", 0.0)), scale)
-    bw = _mm_to_units_floor(float(board["width_mm"]), scale)
-    bh = _mm_to_units_floor(float(board["height_mm"]), scale)
-    edge_ko = _mm_to_units_ceil(max(0.0, float(board.get("edge_keepout_mm", 0.0))), scale)
-    default_clr_mm = float(spec.get("default_clearance_mm", 0.0))
+    ox = _mm_to_units_round(ox_mm, scale)
+    oy = _mm_to_units_round(oy_mm, scale)
+    bw = _mm_to_units_floor(bw_mm, scale)
+    bh = _mm_to_units_floor(bh_mm, scale)
+    edge_ko = _mm_to_units_ceil(edge_ko_mm, scale)
+    default_clr_mm = default_clr_val
 
     margin = max(bw, bh, _mm_to_units_ceil(100.0, scale)) * 2
     min_x, max_x = ox - margin, ox + bw + margin
@@ -620,8 +945,10 @@ def solve_feasibility(
 
     for c in comps:
         ref = str(c["ref"])
-        hw = _mm_to_units_ceil(float(c["width_mm"]) / 2.0, scale)
-        hh = _mm_to_units_ceil(float(c["height_mm"]) / 2.0, scale)
+        rot_deg = float(c.get("rotation_deg", 0.0))
+        eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(c["height_mm"]), rot_deg)
+        hw = _mm_to_units_ceil(eff_w / 2.0, scale)
+        hh = _mm_to_units_ceil(eff_h / 2.0, scale)
         half_w[ref] = hw
         half_h[ref] = hh
         x_vars[ref] = model.NewIntVar(min_x, max_x, f"x_{ref}")
@@ -664,11 +991,13 @@ def solve_feasibility(
         ky0 = _mm_to_units_floor(float(ko["y_min_mm"]), scale)
         kx1 = _mm_to_units_ceil(float(ko["x_min_mm"]) + float(ko["width_mm"]), scale)
         ky1 = _mm_to_units_ceil(float(ko["y_min_mm"]) + float(ko["height_mm"]), scale)
-        ko_layers = set(ko.get("layers", ["F.Cu", "B.Cu"]))
+        ko_layers = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
+        ko_all = bool(ko.get("all_layers", False))
         for c in comps:
             ref = str(c["ref"])
             layer = str(c.get("layer", "F.Cu"))
-            if layer not in ko_layers and "ALL" not in ko_layers:
+            is_tht_c = bool(c.get("through_hole", False))
+            if not (ko_all or is_tht_c or _layer_matches_keepout(layer, ko_layers)):
                 continue
             a_ko = new_assumption(f"keepout:{ref}:{kid}", f"{ref} ({layer}) must not enter keepout {kid}")
             left = model.NewBoolVar(f"ko_l_{ref}_{kid}")
@@ -694,10 +1023,12 @@ def solve_feasibility(
     for i in range(n):
         r1 = str(comps[i]["ref"])
         l1 = str(comps[i].get("layer", "F.Cu"))
+        tht1 = bool(comps[i].get("through_hole", False))
         for j in range(i + 1, n):
             r2 = str(comps[j]["ref"])
             l2 = str(comps[j].get("layer", "F.Cu"))
-            if l1 != l2:
+            tht2 = bool(comps[j].get("through_hole", False))
+            if l1 != l2 and not (tht1 or tht2):
                 continue
             pair_key = (r1, r2) if r1 < r2 else (r2, r1)
             if pair_key in intra_block_clr:
@@ -876,6 +1207,29 @@ def solve_feasibility(
             "poses": poses,
         }
 
+    # Fine-pitch IC local escape-ring capacity gate (ESCAPE_RING_OVERFLOW)
+    esc_rc, esc_report = evaluate_escape_ring_capacity(spec, poses)
+    if esc_rc == EXIT_INCOMPLETE:
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "solver": "escape_ring_gate",
+            "error": (esc_report or {}).get("error", "Invalid escape-ring metadata"),
+        }
+    if esc_rc == EXIT_UNSAT:
+        res_esc: dict[str, Any] = {
+            "status": "ESCAPE_RING_OVERFLOW",
+            "solver": "ortools_cpsat+escape_ring",
+            "grid_mm": grid_mm,
+            "wall_time_s": round(wall_s, 4),
+            "density": density_info,
+            "escape_ring_capacity": esc_report,
+            "placements": placements,
+            "poses": poses,
+        }
+        if cut_report is not None:
+            res_esc["cutline_capacity"] = cut_report
+        return EXIT_UNSAT, res_esc
+
     res: dict[str, Any] = {
         "status": "SAT",
         "solver": "ortools_cpsat",
@@ -887,6 +1241,8 @@ def solve_feasibility(
     }
     if cut_report is not None:
         res["cutline_capacity"] = cut_report
+    if esc_report is not None:
+        res["escape_ring_capacity"] = esc_report
     return EXIT_SAT, res
 
 
@@ -912,14 +1268,15 @@ def export_poses_file(out_path: Path, spec: dict[str, Any], result: dict[str, An
             os.unlink(tmp_name)
 
 
-def _find_top_level_footprint_spans(text: str) -> list[tuple[int, int]]:
-    """Return [(start, end), ...] byte offsets of direct child (footprint ...) / (module ...) blocks inside (kicad_pcb ...)."""
+def _find_top_level_footprint_spans(text: str) -> tuple[list[tuple[int, int]], bool]:
+    """Return ([(start, end), ...], balanced) of direct child (footprint ...) / (module ...) blocks."""
     spans: list[tuple[int, int]] = []
     n = len(text)
     depth = 0
     in_str = False
     esc = False
     fp_start: int | None = None
+    saw_root = False
     i = 0
     while i < n:
         ch = text[i]
@@ -935,6 +1292,8 @@ def _find_top_level_footprint_spans(text: str) -> list[tuple[int, int]]:
                 in_str = True
             elif ch == "(":
                 depth += 1
+                if depth == 1:
+                    saw_root = True
                 if depth == 2 and (text.startswith("(footprint", i) or text.startswith("(module", i)):
                     tag_len = 10 if text.startswith("(footprint", i) else 7
                     if i + tag_len < n and text[i + tag_len] in " \t\r\n":
@@ -944,12 +1303,66 @@ def _find_top_level_footprint_spans(text: str) -> list[tuple[int, int]]:
                     spans.append((fp_start, i + 1))
                     fp_start = None
                 depth -= 1
+                if depth < 0:
+                    return [], False
         i += 1
-    return spans
+    balanced = saw_root and depth == 0 and not in_str
+    return spans, balanced
 
 
-def _parse_footprint_header_fields(fp_text: str) -> tuple[str, tuple[int, int] | None, str]:
-    """Return (ref, direct_child_at_span_relative, layer_str) inside a single footprint block."""
+_AT_CLAUSE_RE = re.compile(
+    r'^\(\s*at\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s+'
+    r'([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)'
+    r'(?:\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))?'
+    r'(\s+unlocked)?\s*\)$',
+    re.DOTALL,
+)
+
+
+def _find_direct_child_at_span(block: str) -> tuple[int, int] | None:
+    """Find the direct depth-2 `(at ...)` clause span inside a `(pad ...)`, `(property ...)`, or `(fp_text ...)` block."""
+    n = len(block)
+    depth = 0
+    in_str = False
+    esc = False
+    child_start: int | None = None
+    i = 0
+    while i < n:
+        ch = block[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+                if depth == 2:
+                    child_start = i
+            elif ch == ")":
+                if depth == 2 and child_start is not None:
+                    sub = block[child_start : i + 1]
+                    if re.match(r'^\(at(?:\s|$)', sub):
+                        return (child_start, i + 1)
+                    child_start = None
+                depth -= 1
+        i += 1
+    return None
+
+
+def _parse_footprint_header_fields(
+    fp_text: str,
+) -> tuple[str, tuple[int, int] | None, str, float, list[tuple[int, int]]]:
+    """Return (ref, direct_child_at_span, layer_str, old_rot_deg, child_elem_at_spans_relative).
+
+    `child_elem_at_spans_relative` collects `(start, end)` byte spans of `(at ...)` inside every
+    direct child `(pad ...)`, `(property ...)`, and `(fp_text ...)` so board-absolute KiCad 9/10
+    child angles can be rotated cleanly by `(new_rot - old_rot) % 360` when parent rotation changes.
+    """
     n = len(fp_text)
     depth = 0
     in_str = False
@@ -958,6 +1371,8 @@ def _parse_footprint_header_fields(fp_text: str) -> tuple[str, tuple[int, int] |
     ref = ""
     at_span: tuple[int, int] | None = None
     layer_str = "F.Cu"
+    old_rot_deg = 0.0
+    child_at_spans: list[tuple[int, int]] = []
 
     i = 0
     while i < n:
@@ -979,24 +1394,52 @@ def _parse_footprint_header_fields(fp_text: str) -> tuple[str, tuple[int, int] |
             elif ch == ")":
                 if depth == 2 and child_start is not None:
                     sub = fp_text[child_start : i + 1]
-                    if sub.startswith("(at ") or sub.startswith("(at\t") or sub.startswith("(at\n"):
+                    if re.match(r'^\(at\s', sub):
                         at_span = (child_start, i + 1)
-                    elif sub.startswith("(layer "):
+                        m_at = _AT_CLAUSE_RE.match(sub)
+                        if m_at and m_at.group(3) is not None:
+                            old_rot_deg = float(m_at.group(3))
+                    elif re.match(r'^\(layer\s', sub):
                         m_l = re.match(r'\(layer\s+"?([^"\s\)]+)"?\)', sub)
                         if m_l:
                             layer_str = m_l.group(1)
-                    elif sub.startswith('(property "Reference"'):
-                        m_r = re.match(r'\(property\s+"Reference"\s+"([^"]*)"', sub)
+                    elif re.match(r'^\(property\s', sub):
+                        m_r = re.match(r'\(property\s+"Reference"\s+"([^"]*)"', sub, re.DOTALL)
                         if m_r:
                             ref = m_r.group(1)
-                    elif not ref and sub.startswith("(fp_text reference"):
-                        m_r = re.match(r'\(fp_text\s+reference\s+"?([^"\s\)]+)"?', sub)
-                        if m_r:
-                            ref = m_r.group(1)
+                        c_at = _find_direct_child_at_span(sub)
+                        if c_at is not None:
+                            child_at_spans.append((child_start + c_at[0], child_start + c_at[1]))
+                    elif re.match(r'^\(fp_text\s', sub):
+                        if not ref:
+                            m_r = re.match(r'\(fp_text\s+reference\s+"?([^"\s\)]+)"?', sub, re.DOTALL)
+                            if m_r:
+                                ref = m_r.group(1)
+                        c_at = _find_direct_child_at_span(sub)
+                        if c_at is not None:
+                            child_at_spans.append((child_start + c_at[0], child_start + c_at[1]))
+                    elif re.match(r'^\(pad\s', sub):
+                        c_at = _find_direct_child_at_span(sub)
+                        if c_at is not None:
+                            child_at_spans.append((child_start + c_at[0], child_start + c_at[1]))
                     child_start = None
                 depth -= 1
         i += 1
-    return ref, at_span, layer_str
+    return ref, at_span, layer_str, old_rot_deg, child_at_spans
+
+
+def _rewrite_child_at_angle(at_clause: str, delta_deg: float) -> str | None:
+    """Update board-absolute angle of a child (at x y [angle] [unlocked]) clause by delta_deg."""
+    m = _AT_CLAUSE_RE.match(at_clause)
+    if not m:
+        return None
+    x_s, y_s = m.group(1), m.group(2)
+    old_a = float(m.group(3)) if m.group(3) is not None else 0.0
+    unlocked = m.group(4) or ""
+    new_a = (old_a + delta_deg) % 360.0
+    if abs(new_a - 360.0) < 1e-6 or abs(new_a) < 1e-6:
+        new_a = 0.0
+    return f"(at {x_s} {y_s} {_fmt_num(new_a)}{unlocked})"
 
 
 def apply_poses_to_pcb(
@@ -1004,8 +1447,10 @@ def apply_poses_to_pcb(
     poses: dict[str, dict[str, Any]],
     kicad_cli_arg: str | None = None,
     verify_reload: bool = True,
+    allow_side_mismatch: bool = False,
+    allow_missing_refs: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Atomically rewrite target footprint (at x y rot) coordinates in pcb_path with KiCad reload verification."""
+    """Atomically rewrite target footprint (at x y rot) coordinates AND child absolute angles in pcb_path."""
     if not pcb_path.is_file():
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB file not found: {pcb_path}"}
 
@@ -1024,28 +1469,80 @@ def apply_poses_to_pcb(
     if "(kicad_pcb" not in text:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"File is not a valid KiCad PCB: {pcb_path}"}
 
+    fp_spans, balanced = _find_top_level_footprint_spans(text)
+    if not balanced:
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": f"Unbalanced S-expression parentheses or unterminated string in PCB file: {pcb_path}",
+        }
+
     replacements: list[tuple[int, int, str]] = []
     applied_refs: list[str] = []
-    side_warnings: list[str] = []
+    side_mismatches: list[str] = []
+    child_angles_updated = 0
 
-    for fp_s, fp_e in _find_top_level_footprint_spans(text):
+    for fp_s, fp_e in fp_spans:
         fp_chunk = text[fp_s:fp_e]
-        ref, rel_at, cur_layer = _parse_footprint_header_fields(fp_chunk)
+        ref, rel_at, cur_layer, old_rot, child_at_spans = _parse_footprint_header_fields(fp_chunk)
         if not ref or ref not in poses or rel_at is None:
             continue
         p = poses[ref]
-        new_at = f"(at {_fmt_num(float(p['x_mm']))} {_fmt_num(float(p['y_mm']))} {_fmt_num(float(p.get('rotation_deg', 0.0)))})"
-        replacements.append((fp_s + rel_at[0], fp_s + rel_at[1], new_at))
-        applied_refs.append(ref)
+        px = _finite_float(p.get("x_mm"), name=f"poses.{ref}.x_mm")
+        py = _finite_float(p.get("y_mm"), name=f"poses.{ref}.y_mm")
+        new_rot = _finite_float(p.get("rotation_deg", 0.0), name=f"poses.{ref}.rotation_deg") % 360.0
+        if abs(new_rot - 360.0) < 1e-6 or abs(new_rot) < 1e-6:
+            new_rot = 0.0
+
         cur_side = "bottom" if cur_layer.startswith("B.") else "top"
         want_side = str(p.get("side", "top")).lower()
         if cur_side != want_side:
-            side_warnings.append(
-                f"Footprint {ref} is currently on {cur_side} ({cur_layer}) while pose requested {want_side}; "
-                "updated (at ...) only — flip side in KiCad/kce so pad/silk layers stay consistent."
+            side_mismatches.append(
+                f"Footprint {ref} is on {cur_side} ({cur_layer}) while pose requested {want_side}."
             )
 
+        new_at = f"(at {_fmt_num(px)} {_fmt_num(py)} {_fmt_num(new_rot)})"
+        replacements.append((fp_s + rel_at[0], fp_s + rel_at[1], new_at))
+
+        # KiCad 9/10 child pad/property/fp_text angles are board-absolute: rotate by delta!
+        delta = (new_rot - (old_rot % 360.0)) % 360.0
+        if abs(delta) > 1e-6 and abs(delta - 360.0) > 1e-6:
+            for cs, ce in child_at_spans:
+                old_clause = fp_chunk[cs:ce]
+                rewritten = _rewrite_child_at_angle(old_clause, delta)
+                if rewritten is not None and rewritten != old_clause:
+                    replacements.append((fp_s + cs, fp_s + ce, rewritten))
+                    child_angles_updated += 1
+
+        applied_refs.append(ref)
+
     missing_in_pcb = sorted(set(poses.keys()) - set(applied_refs))
+
+    # Fail closed on side mismatch or missing footprint refs BEFORE touching pcb_path
+    if side_mismatches and not allow_side_mismatch:
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "SIDE_MISMATCH_FAIL_CLOSED",
+            "rolled_back": True,
+            "original_sha256": orig_sha,
+            "side_mismatches": side_mismatches,
+            "error": (
+                f"Refused to apply poses with {len(side_mismatches)} board side mismatch(es) "
+                "(flip side in KiCad/kce first or pass --allow-side-mismatch)."
+            ),
+        }
+    if missing_in_pcb and not allow_missing_refs:
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "MISSING_FOOTPRINT_REFS",
+            "rolled_back": True,
+            "original_sha256": orig_sha,
+            "missing_refs_in_pcb": missing_in_pcb,
+            "error": (
+                f"Refused to apply poses because {len(missing_in_pcb)} ref(s) are missing in PCB: "
+                f"{', '.join(missing_in_pcb[:10])} (pass --allow-missing-refs to override)."
+            ),
+        }
+
     new_text = text
     for s, e, rep in sorted(replacements, key=lambda r: r[0], reverse=True):
         new_text = new_text[:s] + rep + new_text[e:]
@@ -1067,6 +1564,7 @@ def apply_poses_to_pcb(
                     [kicad_cli, "pcb", "drc", "--format", "json", "--output", "reload_drc.json", pcb_path.name],
                     cwd=str(tdir),
                     env=env,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     check=False,
@@ -1106,14 +1604,29 @@ def apply_poses_to_pcb(
         "rolled_back": False,
         "applied_count": len(applied_refs),
         "applied_refs": sorted(applied_refs),
+        "child_angles_updated": child_angles_updated,
         "missing_refs_in_pcb": missing_in_pcb,
-        "side_warnings": side_warnings,
+        "side_warnings": side_mismatches,
         "original_sha256": orig_sha,
         "new_sha256": new_sha,
     }
 
 
 def run_self_test() -> int:
+    if _load_ortools() is None:
+        print(
+            json.dumps(
+                {
+                    "self_test": "TOOL_MISSING",
+                    "status": "TOOL_MISSING_FAIL_CLOSED",
+                    "exit_code": EXIT_TOOL_MISSING,
+                    "error": "ortools is not installed in the active Python environment. Use `pcb-python`.",
+                },
+                indent=2,
+            )
+        )
+        return EXIT_TOOL_MISSING
+
     # 1. Valid tight non-overlapping rigid block (3.0 + 2.7)/2 = 2.85 <= 3.2 -> SAT + poses exported
     sat_spec = {
         "board": {"width_mm": 50.0, "height_mm": 30.0},
@@ -1147,8 +1660,7 @@ def run_self_test() -> int:
             {"ref": "U2", "width_mm": 15.0, "height_mm": 15.0},
         ],
     }
-    # 4. Cutline routing congestion OVERFLOW (>100%): 20mm tall board with 14mm all-layer keepout leaving
-    #    ~5.4mm passable height * 2 signal layers / 0.5mm pitch = 20 tracks capacity, vs 36 crossing tracks -> exit 3!
+    # 4. Cutline routing congestion OVERFLOW (>100%)
     cong_fail_spec = {
         "board": {"width_mm": 50.0, "height_mm": 20.0},
         "components": [
@@ -1167,7 +1679,7 @@ def run_self_test() -> int:
             ],
         },
     }
-    # 5. Same geometry with 4 signal layers (capacity ~40 tracks >= 36) -> SAT (exit 0)!
+    # 5. Same geometry with 4 signal layers -> SAT (exit 0)!
     cong_ok_spec = {
         **cong_fail_spec,
         "routing_budget": {
@@ -1179,16 +1691,44 @@ def run_self_test() -> int:
             ],
         },
     }
+    # 6. NaN rejection (must fail closed exit 4)
+    nan_spec = {
+        "board": {"width_mm": float("nan"), "height_mm": 30.0},
+        "components": [{"ref": "U1", "width_mm": 4.0, "height_mm": 4.0}],
+    }
+    # 7. Rotated BBox bounds check: 2x8mm rotated 90deg at (1, 5) on 10x10 board -> sticks out left edge (-3mm) -> UNSAT (exit 3)!
+    rot_oob_spec = {
+        "board": {"width_mm": 10.0, "height_mm": 10.0},
+        "components": [{"ref": "R1", "width_mm": 2.0, "height_mm": 8.0, "rotation_deg": 90.0, "fixed": True, "x_mm": 1.0, "y_mm": 5.0}],
+    }
+    # 8. Fine-pitch escape-ring overflow (100 signal pins on tiny 5x5mm IC on 1 signal layer at 0.5mm pitch) -> exit 3!
+    esc_ovf_spec = {
+        "board": {"width_mm": 30.0, "height_mm": 30.0},
+        "components": [
+            {"ref": "U1", "width_mm": 5.0, "height_mm": 5.0, "fixed": True, "x_mm": 15.0, "y_mm": 15.0, "pin_count": 100, "signal_pin_count": 90, "pitch_mm": 0.4},
+        ],
+        "routing_budget": {
+            "signal_layers": 1,
+            "min_pitch_mm": 0.50,
+            "net_crossings": [{"axis": "x", "position_mm": 10.0, "required_tracks": 2}],
+        },
+    }
 
     rc_sat, out_sat = solve_feasibility(sat_spec)
     rc_bad_blk, out_bad_blk = solve_feasibility(bad_rigid_spec)
     rc_ovf, out_ovf = solve_feasibility(overflow_spec)
     rc_cong_fail, out_cong_fail = solve_feasibility(cong_fail_spec)
     rc_cong_ok, out_cong_ok = solve_feasibility(cong_ok_spec)
+    rc_nan, _ = solve_feasibility(nan_spec)
+    rc_rot_oob, _ = solve_feasibility(rot_oob_spec)
+    rc_esc_ovf, out_esc_ovf = solve_feasibility(esc_ovf_spec)
 
-    # 6. Test --export-poses AND --apply-pcb (with synthetic PCB + mock kicad-cli reload check & rollback check)
+    # 9. Test --export-poses AND --apply-pcb (rotated child pad/property absolute angle + fail-closed missing ref / side mismatch + rollback)
     export_ok = False
     apply_ok = False
+    child_rot_ok = False
+    missing_fail_ok = False
+    side_fail_ok = False
     rollback_ok = False
     with tempfile.TemporaryDirectory(prefix="unsat_v5_test_") as td:
         tmp = Path(td)
@@ -1211,6 +1751,11 @@ def run_self_test() -> int:
             '  )\n'
             '  (footprint "IC:U1" (layer "F.Cu") (at 2 2 0)\n'
             '    (property "Reference" "U1" (at 0 -2 0))\n'
+            '    (pad "1" smd rect (at 1 2 30) (size 1 0.5) (layers "F.Cu"))\n'
+            '    (pad "2" smd rect (at -1 0) (size 1 0.5) (layers "F.Cu"))\n'
+            '  )\n'
+            '  (footprint "Cap:C1" (layer "F.Cu") (at 5 5 0)\n'
+            '    (property "Reference" "C1" (at 0 -1 0))\n'
             '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))\n'
             '  )\n'
             ')\n',
@@ -1232,12 +1777,23 @@ def run_self_test() -> int:
         updated_txt = mini_pcb.read_text(encoding="utf-8")
         u1_p = out_sat["poses"]["U1"]
         expected_u1_at = f"(at {_fmt_num(u1_p['x_mm'])} {_fmt_num(u1_p['y_mm'])} 90)"
-        apply_ok = (
-            rc_ap == EXIT_SAT
-            and ap_res.get("applied_count") == 2
-            and expected_u1_at in updated_txt
-            and ap_res.get("missing_refs_in_pcb") == ["C1"]
+        child_rot_ok = (
+            '(property "Reference" "U1" (at 0 -2 90))' in updated_txt
+            and '(pad "1" smd rect (at 1 2 120)' in updated_txt
+            and '(pad "2" smd rect (at -1 0 90)' in updated_txt
         )
+        apply_ok = rc_ap == EXIT_SAT and ap_res.get("applied_count") == 3 and expected_u1_at in updated_txt and child_rot_ok
+
+        # Missing ref MUST fail closed (exit 4)
+        bad_missing = {**out_sat["poses"], "MISSING_99": {"x_mm": 10.0, "y_mm": 10.0, "rotation_deg": 0.0, "side": "top"}}
+        rc_miss, miss_res = apply_poses_to_pcb(mini_pcb, bad_missing, kicad_cli_arg=str(mock_ok), verify_reload=True)
+        missing_fail_ok = rc_miss == EXIT_INCOMPLETE and miss_res.get("reason") == "MISSING_FOOTPRINT_REFS"
+
+        # Side mismatch MUST fail closed (exit 4)
+        bad_side = {k: dict(v) for k, v in out_sat["poses"].items()}
+        bad_side["C1"]["side"] = "bottom"
+        rc_side, side_res = apply_poses_to_pcb(mini_pcb, bad_side, kicad_cli_arg=str(mock_ok), verify_reload=True)
+        side_fail_ok = rc_side == EXIT_INCOMPLETE and side_res.get("reason") == "SIDE_MISMATCH_FAIL_CLOSED"
 
         sha_before_rb = hashlib.sha256(mini_pcb.read_bytes()).hexdigest()
         rc_rb, rb_res = apply_poses_to_pcb(mini_pcb, out_sat["poses"], kicad_cli_arg=str(mock_fail), verify_reload=True)
@@ -1255,8 +1811,15 @@ def run_self_test() -> int:
         and bool(out_cong_fail.get("cutline_capacity", {}).get("recommendations"))
         and rc_cong_ok == EXIT_SAT
         and out_cong_ok.get("cutline_capacity", {}).get("status") in ("PASS", "WARNING")
+        and rc_nan == EXIT_INCOMPLETE
+        and rc_rot_oob == EXIT_UNSAT
+        and rc_esc_ovf == EXIT_UNSAT
+        and out_esc_ovf.get("status") == "ESCAPE_RING_OVERFLOW"
         and export_ok
         and apply_ok
+        and child_rot_ok
+        and missing_fail_ok
+        and side_fail_ok
         and rollback_ok
     )
     print(
@@ -1268,28 +1831,36 @@ def run_self_test() -> int:
                 "courtyard_overflow_rc": rc_ovf,
                 "cutline_congestion_overflow_rc": rc_cong_fail,
                 "cutline_congestion_pass_4l_rc": rc_cong_ok,
+                "nan_rejected_rc": rc_nan,
+                "rotated_bbox_oob_rc": rc_rot_oob,
+                "escape_ring_overflow_rc": rc_esc_ovf,
                 "export_poses_ok": export_ok,
                 "apply_pcb_ok": apply_ok,
+                "apply_child_angles_ok": child_rot_ok,
+                "apply_missing_ref_fail_closed_ok": missing_fail_ok,
+                "apply_side_mismatch_fail_closed_ok": side_fail_ok,
                 "apply_pcb_rollback_ok": rollback_ok,
             },
             indent=2,
         )
     )
-    return 0 if ok else 1
+    return 0 if ok else EXIT_INCOMPLETE
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="OR-Tools CP-SAT feasibility, pose exporter, atomic PCB applier & cutline congestion gate (v5)."
+        description="OR-Tools CP-SAT feasibility, pose exporter, atomic PCB applier, cutline & escape-ring gate (v5.1)."
     )
     parser.add_argument("--input", type=Path, help="Path to intent.json constraint file")
     parser.add_argument("--grid-mm", type=float, default=0.1, help="Discretization grid in mm (default: 0.1)")
     parser.add_argument("--timeout", type=float, default=15.0, help="Solver timeout in seconds")
     parser.add_argument("--export-poses", type=Path, default=None, help="Optional output JSON path for SAT component poses")
     parser.add_argument("--apply-pcb", type=Path, default=None, help="Optional .kicad_pcb file to atomically apply SAT poses into")
+    parser.add_argument("--allow-side-mismatch", action="store_true", help="Allow --apply-pcb when pose side differs from PCB layer")
+    parser.add_argument("--allow-missing-refs", action="store_true", help="Allow --apply-pcb when some pose refs are absent from PCB")
     parser.add_argument("--kicad-cli", dest="kicad_cli", default=None, help="Explicit kicad-cli / kicad10-cli binary for --apply-pcb reload check")
     parser.add_argument("--skip-kicad-reload", action="store_true", help="Skip kicad-cli reload check during --apply-pcb")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v5 SAT/UNSAT/overflow/cutline/export/apply self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 SAT/UNSAT/overflow/cutline/escape-ring/export/apply self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -1318,6 +1889,8 @@ def main() -> int:
                 result["poses"],
                 kicad_cli_arg=args.kicad_cli,
                 verify_reload=not args.skip_kicad_reload,
+                allow_side_mismatch=args.allow_side_mismatch,
+                allow_missing_refs=args.allow_missing_refs,
             )
             result["pcb_apply"] = ap_res
             if ap_rc != EXIT_SAT:
@@ -1327,6 +1900,16 @@ def main() -> int:
 
     print(json.dumps(result, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_INCOMPLETE
 
 
 if __name__ == "__main__":

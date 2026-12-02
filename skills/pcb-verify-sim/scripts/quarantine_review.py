@@ -36,9 +36,33 @@ from typing import Any
 
 
 EXIT_PASS = 0
+EXIT_TOOL_MISSING = 1
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
+EXIT_EXTERNAL_CONFIRMATION = 6
+
+SEVERITY_RANK = {5: 5, 1: 4, 4: 3, 3: 2, 6: 1, 0: 0}
+UPSTREAM_STATUS_RC = {
+    "PASS": 0,
+    "SKIPPED": 0,
+    "VERIFIED": 0,
+    "SAT": 0,
+    "APPLIED": 0,
+    "TOOL_MISSING": 1,
+    "TOOL_MISSING_FAIL_CLOSED": 1,
+    "DESIGN_VIOLATION": 3,
+    "UNSAT": 3,
+    "SINGLE_SIDE_AREA_OVERFLOW": 3,
+    "CONGESTION_CUTLINE_OVERFLOW": 3,
+    "ESCAPE_RING_OVERFLOW": 3,
+    "VALIDATION_INCOMPLETE": 4,
+    "CANNOT_VERIFY": 4,
+    "QUARANTINE_PENDING": 4,
+    "ERROR": 4,
+    "UNSOUND_TAMPER": 5,
+    "EXTERNAL_CONFIRMATION": 6,
+}
 
 RECOGNIZED_FINDING_KEYS = (
     "findings",
@@ -48,7 +72,39 @@ RECOGNIZED_FINDING_KEYS = (
     "tamper_findings",
     "unconnected_items",
     "schematic_parity",
+    "incomplete",
+    "confirmations_required",
 )
+
+NON_WAIVABLE_SOURCE_ARRAYS = {
+    "tamper_findings",
+    "unconnected_items",
+    "schematic_parity",
+    "violations",
+    "incomplete",
+    "confirmations_required",
+}
+
+# Strict heuristic-only allowlist (P0 Red-Team fix): ONLY explicitly safe heuristic/advisory
+# rule IDs may EVER be waived. All tamper, DRC, ERC, fab, VIPPO, parity, and hard EMC/physics
+# rules are non-waivable by default regardless of rule/kind field crafting.
+WAIVABLE_HEURISTIC_ALLOWLIST = {
+    "heur-dec-001",
+    "heur-pwr-001",
+    "heur-diff-001",
+    "heur-gnd-001",
+    "heur-silk-001",
+    "ts-001",
+    "vm-001",
+    "pu-001",
+    "rs-001",
+    "vp-001",
+    "tv-001",
+    "te-001",
+    "cc-002",
+    "llm_claim",
+    "silk_advisory",
+}
 
 NON_WAIVABLE_HARD_RULES = {
     # Hard electrical & parity DRC rules
@@ -157,9 +213,34 @@ NON_WAIVABLE_HARD_RULES = {
 NON_WAIVABLE_PREFIXES = ("dru_", "pro_", "oracle_")
 
 
-def _is_non_waivable(rule_id: str) -> bool:
+def _is_waivable_rule(rule_id: str) -> bool:
+    """Strict allowlist: ONLY explicitly approved heuristic/advisory rule IDs may be waived."""
     rl = rule_id.strip().lower()
-    return rl in NON_WAIVABLE_HARD_RULES or any(rl.startswith(p) for p in NON_WAIVABLE_PREFIXES)
+    if not rl:
+        return False
+    if rl in NON_WAIVABLE_HARD_RULES or any(rl.startswith(p) for p in NON_WAIVABLE_PREFIXES):
+        return False
+    return rl in WAIVABLE_HEURISTIC_ALLOWLIST or rl.startswith("heur-")
+
+
+def _is_non_waivable(rule_id: str) -> bool:
+    return not _is_waivable_rule(rule_id)
+
+
+def _is_catchall_regex(pat: str) -> bool:
+    s = pat.strip()
+    if s in FORBIDDEN_CATCHALL_PATTERNS:
+        return True
+    try:
+        rx = re.compile(s, re.IGNORECASE)
+    except re.error:
+        return False
+    if rx.search("") is not None:
+        return True
+    canaries = ("__CANARY_REF_999__", "__CANARY_NET_ZZZ__", "X_SENTINEL_1", "98765_PROBE")
+    if sum(1 for c in canaries if rx.search(c) is not None) >= 2:
+        return True
+    return False
 
 HIGH_CONFIDENCE_PHYSICAL_RULES = {
     "ES-002",  # ESD clamp return via distance
@@ -223,18 +304,20 @@ def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | No
     for idx, (src_key, entry) in enumerate(source_entries):
         if not isinstance(entry, dict):
             return None, f"Schema error: finding at index {idx} ({src_key}) must be an object, got {type(entry).__name__}"
-        rule_id = str(
-            entry.get("rule_id")
-            or entry.get("code")
-            or entry.get("rule")
-            or entry.get("kind")
-            or entry.get("id")
-            or entry.get("type")
-            or ""
-        ).strip()
+        # Prioritize semantic kind/code/rule_id/type BEFORE free-form user DRU 'rule' name!
+        candidate_ids = [
+            str(entry.get(k) or "").strip()
+            for k in ("kind", "code", "rule_id", "type", "rule", "id")
+            if str(entry.get(k) or "").strip()
+        ]
+        rule_id = candidate_ids[0] if candidate_ids else ""
         if not rule_id:
-            return None, f"Schema error: finding at index {idx} ({src_key}) missing non-empty rule_id/code/rule/kind/id/type"
-        severity = str(entry.get("severity") or entry.get("level") or ("error" if src_key in ("tamper_findings", "violations") else "warning")).strip().lower()
+            return None, f"Schema error: finding at index {idx} ({src_key}) missing non-empty kind/code/rule_id/type/rule/id"
+        severity = str(
+            entry.get("severity")
+            or entry.get("level")
+            or ("error" if src_key in ("tamper_findings", "violations", "unconnected_items", "schematic_parity") else "warning")
+        ).strip().lower()
         target = str(
             entry.get("ref")
             or entry.get("component")
@@ -253,6 +336,7 @@ def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | No
                 "index": idx,
                 "source_array": src_key,
                 "rule_id": rule_id,
+                "all_rule_ids": candidate_ids,
                 "severity": severity,
                 "target": target,
                 "net": net,
@@ -330,13 +414,13 @@ def _validate_waivers(waivers: Any) -> list[dict[str, Any]]:
                     "detail": f"Hard safety/integrity rule '{rid}' cannot be waived.",
                 }
             )
-        if not isinstance(pat, str) or pat.strip() in FORBIDDEN_CATCHALL_PATTERNS:
+        if not isinstance(pat, str) or _is_catchall_regex(pat):
             tamper.append(
                 {
                     "kind": "waiver_missing_or_wildcard_target",
                     "waiver_index": i,
                     "rule_id": rid,
-                    "detail": "Every waiver must provide an explicit, non-wildcard 'target_pattern' (no omitted or '.*' pattern).",
+                    "detail": "Every waiver must provide an explicit, non-wildcard 'target_pattern' (no omitted, empty-matching, or catchall regex).",
                 }
             )
         else:
@@ -402,38 +486,59 @@ def triage_findings(
     confirmed: list[dict[str, Any]] = []
     false_positives: list[dict[str, Any]] = []
     quarantined: list[dict[str, Any]] = []
+    tamper_hits: list[dict[str, Any]] = []
+    incomplete_hits: list[dict[str, Any]] = []
+    confirmation_hits: list[dict[str, Any]] = []
 
     for f in findings:
         rid = f["rule_id"]
+        all_ids = f.get("all_rule_ids") or [rid]
+        src_arr = f.get("source_array", "")
         target = f["target"]
         net = f["net"]
         msg = f["message"]
         meta = f["meta"]
         out_entry = {
             "rule_id": rid,
+            "source_array": src_arr,
             "severity": f["severity"],
             "target": target,
             "net": net,
             "message": msg,
         }
 
-        # 1. Non-waivable hard rules always confirm immediately (case-insensitive + prefix guard)
-        if _is_non_waivable(rid):
-            out_entry["triage_reason"] = "Non-waivable hard electrical/integrity/fab rule violation."
+        # 0. Source-array hard routing: tamper -> exit 5, incomplete -> exit 4, confirmations -> exit 6
+        if src_arr == "tamper_findings":
+            out_entry["triage_reason"] = "Upstream anti-tamper finding (non-waivable exit 5)."
+            tamper_hits.append(out_entry)
+            confirmed.append(out_entry)
+            continue
+        if src_arr == "incomplete":
+            out_entry["triage_reason"] = "Upstream validation incomplete item (non-waivable exit 4)."
+            incomplete_hits.append(out_entry)
+            continue
+        if src_arr == "confirmations_required":
+            out_entry["triage_reason"] = "Upstream external confirmation pending (non-waivable exit 6)."
+            confirmation_hits.append(out_entry)
+            continue
+
+        # 1. Strict allowlist + non-waivable source arrays: NEVER waive hard/unknown/parity/violation items!
+        if src_arr in NON_WAIVABLE_SOURCE_ARRAYS or any(_is_non_waivable(cid) for cid in all_ids):
+            out_entry["triage_reason"] = "Non-waivable hard electrical/integrity/fab/parity rule violation."
             confirmed.append(out_entry)
             continue
 
-        # 2. Explicit evidenced, targeted waiver check
+        # 2. High-precision generic netlist/geometry disproof rules (for allowlisted heuristics only)
+        nets_for_ref = net_map.get(target, set())
+        all_nets_text = " ".join(sorted(nets_for_ref | ({net} if net else set())))
+
+        # 2a. Explicit evidenced, targeted waiver check (allowlisted heuristic rules ONLY!)
         w = _match_waiver(f, waiver_list)
         if w is not None:
             out_entry["triage_reason"] = f"Matched evidenced waiver: {w['reason']}"
             out_entry["evidence"] = w["evidence"]
             false_positives.append(out_entry)
             continue
-
-        # 3. High-precision generic netlist/geometry disproof rules
-        nets_for_ref = net_map.get(target, set())
-        all_nets_text = " ".join(sorted(nets_for_ref | ({net} if net else set())))
 
         # 3a. Decoupling heuristic falsely triggered on RC analog-sense/ADC/divider filter caps
         if rid == "HEUR-DEC-001" and nets_for_ref and re.search(
@@ -475,28 +580,67 @@ def triage_findings(
         out_entry["triage_reason"] = "Error-level finding without disproof; escalated as confirmed."
         confirmed.append(out_entry)
 
-    if confirmed:
+    # Combine triage result with upstream status/exit_code/confirmations (NEVER launder 4/5/6 into 0!)
+    if tamper_hits:
+        rc = EXIT_UNSOUND_TAMPER
+        status = "UNSOUND_TAMPER"
+    elif incomplete_hits:
+        rc = EXIT_VALIDATION_INCOMPLETE
+        status = "VALIDATION_INCOMPLETE"
+    elif confirmed:
         rc = EXIT_DESIGN_VIOLATION
         status = "DESIGN_VIOLATION"
     elif quarantined and not allow_quarantined:
         rc = EXIT_VALIDATION_INCOMPLETE
         status = "QUARANTINE_PENDING"
+    elif confirmation_hits:
+        rc = EXIT_EXTERNAL_CONFIRMATION
+        status = "EXTERNAL_CONFIRMATION"
     else:
         rc = EXIT_PASS
         status = "PASS"
 
+    upstream_rc = EXIT_PASS
+    if isinstance(raw_report, dict):
+        up_status = str(raw_report.get("status") or "").strip().upper()
+        if up_status:
+            upstream_rc = UPSTREAM_STATUS_RC.get(up_status, EXIT_VALIDATION_INCOMPLETE)
+        up_ec = raw_report.get("exit_code")
+        if isinstance(up_ec, int) and up_ec in SEVERITY_RANK and SEVERITY_RANK[up_ec] > SEVERITY_RANK[upstream_rc]:
+            upstream_rc = up_ec
+        if raw_report.get("error") and SEVERITY_RANK[EXIT_VALIDATION_INCOMPLETE] > SEVERITY_RANK[upstream_rc]:
+            upstream_rc = EXIT_VALIDATION_INCOMPLETE
+
+    # Propagate stricter upstream status (5 > 1 > 4 > 3 > 6 > 0), while allowing clean triage of heuristic-only DESIGN_VIOLATION
+    if upstream_rc in (EXIT_UNSOUND_TAMPER, EXIT_TOOL_MISSING, EXIT_VALIDATION_INCOMPLETE, EXIT_EXTERNAL_CONFIRMATION):
+        if SEVERITY_RANK[upstream_rc] > SEVERITY_RANK[rc]:
+            rc = upstream_rc
+            status = {
+                5: "UNSOUND_TAMPER",
+                1: "TOOL_MISSING_FAIL_CLOSED",
+                4: "VALIDATION_INCOMPLETE",
+                6: "EXTERNAL_CONFIRMATION",
+            }[rc]
+
     return rc, {
         "status": status,
         "allow_quarantined": allow_quarantined,
+        "upstream_rc": upstream_rc,
         "counts": {
             "total": len(findings),
             "confirmed": len(confirmed),
             "false_positive": len(false_positives),
             "quarantined": len(quarantined),
+            "tamper": len(tamper_hits),
+            "incomplete": len(incomplete_hits),
+            "confirmations_required": len(confirmation_hits),
         },
         "confirmed": confirmed,
         "false_positive": false_positives,
         "quarantined": quarantined,
+        "tamper_findings": tamper_hits,
+        "incomplete": incomplete_hits,
+        "confirmations_required": confirmation_hits,
     }
 
 
@@ -607,6 +751,39 @@ def run_self_test() -> int:
         ],
     )
 
+    # 6. Red-Team P0 checks: sentinel tamper (kind before rule), canary regex '^', allowlist rejection, upstream 4/6 propagation
+    rc_tamper_kind, _ = triage_findings(
+        {"tamper_findings": [{"kind": "dru_constraint_relaxed", "rule": "hv_clearance"}]},
+    )
+    rc_tamper_waive_custom, _ = triage_findings(
+        {"findings": []},
+        waivers=[
+            {
+                "rule_id": "hv_clearance",
+                "target_pattern": "hv_clearance",
+                "reason": "Attempting to waive arbitrary non-allowlisted rule",
+                "evidence": "self-authored-1234",
+            }
+        ],
+    )
+    rc_tamper_caret, _ = triage_findings(
+        {"findings": []},
+        waivers=[
+            {
+                "rule_id": "VP-001",
+                "target_pattern": "^",
+                "reason": "Tricky empty-matching regex",
+                "evidence": "bypass-attempt-1234",
+            }
+        ],
+    )
+    rc_up_conf, _ = triage_findings(
+        {"status": "EXTERNAL_CONFIRMATION", "violations": [], "confirmations_required": [{"code": "CPL_ROTATION_SIGNOFF_PENDING", "detail": "Needs 3D check"}]}
+    )
+    rc_up_inc, _ = triage_findings(
+        {"status": "VALIDATION_INCOMPLETE", "violations": [], "incomplete": [{"code": "PART_LOCK_UNVERIFIABLE_ENTRY", "ref": "X1"}]}
+    )
+
     fp_refs = {x["target"] for x in out_triage["false_positive"]}
     conf_refs = {x["target"] for x in out_triage["confirmed"]}
     quar_refs = {x["target"] for x in out_triage["quarantined"]}
@@ -624,6 +801,11 @@ def run_self_test() -> int:
         and rc_tamper_hard == EXIT_UNSOUND_TAMPER
         and rc_tamper_wild == EXIT_UNSOUND_TAMPER
         and rc_tamper_nopat == EXIT_UNSOUND_TAMPER
+        and rc_tamper_kind == EXIT_UNSOUND_TAMPER
+        and rc_tamper_waive_custom == EXIT_UNSOUND_TAMPER
+        and rc_tamper_caret == EXIT_UNSOUND_TAMPER
+        and rc_up_conf == EXIT_EXTERNAL_CONFIRMATION
+        and rc_up_inc == EXIT_VALIDATION_INCOMPLETE
     )
     print(
         json.dumps(
@@ -640,16 +822,21 @@ def run_self_test() -> int:
                 "tamper_hard_rule_rc": rc_tamper_hard,
                 "tamper_wildcard_rc": rc_tamper_wild,
                 "tamper_missing_pattern_rc": rc_tamper_nopat,
+                "tamper_kind_over_rule_rc": rc_tamper_kind,
+                "tamper_allowlist_reject_rc": rc_tamper_waive_custom,
+                "tamper_caret_regex_rc": rc_tamper_caret,
+                "upstream_confirmation_rc": rc_up_conf,
+                "upstream_incomplete_rc": rc_up_inc,
             },
             indent=2,
         )
     )
-    return 0 if ok else 1
+    return 0 if ok else EXIT_VALIDATION_INCOMPLETE
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="False-positive triage and quarantine gate for PCB analyzer / LLM review JSON."
+        description="False-positive triage and quarantine gate for PCB analyzer / LLM review JSON (v5.1)."
     )
     parser.add_argument("--input", type=Path, help="Path to analyzer findings JSON")
     parser.add_argument("--waivers", type=Path, help="Optional evidenced waivers JSON array")
@@ -695,6 +882,16 @@ def main() -> int:
     )
     print(json.dumps(result, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
 
 
 if __name__ == "__main__":

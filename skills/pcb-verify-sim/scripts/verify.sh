@@ -49,6 +49,7 @@ SKIP_CHECK_COMPLETE=0
 RUN_CHECK_WEIRD=0
 RUN_PLACEMENT_DFM=0
 RUN_EMC=0
+ALLOW_NO_EMC_SPEC=0
 REQUIRE_KICADIFF=0
 SKIP_ERC=0
 
@@ -97,9 +98,17 @@ EOF
 require_arg() {
   if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
     echo "Missing value for option: $1" >&2
+    [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2
     exit 4
   fi
 }
+
+# Pre-scan --claude-hook so even early argument/security exits return 2 in hook mode
+for _arg in "$@"; do
+  if [[ "$_arg" == "--claude-hook" ]]; then
+    CLAUDE_HOOK=1
+  fi
+done
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -117,6 +126,7 @@ while [[ $# -gt 0 ]]; do
     --sim-spec) require_arg "$@"; SIM_SPEC="$2"; shift 2 ;;
     --run-emc) RUN_EMC=1; shift ;;
     --emc-spec) require_arg "$@"; EMC_SPEC="$2"; RUN_EMC=1; shift 2 ;;
+    --allow-no-emc-spec) ALLOW_NO_EMC_SPEC=1; shift ;;
     --pdn-spec) require_arg "$@"; PDN_SPEC="$2"; shift 2 ;;
     --eye-spec) require_arg "$@"; EYE_SPEC="$2"; shift 2 ;;
     --thermal-3d-spec) require_arg "$@"; THERMAL_3D_SPEC="$2"; shift 2 ;;
@@ -137,25 +147,51 @@ while [[ $# -gt 0 ]]; do
     --skip-erc) SKIP_ERC=1; shift ;;
     --claude-hook) CLAUDE_HOOK=1; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "Unknown option: $1" >&2; usage >&2; exit 4 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2; exit 4 ;;
   esac
 done
 
 case "$MODE" in
   auto|modify|new-sealed|new-audit) ;;
-  *) echo "Invalid --mode '$MODE' (expected auto|modify|new-sealed|new-audit)" >&2; exit 4 ;;
+  *) echo "Invalid --mode '$MODE' (expected auto|modify|new-sealed|new-audit)" >&2; [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2; exit 4 ;;
 esac
 case "$TIER" in
   fast|milestone|release) ;;
-  *) echo "Invalid --tier '$TIER' (expected fast|milestone|release)" >&2; exit 4 ;;
+  *) echo "Invalid --tier '$TIER' (expected fast|milestone|release)" >&2; [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2; exit 4 ;;
 esac
 case "$SIDES" in
   single|double) ;;
-  *) echo "Invalid --sides '$SIDES' (expected single|double)" >&2; exit 4 ;;
+  *) echo "Invalid --sides '$SIDES' (expected single|double)" >&2; [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2; exit 4 ;;
 esac
 if [[ "$REQUIRE_KICADIFF" -eq 1 && -z "$BASE_REF" ]]; then
   echo "Conflicting arguments: --require-kicadiff requires --base-ref REF" >&2
+  [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2
   exit 4
+fi
+
+# Strict anti-tamper guards for PCB_AGENT_MODE=1 and --tier release
+AGENT_MODE=0
+[[ "${PCB_AGENT_MODE:-}" == "1" ]] && AGENT_MODE=1
+
+if [[ "$AGENT_MODE" -eq 1 ]]; then
+  if [[ "$MODE" == "new-audit" && -n "${PCB_ORACLE_DIR:-}" ]]; then
+    echo '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"MODE_DOWNGRADE_WITH_ORACLE_PRESENT","release_ready":false,"error":"--mode new-audit is forbidden when PCB_AGENT_MODE=1 and PCB_ORACLE_DIR is set."}'
+    [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify tamper blocked: mode downgrade under PCB_AGENT_MODE=1" >&2; exit 2; }
+    exit 5
+  fi
+  if [[ "$ALLOW_IN_WORKSPACE_ORACLE" -eq 1 || "$ALLOW_WRITABLE_ORACLE" -eq 1 ]]; then
+    echo '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"AGENT_MODE_RELAXATION_FORBIDDEN","release_ready":false,"error":"--allow-in-workspace-oracle and --allow-writable-oracle are forbidden when PCB_AGENT_MODE=1."}'
+    [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify tamper blocked: oracle relaxation flag under PCB_AGENT_MODE=1" >&2; exit 2; }
+    exit 5
+  fi
+fi
+
+if [[ "$TIER" == "release" ]]; then
+  if [[ "$ALLOW_IN_WORKSPACE_ORACLE" -eq 1 || "$ALLOW_WRITABLE_ORACLE" -eq 1 || "$BOARD_ONLY" -eq 1 || "$SKIP_ERC" -eq 1 ]]; then
+    echo '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"RELAXATION_FLAG_FORBIDDEN_IN_RELEASE","release_ready":false,"error":"--allow-in-workspace-oracle, --allow-writable-oracle, --board-only, and --skip-erc are forbidden under --tier release."}'
+    [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify tamper blocked: relaxation flag under --tier release" >&2; exit 2; }
+    exit 5
+  fi
 fi
 if [[ ! -d "$PROJECT_DIR" ]]; then
   echo '{"status":"VALIDATION_INCOMPLETE","error":"--project-dir does not exist"}'
@@ -362,20 +398,30 @@ else
       "$(cat "$TMP_DIR/erc.stderr" "$TMP_DIR/erc.stdout" | tr '\n' ' ')" > "$ERC_OUT"
     ERC_RC=4
   else
-    "$PYTHON_BIN" - "$ERC_RAW" "$ERC_OUT" "$SCH_FILE" <<'PYEOF'
+    "$PYTHON_BIN" - "$ERC_RAW" "$ERC_OUT" "$SCH_FILE" "$TIER" "$AGENT_MODE" <<'PYEOF'
 import json, sys
 from pathlib import Path
 raw = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+tier = sys.argv[4]
+agent_mode = sys.argv[5] == "1"
 if "sheets" not in raw or not isinstance(raw["sheets"], list):
-    Path(sys.argv[2]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": "ERC JSON missing 'sheets' array"}), encoding="utf-8")
+    Path(sys.argv[2]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "reason": "ERC_JSON_MISSING_SHEETS", "error": "ERC JSON missing 'sheets' array"}), encoding="utf-8")
+    sys.exit(4)
+if len(raw["sheets"]) == 0:
+    Path(sys.argv[2]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "reason": "EMPTY_ERC_SHEETS", "error": "ERC JSON contains 0 sheets for an existing schematic (vacuous ERC rejected)"}), encoding="utf-8")
     sys.exit(4)
 errors = 0
 warnings = 0
 excluded_errors = 0
 excluded_warnings = 0
 exclusions = 0
-for sheet in raw["sheets"]:
-    for v in sheet.get("violations", []) or []:
+for idx, sheet in enumerate(raw["sheets"]):
+    if not isinstance(sheet, dict) or not isinstance(sheet.get("violations"), list):
+        Path(sys.argv[2]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "reason": "MALFORMED_ERC_SHEET", "error": f"ERC sheet[{idx}] missing 'violations' list"}), encoding="utf-8")
+        sys.exit(4)
+    for v in sheet["violations"]:
+        if not isinstance(v, dict):
+            continue
         sev = str(v.get("severity", "error")).lower()
         if v.get("excluded"):
             exclusions += 1
@@ -388,10 +434,24 @@ for sheet in raw["sheets"]:
             errors += 1
         elif sev == "warning":
             warnings += 1
+if excluded_errors > 0 and (tier == "release" or agent_mode):
+    Path(sys.argv[2]).write_text(json.dumps({
+        "status": "UNSOUND_TAMPER",
+        "reason": "ERC_EXCLUSION_UNSEALED",
+        "schematic": sys.argv[3],
+        "errors": errors,
+        "warnings": warnings,
+        "exclusions": exclusions,
+        "excluded_errors": excluded_errors,
+        "excluded_warnings": excluded_warnings,
+        "error": f"ERC contains {excluded_errors} excluded error(s) under {tier}/agent_mode.",
+    }), encoding="utf-8")
+    sys.exit(5)
 status = "DESIGN_VIOLATION" if errors > 0 else "PASS"
 Path(sys.argv[2]).write_text(json.dumps({
     "status": status,
     "schematic": sys.argv[3],
+    "sheet_count": len(raw["sheets"]),
     "errors": errors,
     "warnings": warnings,
     "exclusions": exclusions,
@@ -429,16 +489,25 @@ if [[ "$SKIP_CHECK_COMPLETE" -eq 1 ]]; then
   echo '{"status":"SKIPPED","reason":"--skip-check-complete or --tier fast set"}' > "$CC_OUT"
 elif [[ -n "$CHECK_COMPLETE_BIN" && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
   "$KRT_PYTHON_BIN" "$CHECK_COMPLETE_BIN" "$PCB_FILE" >"$TMP_DIR/cc.stdout" 2>"$TMP_DIR/cc.stderr"
-  CC_RC=$?
-  "$PYTHON_BIN" - "$CC_RC" "$TMP_DIR/cc.stdout" "$TMP_DIR/cc.stderr" "$CC_OUT" <<'PYEOF'
+  CC_RAW=$?
+  "$PYTHON_BIN" - "$CC_RAW" "$TMP_DIR/cc.stdout" "$TMP_DIR/cc.stderr" "$CC_OUT" <<'PYEOF'
 import json, sys
 from pathlib import Path
 rc = int(sys.argv[1])
 stdout = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
 stderr = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
-status = {0: "PASS", 3: "DESIGN_VIOLATION", 4: "VALIDATION_INCOMPLETE", 5: "UNSOUND_TAMPER"}.get(rc, "VALIDATION_INCOMPLETE")
+if rc == 0:
+    status, norm = "PASS", 0
+elif rc in (1, 3):
+    status, norm = "DESIGN_VIOLATION", 3
+elif rc == 5:
+    status, norm = "UNSOUND_TAMPER", 5
+else:
+    status, norm = "VALIDATION_INCOMPLETE", 4
 Path(sys.argv[4]).write_text(json.dumps({"status": status, "native_rc": rc, "stdout": stdout[:1000], "stderr": stderr[:1000]}), encoding="utf-8")
+sys.exit(norm)
 PYEOF
+  CC_RC=$?
 elif [[ "$REQUIRE_CHECK_COMPLETE" -eq 1 ]]; then
   echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"check_complete.py not found"}' > "$CC_OUT"
   CC_RC=1
@@ -469,9 +538,9 @@ if not no_weird and not counts and raw_rc == 0:
     Path(sys.argv[4]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "native_rc": raw_rc, "error": err or "Unparseable check_weird output", "stdout_tail": txt[-300:]}), encoding="utf-8")
     sys.exit(4)
 fatal = sum(counts.get(k, 0) for k in ("stacked-copper", "dangling-end", "dangling-via", "soft-joint"))
-if fatal > 0 or (raw_rc == 1 and not no_weird):
+if fatal > 0 or raw_rc == 1:
     status, rc = "DESIGN_VIOLATION", 3
-elif raw_rc not in (0, 1):
+elif raw_rc != 0:
     status, rc = "VALIDATION_INCOMPLETE", 4
 else:
     status, rc = "PASS", 0
@@ -658,13 +727,14 @@ stage_status_rc = {
     "VALIDATION_INCOMPLETE": 4,
     "CANNOT_VERIFY": 4,
     "QUARANTINE_PENDING": 4,
+    "ERROR": 4,
     "DESIGN_VIOLATION": 3,
     "EXTERNAL_CONFIRMATION": 6,
 }
 
-final_rc = int(sys.argv[1])
-if final_rc not in rank:
-    final_rc = 4
+raw_final_rc = int(sys.argv[1])
+if raw_final_rc not in rank:
+    raw_final_rc = 4
 
 req_mode = sys.argv[2]
 tier = sys.argv[3]
@@ -677,6 +747,9 @@ names = [
 ]
 stages = {}
 executed = []
+any_tool_missing = False
+any_confirmations = False
+derived_rc = 0
 for name, path in zip(names, sys.argv[8:]):
     try:
         obj = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -688,12 +761,34 @@ for name, path in zip(names, sys.argv[8:]):
     st = str(obj.get("status", ""))
     if st != "SKIPPED":
         executed.append(name)
+    if st in ("TOOL_MISSING", "TOOL_MISSING_FAIL_CLOSED"):
+        any_tool_missing = True
     cand = stage_status_rc.get(st, 4)
-    if rank[cand] > rank[final_rc]:
-        final_rc = cand
+    # Propagate non-empty confirmations_required (e.g. jlc_order_gate)
+    confs = obj.get("confirmations_required")
+    if isinstance(confs, list) and len(confs) > 0:
+        any_confirmations = True
+        if rank[6] > rank[cand]:
+            cand = 6
+    # Propagate explicit non-zero stage exit_code if stricter
+    stg_ec = obj.get("exit_code")
+    if isinstance(stg_ec, int) and stg_ec in rank and rank[stg_ec] > rank[cand]:
+        cand = stg_ec
+    if rank[cand] > rank[derived_rc]:
+        derived_rc = cand
+
+# Prevent uncaught rc=1 (without TOOL_MISSING JSON status) from masking as TOOL_MISSING
+final_rc = derived_rc
+if raw_final_rc == 1 and not any_tool_missing:
+    eff_raw = 4
+else:
+    eff_raw = raw_final_rc
+if rank[eff_raw] > rank[final_rc]:
+    final_rc = eff_raw
 
 # Under --tier release, EVERY mandatory release gate must actually execute (no SKIPPED -> PASS!)
 missing_release_stages = []
+release_blockers = []
 if tier == "release":
     required_release = ["sentinel_drc", "placement_dfm", "emc_si", "jlc_order", "fab_geometry", "check_weird"]
     if not board_only:
@@ -706,14 +801,28 @@ if tier == "release":
         final_rc = 4
 
 drc_stage = stages.get("sentinel_drc", {})
-oracle_verified = bool(drc_stage.get("oracle_verified", False))
-local_passed = final_rc in (0, 6)
+oracle_verified = drc_stage.get("oracle_verified") is True
+if tier == "release":
+    if not oracle_verified:
+        release_blockers.append("oracle_not_verified")
+    if missing_release_stages:
+        release_blockers.append(f"missing_release_stages:{','.join(missing_release_stages)}")
+    if any_confirmations:
+        release_blockers.append("external_confirmations_required")
+
 release_ready = (
     tier == "release"
     and final_rc == 0
     and oracle_verified
     and not missing_release_stages
+    and not any_confirmations
 )
+
+# Hard invariant for --tier release: exit 0 MUST guarantee release_ready == true!
+if tier == "release" and final_rc == 0 and not release_ready:
+    final_rc = 4
+
+local_passed = final_rc in (0, 6)
 
 report = {
     "status": status_map.get(final_rc, "VALIDATION_INCOMPLETE"),
@@ -723,6 +832,7 @@ report = {
     "local_checks_passed": local_passed,
     "oracle_verified": oracle_verified,
     "release_ready": release_ready,
+    "release_blockers": release_blockers,
     "executed_gates": executed,
     "missing_release_stages": missing_release_stages,
     "project_dir": sys.argv[5],

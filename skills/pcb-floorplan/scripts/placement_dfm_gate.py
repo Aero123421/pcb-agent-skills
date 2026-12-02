@@ -473,6 +473,7 @@ def analyze_pcb_placement(
     allowed_overhang_refs: set[str] | None = None,
     drill_tolerance_mm: float = 0.05,
     parts_lock_path: Path | None = None,
+    allow_empty: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     # Initialize lists FIRST before any loop can append to them!
     violations: list[dict[str, Any]] = []
@@ -730,6 +731,19 @@ def analyze_pcb_placement(
         )
 
     assembled = [fp for fp in footprints if not fp.non_assembly]
+    if not assembled and not allow_empty:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS",
+            "pcb": str(pcb_path),
+            "copper_layers": copper_layers,
+            "board_mm": [round(bx1 - bx0, 2), round(by1 - by0, 2)],
+            "populated_counts": {"front": 0, "back": 0, "total": 0},
+            "error": (
+                "PCB has 0 assembled footprints; refusing vacuous PASS on empty board "
+                "(place footprints first or pass --allow-empty explicitly)."
+            ),
+        }
     front_asm = [fp for fp in assembled if fp.side == "F"]
     back_asm = [fp for fp in assembled if fp.side == "B"]
     populated_sides = (1 if front_asm else 0) + (1 if back_asm else 0)
@@ -1175,9 +1189,13 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
 
+        empty_pcb = root / "empty.kicad_pcb"
+        empty_pcb.write_text(_make_pcb(""), encoding="utf-8")
+
         rc_clean, out_clean = analyze_pcb_placement(clean_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_graze, out_graze = analyze_pcb_placement(graze_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_bad, out_bad = analyze_pcb_placement(bad_pcb, max_assembly_sides=1, allow_vippo=False)
+        rc_empty, out_empty = analyze_pcb_placement(empty_pcb, max_assembly_sides=1, allow_vippo=False)
 
         clean_warns = {w["code"] for w in out_clean["warnings"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
@@ -1188,6 +1206,8 @@ def run_self_test() -> int:
             and rc_graze == EXIT_DESIGN_VIOLATION
             and out_graze["vippo_edge_encroachment_count"] == 1
             and rc_bad == EXIT_DESIGN_VIOLATION
+            and rc_empty == EXIT_VALIDATION_INCOMPLETE
+            and out_empty.get("reason") == "EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS"
             and {
                 "DOUBLE_SIDED_PLACEMENT_FORBIDDEN",
                 "PACKAGE_PAIR_SPACING_VIOLATION",
@@ -1206,17 +1226,18 @@ def run_self_test() -> int:
                     "edge_graze_vippo_rc": rc_graze,
                     "edge_graze_count": out_graze["vippo_edge_encroachment_count"],
                     "bad_rc": rc_bad,
+                    "empty_board_rc": rc_empty,
                     "bad_codes": sorted(bad_codes),
                 },
                 indent=2,
             )
         )
-        return 0 if ok else 1
+        return 0 if ok else EXIT_VALIDATION_INCOMPLETE
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v4)."
+        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v5.1)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument(
@@ -1249,7 +1270,12 @@ def main() -> int:
         default=None,
         help="Optional parts.lock.json for accurate MLCC vs electrolytic/tantalum classification",
     )
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v4.1 DFM/slot-capsule/VIPPO/3D self-tests")
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow 0-component empty PCB without exit 4 EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 DFM/slot-capsule/VIPPO/empty-board self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -1262,20 +1288,27 @@ def main() -> int:
     allow_pads = {x.strip() for x in args.allow_vippo_pads.split(",") if x.strip()}
     allow_overhang = {x.strip() for x in args.allowed_overhang_refs.split(",") if x.strip()}
 
-    try:
-        rc, result = analyze_pcb_placement(
-            args.pcb,
-            max_assembly_sides=max_sides,
-            allow_vippo=args.allow_vippo,
-            allow_vippo_pads=allow_pads,
-            allowed_overhang_refs=allow_overhang,
-            parts_lock_path=args.parts_lock,
-        )
-    except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Internal error: {exc}"}))
-        return EXIT_VALIDATION_INCOMPLETE
+    rc, result = analyze_pcb_placement(
+        args.pcb,
+        max_assembly_sides=max_sides,
+        allow_vippo=args.allow_vippo,
+        allow_vippo_pads=allow_pads,
+        allowed_overhang_refs=allow_overhang,
+        parts_lock_path=args.parts_lock,
+        allow_empty=args.allow_empty,
+    )
     print(json.dumps(result, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
 
 
 if __name__ == "__main__":

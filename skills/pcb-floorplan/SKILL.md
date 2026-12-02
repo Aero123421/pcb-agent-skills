@@ -12,10 +12,10 @@ description: "Neuro-symbolic KiCad PCB floorplanning, placement, DFM, and silksc
 
 ## Deterministic Floorplan & Placement Gates
 
-1. **CP-SAT Feasibility, Pose Export, Atomic PCB Apply & Cutline Capacity (`scripts/unsat_check.py`)**:
-   - Stage-1 pure feasibility (`num_search_workers=1`, conservative `ceil` bounds) returning `sufficient_conflict_core` on UNSAT (`exit 3`); Stage-2 deterministic pose polish on SAT returning `poses: {ref: {x_mm, y_mm, rotation_deg, side}}`.
-   - `--export-poses <poses.json>` writes solved poses atomically; `--apply-pcb <board.kicad_pcb>` losslessly updates footprint `(at x y rot)` with isolated `kicad-cli` reload verification and automatic rollback on failure (`exit 4`).
-   - Enforces physical non-overlap (`internal_clearance_mm >= 0`) inside `rigid_blocks`, clipped union-merged courtyard density pre-gate (`>70%` warn / `>85%` `exit 3`), and **Cutline Routing Channel Capacity Gate** (`routing_budget`: `>85%` warn, `>100%` `exit 3 CONGESTION_CUTLINE_OVERFLOW` with stackup/width recommendations).
+1. **CP-SAT Feasibility, Pose Export, Atomic PCB Apply, Cutline & Escape-Ring Capacity (`scripts/unsat_check.py`)**:
+   - Stage-1 pure feasibility (`num_search_workers=1`, conservative `ceil` bounds with rotated bounding boxes) returning `sufficient_conflict_core` on UNSAT (`exit 3`); Stage-2 deterministic pose polish on SAT returning `poses: {ref: {x_mm, y_mm, rotation_deg, side}}`. Rejects `NaN`/`Inf` anywhere in spec (`exit 4`).
+   - `--export-poses <poses.json>` writes solved poses atomically; `--apply-pcb <board.kicad_pcb>` losslessly updates footprint `(at x y rot)` AND rotates KiCad 9/10 board-absolute child `(pad)`/`(property)`/`(fp_text)` angles by `(new_rot - old_rot) % 360`, failing closed (`exit 4`) on side mismatch, missing refs, or failed `kicad-cli` reload.
+   - Enforces physical non-overlap (`internal_clearance_mm >= 0`) inside `rigid_blocks`, clipped union-merged courtyard density pre-gate (`>70%` warn / `>85%` `exit 3`), **Cutline Routing Channel Capacity Gate** (`routing_budget`: `>85%` warn, `>100%` `exit 3 CONGESTION_CUTLINE_OVERFLOW`), and **Fine-Pitch Escape-Ring Gate** (`ESCAPE_RING_OVERFLOW` when component `pin_count`/`signal_pin_count` exceeds perimeter escape channels).
 2. **2D Neumann Green's Function Thermal Surrogate (`scripts/thermal_green2d.py`)**:
    - Computes board hotspot $T_{\text{board}}$ (distinct from junction $T_j = T_{\text{board}} + P \cdot \Psi_{JB}$) using natural convection defaults (`h_top=10, h_bot=8 W/m²K`) and `--layers 2|4|6` (or `board.layers`) copper stackups.
    - Rejects `NaN`/`Inf`, out-of-board sources, `sources=[]`, or non-positive power (`exit 4`) and warns (or fails under `--strict-cooling`) on unbacked $h > 25\;\text{W/(m}^2\cdot\text{K)}$.

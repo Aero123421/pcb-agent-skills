@@ -557,53 +557,69 @@ def validate_parts_lock(
             if fp_pads is None:
                 incomplete.append({"ref": ref, "code": "PACKAGE_SPAN_WITHOUT_FOOTPRINT", "detail": f"Part '{ref}' declares package_span_mm without a parsed footprint_file."})
             else:
-                exp_span = float(entry["package_span_mm"])
-                tol_span = float(entry.get("package_span_tol_mm", 0.60))
-                sx, sy = fp_geom.get("pad_span_x_mm"), fp_geom.get("pad_span_y_mm")
-                cands = [v for v in (sx, sy) if v is not None]
-                if not cands or min(abs(v - exp_span) for v in cands) > tol_span + 1e-6:
-                    violations.append(
-                        {
-                            "ref": ref,
-                            "code": "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
-                            "expected_package_span_mm": exp_span,
-                            "tolerance_mm": tol_span,
-                            "actual_pad_span_mm": [sx, sy],
-                            "detail": (
-                                f"Footprint pad outer span {sx}x{sy} mm on {ref} disagrees with locked "
-                                f"package_span_mm={exp_span:.2f} +/- {tol_span:.2f} mm (check narrow vs wide package variant!)."
-                            ),
-                        }
-                    )
+                try:
+                    exp_span = float(entry["package_span_mm"])
+                    tol_span = float(entry.get("package_span_tol_mm", 0.60))
+                except (TypeError, ValueError, OverflowError):
+                    incomplete.append({"ref": ref, "code": "INVALID_NUMERIC_FIELD", "detail": f"Part '{ref}' has non-numeric package_span_mm={entry['package_span_mm']!r}."})
+                    exp_span = None
+                    tol_span = 0.60
+                if exp_span is not None:
+                    sx, sy = fp_geom.get("pad_span_x_mm"), fp_geom.get("pad_span_y_mm")
+                    cands = [v for v in (sx, sy) if v is not None]
+                    if not cands or min(abs(v - exp_span) for v in cands) > tol_span + 1e-6:
+                        violations.append(
+                            {
+                                "ref": ref,
+                                "code": "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
+                                "expected_package_span_mm": exp_span,
+                                "tolerance_mm": tol_span,
+                                "actual_pad_span_mm": [sx, sy],
+                                "detail": (
+                                    f"Footprint pad outer span {sx}x{sy} mm on {ref} disagrees with locked "
+                                    f"package_span_mm={exp_span:.2f} +/- {tol_span:.2f} mm (check narrow vs wide package variant!)."
+                                ),
+                            }
+                        )
 
         if entry.get("body_width_mm") is not None:
             if fp_pads is None:
                 incomplete.append({"ref": ref, "code": "BODY_WIDTH_WITHOUT_FOOTPRINT", "detail": f"Part '{ref}' declares body_width_mm without a parsed footprint_file."})
             else:
-                exp_bw = float(entry["body_width_mm"])
-                tol_bw = float(entry.get("body_width_tol_mm", 0.50))
-                fw, fh = fp_geom.get("fab_width_mm"), fp_geom.get("fab_height_mm")
-                cands = [v for v in (fw, fh) if v is not None]
-                if not cands:
-                    incomplete.append({"ref": ref, "code": "FOOTPRINT_MISSING_FAB_OUTLINE", "detail": f"Part '{ref}' declares body_width_mm but footprint lacks *.Fab outline."})
-                elif min(abs(v - exp_bw) for v in cands) > tol_bw + 1e-6:
-                    violations.append(
-                        {
-                            "ref": ref,
-                            "code": "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
-                            "expected_body_width_mm": exp_bw,
-                            "tolerance_mm": tol_bw,
-                            "actual_fab_mm": [fw, fh],
-                            "detail": (
-                                f"Footprint *.Fab body {fw}x{fh} mm on {ref} disagrees with locked "
-                                f"body_width_mm={exp_bw:.2f} +/- {tol_bw:.2f} mm."
-                            ),
-                        }
-                    )
+                try:
+                    exp_bw = float(entry["body_width_mm"])
+                    tol_bw = float(entry.get("body_width_tol_mm", 0.50))
+                except (TypeError, ValueError, OverflowError):
+                    incomplete.append({"ref": ref, "code": "INVALID_NUMERIC_FIELD", "detail": f"Part '{ref}' has non-numeric body_width_mm={entry['body_width_mm']!r}."})
+                    exp_bw = None
+                    tol_bw = 0.50
+                if exp_bw is not None:
+                    fw, fh = fp_geom.get("fab_width_mm"), fp_geom.get("fab_height_mm")
+                    cands = [v for v in (fw, fh) if v is not None]
+                    if not cands:
+                        incomplete.append({"ref": ref, "code": "FOOTPRINT_MISSING_FAB_OUTLINE", "detail": f"Part '{ref}' declares body_width_mm but footprint lacks *.Fab outline."})
+                    elif min(abs(v - exp_bw) for v in cands) > tol_bw + 1e-6:
+                        violations.append(
+                            {
+                                "ref": ref,
+                                "code": "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
+                                "expected_body_width_mm": exp_bw,
+                                "tolerance_mm": tol_bw,
+                                "actual_fab_mm": [fw, fh],
+                                "detail": (
+                                    f"Footprint *.Fab body {fw}x{fh} mm on {ref} disagrees with locked "
+                                    f"body_width_mm={exp_bw:.2f} +/- {tol_bw:.2f} mm."
+                                ),
+                            }
+                        )
 
         if entry.get("expected_pin_count") is not None and sym_pins is not None:
-            exp_cnt = int(entry["expected_pin_count"])
-            if len(sym_pins) != exp_cnt:
+            try:
+                exp_cnt = int(entry["expected_pin_count"])
+            except (TypeError, ValueError, OverflowError):
+                incomplete.append({"ref": ref, "code": "INVALID_NUMERIC_FIELD", "detail": f"Part '{ref}' has invalid expected_pin_count={entry['expected_pin_count']!r}."})
+                exp_cnt = None
+            if exp_cnt is not None and len(sym_pins) != exp_cnt:
                 violations.append(
                     {
                         "ref": ref,
@@ -647,7 +663,11 @@ def validate_parts_lock(
             diel = str(entry.get("dielectric") or "").strip().upper()
             role = str(entry.get("role") or "").strip().lower()
             if wv is not None and rv is not None:
-                wv_f, rv_f = float(wv), float(rv)
+                try:
+                    wv_f, rv_f = float(wv), float(rv)
+                except (TypeError, ValueError, OverflowError):
+                    incomplete.append({"ref": ref, "code": "INVALID_NUMERIC_FIELD", "detail": f"Capacitor '{ref}' has non-numeric voltage rating ({wv!r}, {rv!r})."})
+                    wv_f, rv_f = 0.0, 0.0
                 if wv_f > 0:
                     ratio = rv_f / wv_f
                     if ratio < 1.5 - 1e-9:
@@ -927,7 +947,7 @@ def run_self_test() -> int:
         return 0 if ok else 1
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
         description="Validate parts.lock.json (symbol-footprint pin match, LCSC catalog, cap derating)."
     )
@@ -971,6 +991,16 @@ def main() -> int:
         result["symbol_pack"] = pack_out
     print(json.dumps(result, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
 
 
 if __name__ == "__main__":

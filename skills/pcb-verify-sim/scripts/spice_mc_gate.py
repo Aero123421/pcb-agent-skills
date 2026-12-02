@@ -634,9 +634,9 @@ def run_self_test() -> int:
     return 0 if ok else 1
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Seeded ngspice Monte Carlo & opposite-corner verification gate for .sim.json specs."
+        description="Seeded ngspice Monte Carlo & opposite-corner verification gate for .sim.json specs (v5.1)."
     )
     parser.add_argument("--input", type=Path, help="Path to .sim.json specification")
     parser.add_argument("--ngspice", help="Optional explicit ngspice binary path")
@@ -660,6 +660,16 @@ def main() -> int:
     rc, result = run_monte_carlo(spec, ngspice_bin=args.ngspice, timeout_s=args.timeout, strict=args.strict)
     print(json.dumps(result, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
 
 
 if __name__ == "__main__":

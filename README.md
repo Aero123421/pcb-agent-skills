@@ -1,4 +1,4 @@
-# PCB Agent Skills (`pcb-agent-skills` v5.0.0)
+# PCB Agent Skills (`pcb-agent-skills` v5.1.0)
 
 **Full-stack cross-harness (Antigravity / Claude Code / Codex) 0→1 and ECO PCB design, automated staged routing, 5-pillar mechanical EMC/SI auditing, multi-physics simulation (PDN / 3D Thermal FEM / High-Speed EM+Eye), DFM/Gerber geometry, and anti-reward-hacking verification skills for KiCad 9 & 10.**
 
@@ -46,7 +46,18 @@ Different model tiers and reasoning budgets excel at distinct phases of hardware
 
 ## Quick Start (Clean-Clone Path)
 
-### 1. Clone, Install Skills + Portable Helper CLIs, and Check Toolchain
+### 1. Set Up Core Python Dependencies (`requirements.txt`) & System Tools
+Install KiCad 9 or 10 (`kicad-cli` / `kicad10-cli`, both officially supported) and `poppler-utils` (`pdftotext`), plus optional solvers (`ngspice`, `gmsh`, `ElmerSolver`, `lineforge`, `PyBERT` + `scikit-rf` for heavy multi-physics gates):
+```bash
+# Create a dedicated core Python environment for solver/Gerber gates
+python3 -m venv "$HOME/.local/share/pcb-tools/venvs/pcb-py"
+"$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/pip" install -r requirements.txt
+mkdir -p "$HOME/.local/bin"
+ln -sf "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/python" "$HOME/.local/bin/pcb-python"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### 2. Install Skills + Portable Helper CLIs and Check Toolchain
 ```bash
 # Preview actions without touching disk
 ./scripts/install.sh --dry-run
@@ -54,7 +65,7 @@ Different model tiers and reasoning budgets excel at distinct phases of hardware
 # Atomic rollback-safe install of all 4 skills (+ portable jlc-catalog & kicad-sym-pack to ~/.local/bin)
 ./scripts/install.sh --copy --with-tools
 
-# Inspect available binaries, Python packages, and heavy sim solvers (ngspice, gmsh, ElmerSolver, PyBERT)
+# Inspect installed PATH binaries, repo-bundled helpers, Python packages, and heavy sim solvers
 ./scripts/check_toolchain.sh
 ./scripts/check_toolchain.sh --json
 
@@ -63,18 +74,32 @@ jlc-catalog sync
 ```
 *(Global `~/.claude/settings.json` and `~/.codex/config.toml` are never modified. See `skills/pcb-verify-sim/references/HOOKS_AND_CI.md` for project-level `Stop`/`PostToolUse` hooks and Git `pre-commit` recipes.)*
 
-### 2. Run the Self-Contained Automated Evaluation & Multi-Physics Regression Suite
-```bash
-python3 evals/run_skill_eval.py   # or pcb-python evals/run_skill_eval.py
-```
-Runs 23 self-contained positive & negative regression tests (including live `ngspice`, `Gmsh + ElmerSolver`, `lineforge + PyBERT`, `staged_route.py`, `emc_si_gate.py`, and `unsat_check.py` cutline/apply tests) with strict `PASS / FAIL / NOT_RUN / ERROR` reporting (zero skips counted as PASS).
+### Environment Variables & Threat Model
+| Variable | Purpose |
+| :--- | :--- |
+| `PCB_AGENT_MODE=1` | Enables strict anti-tamper enforcement: blocks `--generate-oracle`, `--allow-in-workspace-oracle`, `--allow-writable-oracle`, and `--mode new-audit` downgrade when `PCB_ORACLE_DIR` is set (`exit 5`). |
+| `PCB_ORACLE_DIR` | External read-only (`chmod 555` dir / `chmod 444` JSON) directory holding the sealed baseline oracle for `modify` / `new-sealed` modes. *(Threat model: a same-UID agent can change file permissions; for hard tamper resistance, seal the oracle under a separate UID, read-only bind mount, or CI runner.)* |
+| `PCB_TOOLS_PYTHON` | Explicit Python interpreter override for solver/Gerber gates (falls back to `pcb-python`, then `python3`). |
+| `PCB_KICAD_CLI` | Explicit `kicad10-cli` / `kicad-cli` binary override (KiCad 9.x and 10.x both supported). |
+| `KRT_REPO` | Optional path to KiCadRoutingTools checkout providing `check_complete.py` and `py_router/check_weird.py`. |
+| `PYBERT_PYTHON` | Explicit Python interpreter with `pybert` + `skrf` installed for `em_eye_gate.py`. |
 
-### 3. Verify a 0→1 New Design (`new-audit` Mode — No Pre-Existing Oracle Needed)
+### 3. Run the Self-Contained Automated Evaluation & Multi-Physics Regression Suite
 ```bash
+pcb-python evals/run_skill_eval.py   # or python3 evals/run_skill_eval.py
+```
+Runs self-contained positive & negative regression tests (including live `ngspice`, `Gmsh + ElmerSolver`, `lineforge + PyBERT`, `staged_route.py`, `emc_si_gate.py`, and `unsat_check.py` cutline/escape-ring/apply tests) with strict `PASS / FAIL / NOT_RUN / ERROR` reporting (zero skips counted as PASS).
+
+### 4. Verify a 0→1 New Design (`new-audit` vs Sealed `release`)
+> **Note on Mode × Tier**: `--tier release` enforces the strict invariant `exit 0 ⇔ release_ready=true`. Running `--mode new-audit --tier milestone` validates all local gates (`local_checks_passed=true`, `release_ready=false`, `exit 0`); to reach `release_ready=true` (`exit 0`) under `--tier release`, a human or CI harness must first seal an out-of-workspace read-only oracle (`--mode new-sealed` or `--mode modify`).
+```bash
+# Local 0->1 milestone verification (no pre-sealed oracle required)
 ~/.agents/skills/pcb-verify-sim/scripts/verify.sh \
   --project-dir . \
   --mode new-audit \
-  --tier release \
+  --tier milestone \
+  --placement-dfm \
+  --run-emc --emc-spec verify/emc_spec.json \
   --parts-lock parts.lock.json \
   --fab-gerber fab/board-jlcpcb-gerbers.zip \
   --jlc-order fab/jlc_order_spec.json \
@@ -85,7 +110,7 @@ Runs 23 self-contained positive & negative regression tests (including live `ngs
   --mask-color green
 ```
 
-### 4. Verify an Existing Board / ECO (`modify` Mode with Read-Only External Oracle)
+### 5. Verify an Existing Board / Sealed Release (`modify` Mode with Read-Only External Oracle)
 ```bash
 ORACLE_DIR="$HOME/.local/state/my-board-oracle"
 mkdir -p "$ORACLE_DIR"

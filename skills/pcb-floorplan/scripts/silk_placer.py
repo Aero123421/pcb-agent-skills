@@ -284,9 +284,9 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                         zlayers.add(str(lay_c.items[1]))
                     if lays_c:
                         zlayers |= {str(x) for x in lays_c.items[1:]}
-                    if not zlayers or any(l.startswith("F.") or l.startswith("*") for l in zlayers):
+                    if not zlayers or any(l.startswith("F.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
                         zone_keepouts["F"].append(zbox)
-                    if not zlayers or any(l.startswith("B.") or l.startswith("*") for l in zlayers):
+                    if not zlayers or any(l.startswith("B.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
                         zone_keepouts["B"].append(zbox)
             continue
 
@@ -811,9 +811,9 @@ def run_self_test() -> int:
         return 0 if ok else 1
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v4)."
+        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v5.1)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--apply", action="store_true", help="Reposition colliding silkscreen labels onto 0.1 mm grid")
@@ -833,6 +833,16 @@ def main() -> int:
         rc, res = audit_silkscreen(args.pcb)
     print(json.dumps(res, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_INCOMPLETE
 
 
 if __name__ == "__main__":

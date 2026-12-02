@@ -2,6 +2,36 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [5.1.0] — 2026-12-02 (7-Auditor Hardening, Physical Accuracy & Anti-Tamper Release)
+
+### Fixed (Cross-Cutting Reliability & Anti-Reward-Hacking Hardening)
+- **Universal Exception Safety (All 16 Python CLI Gates)**: Wrapped `main()` entrypoints so uncaught exceptions always emit structured JSON (`{"status": "ERROR", "exit_code": 4, ...}`) and exit `4 (VALIDATION_INCOMPLETE)` instead of colliding with `exit 1 (TOOL_MISSING_FAIL_CLOSED)`.
+- **`pcb-route/scripts/staged_route.py` (Live Autorouting & Rollback Reliability)**:
+  - Replaced `pcbnew.BOARD.Save()` zone refill (which mutated `.kicad_pro` and triggered self-tamper rollback) with non-mutating `kicad-cli pcb drc --refill-zones --save-board`, plus isolated project mirroring (`.kicad_pro` + `.kicad_dru`) for all router candidates and explicit `--project` for `kce` DSN/SES conversion.
+  - Added structural candidate invariant checking (footprints, pads, nets, zones, outline), strict DRC exit-code/schema validation, differential-pair routing support (`--diff-pairs`), default `--keep-vias-off-pads` with `--allow-vippo` override and `--router-arg` passthrough, true work-aware 2-strike anti-churn (`BUDGET_STARVED` vs `CONGESTION_STALL`), `.kicad_dru` creation detection, and atomic `os.replace` rollback with `try/finally` cleanup.
+- **`pcb-route/scripts/emc_si_gate.py` (6-Pillar Mechanical EMC/SI Accuracy)**:
+  - Eliminated vacuous PASS on empty/unrouted boards or missing declared spec nets/refs (`exit 4`), fixed KiCad 9/10 `B.Cu` footprint pad Y-coordinate double-flip, union-deduplicated split-segment broadside overlap areas, made differential-pair coupling symmetric across P/N swap, and added **Pillar 6: Return-Path Detour (`RETURN_PATH_DETOUR`)** checking high-speed traces over reference-plane voids.
+- **`pcb-floorplan/scripts/unsat_check.py` (KiCad 9/10 Child Angles, Escape-Ring & Fail-Closed)**:
+  - Fixed `--apply-pcb` rotation rewriting to update KiCad 9/10 board-absolute child `(pad)`/`(property)`/`(fp_text)` angles by `(new_rot - old_rot) % 360`, added rotated bounding boxes in CP-SAT and cutline checks, added fine-pitch IC local escape-ring capacity gate (`ESCAPE_RING_OVERFLOW`, `exit 3`), failed closed (`exit 4`) on `NaN`/`Inf`, side mismatch, missing refs, or empty `routing_budget`, and fixed non-`ortools` `--self-test` to exit `1 (TOOL_MISSING)` with clean JSON instead of crashing.
+- **`pcb-verify-sim/scripts/pdn_sim_gate.py`, `thermal_3d_fem.py`, `em_eye_gate.py` (Multi-Physics Fail-Open Fixes)**:
+  - `pdn_sim_gate.py`: Enforced load-step timing window inside `sim_duration`, rejected uncovered frequency-band gaps and negative overshoot limits (`exit 4`), added dense local linear re-sweep around anti-resonance peaks (`points_per_decade >= 50`), started transient from DC operating point, and passed `stdin=DEVNULL` + `-n` to `ngspice`.
+  - `thermal_3d_fem.py`: Fixed Gmsh `BooleanFragments` volume classification for centered thermal-via blocks, gated package/hotspot temperatures (`t_pkg_max_c` and `t_global_max`) in addition to board surface, enforced energy-balance error threshold (`> 5%` → `exit 4`), rejected out-of-board thermal vias, and read all VTU pieces/scalar arrays safely.
+  - `em_eye_gate.py`: Replaced self-classified fallback BER with transmitted-bit cross-correlation alignment, enforced Touchstone `f_max >= 2 * f_Nyquist` (`exit 4`), fixed passive skew cascade (unitary/passive S-matrix, singular value `<= 1`), and added automatic sub-100 Mbps causal LTI fallback engine (`--engine auto|pybert|lti`).
+- **`pcb-verify-sim/scripts/sentinel_drc.py` & `verify.sh`**:
+  - Separated user `.kicad_dru` syntax/expression errors (`USER_DRU_PARSE_ERROR`, `exit 4`, with stderr line & remediation hint) from KiCad #23339 sentinel failures.
+  - Extended oracle anti-tamper to `.kicad_pro` ERC severities (`pro_erc_severity_downgraded`) and ERC exclusions (`erc_exclusions_exceeded`); fixed backup-directory filtering to inspect project-relative paths.
+  - Enforced `PCB_AGENT_MODE=1` (blocks `--mode new-audit` downgrade with `PCB_ORACLE_DIR` and oracle relaxation flags with `exit 5`) and `--tier release` invariants (blocks `--board-only`/`--skip-erc`/oracle relaxation with `exit 5`; guarantees `exit 0 <=> release_ready=true`); rejected empty ERC `{"sheets": []}` (`exit 4`).
+- **`pcb-verify-sim/scripts/quarantine_review.py`**:
+  - Inverted denylist to a **strict heuristic-only allowlist** (`WAIVABLE_HEURISTIC_ALLOWLIST`); prioritized semantic `kind`/`code`/`rule_id`/`type` over user DRU `rule` names; blocked catchall regexes (`^`, `.`, `.*`) via canary probing (`exit 5`); propagated upstream `4`/`5`/`6` statuses and `confirmations_required` without laundering.
+- **`pcb-verify-sim/scripts/fab_geometry_gate.py`**:
+  - Rejected copper-less (`Edge.Cuts`-only) Gerber ZIPs (`FAB_PACKAGE_NO_COPPER_LAYERS`, `exit 4`) and added Gerber + drill **floating outer-layer copper pour island detection (`FLOATING_COPPER_POUR_ISLAND`, `exit 3`)**.
+- **Other Gates, Clean-Clone Setup & Docs**:
+  - `placement_dfm_gate.py`: Rejected 0-component empty PCBs (`EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS`, `exit 4`).
+  - `silk_placer.py`: Added `F&B.Cu` keepout-zone support.
+  - `extract_datasheet_facts.py` & `parts_lock.py`: Added multi-line `R_thetaJA`/`R_thetaJC` `°C/W` table extraction, fixed `rev` footer false-exclusion, added `pdftotext` timeout, and caught non-numeric lock fields as `exit 4`.
+  - `scripts/check_toolchain.sh`: Removed repo `scripts/` `PATH` injection, separated `bundled_in_repo` diagnostics, and reported `kicad_version` + `supported_kicad_versions: ["9.x", "10.x"]`.
+  - Added `requirements.txt`, updated `README.md` (clean-clone venv setup, environment variables, threat model, Mode × Tier table), replaced fixed minute targets in `pcb-schematic-datasheet/SKILL.md` with budget-percentage guidance, and expanded `evals/run_skill_eval.py` to **27 regression cases**.
+
 ## [5.0.0] — 2026-12-02 (Full-Stack Multi-Physics & Automated Routing Edition)
 
 ### Added (Full-Stack Routing, Mechanical EMC/SI, Cutline Capacity & 3 Multi-Physics Sim Gates)

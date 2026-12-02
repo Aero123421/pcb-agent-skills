@@ -40,7 +40,9 @@ FORBIDDEN_CLI_PATTERNS = [
 
 FORBIDDEN_OVERFIT_PATTERN = re.compile(
     r"\b(?:KGuard|Flux65|Servo48|Solstice|PD65|ISO1042|ISOW1044|ESP32|MAX809|"
-    r"TPS25763|STM32G431|TPS54302|AP63200|NINA-B301|DRV8323|SX1262|UCC12050|TPS55289)\b",
+    r"PocketScope|PowerAnalyzer|Vector48|QwiicHub|Gateway485|PackGuard|"
+    r"TPS25763|STM32G431|TPS54302|AP63200|AP63203|NINA-B301|DRV8323|SX1262|"
+    r"UCC12050|TPS55289|INA240|AD9288|W25Q16|RP2040|AP2112)\b",
     re.IGNORECASE,
 )
 
@@ -153,6 +155,7 @@ def _check_yaml_cli_overfit(skills_root: Path) -> dict[str, Any]:
             REPO_ROOT / "README.md",
             REPO_ROOT / "CONTRIBUTING.md",
             REPO_ROOT / "CHANGELOG.md",
+            REPO_ROOT / "requirements.txt",
             REPO_ROOT / "scripts/install.sh",
             REPO_ROOT / "scripts/check_toolchain.sh",
             REPO_ROOT / "scripts/jlc-catalog",
@@ -255,6 +258,9 @@ def _write_minimal_project(proj_dir: Path) -> tuple[Path, Path]:
         '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net "VDD"))\n'
         '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "GND"))\n'
         '  )\n'
+        '  (net 1 "VDD")\n'
+        '  (net 2 "GND")\n'
+        '  (segment (start 14.2 15) (end 12.0 15) (width 0.25) (layer "F.Cu") (net 1))\n'
         ')\n',
         encoding="utf-8",
     )
@@ -707,9 +713,11 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             and j.get("bad_rc") == 3
             and j.get("slot_and_small_drill_ok_rc") == 0
             and j.get("slot_and_small_drill_thin_rc") == 3
+            and j.get("edge_only_no_copper_rc") == 4
+            and j.get("floating_island_rc") == 3
         )
-        return _case("11_fab_geometry_v41_polygon_slot_zone_lpc", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("11_fab_geometry_v41_polygon_slot_zone_lpc", c11)
+        return _case("11_fab_geometry_v51_polygon_slot_zone_lpc_and_islands", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("11_fab_geometry_v51_polygon_slot_zone_lpc_and_islands", c11)
 
     # 12. quarantine_review.py v4.1 (P0-7: ALL emitted hard IDs + multi-array report traversal!)
     def c12():
@@ -756,11 +764,12 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         ok = (
             rc_st == 0
             and all(v == 5 for v in tamper_rcs.values())
-            and rc_m == 3
+            and rc_m == 5
             and mj.get("counts", {}).get("confirmed") == 3
+            and mj.get("counts", {}).get("tamper") == 1
         )
-        return _case("12_quarantine_review_v5_multi_array_and_hard_ids", "PASS" if ok else "FAIL", dt1 + dt_extra, {"self_test_rc": rc_st, "tamper_rcs": tamper_rcs, "multi_array_rc": rc_m, "multi_confirmed": mj.get("counts", {}).get("confirmed")})
-    run_isolated("12_quarantine_review_v5_multi_array_and_hard_ids", c12)
+        return _case("12_quarantine_review_v51_multi_array_and_tamper_rc5", "PASS" if ok else "FAIL", dt1 + dt_extra, {"self_test_rc": rc_st, "tamper_rcs": tamper_rcs, "multi_array_rc": rc_m, "multi_confirmed": mj.get("counts", {}).get("confirmed")})
+    run_isolated("12_quarantine_review_v51_multi_array_and_tamper_rc5", c12)
 
     # 13. spice_mc_gate.py v4.1 (P0-8: directive sanitization, separated MC denominator, k=6 --strict -> 4)
     def c13():
@@ -1103,23 +1112,23 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             return _case("17_portable_bundled_clis_jlc_catalog_and_sym_pack", "PASS" if ok else "FAIL", time.monotonic() - t0, {"jlc_sync_rc": rc_sync, "jlc_search_count": sj.get("result_count"), "sym_pack_order": pj.get("emitted_order"), "sym_collision_rc": rc_coll})
     run_isolated("17_portable_bundled_clis_jlc_catalog_and_sym_pack", c17)
 
-    # 18. staged_route.py v5 (happy path refill+save, .kicad_pro tamper exit 5, 2-strike anti-churn, corrupt rollback)
+    # 18. staged_route.py v5.1 (10/10 adversarial tests: refill+save, .kicad_pro/.kicad_dru tamper, invariants, diff pairs, 2-strike, rollback)
     def c18():
         rc, out, _, dt = _run([py, str(s_route), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
-        ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 4
-        return _case("18_staged_route_v5_tamper_antichurn_refill_rollback", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
-    run_isolated("18_staged_route_v5_tamper_antichurn_refill_rollback", c18)
+        ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 10
+        return _case("18_staged_route_v51_adversarial_suite", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
+    run_isolated("18_staged_route_v51_adversarial_suite", c18)
 
-    # 19. emc_si_gate.py v5 (mechanical 5-pillar PASS + 10 injected defect FAIL tests)
+    # 19. emc_si_gate.py v5.1 (23/23 adversarial tests: 6 pillars incl return-path detour, B.Cu coords, empty/unrouted reject)
     def c19():
         rc, out, _, dt = _run([py, str(s_emc), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
-        ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 11
-        return _case("19_emc_si_gate_v5_five_pillar_mechanical", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
-    run_isolated("19_emc_si_gate_v5_five_pillar_mechanical", c19)
+        ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 23
+        return _case("19_emc_si_gate_v51_six_pillar_adversarial", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
+    run_isolated("19_emc_si_gate_v51_six_pillar_adversarial", c19)
 
-    # 20. pdn_sim_gate.py v5 (live ngspice PDN AC Z(f) + load-step transient PASS/VIOLATION/INCOMPLETE)
+    # 20. pdn_sim_gate.py v5.1 (7 live ngspice cases: healthy, violating, empty, step-after-duration, neg-overshoot, band-gap, sharp antiresonance)
     def c20():
         rc, out, _, dt = _run([py, str(s_pdn), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
@@ -1127,14 +1136,17 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         ok = (
             rc == 0
             and j.get("self_test") == "PASS"
+            and len(cs) >= 7
             and cs.get("healthy_pdn", {}).get("actual_rc") == 0
             and cs.get("violating_pdn", {}).get("actual_rc") == 3
             and cs.get("invalid_empty_caps", {}).get("actual_rc") == 4
+            and cs.get("step_after_duration_rejected", {}).get("actual_rc") == 4
+            and cs.get("sharp_antiresonance_captured", {}).get("actual_rc") == 3
         )
-        return _case("20_pdn_sim_gate_v5_live_ngspice", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("20_pdn_sim_gate_v5_live_ngspice", c20)
+        return _case("20_pdn_sim_gate_v51_live_ngspice", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("20_pdn_sim_gate_v51_live_ngspice", c20)
 
-    # 21. thermal_3d_fem.py v5 (live Gmsh + ElmerSolver 3D orthotropic FEM PASS/VIOLATION/INCOMPLETE)
+    # 21. thermal_3d_fem.py v5.1 (7 live Gmsh + ElmerSolver cases: centered-via, overtemp, 150C pkg on cool PCB, 100% energy err, NaN, empty, OOB via)
     def c21():
         rc, out, _, dt = _run([py, str(s_t3d), "--self-test"], timeout=180)
         j = json.loads(out) if out.strip().startswith("{") else {}
@@ -1142,15 +1154,19 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         ok = (
             rc == 0
             and j.get("self_test") == "PASS"
-            and cs.get("normal_3d_fem", {}).get("actual_rc") == 0
+            and len(cs) >= 7
+            and cs.get("normal_3d_fem_centered_via", {}).get("actual_rc") == 0
             and cs.get("overtemp_3d_fem", {}).get("actual_rc") == 3
+            and cs.get("hot_150c_pkg_cool_pcb_caught", {}).get("actual_rc") == 3
+            and cs.get("energy_balance_100pct_err_rejected", {}).get("actual_rc") == 4
             and cs.get("nan_rejected", {}).get("actual_rc") == 4
             and cs.get("empty_sources_rejected", {}).get("actual_rc") == 4
+            and cs.get("out_of_board_via_rejected", {}).get("actual_rc") == 4
         )
-        return _case("21_thermal_3d_fem_v5_live_gmsh_elmer", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("21_thermal_3d_fem_v5_live_gmsh_elmer", c21)
+        return _case("21_thermal_3d_fem_v51_live_gmsh_elmer", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("21_thermal_3d_fem_v51_live_gmsh_elmer", c21)
 
-    # 22. em_eye_gate.py v5 (live lineforge + PyBERT clean 480Mbps PASS / degraded 5Gbps VIOLATION / NaN INCOMPLETE)
+    # 22. em_eye_gate.py v5.1 (7 live lineforge + PyBERT + sub-100Mbps LTI cases: passivity, true BER, low-fmax reject, NaN)
     def c22():
         rc, out, _, dt = _run([py, str(s_eye), "--self-test"], timeout=180)
         j = json.loads(out) if out.strip().startswith("{") else {}
@@ -1158,63 +1174,212 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         ok = (
             rc == 0
             and j.get("self_test") == "PASS"
-            and cs.get("clean_480mbps_channel", {}).get("actual_rc") == 0
-            and cs.get("degraded_5gbps_channel", {}).get("actual_rc") == 3
+            and len(cs) >= 7
+            and cs.get("clean_480mbps_pybert", {}).get("actual_rc") == 0
+            and cs.get("degraded_5gbps_pybert", {}).get("actual_rc") == 3
+            and cs.get("sub100m_12mbps_auto_lti", {}).get("actual_rc") == 0
+            and cs.get("passivity_skew_check", {}).get("pass") is True
+            and cs.get("closed_eye_true_ber", {}).get("pass") is True
+            and cs.get("touchstone_low_fmax_rejected", {}).get("actual_rc") == 4
             and cs.get("nan_rejected", {}).get("actual_rc") == 4
         )
-        return _case("22_em_eye_gate_v5_live_lineforge_pybert", "PASS" if ok else "FAIL", dt, j)
-    run_isolated("22_em_eye_gate_v5_live_lineforge_pybert", c22)
+        return _case("22_em_eye_gate_v51_live_lineforge_pybert_lti", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("22_em_eye_gate_v51_live_lineforge_pybert_lti", c22)
 
-    # 23. verify.sh --run-emc integration (clean -> 0, injected SW_NODE_TOO_LONG -> exit 3 DESIGN_VIOLATION!)
+    # 23. verify.sh --run-emc --emc-spec integration (missing net -> 4, short SW -> 0, long SW -> 3 DESIGN_VIOLATION!)
     def c23():
         t0 = time.monotonic()
-        with tempfile.TemporaryDirectory(prefix="eval_v5_ver_emc_") as td:
+        with tempfile.TemporaryDirectory(prefix="eval_v51_ver_emc_") as td:
             tmp = Path(td)
             proj = tmp / "emc_proj"
             pcb, _ = _write_minimal_project(proj)
             mock_ok = tmp / "mock_kicad"
             _write_mock_kicad_cli(mock_ok, "ok")
 
-            # Clean board with --run-emc and --emc-spec -> rc 0, emc_si PASS
             emc_spec = tmp / "emc_spec.json"
             emc_spec.write_text(
                 json.dumps({"switching_nets": [{"net": "SW_BUCK", "max_len_mm": 15.0}]}),
                 encoding="utf-8",
             )
+            # 23a. Missing declared SW_BUCK net MUST fail closed (exit 4), never vacuous PASS!
+            rc_missing, _, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "fast", "--run-emc", "--emc-spec", str(emc_spec)],
+                env={"PCB_KICAD_CLI": str(mock_ok)},
+            )
+            # 23b. Short 5 mm SW_BUCK trace (<= 15 mm limit) -> rc 0, emc_si PASS
+            base_txt = pcb.read_text(encoding="utf-8")
+            short_sw = '  (net 5 "SW_BUCK")\n  (segment (start 2 2) (end 7 2) (width 0.4) (layer "F.Cu") (net 5))\n)\n'
+            pcb.write_text(base_txt.rsplit(")", 1)[0] + short_sw, encoding="utf-8")
             rc_ok, out_ok, _, _ = _run(
                 [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "fast", "--run-emc", "--emc-spec", str(emc_spec)],
                 env={"PCB_KICAD_CLI": str(mock_ok)},
             )
             j_ok = json.loads(out_ok) if out_ok.strip().startswith("{") else {}
 
-            # Inject a 30 mm long SW_BUCK trace (>15 mm limit) into PCB -> verify.sh --run-emc MUST exit 3!
-            txt = pcb.read_text(encoding="utf-8")
-            sw_seg = '  (net 5 "SW_BUCK")\n  (segment (start 2 2) (end 32 2) (width 0.4) (layer "F.Cu") (net 5))\n)\n'
-            pcb.write_text(txt.rsplit(")", 1)[0] + sw_seg, encoding="utf-8")
+            # 23c. Long 30 mm SW_BUCK trace (>15 mm limit) -> verify.sh --run-emc MUST exit 3!
+            long_sw = '  (net 5 "SW_BUCK")\n  (segment (start 2 2) (end 32 2) (width 0.4) (layer "F.Cu") (net 5))\n)\n'
+            pcb.write_text(base_txt.rsplit(")", 1)[0] + long_sw, encoding="utf-8")
             rc_bad, out_bad, _, _ = _run(
                 [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "fast", "--run-emc", "--emc-spec", str(emc_spec)],
                 env={"PCB_KICAD_CLI": str(mock_ok)},
             )
             j_bad = json.loads(out_bad) if out_bad.strip().startswith("{") else {}
             ok = (
-                rc_ok == 0
+                rc_missing == 4
+                and rc_ok == 0
                 and j_ok.get("stages", {}).get("emc_si", {}).get("status") == "PASS"
                 and rc_bad == 3
                 and j_bad.get("stages", {}).get("emc_si", {}).get("status") == "DESIGN_VIOLATION"
             )
             return _case(
-                "23_verify_sh_v5_run_emc_integration",
+                "23_verify_sh_v51_run_emc_integration",
                 "PASS" if ok else "FAIL",
                 time.monotonic() - t0,
-                {"clean_rc": rc_ok, "injected_sw_rc": rc_bad, "emc_bad_status": j_bad.get("stages", {}).get("emc_si", {}).get("status")},
+                {"missing_net_rc": rc_missing, "clean_rc": rc_ok, "injected_sw_rc": rc_bad, "emc_bad_status": j_bad.get("stages", {}).get("emc_si", {}).get("status")},
             )
-    run_isolated("23_verify_sh_v5_run_emc_integration", c23)
+    run_isolated("23_verify_sh_v51_run_emc_integration", c23)
+
+    # 24. unsat_check.py v5.1 non-ortools clean JSON exit 1 (never KeyError traceback)
+    def c24():
+        t0 = time.monotonic()
+        sys_py = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else shutil.which("python3") or sys.executable
+        # Probe whether sys_py lacks ortools
+        rc_probe, _, _, _ = _run([sys_py, "-c", "import ortools"])
+        if rc_probe != 0:
+            rc_no, out_no, _, _ = _run([sys_py, str(s_unsat), "--self-test"])
+            j_no = json.loads(out_no) if out_no.strip().startswith("{") else {}
+            ok = rc_no == 1 and j_no.get("self_test") == "TOOL_MISSING" and j_no.get("exit_code") == 1
+            detail = {"tested_with": sys_py, "rc": rc_no, "status": j_no.get("status"), "self_test": j_no.get("self_test")}
+        else:
+            # If system python also has ortools, mock ortools absence in-process cleanly
+            code = (
+                "import sys, importlib.util; sys.modules['ortools']=None; sys.modules['ortools.sat']=None; "
+                "sys.modules['ortools.sat.python']=None; "
+                f"spec=importlib.util.spec_from_file_location('uc', {str(s_unsat)!r}); "
+                "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); sys.exit(m.run_self_test())"
+            )
+            rc_no, out_no, _, _ = _run([py, "-c", code])
+            j_no = json.loads(out_no) if out_no.strip().startswith("{") else {}
+            ok = rc_no == 1 and j_no.get("self_test") == "TOOL_MISSING"
+            detail = {"tested_with": "mock_no_ortools", "rc": rc_no, "self_test": j_no.get("self_test")}
+        return _case("24_unsat_check_v51_non_ortools_clean_json_rc1", "PASS" if ok else "FAIL", time.monotonic() - t0, detail)
+    run_isolated("24_unsat_check_v51_non_ortools_clean_json_rc1", c24)
+
+    # 25. verify.sh v5.1 PCB_AGENT_MODE=1 tamper block + --tier release --board-only block + release_ready invariant + empty ERC reject
+    def c25():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v51_ver_sec_") as td:
+            tmp = Path(td)
+            proj = tmp / "sec_proj"
+            _write_minimal_project(proj)
+            mock_empty_erc = tmp / "mock_empty_erc"
+            mock_empty_erc.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "out = Path(args[args.index('--output') + 1])\n"
+                "if 'erc' in args:\n"
+                "    out.write_text(json.dumps({'sheets': []}), encoding='utf-8')\n"
+                "else:\n"
+                "    out.write_text(json.dumps({'violations': [{'rule': '__sentinel_dru_track_width_check__', 'severity': 'error'}]}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            mock_empty_erc.chmod(0o755)
+
+            rc_ag_down, _, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "fast"],
+                env={"PCB_AGENT_MODE": "1", "PCB_ORACLE_DIR": str(tmp)},
+            )
+            rc_ag_wr, _, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "fast", "--allow-writable-oracle"],
+                env={"PCB_AGENT_MODE": "1"},
+            )
+            rc_rel_bo, _, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--board-only"],
+            )
+            rc_empty_erc, out_empty_erc, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "fast"],
+                env={"PCB_KICAD_CLI": str(mock_empty_erc)},
+            )
+            je = json.loads(out_empty_erc) if out_empty_erc.strip().startswith("{") else {}
+            ok = (
+                rc_ag_down == 5
+                and rc_ag_wr == 5
+                and rc_rel_bo == 5
+                and rc_empty_erc == 4
+                and je.get("stages", {}).get("schematic_erc", {}).get("reason") == "EMPTY_ERC_SHEETS"
+            )
+            return _case(
+                "25_verify_sh_v51_agent_mode_release_tamper_and_empty_erc",
+                "PASS" if ok else "FAIL",
+                time.monotonic() - t0,
+                {
+                    "agent_downgrade_rc": rc_ag_down,
+                    "agent_writable_rc": rc_ag_wr,
+                    "release_board_only_rc": rc_rel_bo,
+                    "empty_erc_rc": rc_empty_erc,
+                    "empty_erc_reason": je.get("stages", {}).get("schematic_erc", {}).get("reason"),
+                },
+            )
+    run_isolated("25_verify_sh_v51_agent_mode_release_tamper_and_empty_erc", c25)
+
+    # 26. quarantine_review.py v5.1 strict heuristic allowlist + canary regex + upstream 4/5/6 propagation
+    def c26():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v51_quar_sec_") as td:
+            tmp = Path(td)
+            rep_t = tmp / "tamper.json"
+            rep_t.write_text(json.dumps({"tamper_findings": [{"kind": "dru_constraint_relaxed", "rule": "custom_hv"}]}), encoding="utf-8")
+            w_custom = tmp / "w_custom.json"
+            w_custom.write_text(json.dumps([{"rule_id": "custom_hv", "target_pattern": "custom_hv", "reason": "trying to waive custom rule", "evidence": "self-signed-1234"}]), encoding="utf-8")
+            rc_waive_custom, _, _, _ = _run([py, str(s_quar), "--input", str(rep_t), "--waivers", str(w_custom)])
+
+            rep_conf = tmp / "conf.json"
+            rep_conf.write_text(json.dumps({"status": "EXTERNAL_CONFIRMATION", "violations": [], "confirmations_required": [{"code": "CPL_ROTATION_SIGNOFF_PENDING", "detail": "confirm 3D"}]}), encoding="utf-8")
+            rc_conf, _, _, _ = _run([py, str(s_quar), "--input", str(rep_conf)])
+
+            rep_inc = tmp / "inc.json"
+            rep_inc.write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "violations": [], "error": "missing outline"}), encoding="utf-8")
+            rc_inc, _, _, _ = _run([py, str(s_quar), "--input", str(rep_inc)])
+
+            ok = rc_waive_custom == 5 and rc_conf == 6 and rc_inc == 4
+            return _case(
+                "26_quarantine_v51_strict_allowlist_and_upstream_propagation",
+                "PASS" if ok else "FAIL",
+                time.monotonic() - t0,
+                {"waive_non_allowlisted_rc": rc_waive_custom, "upstream_conf_rc": rc_conf, "upstream_incomplete_rc": rc_inc},
+            )
+    run_isolated("26_quarantine_v51_strict_allowlist_and_upstream_propagation", c26)
+
+    # 27. Static syntax hygiene (py_compile all .py + bash -n all .sh under skills_root & repo scripts)
+    def c27():
+        t0 = time.monotonic()
+        py_files = sorted(skills_root.rglob("*.py"))
+        sh_files = sorted(skills_root.rglob("*.sh"))
+        if skills_root.resolve() == REPO_SKILLS_DEFAULT.resolve():
+            py_files += [REPO_ROOT / "evals/run_skill_eval.py", REPO_ROOT / "scripts/jlc-catalog", REPO_ROOT / "scripts/kicad-sym-pack"]
+            sh_files += [REPO_ROOT / "scripts/install.sh", REPO_ROOT / "scripts/check_toolchain.sh"]
+        rc_py, _, err_py, _ = _run([py, "-m", "py_compile", *[str(p) for p in py_files]])
+        rc_sh = 0
+        sh_errs = []
+        for sf in sh_files:
+            r, _, e, _ = _run(["bash", "-n", str(sf)])
+            if r != 0:
+                rc_sh = r
+                sh_errs.append(f"{sf.name}: {e.strip()}")
+        ok = rc_py == 0 and rc_sh == 0
+        return _case(
+            "27_static_py_compile_and_bash_n_hygiene",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {"py_files_checked": len(py_files), "sh_files_checked": len(sh_files), "py_rc": rc_py, "sh_rc": rc_sh, "py_err": err_py[:200], "sh_errs": sh_errs},
+        )
+    run_isolated("27_static_py_compile_and_bash_n_hygiene", c27)
 
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v5.0-eval",
+        "suite": "pcb-agent-skills-v5.1-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,

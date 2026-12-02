@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""General-purpose 3D orthotropic PCB thermal FEM runner via Gmsh + ElmerSolver (v5).
+"""General-purpose 3D orthotropic PCB thermal FEM runner via Gmsh + ElmerSolver (v5.1).
 
 Accepts the same JSON schema as thermal_green2d.py (board + sources) plus optional
-3D extensions (`packages`, `thermal_vias`, `mesh`). Automatically builds a conformal
-OpenCASCADE 3D tetrahedral mesh in Gmsh, converts via ElmerGrid, solves steady-state
-anisotropic heat conduction with Robin convection boundaries in ElmerSolver, extracts
-top/bottom/package peak temperatures directly from VTU output, and verifies energy balance.
+3D extensions (`packages`, `thermal_vias`, `mesh`). Builds a conformal OpenCASCADE
+3D tetrahedral mesh in Gmsh using BooleanDifference + BooleanFragments with exact
+volume-containment classification and local Box refinement around heat sources,
+solves steady-state anisotropic heat conduction with Robin convection boundaries in
+ElmerSolver, parses all VTU pieces, gates BOTH board and package peak temperatures,
+and enforces exact FEM boundary-integral energy conservation (<5% default).
 
 Semantic exit codes:
-    0 = PASS (all sources and board surfaces within temperature limits)
+    0 = PASS (all sources, packages, board surfaces, and energy balance within limits)
     1 = TOOL_MISSING (gmsh, ElmerGrid, or ElmerSolver not found)
-    3 = DESIGN_VIOLATION (board or package temperature limit exceeded)
-    4 = VALIDATION_INCOMPLETE (empty sources, NaN/invalid inputs, unbacked high h under --strict-cooling, or solver failure)
+    3 = DESIGN_VIOLATION (board or package/junction temperature limit exceeded)
+    4 = VALIDATION_INCOMPLETE / SOLVER_ACCURACY_FAIL / INTERNAL_ERROR
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ K_FR4_W_MK = 0.30
 K_CU_W_MK = 385.0
 K_PKG_DEFAULT_W_MK = 1.50
 NATURAL_CONVECTION_WARN_LIMIT = 25.0
+DEFAULT_MAX_ENERGY_ERR_PCT = 5.0
 
 DEFAULT_STACKUPS: dict[int, list[dict[str, float]]] = {
     2: [
@@ -60,25 +63,35 @@ DEFAULT_STACKUPS: dict[int, list[dict[str, float]]] = {
 }
 
 
-def _finite_pos(val: Any) -> float | None:
+def _finite(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
     try:
         f = float(val)
-        return f if (math.isfinite(f) and f > 0.0) else None
-    except (TypeError, ValueError):
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _finite_pos(val: Any) -> float | None:
+    f = _finite(val)
+    return f if (f is not None and f > 0.0) else None
 
 
 def _finite_nonneg(val: Any) -> float | None:
-    try:
-        f = float(val)
-        return f if (math.isfinite(f) and f >= 0.0) else None
-    except (TypeError, ValueError):
+    f = _finite(val)
+    return f if (f is not None and f >= 0.0) else None
+
+
+def _strict_int(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int):
         return None
+    return val
 
 
 def find_fem_tools() -> tuple[dict[str, str], list[str]]:
-    bins = {}
-    missing = []
+    bins: dict[str, str] = {}
+    missing: list[str] = []
     for name in ("gmsh", "ElmerGrid", "ElmerSolver"):
         found = shutil.which(name)
         if found:
@@ -88,32 +101,36 @@ def find_fem_tools() -> tuple[dict[str, str], list[str]]:
     return bins, missing
 
 
-def compute_orthotropic_k(board: dict[str, Any]) -> tuple[float, float, dict[str, Any]]:
-    """Compute effective in-plane k_xy and through-plane k_z from PCB copper stackup."""
-    t_mm = float(board.get("thickness_mm", 1.6))
+def compute_orthotropic_k(board: dict[str, Any]) -> tuple[float, float, float, dict[str, Any]]:
+    """Compute effective in-plane k_xy, through-plane k_z, and k_cu from PCB stackup."""
+    t_mm = _finite_pos(board.get("thickness_mm", 1.6))
+    k_cu = _finite_pos(board.get("k_cu_W_mK", K_CU_W_MK))
+    k_fr4 = _finite_pos(board.get("k_fr4_W_mK", K_FR4_W_MK))
+    if t_mm is None or k_cu is None or k_fr4 is None:
+        raise ValueError("thickness_mm, k_cu_W_mK, and k_fr4_W_mK must be finite positive.")
     t_m = t_mm * 1e-3
-    k_cu = float(board.get("k_cu_W_mK", K_CU_W_MK))
-    k_fr4 = float(board.get("k_fr4_W_mK", K_FR4_W_MK))
-    if not (math.isfinite(k_cu) and k_cu > 0 and math.isfinite(k_fr4) and k_fr4 > 0):
-        raise ValueError("k_cu_W_mK and k_fr4_W_mK must be finite positive.")
 
-    if "k_xy_W_mK" in board and "k_z_W_mK" in board:
-        kxy = float(board["k_xy_W_mK"])
-        kz = float(board["k_z_W_mK"])
-        if not (math.isfinite(kxy) and kxy > 0 and math.isfinite(kz) and kz > 0):
+    has_kxy = "k_xy_W_mK" in board and board["k_xy_W_mK"] is not None
+    has_kz = "k_z_W_mK" in board and board["k_z_W_mK"] is not None
+    if has_kxy != has_kz:
+        raise ValueError("Specify both k_xy_W_mK and k_z_W_mK together (not only one).")
+    if has_kxy and has_kz:
+        kxy = _finite_pos(board["k_xy_W_mK"])
+        kz = _finite_pos(board["k_z_W_mK"])
+        if kxy is None or kz is None:
             raise ValueError("k_xy_W_mK and k_z_W_mK must be finite positive.")
-        return kxy, kz, {"stackup_source": "explicit_orthotropic"}
+        return kxy, kz, k_cu, {"stackup_source": "explicit_orthotropic"}
 
-    if "copper_layers" in board:
+    if "copper_layers" in board and board["copper_layers"] is not None:
         cu_layers = board["copper_layers"]
         if not isinstance(cu_layers, list) or not cu_layers:
             raise ValueError("board.copper_layers must be a non-empty list.")
         src_tag = "explicit_copper_layers"
         n_layers = len(cu_layers)
     else:
-        n_layers = int(board.get("layers", 4))
-        if n_layers not in DEFAULT_STACKUPS:
-            raise ValueError(f"Unsupported default layers={n_layers}; pass 2/4/6 or explicit copper_layers.")
+        n_layers = _strict_int(board.get("layers", 4))
+        if n_layers is None or n_layers not in DEFAULT_STACKUPS:
+            raise ValueError(f"Unsupported default layers={board.get('layers')!r}; pass integer 2/4/6 or explicit copper_layers.")
         cu_layers = DEFAULT_STACKUPS[n_layers]
         src_tag = f"default_{n_layers}L"
 
@@ -121,10 +138,12 @@ def compute_orthotropic_k(board: dict[str, Any]) -> tuple[float, float, dict[str
     cu_eff_m = 0.0
     r_z_sum = 0.0
     for idx, layer in enumerate(cu_layers):
-        t_um = float(layer.get("thickness_um", 35.0))
-        cov = float(layer.get("coverage", 0.5))
-        if not (math.isfinite(t_um) and t_um >= 0.0 and math.isfinite(cov) and 0.0 <= cov <= 1.0):
-            raise ValueError(f"Invalid copper_layers[{idx}]: thickness_um={t_um}, coverage={cov}")
+        if not isinstance(layer, dict):
+            raise ValueError(f"copper_layers[{idx}] must be an object.")
+        t_um = _finite_nonneg(layer.get("thickness_um", 35.0))
+        cov = _finite_nonneg(layer.get("coverage", 0.5))
+        if t_um is None or cov is None or cov > 1.0:
+            raise ValueError(f"Invalid copper_layers[{idx}]: thickness_um={layer.get('thickness_um')}, coverage={layer.get('coverage')}")
         t_cu = t_um * 1e-6
         cu_raw_m += t_cu
         cu_eff_m += t_cu * cov
@@ -133,12 +152,23 @@ def compute_orthotropic_k(board: dict[str, Any]) -> tuple[float, float, dict[str
 
     if cu_raw_m > t_m + 1e-9:
         raise ValueError("Total copper thickness exceeds board thickness.")
-    fr4_m = max(0.0, t_m - cu_raw_m)
-    r_z_sum += fr4_m / k_fr4
+    fr4_z_m = max(0.0, t_m - cu_raw_m)
+    r_z_sum += fr4_z_m / k_fr4
 
-    k_xy = (k_cu * cu_eff_m + k_fr4 * fr4_m) / t_m
+    # Exact in-plane rule of mixtures: non-copper fraction of copper layers is FR4 resin
+    fr4_eff_m = max(0.0, t_m - cu_eff_m)
+    k_xy = (k_cu * cu_eff_m + k_fr4 * fr4_eff_m) / t_m
     k_z = t_m / max(r_z_sum, 1e-12)
-    return k_xy, k_z, {"stackup_source": src_tag, "layers": n_layers, "k_xy_W_mK": round(k_xy, 3), "k_z_W_mK": round(k_z, 4)}
+    return k_xy, k_z, k_cu, {"stackup_source": src_tag, "layers": n_layers, "k_xy_W_mK": round(k_xy, 3), "k_z_W_mK": round(k_z, 4)}
+
+
+def _boxes_overlap(a: dict[str, Any], b: dict[str, Any], margin: float = 1e-4) -> bool:
+    return not (
+        a["x1_mm"] <= b["x0_mm"] + margin
+        or b["x1_mm"] <= a["x0_mm"] + margin
+        or a["y1_mm"] <= b["y0_mm"] + margin
+        or b["y1_mm"] <= a["y0_mm"] + margin
+    )
 
 
 def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dict[str, Any] | None, str | None, list[str]]:
@@ -161,17 +191,21 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
     h_bot = _finite_pos(h_bot_raw)
     if None in (lx, ly, t_mm, h_top, h_bot):
         return None, "Board width_mm, height_mm, thickness_mm, h_top_W_m2K, h_bot_W_m2K must be finite positive.", warnings
-    assert lx and ly and t_mm and h_top and h_bot
+    assert lx is not None and ly is not None and t_mm is not None and h_top is not None and h_bot is not None
 
-    try:
-        t_amb = float(b.get("t_ambient_c", 25.0))
-        max_board_t = float(b.get("max_board_temp_c", b.get("max_temp_c", 85.0)))
-    except (TypeError, ValueError):
-        return None, "t_ambient_c and max_board_temp_c must be numeric.", warnings
-    if not (math.isfinite(t_amb) and math.isfinite(max_board_t)):
-        return None, "t_ambient_c and max_board_temp_c must be finite.", warnings
+    t_amb = _finite(b.get("t_ambient_c", 25.0))
+    max_board_t = _finite_pos(b.get("max_board_temp_c", b.get("max_temp_c", 85.0)))
+    max_pkg_t = _finite_pos(b.get("max_pkg_temp_c", b.get("t_j_max_c", max_board_t)))
+    if t_amb is None or max_board_t is None or max_pkg_t is None:
+        return None, "t_ambient_c, max_board_temp_c, and max_pkg_temp_c/t_j_max_c must be finite numbers.", warnings
 
-    cooling = b.get("cooling") or {}
+    raw_cooling = b.get("cooling")
+    if raw_cooling is None:
+        cooling: dict[str, Any] = {}
+    elif isinstance(raw_cooling, dict):
+        cooling = raw_cooling
+    else:
+        return None, "board.cooling must be a JSON object.", warnings
     c_mode = str(cooling.get("mode", "natural")).lower()
     has_decl = c_mode in ("forced_air", "heatsink", "conduction_chassis") and bool(str(cooling.get("justification", "")).strip())
     if (h_top > NATURAL_CONVECTION_WARN_LIMIT or h_bot > NATURAL_CONVECTION_WARN_LIMIT) and not has_decl:
@@ -184,14 +218,19 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
             return None, msg, warnings
 
     try:
-        k_xy, k_z, stack_meta = compute_orthotropic_k(b)
+        k_xy, k_z, k_cu, stack_meta = compute_orthotropic_k(b)
     except Exception as exc:
         return None, f"Invalid stackup: {exc}", warnings
 
     # Optional package overrides keyed by ref
+    raw_pkgs = spec.get("packages")
+    if raw_pkgs is not None and not isinstance(raw_pkgs, list):
+        return None, "packages must be a list when specified.", warnings
     pkg_overrides: dict[str, dict[str, Any]] = {}
-    for p in spec.get("packages") or []:
-        if isinstance(p, dict) and p.get("ref"):
+    for idx_p, p in enumerate(raw_pkgs or []):
+        if not isinstance(p, dict):
+            return None, f"packages[{idx_p}] must be an object.", warnings
+        if p.get("ref"):
             pkg_overrides[str(p["ref"])] = p
 
     sources: list[dict[str, Any]] = []
@@ -201,15 +240,18 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
             return None, f"sources[{idx}] must be an object.", warnings
         ref = re.sub(r"[^A-Za-z0-9_.-]", "_", str(s.get("ref", f"SRC_{idx}")))[:32]
         p_w = _finite_nonneg(s.get("power_w", -1.0))
-        x_mm = _finite_nonneg(s.get("x_mm"))
-        y_mm = _finite_nonneg(s.get("y_mm"))
-        max_t = _finite_pos(s.get("max_temp_c", max_board_t))
-        if "width_mm" in s and "height_mm" in s:
-            w_mm = _finite_pos(s["width_mm"])
-            d_mm = _finite_pos(s["height_mm"])
+        x_mm = _finite(s.get("x_mm"))
+        y_mm = _finite(s.get("y_mm"))
+        max_t = _finite_pos(s.get("max_temp_c", s.get("t_j_max_c", max_pkg_t)))
+        if "width_mm" in s or "height_mm" in s:
+            w_mm = _finite_pos(s.get("width_mm"))
+            d_mm = _finite_pos(s.get("height_mm"))
+        elif "w_mm" in s or "h_mm" in s:
+            w_mm = _finite_pos(s.get("w_mm"))
+            d_mm = _finite_pos(s.get("h_mm"))
         elif "r0_mm" in s:
             r0 = _finite_pos(s["r0_mm"])
-            w_mm = d_mm = (r0 * math.sqrt(math.pi)) if r0 else None
+            w_mm = d_mm = (r0 * math.sqrt(math.pi)) if r0 is not None else None
         else:
             w_mm, d_mm = 4.0, 4.0
         po = pkg_overrides.get(ref, {})
@@ -221,15 +263,24 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
         assert p_w is not None and x_mm is not None and y_mm is not None
         assert max_t is not None and w_mm is not None and d_mm is not None and pkg_h_mm is not None and pkg_k is not None
 
-        # Clip footprint cleanly inside board outline while rejecting centers outside board
         if x_mm < 0.0 or x_mm > lx or y_mm < 0.0 or y_mm > ly:
             return None, f"Source {ref} center ({x_mm}, {y_mm}) is outside board [0..{lx}] x [0..{ly}].", warnings
-        x0 = max(0.2, x_mm - w_mm / 2.0)
-        x1 = min(lx - 0.2, x_mm + w_mm / 2.0)
-        y0 = max(0.2, y_mm - d_mm / 2.0)
-        y1 = min(ly - 0.2, y_mm + d_mm / 2.0)
-        if x1 - x0 < 0.4 or y1 - y0 < 0.4:
-            return None, f"Source {ref} footprint clipped below 0.4 mm inside board.", warnings
+        x0 = x_mm - w_mm / 2.0
+        x1 = x_mm + w_mm / 2.0
+        y0 = y_mm - d_mm / 2.0
+        y1 = y_mm + d_mm / 2.0
+        if x0 < -1e-6 or x1 > lx + 1e-6 or y0 < -1e-6 or y1 > ly + 1e-6:
+            return None, f"Source {ref} footprint [{x0:.2f}..{x1:.2f}] x [{y0:.2f}..{y1:.2f}] extends outside board [0..{lx}] x [0..{ly}].", warnings
+        # Keep tiny inset from board edge for clean OpenCASCADE boolean conformal faces
+        x0 = max(0.05, x0)
+        x1 = min(lx - 0.05, x1)
+        y0 = max(0.05, y0)
+        y1 = min(ly - 0.05, y1)
+        if x1 - x0 < 0.2 or y1 - y0 < 0.2:
+            return None, f"Source {ref} footprint dimension below 0.2 mm.", warnings
+        vol_m3 = (x1 - x0) * (y1 - y0) * pkg_h_mm * 1e-9
+        if vol_m3 < 1e-13:
+            return None, f"Source {ref} package volume ({vol_m3:.3e} m^3) is too small to resolve in 3D FEM.", warnings
 
         total_p += p_w
         sources.append(
@@ -251,35 +302,63 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
     if total_p <= 0.0:
         return None, "Total dissipated power across sources is 0 W; refusing zero-power fake PASS.", warnings
 
+    for i in range(len(sources)):
+        for j in range(i + 1, len(sources)):
+            if _boxes_overlap(sources[i], sources[j]):
+                return None, f"Overlapping heat source footprints ({sources[i]['ref']} and {sources[j]['ref']}); separate footprints so total power is conserved.", warnings
+
     # Optional thermal via columns (each creates an orthotropic high-kz zone through board)
+    raw_vias = spec.get("thermal_vias")
+    if raw_vias is not None and not isinstance(raw_vias, list):
+        return None, "thermal_vias must be a list when specified.", warnings
     vias: list[dict[str, Any]] = []
     src_by_ref = {s["ref"]: s for s in sources}
-    for idx, tv in enumerate(spec.get("thermal_vias") or []):
+    board_area_mm2 = lx * ly
+    for idx, tv in enumerate(raw_vias or []):
         if not isinstance(tv, dict):
             return None, f"thermal_vias[{idx}] must be an object.", warnings
         ref = str(tv.get("ref", ""))
         base_s = src_by_ref.get(ref)
-        vx = _finite_nonneg(tv.get("x_mm", base_s["x_mm"] if base_s else None))
-        vy = _finite_nonneg(tv.get("y_mm", base_s["y_mm"] if base_s else None))
-        vw = _finite_pos(tv.get("width_mm", (base_s["x1_mm"] - base_s["x0_mm"]) if base_s else 3.0))
-        vd = _finite_pos(tv.get("height_mm", (base_s["y1_mm"] - base_s["y0_mm"]) if base_s else 3.0))
-        n_via = tv.get("via_count", 9)
+        vx = _finite(tv.get("x_mm", base_s["x_mm"] if base_s else None))
+        vy = _finite(tv.get("y_mm", base_s["y_mm"] if base_s else None))
+        if "width_mm" in tv or "height_mm" in tv:
+            vw = _finite_pos(tv.get("width_mm"))
+            vd = _finite_pos(tv.get("height_mm"))
+        elif "radius_mm" in tv:
+            rad = _finite_pos(tv.get("radius_mm"))
+            vw = vd = (2.0 * rad) if rad is not None else None
+        else:
+            vw = _finite_pos((base_s["x1_mm"] - base_s["x0_mm"]) if base_s else 3.0)
+            vd = _finite_pos((base_s["y1_mm"] - base_s["y0_mm"]) if base_s else 3.0)
+        n_via = _strict_int(tv.get("via_count", tv.get("count", 9)))
         drill_mm = _finite_pos(tv.get("drill_mm", 0.30))
         plat_um = _finite_pos(tv.get("plating_um", 25.0))
-        if None in (vx, vy, vw, vd, drill_mm, plat_um) or not isinstance(n_via, int) or n_via < 1:
+        if None in (vx, vy, vw, vd, drill_mm, plat_um) or n_via is None or n_via < 1:
             return None, f"Invalid thermal_vias[{idx}] parameters.", warnings
         assert vx is not None and vy is not None and vw is not None and vd is not None and drill_mm is not None and plat_um is not None
-        vx0 = max(0.3, vx - vw / 2.0)
-        vx1 = min(lx - 0.3, vx + vw / 2.0)
-        vy0 = max(0.3, vy - vd / 2.0)
-        vy1 = min(ly - 0.3, vy + vd / 2.0)
-        area_col_m2 = max((vx1 - vx0) * (vy1 - vy0) * 1e-6, 1e-9)
-        # Annular copper barrel cross-section per via
+        if vx < 0.0 or vx > lx or vy < 0.0 or vy > ly:
+            return None, f"thermal_vias[{idx}] center ({vx}, {vy}) is outside board [0..{lx}] x [0..{ly}].", warnings
+        vx0 = vx - vw / 2.0
+        vx1 = vx + vw / 2.0
+        vy0 = vy - vd / 2.0
+        vy1 = vy + vd / 2.0
+        if vx0 < -1e-6 or vx1 > lx + 1e-6 or vy0 < -1e-6 or vy1 > ly + 1e-6:
+            return None, f"thermal_vias[{idx}] extends outside board [0..{lx}] x [0..{ly}].", warnings
+        vx0 = max(0.1, vx0)
+        vx1 = min(lx - 0.1, vx1)
+        vy0 = max(0.1, vy0)
+        vy1 = min(ly - 0.1, vy1)
+        if vx1 - vx0 < 0.2 or vy1 - vy0 < 0.2:
+            return None, f"thermal_vias[{idx}] region smaller than 0.2 mm.", warnings
+        via_area_mm2 = (vx1 - vx0) * (vy1 - vy0)
+        if via_area_mm2 >= 0.90 * board_area_mm2:
+            return None, f"thermal_vias[{idx}] covers >=90% of board area; use board copper_layers instead.", warnings
+        area_col_m2 = via_area_mm2 * 1e-6
         t_pl_m = plat_um * 1e-6
         d_m = drill_mm * 1e-3
         cu_area_m2 = n_via * math.pi * (d_m + t_pl_m) * t_pl_m
         fill_frac = min(cu_area_m2 / area_col_m2, 0.5)
-        kz_via = k_z * (1.0 - fill_frac) + K_CU_W_MK * fill_frac
+        kz_via = k_z * (1.0 - fill_frac) + k_cu * fill_frac
         vias.append(
             {
                 "id": f"TV_{idx+1}",
@@ -293,10 +372,21 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
             }
         )
 
-    mesh_cfg = spec.get("mesh") or {}
+    for i in range(len(vias)):
+        for j in range(i + 1, len(vias)):
+            if _boxes_overlap(vias[i], vias[j]):
+                return None, f"Overlapping thermal_vias columns ({vias[i]['id']} and {vias[j]['id']}).", warnings
+
+    raw_mesh = spec.get("mesh")
+    if raw_mesh is None:
+        mesh_cfg: dict[str, Any] = {}
+    elif isinstance(raw_mesh, dict):
+        mesh_cfg = raw_mesh
+    else:
+        return None, "mesh must be a JSON object.", warnings
     default_lc = max(min(lx, ly) / 14.0, 2.5)
     lc_mm = _finite_pos(mesh_cfg.get("lc_mm", default_lc))
-    lc_src_mm = _finite_pos(mesh_cfg.get("lc_src_mm", max(default_lc * 0.45, 1.0)))
+    lc_src_mm = _finite_pos(mesh_cfg.get("lc_src_mm", mesh_cfg.get("lc_source_mm", max(default_lc * 0.45, 1.0))))
     if lc_mm is None or lc_src_mm is None:
         return None, "mesh.lc_mm and mesh.lc_src_mm must be finite positive.", warnings
 
@@ -309,44 +399,110 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
             "h_bot_W_m2K": h_bot,
             "t_ambient_c": t_amb,
             "max_board_temp_c": max_board_t,
+            "max_pkg_temp_c": max_pkg_t,
             "k_xy_W_mK": k_xy,
             "k_z_W_mK": k_z,
             "stackup_meta": stack_meta,
         },
         "sources": sources,
         "thermal_vias": vias,
-        "mesh": {"lc_mm": lc_mm, "lc_src_mm": lc_src_mm},
+        "mesh": {"lc_mm": lc_mm, "lc_src_mm": min(lc_src_mm, lc_mm)},
         "total_power_w": total_p,
     }, None, warnings
 
 
 def _parse_vtu_ascii(vtu_path: Path) -> tuple[list[tuple[float, float, float]], list[float]]:
-    """Parse Elmer ASCII VTU file for 3D node coordinates (meters) and Temperature scalar."""
+    """Parse ALL <Piece> blocks of an Elmer ASCII VTU file for 3D node coords and exact Temperature scalar."""
     tree = ET.parse(str(vtu_path))
     root = tree.getroot()
-    piece = root.find(".//Piece")
-    if piece is None:
+    pieces = root.findall(".//Piece")
+    if not pieces:
         raise ValueError("Invalid VTU: missing <Piece>.")
 
-    pts_da = piece.find(".//Points/DataArray")
-    if pts_da is None or not pts_da.text:
-        raise ValueError("Invalid VTU: missing Points DataArray.")
-    raw_pts = [float(x) for x in pts_da.text.split()]
-    coords = [(raw_pts[i], raw_pts[i + 1], raw_pts[i + 2]) for i in range(0, len(raw_pts), 3)]
+    coords: list[tuple[float, float, float]] = []
+    temps: list[float] = []
 
-    temp_vals: list[float] | None = None
-    for da in piece.findall(".//PointData/DataArray"):
-        name = (da.attrib.get("Name") or "").lower()
-        if "temperature" in name and da.text:
-            temp_vals = [float(x) for x in da.text.split()]
-            break
-    if temp_vals is None or len(temp_vals) != len(coords):
-        raise ValueError("Invalid VTU: missing or mismatched Temperature PointData.")
-    return coords, temp_vals
+    for p_idx, piece in enumerate(pieces):
+        pts_da = piece.find(".//Points/DataArray")
+        if pts_da is None or not pts_da.text:
+            raise ValueError(f"Invalid VTU Piece[{p_idx}]: missing Points DataArray.")
+        if (pts_da.attrib.get("format") or "ascii").lower() != "ascii":
+            raise ValueError(f"Unsupported non-ASCII VTU format in Piece[{p_idx}].")
+        raw_pts = [float(x) for x in pts_da.text.split()]
+        if len(raw_pts) % 3 != 0 or len(raw_pts) == 0:
+            raise ValueError(f"Invalid VTU Piece[{p_idx}]: malformed Points length.")
+        p_coords = [(raw_pts[i], raw_pts[i + 1], raw_pts[i + 2]) for i in range(0, len(raw_pts), 3)]
+
+        # Prefer exact Name="temperature" (case-insensitive); reject error/gradient arrays
+        data_arrays = piece.findall(".//PointData/DataArray")
+        chosen: ET.Element | None = None
+        for da in data_arrays:
+            nm = (da.attrib.get("Name") or "").strip().lower()
+            if nm == "temperature":
+                chosen = da
+                break
+        if chosen is None:
+            raise ValueError(f"Invalid VTU Piece[{p_idx}]: missing exact 'temperature' PointData DataArray.")
+        n_comp = chosen.attrib.get("NumberOfComponents")
+        if n_comp is not None and int(n_comp) != 1:
+            raise ValueError(f"Invalid VTU Piece[{p_idx}]: temperature array has NumberOfComponents={n_comp} != 1.")
+        if (chosen.attrib.get("format") or "ascii").lower() != "ascii" or not chosen.text:
+            raise ValueError(f"Invalid VTU Piece[{p_idx}]: non-ASCII or empty temperature DataArray.")
+        p_temps = [float(x) for x in chosen.text.split()]
+        if len(p_temps) != len(p_coords):
+            raise ValueError(f"Invalid VTU Piece[{p_idx}]: temperature count ({len(p_temps)}) != points ({len(p_coords)}).")
+        coords.extend(p_coords)
+        temps.extend(p_temps)
+
+    if any(not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)) for x, y, z in coords):
+        raise ValueError("Invalid VTU: non-finite node coordinates.")
+    if not temps or any(not math.isfinite(t) for t in temps):
+        raise ValueError("Invalid VTU: non-finite temperatures.")
+    return coords, temps
+
+
+def _compute_exact_boundary_convection(
+    elmer_mesh_dir: Path,
+    coords: list[tuple[float, float, float]],
+    temps: list[float],
+    h_bot: float,
+    h_top: float,
+    t_amb: float,
+) -> tuple[float | None, int]:
+    """Compute exact P1 FEM Robin convection integral over mesh.boundary triangles (BC 1=bot, BC 2=top)."""
+    bnd_file = elmer_mesh_dir / "mesh.boundary"
+    if not bnd_file.is_file():
+        return None, 0
+
+    n_nodes = len(coords)
+    p_conv = 0.0
+    tri_count = 0
+    for line in bnd_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        sp = line.split()
+        if len(sp) < 8 or sp[4] != "303":
+            continue
+        bc_id = int(sp[1])
+        h = h_bot if bc_id == 1 else (h_top if bc_id == 2 else 0.0)
+        if h <= 0.0:
+            continue
+        n1, n2, n3 = int(sp[5]), int(sp[6]), int(sp[7])
+        if not (1 <= n1 <= n_nodes and 1 <= n2 <= n_nodes and 1 <= n3 <= n_nodes):
+            return None, 0
+        p1, p2, p3 = coords[n1 - 1], coords[n2 - 1], coords[n3 - 1]
+        ux, uy, uz = p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]
+        vx, vy, vz = p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2]
+        cx = uy * vz - uz * vy
+        cy = uz * vx - ux * vz
+        cz = ux * vy - uy * vx
+        area = 0.5 * math.sqrt(cx * cx + cy * cy + cz * cz)
+        t_avg = (temps[n1 - 1] + temps[n2 - 1] + temps[n3 - 1]) / 3.0
+        p_conv += h * area * (t_avg - t_amb)
+        tri_count += 1
+    return (p_conv, tri_count) if tri_count > 0 else (None, 0)
 
 
 def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path]:
-    """Generate conformal Gmsh .geo (in meters!) and Elmer case.sif using exact bounding-box selection."""
+    """Generate conformal Gmsh .geo (in meters) with BooleanDifference+BooleanFragments & Box refinement."""
     b = cfg["board"]
     lx = b["width_mm"] * 1e-3
     ly = b["height_mm"] * 1e-3
@@ -354,10 +510,9 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
     lc = cfg["mesh"]["lc_mm"] * 1e-3
     lc_s = cfg["mesh"]["lc_src_mm"] * 1e-3
 
-    # Build OpenCASCADE geometry in meters so Elmer SI units (W/mK, W/m^2K, W/m^3) are direct!
     geo_lines = [
         'SetFactory("OpenCASCADE");',
-        f"Box(1) = {{0, 0, 0, {lx:.6e}, {ly:.6e}, {tz:.6e}}};",
+        f"Box(1) = {{0, 0, 0, {lx:.9e}, {ly:.9e}, {tz:.9e}}};",
     ]
     vid = 1
     via_boxes: list[tuple[int, dict[str, Any]]] = []
@@ -365,7 +520,7 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         vid += 1
         x0, y0 = tv["x0_mm"] * 1e-3, tv["y0_mm"] * 1e-3
         dx, dy = (tv["x1_mm"] - tv["x0_mm"]) * 1e-3, (tv["y1_mm"] - tv["y0_mm"]) * 1e-3
-        geo_lines.append(f"Box({vid}) = {{{x0:.6e}, {y0:.6e}, 0, {dx:.6e}, {dy:.6e}, {tz:.6e}}};")
+        geo_lines.append(f"Box({vid}) = {{{x0:.9e}, {y0:.9e}, 0, {dx:.9e}, {dy:.9e}, {tz:.9e}}};")
         via_boxes.append((vid, tv))
 
     pkg_boxes: list[tuple[int, dict[str, Any]]] = []
@@ -374,33 +529,43 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         x0, y0 = s["x0_mm"] * 1e-3, s["y0_mm"] * 1e-3
         dx, dy = (s["x1_mm"] - s["x0_mm"]) * 1e-3, (s["y1_mm"] - s["y0_mm"]) * 1e-3
         dz = s["pkg_h_mm"] * 1e-3
-        geo_lines.append(f"Box({vid}) = {{{x0:.6e}, {y0:.6e}, {tz:.6e}, {dx:.6e}, {dy:.6e}, {dz:.6e}}};")
+        geo_lines.append(f"Box({vid}) = {{{x0:.9e}, {y0:.9e}, {tz:.9e}, {dx:.9e}, {dy:.9e}, {dz:.9e}}};")
         pkg_boxes.append((vid, s))
 
-    geo_lines.append(f"BooleanFragments{{ Volume{{1:{vid}}}; Delete; }}{{}}")
+    # Cut via boxes from PCB first (keeping via boxes intact), then BooleanFragments for conformal faces!
+    other_ids = [v for v, _ in via_boxes] + [v for v, _ in pkg_boxes]
+    if via_boxes:
+        via_id_list = ", ".join(str(v) for v, _ in via_boxes)
+        geo_lines.append(f"pcb_cut() = BooleanDifference{{ Volume{{1}}; Delete; }}{{ Volume{{{via_id_list}}}; }};")
+    else:
+        geo_lines.append("pcb_cut() = {1};")
 
-    # Classify fragmented volumes by bounding box into Physical Volumes:
-    # 1 = PCB FR4/Cu, 2.. = Via columns, 100+i = Packages
+    if other_ids:
+        other_list = ", ".join(str(v) for v in other_ids)
+        geo_lines.append(f"all_v() = BooleanFragments{{ Volume{{pcb_cut()}}; Delete; }}{{ Volume{{{other_list}}}; Delete; }};")
+    else:
+        geo_lines.append("all_v() = {pcb_cut()};")
+
+    # Classify fragmented volumes by FULL BOUNDING-BOX CONTAINMENT (immune to centered-via BBox center trap!)
     eps = 1e-5
-    geo_lines.append("all_v() = Volume{:};")
-    # Identify packages (z_min >= tz - eps), via columns (z_max <= tz + eps & inside via bbox), else PCB
     geo_lines.append("pcb_v() = {};")
-    for k, (_, tv) in enumerate(via_boxes, 1):
+    for k in range(1, len(via_boxes) + 1):
         geo_lines.append(f"via_v_{k}() = {{}};")
-    for k, (_, s) in enumerate(pkg_boxes, 1):
+    for k in range(1, len(pkg_boxes) + 1):
         geo_lines.append(f"pkg_v_{k}() = {{}};")
 
     geo_lines.append("For i In {0:#all_v()-1}")
     geo_lines.append("  v = all_v(i);")
     geo_lines.append("  bb() = BoundingBox Volume{v};")
-    geo_lines.append("  cx = 0.5*(bb(0)+bb(3)); cy = 0.5*(bb(1)+bb(4)); cz = 0.5*(bb(2)+bb(5));")
     geo_lines.append("  assigned = 0;")
     for k, (_, s) in enumerate(pkg_boxes, 1):
         x0, x1 = s["x0_mm"] * 1e-3, s["x1_mm"] * 1e-3
         y0, y1 = s["y0_mm"] * 1e-3, s["y1_mm"] * 1e-3
+        z1 = tz + s["pkg_h_mm"] * 1e-3
         geo_lines.append(
-            f"  If (assigned == 0 && cz > {tz:.6e} && cx >= {x0 - eps:.6e} && cx <= {x1 + eps:.6e} "
-            f"&& cy >= {y0 - eps:.6e} && cy <= {y1 + eps:.6e})"
+            f"  If (assigned == 0 && bb(2) >= {tz - eps:.9e} && bb(5) <= {z1 + eps:.9e} "
+            f"&& bb(0) >= {x0 - eps:.9e} && bb(3) <= {x1 + eps:.9e} "
+            f"&& bb(1) >= {y0 - eps:.9e} && bb(4) <= {y1 + eps:.9e})"
         )
         geo_lines.append(f"    pkg_v_{k}() += v; assigned = 1;")
         geo_lines.append("  EndIf")
@@ -408,8 +573,9 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         x0, x1 = tv["x0_mm"] * 1e-3, tv["x1_mm"] * 1e-3
         y0, y1 = tv["y0_mm"] * 1e-3, tv["y1_mm"] * 1e-3
         geo_lines.append(
-            f"  If (assigned == 0 && cz <= {tz:.6e} && cx >= {x0 - eps:.6e} && cx <= {x1 + eps:.6e} "
-            f"&& cy >= {y0 - eps:.6e} && cy <= {y1 + eps:.6e})"
+            f"  If (assigned == 0 && bb(2) >= {-eps:.9e} && bb(5) <= {tz + eps:.9e} "
+            f"&& bb(0) >= {x0 - eps:.9e} && bb(3) <= {x1 + eps:.9e} "
+            f"&& bb(1) >= {y0 - eps:.9e} && bb(4) <= {y1 + eps:.9e})"
         )
         geo_lines.append(f"    via_v_{k}() += v; assigned = 1;")
         geo_lines.append("  EndIf")
@@ -418,18 +584,28 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
     geo_lines.append("  EndIf")
     geo_lines.append("EndFor")
 
+    # Emit exact volume conservation diagnostics parsed by Python before solving
+    geo_lines.extend([
+        "m_pcb = 0; For i In {0:#pcb_v()-1} m_pcb += Mass Volume{pcb_v(i)}; EndFor",
+        "m_via = 0; n_via_v = 0;",
+    ])
+    for k in range(1, len(via_boxes) + 1):
+        geo_lines.append(f"n_via_v += #via_v_{k}(); For i In {{0:#via_v_{k}()-1}} m_via += Mass Volume{{via_v_{k}(i)}}; EndFor")
+    geo_lines.append("m_pkg = 0; n_pkg_v = 0;")
+    for k in range(1, len(pkg_boxes) + 1):
+        geo_lines.append(f"n_pkg_v += #pkg_v_{k}(); For i In {{0:#pkg_v_{k}()-1}} m_pkg += Mass Volume{{pkg_v_{k}(i)}}; EndFor")
+    geo_lines.append(
+        'Printf("VOL_CHECK pcb_cnt=%g pcb_mm3=%.6f via_cnt=%g via_mm3=%.6f pkg_cnt=%g pkg_mm3=%.6f", '
+        '#pcb_v(), m_pcb*1e9, n_via_v, m_via*1e9, n_pkg_v, m_pkg*1e9);'
+    )
+
     geo_lines.append("Physical Volume(1) = {pcb_v()};")
     for k in range(1, len(via_boxes) + 1):
-        geo_lines.append(f"If (#via_v_{k}() > 0)")
-        geo_lines.append(f"  Physical Volume({10 + k}) = {{via_v_{k}()}};")
-        geo_lines.append("EndIf")
+        geo_lines.append(f"Physical Volume({10 + k}) = {{via_v_{k}()}};")
     for k in range(1, len(pkg_boxes) + 1):
         geo_lines.append(f"Physical Volume({100 + k}) = {{pkg_v_{k}()}};")
 
-    # Classify exterior top & bottom convection surfaces:
-    # CombinedBoundary{ Volume{all_v()}; } returns ONLY exterior boundary surfaces
-    # (automatically excluding internal PCB-package and PCB-via shared interfaces).
-    # Physical Surface(1) = Bottom (z=0), Physical Surface(2) = Exposed Top (z>=tz, including package tops/sides)
+    # Classify exterior top & bottom convection surfaces via CombinedBoundary
     geo_lines.extend([
         "ext_s() = CombinedBoundary{ Volume{all_v()}; };",
         "bot_s() = {};",
@@ -438,23 +614,56 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         "  sf = Fabs(ext_s(i));",
         "  bb() = BoundingBox Surface{sf};",
         "  cz = 0.5*(bb(2)+bb(5));",
-        f"  If (Fabs(bb(2)) < {eps:.6e} && Fabs(bb(5)) < {eps:.6e})",
+        f"  If (Fabs(bb(2)) < {eps:.9e} && Fabs(bb(5)) < {eps:.9e})",
         "    bot_s() += sf;",
-        f"  ElseIf (cz > {tz - eps:.6e})",
+        f"  ElseIf (cz > {tz - eps:.9e})",
         "    top_s() += sf;",
         "  EndIf",
         "EndFor",
         "Physical Surface(1) = {bot_s()};",
         "Physical Surface(2) = {top_s()};",
-        f"Mesh.CharacteristicLengthMin = {lc_s:.6e};",
-        f"Mesh.CharacteristicLengthMax = {lc:.6e};",
-        "Mesh.Algorithm3D = 1;",
     ])
+
+    # Local Box mesh refinement around every heat source so lc_src_mm is truly active
+    field_ids: list[int] = []
+    pad_m = max(lc_s * 1.5, 2.0e-3)
+    for k, (_, s) in enumerate(pkg_boxes, 1):
+        fx0 = max(0.0, s["x0_mm"] * 1e-3 - pad_m)
+        fx1 = min(lx, s["x1_mm"] * 1e-3 + pad_m)
+        fy0 = max(0.0, s["y0_mm"] * 1e-3 - pad_m)
+        fy1 = min(ly, s["y1_mm"] * 1e-3 + pad_m)
+        fz1 = tz + s["pkg_h_mm"] * 1e-3 + 1.0e-3
+        geo_lines.extend([
+            f"Field[{k}] = Box;",
+            f"Field[{k}].VIn = {lc_s:.9e};",
+            f"Field[{k}].VOut = {lc:.9e};",
+            f"Field[{k}].XMin = {fx0:.9e}; Field[{k}].XMax = {fx1:.9e};",
+            f"Field[{k}].YMin = {fy0:.9e}; Field[{k}].YMax = {fy1:.9e};",
+            f"Field[{k}].ZMin = {-1.0e-3:.9e}; Field[{k}].ZMax = {fz1:.9e};",
+        ])
+        field_ids.append(k)
+    if field_ids:
+        min_fid = len(field_ids) + 1
+        flist = ", ".join(str(f) for f in field_ids)
+        geo_lines.extend([
+            f"Field[{min_fid}] = Min;",
+            f"Field[{min_fid}].FieldsList = {{{flist}}};",
+            f"Background Field = {min_fid};",
+            "Mesh.CharacteristicLengthExtendFromBoundary = 0;",
+            "Mesh.CharacteristicLengthFromPoints = 0;",
+            "Mesh.CharacteristicLengthFromCurvature = 0;",
+        ])
+    else:
+        geo_lines.extend([
+            f"Mesh.CharacteristicLengthMin = {lc_s:.9e};",
+            f"Mesh.CharacteristicLengthMax = {lc:.9e};",
+        ])
+    geo_lines.append("Mesh.Algorithm3D = 1;")
 
     geo_path = work_dir / "pcb_3d.geo"
     geo_path.write_text("\n".join(geo_lines) + "\n", encoding="utf-8")
 
-    # Build Elmer case.sif
+    # Build Elmer case.sif (note: steady-state HeatSolve uses Heat Source [W/kg]*Density [kg/m^3] = W/m^3; Density=1.0 on packages!)
     sif_lines = [
         "Header",
         '  Mesh DB "." "elmer_mesh"',
@@ -486,7 +695,7 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         "",
         "Material 1",
         '  Name = "PCB_Orthotropic"',
-        f"  Heat Conductivity(3) = {b['k_xy_W_mK']:.6f} {b['k_xy_W_mK']:.6f} {b['k_z_W_mK']:.6f}",
+        f"  Heat Conductivity(3) = {b['k_xy_W_mK']:.9e} {b['k_xy_W_mK']:.9e} {b['k_z_W_mK']:.9e}",
         "  Density = 1900.0",
         "  Heat Capacity = 1100.0",
         "End",
@@ -508,7 +717,7 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
             "",
             f"Material {mat_id}",
             f'  Name = "ViaCol_{k}"',
-            f"  Heat Conductivity(3) = {b['k_xy_W_mK']:.6f} {b['k_xy_W_mK']:.6f} {tv['kz_W_mK']:.6f}",
+            f"  Heat Conductivity(3) = {b['k_xy_W_mK']:.9e} {b['k_xy_W_mK']:.9e} {tv['kz_W_mK']:.9e}",
             "  Density = 3000.0",
             "  Heat Capacity = 800.0",
             "End",
@@ -525,13 +734,13 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         dx = (s["x1_mm"] - s["x0_mm"]) * 1e-3
         dy = (s["y1_mm"] - s["y0_mm"]) * 1e-3
         dz = s["pkg_h_mm"] * 1e-3
-        vol_m3 = max(dx * dy * dz, 1e-12)
+        vol_m3 = dx * dy * dz
         q_vol = s["power_w"] / vol_m3
         sif_lines.extend([
             "",
             f"Material {mat_id}",
             f'  Name = "Pkg_{s["ref"]}"',
-            f"  Heat Conductivity = {s['pkg_k_W_mK']:.6f}",
+            f"  Heat Conductivity = {s['pkg_k_W_mK']:.9e}",
             "  Density = 1.0",
             "  Heat Capacity = 1000.0",
             "End",
@@ -540,7 +749,7 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
             bf_id += 1
             sif_lines.extend([
                 f"Body Force {bf_id}",
-                f"  Heat Source = {q_vol:.6e}",
+                f"  Heat Source = {q_vol:.9e}",
                 "End",
             ])
         sif_lines.extend([
@@ -556,20 +765,39 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         "",
         "Boundary Condition 1",
         "  Target Boundaries(1) = 1",
-        f"  Heat Transfer Coefficient = {b['h_bot_W_m2K']:.6f}",
-        f"  External Temperature = {b['t_ambient_c']:.4f}",
+        f"  Heat Transfer Coefficient = {b['h_bot_W_m2K']:.9e}",
+        f"  External Temperature = {b['t_ambient_c']:.9e}",
         "End",
         "",
         "Boundary Condition 2",
         "  Target Boundaries(1) = 2",
-        f"  Heat Transfer Coefficient = {b['h_top_W_m2K']:.6f}",
-        f"  External Temperature = {b['t_ambient_c']:.4f}",
+        f"  Heat Transfer Coefficient = {b['h_top_W_m2K']:.9e}",
+        f"  External Temperature = {b['t_ambient_c']:.9e}",
         "End",
     ])
 
     sif_path = work_dir / "case.sif"
     sif_path.write_text("\n".join(sif_lines) + "\n", encoding="utf-8")
     return geo_path, sif_path
+
+
+def _parse_gmsh_vol_check(stdout_text: str) -> dict[str, float] | None:
+    m = re.search(
+        r"VOL_CHECK\s+pcb_cnt=([0-9.eE+-]+)\s+pcb_mm3=([0-9.eE+-]+)\s+"
+        r"via_cnt=([0-9.eE+-]+)\s+via_mm3=([0-9.eE+-]+)\s+"
+        r"pkg_cnt=([0-9.eE+-]+)\s+pkg_mm3=([0-9.eE+-]+)",
+        stdout_text,
+    )
+    if not m:
+        return None
+    return {
+        "pcb_cnt": int(round(float(m.group(1)))),
+        "pcb_mm3": float(m.group(2)),
+        "via_cnt": int(round(float(m.group(3)))),
+        "via_mm3": float(m.group(4)),
+        "pkg_cnt": int(round(float(m.group(5)))),
+        "pkg_mm3": float(m.group(6)),
+    }
 
 
 def _maybe_plot_slices(
@@ -584,52 +812,238 @@ def _maybe_plot_slices(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         import matplotlib.tri as mtri
+
+        tz = cfg["board"]["thickness_mm"] * 1e-3
+        eps = 0.05e-3
+        top_x, top_y, top_t = [], [], []
+        bot_x, bot_y, bot_t = [], [], []
+        for (x, y, z), t in zip(coords, temps):
+            if abs(z - tz) <= eps:
+                top_x.append(x * 1e3)
+                top_y.append(y * 1e3)
+                top_t.append(t)
+            if abs(z) <= eps:
+                bot_x.append(x * 1e3)
+                bot_y.append(y * 1e3)
+                bot_t.append(t)
+
+        if len(top_x) < 4 or len(bot_x) < 4:
+            return False, "Insufficient surface nodes for plotting."
+
+        vmin = min(min(top_t), min(bot_t))
+        vmax = max(max(top_t), max(bot_t))
+        if vmax <= vmin + 1e-6:
+            vmax = vmin + 1.0
+
+        fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=150)
+        for ax, xs, ys, ts, title in [
+            (axes[0], top_x, top_y, top_t, f"3D FEM PCB Top Surface (max {max(top_t):.1f} °C)"),
+            (axes[1], bot_x, bot_y, bot_t, f"3D FEM PCB Bottom Surface (max {max(bot_t):.1f} °C)"),
+        ]:
+            tri = mtri.Triangulation(xs, ys)
+            cf = ax.tricontourf(tri, ts, levels=20, cmap="inferno", vmin=vmin, vmax=vmax)
+            fig.colorbar(cf, ax=ax, label="Temperature (°C)")
+            for s in cfg["sources"]:
+                ax.plot(s["x_mm"], s["y_mm"], "co", ms=4)
+                ax.text(s["x_mm"] + 0.5, s["y_mm"] + 0.5, s["ref"], color="white", fontsize=7.5)
+            ax.set_aspect("equal")
+            ax.set_xlabel("X (mm)")
+            ax.set_ylabel("Y (mm)")
+            ax.set_title(title)
+
+        plt.tight_layout()
+        plot_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(str(plot_path), dpi=150)
+        plt.close(fig)
+        return True, None
     except Exception as exc:
-        return False, f"matplotlib unavailable: {exc}"
+        return False, f"plot generation failed: {exc}"
 
-    tz = cfg["board"]["thickness_mm"] * 1e-3
+
+def _evaluate_solution_fields(
+    cfg: dict[str, Any],
+    coords: list[tuple[float, float, float]],
+    temps: list[float],
+    elmer_mesh_dir: Path | None,
+    warnings: list[str],
+    vol_check: dict[str, float] | None = None,
+    plot_path: Path | None = None,
+    max_energy_err_pct: float = DEFAULT_MAX_ENERGY_ERR_PCT,
+) -> tuple[int, dict[str, Any]]:
+    """Evaluate nodal temperature fields, exact energy balance, and board/package temperature gates."""
+    b = cfg["board"]
+    tz = b["thickness_mm"] * 1e-3
     eps = 0.05e-3
-    top_x, top_y, top_t = [], [], []
-    bot_x, bot_y, bot_t = [], [], []
-    for (x, y, z), t in zip(coords, temps):
-        if abs(z - tz) <= eps:
-            top_x.append(x * 1e3)
-            top_y.append(y * 1e3)
-            top_t.append(t)
-        if abs(z) <= eps:
-            bot_x.append(x * 1e3)
-            bot_y.append(y * 1e3)
-            bot_t.append(t)
+    top_temps = [t for (_, _, z), t in zip(coords, temps) if abs(z - tz) <= eps]
+    bot_temps = [t for (_, _, z), t in zip(coords, temps) if abs(z) <= eps]
+    if not top_temps or not bot_temps:
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
+            "error": f"Mesh surface extraction failed (top_nodes={len(top_temps)}, bot_nodes={len(bot_temps)}).",
+        }
 
-    if len(top_x) < 4 or len(bot_x) < 4:
-        return False, "Insufficient surface nodes for plotting."
+    t_top_max = max(top_temps)
+    t_bot_max = max(bot_temps)
+    t_global_max = max(temps)
+    t_global_min = min(temps)
 
-    vmin = min(min(top_t), min(bot_t))
-    vmax = max(max(top_t), max(bot_t))
-    if vmax <= vmin + 1e-6:
-        vmax = vmin + 1.0
+    # Exact FEM Robin boundary convection integral when elmer_mesh/mesh.boundary is available
+    p_conv_exact: float | None = None
+    tri_count = 0
+    if elmer_mesh_dir is not None:
+        p_conv_exact, tri_count = _compute_exact_boundary_convection(
+            elmer_mesh_dir, coords, temps, b["h_bot_W_m2K"], b["h_top_W_m2K"], b["t_ambient_c"]
+        )
 
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=150)
-    for ax, xs, ys, ts, title in [
-        (axes[0], top_x, top_y, top_t, f"3D FEM PCB Top Surface (max {max(top_t):.1f} °C)"),
-        (axes[1], bot_x, bot_y, bot_t, f"3D FEM PCB Bottom Surface (max {max(bot_t):.1f} °C)"),
-    ]:
-        tri = mtri.Triangulation(xs, ys)
-        cf = ax.tricontourf(tri, ts, levels=20, cmap="inferno", vmin=vmin, vmax=vmax)
-        fig.colorbar(cf, ax=ax, label="Temperature (°C)")
-        for s in cfg["sources"]:
-            ax.plot(s["x_mm"], s["y_mm"], "co", ms=4)
-            ax.text(s["x_mm"] + 0.5, s["y_mm"] + 0.5, s["ref"], color="white", fontsize=7.5)
-        ax.set_aspect("equal")
-        ax.set_xlabel("X (mm)")
-        ax.set_ylabel("Y (mm)")
-        ax.set_title(title)
+    if p_conv_exact is not None:
+        p_conv_w = p_conv_exact
+        eb_method = "exact_fem_boundary_integral"
+    else:
+        area_m2 = (b["width_mm"] * 1e-3) * (b["height_mm"] * 1e-3)
+        t_top_mean = sum(top_temps) / len(top_temps)
+        t_bot_mean = sum(bot_temps) / len(bot_temps)
+        p_conv_w = area_m2 * (
+            b["h_top_W_m2K"] * (t_top_mean - b["t_ambient_c"])
+            + b["h_bot_W_m2K"] * (t_bot_mean - b["t_ambient_c"])
+        )
+        eb_method = "surface_mean_fallback"
 
-    plt.tight_layout()
-    plot_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(plot_path), dpi=150)
-    plt.close(fig)
-    return True, None
+    eb_err_pct = 100.0 * abs(p_conv_w - cfg["total_power_w"]) / max(cfg["total_power_w"], 1e-12)
+
+    # Gate energy conservation accuracy (fail closed exit 4 if > max_energy_err_pct)
+    if eb_err_pct > max_energy_err_pct:
+        return EXIT_INCOMPLETE, {
+            "status": "SOLVER_ACCURACY_FAIL",
+            "exit_code": EXIT_INCOMPLETE,
+            "error": (
+                f"3D FEM energy balance error {eb_err_pct:.2f}% exceeds limit {max_energy_err_pct:.2f}% "
+                f"(P_in={cfg['total_power_w']:.4f} W, P_conv={p_conv_w:.4f} W, method={eb_method})."
+            ),
+            "summary": {
+                "total_power_w": round(cfg["total_power_w"], 4),
+                "p_conv_w": round(p_conv_w, 4),
+                "energy_balance_method": eb_method,
+                "energy_balance_err_pct": round(eb_err_pct, 3),
+                "t_pcb_top_max_c": round(t_top_max, 2),
+                "t_pkg_global_max_c": round(t_global_max, 2),
+            },
+        }
+
+    # Per-source extraction & BOTH package and PCB-top gating
+    src_results: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    for s in cfg["sources"]:
+        x0, x1 = s["x0_mm"] * 1e-3 - eps, s["x1_mm"] * 1e-3 + eps
+        y0, y1 = s["y0_mm"] * 1e-3 - eps, s["y1_mm"] * 1e-3 + eps
+        pkg_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and z >= tz - eps]
+        pcb_top_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and abs(z - tz) <= eps]
+        pcb_bot_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and abs(z) <= eps]
+
+        if not pcb_top_ts or not pkg_ts or not pcb_bot_ts:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": f"Mesh missed nodes for source {s['ref']} (pkg={len(pkg_ts)}, top={len(pcb_top_ts)}, bot={len(pcb_bot_ts)}); refine lc_src_mm.",
+            }
+
+        t_pkg = max(pkg_ts)
+        t_ptop = max(pcb_top_ts)
+        t_pbot = max(pcb_bot_ts)
+        t_peak_src = max(t_pkg, t_ptop)
+        exceeded = t_peak_src > s["max_temp_c"]
+        src_results.append(
+            {
+                "ref": s["ref"],
+                "power_w": s["power_w"],
+                "t_pcb_top_c": round(t_ptop, 2),
+                "t_pcb_bot_c": round(t_pbot, 2),
+                "t_pkg_max_c": round(t_pkg, 2),
+                "dt_through_board_c": round(t_ptop - t_pbot, 2),
+                "max_temp_c": s["max_temp_c"],
+                "pass": not exceeded,
+            }
+        )
+        if exceeded:
+            findings.append(
+                {
+                    "rule_id": "THERMAL_3D_SOURCE_OVER_TEMP",
+                    "severity": "error",
+                    "ref": s["ref"],
+                    "detail": (
+                        f"{s['ref']} peak temp {t_peak_src:.2f} °C "
+                        f"(pkg {t_pkg:.2f} °C, PCB top {t_ptop:.2f} °C) exceeds limit {s['max_temp_c']:.1f} °C."
+                    ),
+                }
+            )
+
+    if t_top_max > b["max_board_temp_c"]:
+        findings.append(
+            {
+                "rule_id": "THERMAL_3D_BOARD_OVER_TEMP",
+                "severity": "error",
+                "detail": f"Board top peak {t_top_max:.2f} °C exceeds max_board_temp_c={b['max_board_temp_c']:.1f} °C.",
+            }
+        )
+    if t_global_max > b["max_pkg_temp_c"]:
+        findings.append(
+            {
+                "rule_id": "THERMAL_3D_GLOBAL_OVER_TEMP",
+                "severity": "error",
+                "detail": f"Global/package peak {t_global_max:.2f} °C exceeds max_pkg_temp_c={b['max_pkg_temp_c']:.1f} °C.",
+            }
+        )
+
+    plot_info: dict[str, Any] = {}
+    if plot_path is not None:
+        ok_p, p_err = _maybe_plot_slices(plot_path, cfg, coords, temps)
+        plot_info = {"path": str(plot_path), "generated": ok_p, "error": p_err}
+
+    exit_code = EXIT_VIOLATION if findings else EXIT_PASS
+    report = {
+        "schema_version": "1.1",
+        "tool": "thermal_3d_fem.py",
+        "solver": "Gmsh + ElmerSolver (3D Orthotropic Steady-State FEM)",
+        "status": "DESIGN_VIOLATION" if findings else "PASS",
+        "exit_code": exit_code,
+        "mesh": {
+            "nodes": len(coords),
+            "boundary_triangles": tri_count,
+            "lc_mm": cfg["mesh"]["lc_mm"],
+            "lc_src_mm": cfg["mesh"]["lc_src_mm"],
+            "volume_check": vol_check,
+        },
+        "board": {
+            "width_mm": b["width_mm"],
+            "height_mm": b["height_mm"],
+            "thickness_mm": b["thickness_mm"],
+            "t_ambient_c": b["t_ambient_c"],
+            "max_board_temp_c": b["max_board_temp_c"],
+            "max_pkg_temp_c": b["max_pkg_temp_c"],
+            "h_top_W_m2K": b["h_top_W_m2K"],
+            "h_bot_W_m2K": b["h_bot_W_m2K"],
+            "k_xy_W_mK": round(b["k_xy_W_mK"], 3),
+            "k_z_W_mK": round(b["k_z_W_mK"], 4),
+            "stackup_meta": b["stackup_meta"],
+        },
+        "summary": {
+            "total_power_w": round(cfg["total_power_w"], 4),
+            "t_pcb_top_max_c": round(t_top_max, 2),
+            "t_pcb_bot_max_c": round(t_bot_max, 2),
+            "t_pkg_global_max_c": round(t_global_max, 2),
+            "t_global_min_c": round(t_global_min, 2),
+            "p_conv_surface_est_w": round(p_conv_w, 4),
+            "energy_balance_method": eb_method,
+            "energy_balance_est_err_pct": round(eb_err_pct, 3),
+            "energy_balance_limit_pct": max_energy_err_pct,
+        },
+        "sources": src_results,
+        "thermal_vias_count": len(cfg["thermal_vias"]),
+        "warnings": warnings,
+        "findings": findings,
+        "plot": plot_info if plot_path is not None else None,
+    }
+    return exit_code, report
 
 
 def run_thermal_3d(
@@ -637,16 +1051,9 @@ def run_thermal_3d(
     plot_path: Path | None = None,
     timeout_s: int = 300,
     strict_cooling: bool = False,
+    max_energy_err_pct: float = DEFAULT_MAX_ENERGY_ERR_PCT,
 ) -> tuple[int, dict[str, Any]]:
-    bins, missing = find_fem_tools()
-    if missing:
-        return EXIT_TOOL_MISSING, {
-            "status": "TOOL_MISSING",
-            "exit_code": EXIT_TOOL_MISSING,
-            "missing_tools": missing,
-            "error": f"Required 3D FEM tools not found on PATH: {', '.join(missing)}",
-        }
-
+    # Validate spec BEFORE checking tools so malformed specs always fail with exit 4
     cfg, err, warnings = validate_and_normalize(spec, strict_cooling=strict_cooling)
     if err or cfg is None:
         return EXIT_INCOMPLETE, {
@@ -656,18 +1063,35 @@ def run_thermal_3d(
             "warnings": warnings,
         }
 
+    bins, missing = find_fem_tools()
+    if missing:
+        return EXIT_TOOL_MISSING, {
+            "status": "TOOL_MISSING",
+            "exit_code": EXIT_TOOL_MISSING,
+            "missing_tools": missing,
+            "error": f"Required 3D FEM tools not found on PATH: {', '.join(missing)}",
+        }
+
     with tempfile.TemporaryDirectory(prefix="thermal_3d_fem_") as td:
         wdir = Path(td)
         geo_path, sif_path = _build_gmsh_and_sif(cfg, wdir)
         msh_path = wdir / "pcb_3d.msh"
+        gmsh_out = ""
 
         for step_name, cmd in [
-            ("gmsh", [bins["gmsh"], "-3", "-format", "msh2", "-v", "2", str(geo_path), "-o", str(msh_path)]),
+            ("gmsh", [bins["gmsh"], "-3", "-format", "msh2", "-v", "3", str(geo_path), "-o", str(msh_path)]),
             ("ElmerGrid", [bins["ElmerGrid"], "14", "2", str(msh_path), "-out", str(wdir / "elmer_mesh")]),
             ("ElmerSolver", [bins["ElmerSolver"], str(sif_path)]),
         ]:
             try:
-                p = subprocess.run(cmd, cwd=str(wdir), capture_output=True, text=True, timeout=timeout_s)
+                p = subprocess.run(
+                    cmd,
+                    cwd=str(wdir),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
             except subprocess.TimeoutExpired:
                 return EXIT_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
@@ -680,6 +1104,47 @@ def run_thermal_3d(
                     "exit_code": EXIT_INCOMPLETE,
                     "error": f"{step_name} failed (rc={p.returncode}): {(p.stderr or p.stdout)[-350:]}",
                 }
+            if step_name == "gmsh":
+                gmsh_out = (p.stdout or "") + "\n" + (p.stderr or "")
+
+        # Verify Gmsh OpenCASCADE volume partitioning & conservation (catches via-hijack or missing package bugs)
+        vol_check = _parse_gmsh_vol_check(gmsh_out)
+        if vol_check is None:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": "Gmsh did not emit VOL_CHECK geometry diagnostic.",
+            }
+        b = cfg["board"]
+        exp_board_mm3 = b["width_mm"] * b["height_mm"] * b["thickness_mm"]
+        exp_via_mm3 = sum((v["x1_mm"] - v["x0_mm"]) * (v["y1_mm"] - v["y0_mm"]) * b["thickness_mm"] for v in cfg["thermal_vias"])
+        exp_pcb_mm3 = exp_board_mm3 - exp_via_mm3
+        exp_pkg_mm3 = sum((s["x1_mm"] - s["x0_mm"]) * (s["y1_mm"] - s["y0_mm"]) * s["pkg_h_mm"] for s in cfg["sources"])
+
+        if vol_check["pcb_cnt"] < 1 or vol_check["pkg_cnt"] < len(cfg["sources"]) or vol_check["via_cnt"] < len(cfg["thermal_vias"]):
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": f"Gmsh volume classification error: {vol_check}",
+            }
+        if abs(vol_check["pcb_mm3"] - exp_pcb_mm3) > max(0.01 * exp_board_mm3, 1e-3):
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": f"Gmsh PCB volume mismatch: got {vol_check['pcb_mm3']:.3f} mm^3, expected {exp_pcb_mm3:.3f} mm^3.",
+            }
+        if abs(vol_check["via_mm3"] - exp_via_mm3) > max(0.01 * max(exp_via_mm3, 1.0), 1e-3):
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": f"Gmsh via-column volume mismatch: got {vol_check['via_mm3']:.3f} mm^3, expected {exp_via_mm3:.3f} mm^3.",
+            }
+        if abs(vol_check["pkg_mm3"] - exp_pkg_mm3) > max(0.01 * max(exp_pkg_mm3, 1.0), 1e-3):
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": f"Gmsh package volume mismatch: got {vol_check['pkg_mm3']:.3f} mm^3, expected {exp_pkg_mm3:.3f} mm^3.",
+            }
 
         vtus = sorted(wdir.rglob("thermal_out*.vtu"))
         if not vtus:
@@ -690,7 +1155,7 @@ def run_thermal_3d(
             }
 
         try:
-            coords, temps = _parse_vtu_ascii(vtus[0])
+            coords, temps = _parse_vtu_ascii(vtus[-1])
         except Exception as exc:
             return EXIT_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
@@ -698,233 +1163,187 @@ def run_thermal_3d(
                 "error": f"Failed to parse VTU result: {exc}",
             }
 
-        if not temps or any(not math.isfinite(t) for t in temps):
-            return EXIT_INCOMPLETE, {
-                "status": "VALIDATION_INCOMPLETE",
-                "exit_code": EXIT_INCOMPLETE,
-                "error": "Non-finite temperatures in 3D FEM solution.",
-            }
-
-        b = cfg["board"]
-        tz = b["thickness_mm"] * 1e-3
-        eps = 0.05e-3
-        top_temps = [t for (_, _, z), t in zip(coords, temps) if abs(z - tz) <= eps]
-        bot_temps = [t for (_, _, z), t in zip(coords, temps) if abs(z) <= eps]
-        t_top_max = max(top_temps) if top_temps else max(temps)
-        t_bot_max = max(bot_temps) if bot_temps else min(temps)
-        t_global_max = max(temps)
-        t_global_min = min(temps)
-
-        # Energy balance approximation from mean surface temperatures
-        area_m2 = (b["width_mm"] * 1e-3) * (b["height_mm"] * 1e-3)
-        t_top_mean = sum(top_temps) / len(top_temps) if top_temps else t_global_min
-        t_bot_mean = sum(bot_temps) / len(bot_temps) if bot_temps else t_global_min
-        p_conv_est = area_m2 * (
-            b["h_top_W_m2K"] * (t_top_mean - b["t_ambient_c"])
-            + b["h_bot_W_m2K"] * (t_bot_mean - b["t_ambient_c"])
+        return _evaluate_solution_fields(
+            cfg=cfg,
+            coords=coords,
+            temps=temps,
+            elmer_mesh_dir=wdir / "elmer_mesh",
+            warnings=warnings,
+            vol_check=vol_check,
+            plot_path=plot_path,
+            max_energy_err_pct=max_energy_err_pct,
         )
-        eb_err_pct = 100.0 * abs(p_conv_est - cfg["total_power_w"]) / max(cfg["total_power_w"], 1e-9)
-
-        # Per-source extraction
-        src_results: list[dict[str, Any]] = []
-        findings: list[dict[str, Any]] = []
-        for s in cfg["sources"]:
-            x0, x1 = s["x0_mm"] * 1e-3 - eps, s["x1_mm"] * 1e-3 + eps
-            y0, y1 = s["y0_mm"] * 1e-3 - eps, s["y1_mm"] * 1e-3 + eps
-            pkg_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and z >= tz - eps]
-            pcb_top_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and abs(z - tz) <= eps]
-            pcb_bot_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and abs(z) <= eps]
-
-            # Fallback to nearest node if coarse mesh misses small box
-            if not pcb_top_ts:
-                cx, cy = s["x_mm"] * 1e-3, s["y_mm"] * 1e-3
-                nearest = min(
-                    (( (x - cx) ** 2 + (y - cy) ** 2 + (z - tz) ** 2, t) for (x, y, z), t in zip(coords, temps)),
-                    key=lambda p: p[0],
-                )[1]
-                pcb_top_ts = [nearest]
-            if not pkg_ts:
-                pkg_ts = pcb_top_ts
-            if not pcb_bot_ts:
-                cx, cy = s["x_mm"] * 1e-3, s["y_mm"] * 1e-3
-                nearest_b = min(
-                    (( (x - cx) ** 2 + (y - cy) ** 2 + z ** 2, t) for (x, y, z), t in zip(coords, temps)),
-                    key=lambda p: p[0],
-                )[1]
-                pcb_bot_ts = [nearest_b]
-
-            t_pkg = max(pkg_ts)
-            t_ptop = max(pcb_top_ts)
-            t_pbot = max(pcb_bot_ts)
-            exceeded = t_ptop > s["max_temp_c"]
-            src_results.append(
-                {
-                    "ref": s["ref"],
-                    "power_w": s["power_w"],
-                    "t_pcb_top_c": round(t_ptop, 2),
-                    "t_pcb_bot_c": round(t_pbot, 2),
-                    "t_pkg_max_c": round(t_pkg, 2),
-                    "dt_through_board_c": round(t_ptop - t_pbot, 2),
-                    "max_temp_c": s["max_temp_c"],
-                    "pass": not exceeded,
-                }
-            )
-            if exceeded:
-                findings.append(
-                    {
-                        "rule_id": "THERMAL_3D_SOURCE_OVER_TEMP",
-                        "severity": "error",
-                        "ref": s["ref"],
-                        "detail": f"{s['ref']} PCB top {t_ptop:.2f} °C (pkg {t_pkg:.2f} °C) exceeds limit {s['max_temp_c']:.1f} °C.",
-                    }
-                )
-
-        if t_top_max > b["max_board_temp_c"]:
-            findings.append(
-                {
-                    "rule_id": "THERMAL_3D_BOARD_OVER_TEMP",
-                    "severity": "error",
-                    "detail": f"Board top peak {t_top_max:.2f} °C exceeds max_board_temp_c={b['max_board_temp_c']:.1f} °C.",
-                }
-            )
-
-        plot_info: dict[str, Any] = {}
-        if plot_path is not None:
-            ok_p, p_err = _maybe_plot_slices(plot_path, cfg, coords, temps)
-            plot_info = {"path": str(plot_path), "generated": ok_p, "error": p_err}
-
-        exit_code = EXIT_VIOLATION if findings else EXIT_PASS
-        report = {
-            "schema_version": "1.0",
-            "tool": "thermal_3d_fem.py",
-            "solver": "Gmsh + ElmerSolver (3D Orthotropic Steady-State FEM)",
-            "status": "DESIGN_VIOLATION" if findings else "PASS",
-            "exit_code": exit_code,
-            "mesh": {"nodes": len(coords), "lc_mm": cfg["mesh"]["lc_mm"], "lc_src_mm": cfg["mesh"]["lc_src_mm"]},
-            "board": {
-                "width_mm": b["width_mm"],
-                "height_mm": b["height_mm"],
-                "thickness_mm": b["thickness_mm"],
-                "t_ambient_c": b["t_ambient_c"],
-                "max_board_temp_c": b["max_board_temp_c"],
-                "h_top_W_m2K": b["h_top_W_m2K"],
-                "h_bot_W_m2K": b["h_bot_W_m2K"],
-                "k_xy_W_mK": round(b["k_xy_W_mK"], 3),
-                "k_z_W_mK": round(b["k_z_W_mK"], 4),
-                "stackup_meta": b["stackup_meta"],
-            },
-            "summary": {
-                "total_power_w": round(cfg["total_power_w"], 4),
-                "t_pcb_top_max_c": round(t_top_max, 2),
-                "t_pcb_bot_max_c": round(t_bot_max, 2),
-                "t_pkg_global_max_c": round(t_global_max, 2),
-                "t_global_min_c": round(t_global_min, 2),
-                "p_conv_surface_est_w": round(p_conv_est, 4),
-                "energy_balance_est_err_pct": round(eb_err_pct, 2),
-            },
-            "sources": src_results,
-            "thermal_vias_count": len(cfg["thermal_vias"]),
-            "warnings": warnings,
-            "findings": findings,
-            "plot": plot_info if plot_path is not None else None,
-        }
-        return exit_code, report
 
 
 def run_self_test() -> int:
-    _, missing = find_fem_tools()
-    if missing:
-        print(json.dumps({"self_test": "TOOL_MISSING", "missing_tools": missing, "exit_code": EXIT_TOOL_MISSING}, indent=2))
-        return EXIT_TOOL_MISSING
+    try:
+        _, missing = find_fem_tools()
+        if missing:
+            print(json.dumps({"self_test": "TOOL_MISSING", "missing_tools": missing, "exit_code": EXIT_TOOL_MISSING}, indent=2))
+            return EXIT_TOOL_MISSING
 
-    # Fast coarse-mesh 3D FEM self-test (<5s)
-    pass_spec = {
-        "board": {
-            "width_mm": 40.0,
-            "height_mm": 30.0,
-            "thickness_mm": 1.6,
-            "layers": 4,
-            "t_ambient_c": 25.0,
-            "max_board_temp_c": 85.0,
-            "h_top_W_m2K": 10.0,
-            "h_bot_W_m2K": 8.0,
-        },
-        "sources": [
-            {"ref": "U1", "x_mm": 20.0, "y_mm": 15.0, "width_mm": 5.0, "height_mm": 5.0, "power_w": 0.4},
-        ],
-        "thermal_vias": [
-            {"ref": "U1", "via_count": 9, "drill_mm": 0.30, "plating_um": 25.0},
-        ],
-        "mesh": {"lc_mm": 6.0, "lc_src_mm": 2.5},
-    }
+        # Case 1 (P0 regression): Dead-center thermal via at (W/2, H/2) must NOT hijack board volume + exact energy balance <1%
+        pass_spec = {
+            "board": {
+                "width_mm": 40.0,
+                "height_mm": 30.0,
+                "thickness_mm": 1.6,
+                "layers": 4,
+                "t_ambient_c": 25.0,
+                "max_board_temp_c": 85.0,
+                "h_top_W_m2K": 10.0,
+                "h_bot_W_m2K": 8.0,
+            },
+            "sources": [
+                {"ref": "U1", "x_mm": 20.0, "y_mm": 15.0, "width_mm": 5.0, "height_mm": 5.0, "power_w": 0.4},
+            ],
+            "thermal_vias": [
+                {"ref": "U1", "via_count": 9, "drill_mm": 0.30, "plating_um": 25.0},
+            ],
+            "mesh": {"lc_mm": 6.0, "lc_src_mm": 2.0},
+        }
 
-    hot_spec = {
-        "board": {
-            "width_mm": 30.0,
-            "height_mm": 25.0,
-            "thickness_mm": 1.6,
-            "layers": 2,
-            "t_ambient_c": 40.0,
-            "max_board_temp_c": 85.0,
-            "h_top_W_m2K": 10.0,
-            "h_bot_W_m2K": 8.0,
-        },
-        "sources": [
-            {"ref": "U1", "x_mm": 15.0, "y_mm": 12.5, "width_mm": 4.0, "height_mm": 4.0, "power_w": 3.0},
-        ],
-        "mesh": {"lc_mm": 6.0, "lc_src_mm": 2.5},
-    }
+        # Case 2: Over-temperature board/package -> DESIGN_VIOLATION (3)
+        hot_spec = {
+            "board": {
+                "width_mm": 30.0,
+                "height_mm": 25.0,
+                "thickness_mm": 1.6,
+                "layers": 2,
+                "t_ambient_c": 40.0,
+                "max_board_temp_c": 85.0,
+                "h_top_W_m2K": 10.0,
+                "h_bot_W_m2K": 8.0,
+            },
+            "sources": [
+                {"ref": "U1", "x_mm": 15.0, "y_mm": 12.5, "width_mm": 4.0, "height_mm": 4.0, "power_w": 3.0},
+            ],
+            "mesh": {"lc_mm": 6.0, "lc_src_mm": 2.0},
+        }
 
-    nan_spec = {
-        "board": {"width_mm": 40.0, "height_mm": 30.0, "t_ambient_c": float("nan")},
-        "sources": [{"ref": "U1", "x_mm": 20.0, "y_mm": 15.0, "power_w": 1.0}],
-    }
-    empty_spec = {"board": {"width_mm": 40.0, "height_mm": 30.0}, "sources": []}
+        # Case 3 (P0 regression): Cool PCB top (43°C) + hot 150°C package MUST fail (exit 3), and 100% energy error MUST fail (exit 4)
+        cfg_pkg_test, _, _ = validate_and_normalize(pass_spec)
+        assert cfg_pkg_test is not None
+        # Synthetic balanced field where PCB top=43.5°C, bot=43.5°C (P_conv ≈ 0.40 W), but pkg top node=150°C!
+        syn_coords = [
+            (20e-3, 15e-3, 0.0),
+            (20e-3, 15e-3, 1.6e-3),
+            (20e-3, 15e-3, 2.6e-3),
+        ]
+        syn_temps_hot_pkg = [43.52, 43.52, 150.0]
+        rc_pkg_hot, _ = _evaluate_solution_fields(cfg_pkg_test, syn_coords, syn_temps_hot_pkg, None, [])
+        syn_temps_bad_eb = [25.0, 25.0, 150.0]  # 0 W convected vs 0.4 W input -> 100% error -> exit 4
+        rc_bad_eb, _ = _evaluate_solution_fields(cfg_pkg_test, syn_coords, syn_temps_bad_eb, None, [])
 
-    rc1, r1 = run_thermal_3d(pass_spec, timeout_s=120)
-    rc2, r2 = run_thermal_3d(hot_spec, timeout_s=120)
-    rc3, _ = run_thermal_3d(nan_spec, timeout_s=60)
-    rc4, _ = run_thermal_3d(empty_spec, timeout_s=60)
+        # Case 4-6: Invalid specs (NaN, empty sources, out-of-board via) -> exit 4
+        nan_spec = {
+            "board": {"width_mm": 40.0, "height_mm": 30.0, "t_ambient_c": float("nan")},
+            "sources": [{"ref": "U1", "x_mm": 20.0, "y_mm": 15.0, "power_w": 1.0}],
+        }
+        empty_spec = {"board": {"width_mm": 40.0, "height_mm": 30.0}, "sources": []}
+        oob_via_spec = {
+            "board": {"width_mm": 40.0, "height_mm": 30.0},
+            "sources": [{"ref": "U1", "x_mm": 20.0, "y_mm": 15.0, "power_w": 0.5}],
+            "thermal_vias": [{"x_mm": 1000.0, "y_mm": 15.0, "width_mm": 3.0, "height_mm": 3.0}],
+        }
 
-    ok = (rc1 == EXIT_PASS) and (rc2 == EXIT_VIOLATION) and (rc3 == EXIT_INCOMPLETE) and (rc4 == EXIT_INCOMPLETE)
-    out = {
-        "self_test": "PASS" if ok else "FAIL",
-        "cases": {
-            "normal_3d_fem": {"expected_rc": EXIT_PASS, "actual_rc": rc1, "t_top_max_c": r1.get("summary", {}).get("t_pcb_top_max_c"), "nodes": r1.get("mesh", {}).get("nodes")},
-            "overtemp_3d_fem": {"expected_rc": EXIT_VIOLATION, "actual_rc": rc2, "t_top_max_c": r2.get("summary", {}).get("t_pcb_top_max_c")},
-            "nan_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc3},
-            "empty_sources_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc4},
-        },
-    }
-    print(json.dumps(out, indent=2))
-    return EXIT_PASS if ok else EXIT_INCOMPLETE
+        rc1, r1 = run_thermal_3d(pass_spec, timeout_s=120)
+        rc2, r2 = run_thermal_3d(hot_spec, timeout_s=120)
+        rc4, _ = run_thermal_3d(nan_spec, timeout_s=60)
+        rc5, _ = run_thermal_3d(empty_spec, timeout_s=60)
+        rc6, _ = run_thermal_3d(oob_via_spec, timeout_s=60)
+
+        vc1 = (r1.get("mesh") or {}).get("volume_check") or {}
+        eb1 = (r1.get("summary") or {}).get("energy_balance_est_err_pct", 999.0)
+        ok = (
+            rc1 == EXIT_PASS
+            and vc1.get("pcb_cnt", 0) >= 1
+            and vc1.get("pcb_mm3", 0.0) > 1800.0
+            and eb1 < 2.0
+            and rc2 == EXIT_VIOLATION
+            and rc_pkg_hot == EXIT_VIOLATION
+            and rc_bad_eb == EXIT_INCOMPLETE
+            and rc4 == EXIT_INCOMPLETE
+            and rc5 == EXIT_INCOMPLETE
+            and rc6 == EXIT_INCOMPLETE
+        )
+        out = {
+            "self_test": "PASS" if ok else "FAIL",
+            "cases": {
+                "normal_3d_fem_centered_via": {
+                    "expected_rc": EXIT_PASS,
+                    "actual_rc": rc1,
+                    "t_top_max_c": r1.get("summary", {}).get("t_pcb_top_max_c"),
+                    "t_pkg_max_c": r1.get("summary", {}).get("t_pkg_global_max_c"),
+                    "energy_balance_err_pct": eb1,
+                    "volume_check": vc1,
+                    "nodes": r1.get("mesh", {}).get("nodes"),
+                },
+                "overtemp_3d_fem": {
+                    "expected_rc": EXIT_VIOLATION,
+                    "actual_rc": rc2,
+                    "t_pkg_max_c": r2.get("summary", {}).get("t_pkg_global_max_c"),
+                },
+                "hot_150c_pkg_cool_pcb_caught": {"expected_rc": EXIT_VIOLATION, "actual_rc": rc_pkg_hot},
+                "energy_balance_100pct_err_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc_bad_eb},
+                "nan_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc4},
+                "empty_sources_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc5},
+                "out_of_board_via_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc6},
+            },
+        }
+        print(json.dumps(out, indent=2))
+        return EXIT_PASS if ok else EXIT_INCOMPLETE
+    except Exception as exc:
+        print(json.dumps({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, indent=2))
+        return EXIT_INCOMPLETE
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="3D orthotropic PCB thermal FEM runner (Gmsh + ElmerSolver, v5).")
-    ap.add_argument("--spec", type=Path, help="Path to thermal_spec.json (compatible with thermal_green2d.py)")
-    ap.add_argument("--plot", type=Path, default=None, help="Optional PNG output path for top/bottom thermal slices")
-    ap.add_argument("--timeout", type=int, default=300, help="Per-step solver timeout in seconds (default: 300)")
-    ap.add_argument("--strict-cooling", action="store_true", help="Fail with exit 4 on unbacked h > 25 W/m^2K")
-    ap.add_argument("--self-test", action="store_true", help="Run live coarse-mesh Gmsh + ElmerSolver self-tests")
-    args = ap.parse_args()
-
-    if args.self_test:
-        return run_self_test()
-
-    if not args.spec or not args.spec.is_file():
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}))
-        return EXIT_INCOMPLETE
-
     try:
-        spec = json.loads(args.spec.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}))
-        return EXIT_INCOMPLETE
+        ap = argparse.ArgumentParser(description="3D orthotropic PCB thermal FEM runner (Gmsh + ElmerSolver, v5.1).")
+        ap.add_argument("--spec", type=Path, help="Path to thermal_spec.json (compatible with thermal_green2d.py)")
+        ap.add_argument("--plot", type=Path, default=None, help="Optional PNG output path for top/bottom thermal slices")
+        ap.add_argument("--timeout", type=int, default=300, help="Per-step solver timeout in seconds (default: 300)")
+        ap.add_argument("--strict-cooling", action="store_true", help="Fail with exit 4 on unbacked h > 25 W/m^2K")
+        ap.add_argument(
+            "--max-energy-error-pct",
+            type=float,
+            default=DEFAULT_MAX_ENERGY_ERR_PCT,
+            help="Max allowed steady-state energy balance error %% before exit 4 (default: 5.0)",
+        )
+        ap.add_argument("--self-test", action="store_true", help="Run live coarse-mesh Gmsh + ElmerSolver self-tests")
+        args = ap.parse_args()
 
-    rc, report = run_thermal_3d(spec, plot_path=args.plot, timeout_s=args.timeout, strict_cooling=args.strict_cooling)
-    print(json.dumps(report, indent=2))
-    return rc
+        if args.self_test:
+            return run_self_test()
+
+        if not args.spec or not args.spec.is_file():
+            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}))
+            return EXIT_INCOMPLETE
+
+        try:
+            spec = json.loads(args.spec.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}))
+            return EXIT_INCOMPLETE
+
+        max_eb = _finite_pos(args.max_energy_error_pct)
+        if max_eb is None:
+            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "--max-energy-error-pct must be finite positive."}))
+            return EXIT_INCOMPLETE
+
+        rc, report = run_thermal_3d(
+            spec,
+            plot_path=args.plot,
+            timeout_s=args.timeout,
+            strict_cooling=args.strict_cooling,
+            max_energy_err_pct=max_eb,
+        )
+        print(json.dumps(report, indent=2))
+        return rc
+    except Exception as exc:
+        print(json.dumps({"status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, indent=2))
+        return EXIT_INCOMPLETE
 
 
 if __name__ == "__main__":

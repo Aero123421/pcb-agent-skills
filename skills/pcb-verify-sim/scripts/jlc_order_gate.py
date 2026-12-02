@@ -788,13 +788,13 @@ def run_self_test() -> int:
         return 0 if ok else 1
 
 
-def main() -> int:
+def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="JLCPCB 11-row Economic matrix, Decimal fee calculator & BOM/CPL gate (v4.1)."
+        description="JLCPCB 11-row Economic matrix, Decimal fee calculator & BOM/CPL gate (v5.1)."
     )
     parser.add_argument("--input", type=Path, help="Path to jlc_order_spec.json")
     parser.add_argument("--tier", choices=("estimate", "release"), default="estimate", help="Gate strictness tier (default: estimate)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v4.1 fail-closed orderability self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 fail-closed orderability self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -812,6 +812,16 @@ def main() -> int:
     rc, res = evaluate_jlc_order(spec, base_dir=args.input.parent, gate_tier=args.tier)
     print(json.dumps(res, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_VALIDATION_INCOMPLETE
 
 
 if __name__ == "__main__":

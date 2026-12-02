@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Diagnostic toolchain & per-stage capability checker for pcb-agent-skills v5.0.0.
+# Diagnostic toolchain & per-stage capability checker for pcb-agent-skills v5.1.0.
 # Checks KiCad CLI (PCB_KICAD_CLI -> kicad10-cli -> kicad-cli), Python packages
 # (ortools, scipy, numpy, shapely, gerbonara, rtree, matplotlib), optional CAD/routing/sim CLIs
 # (including heavy simulation solvers: gmsh, ElmerSolver, PyBERT/scikit-rf).
+# Distinguishes installed PATH CLIs vs repo-bundled helpers (never prepends repo scripts/ to PATH).
 # Supports --json for machine-readable per-stage capability reporting.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PATH="$SCRIPT_DIR:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 JSON_MODE=0
 STRICT_PY=0
@@ -60,7 +61,7 @@ if [[ -z "$PY_BIN" ]]; then
   exit 1
 fi
 
-"$PY_BIN" - "$JSON_MODE" "$STRICT_PY" "$KICAD_BIN" "$PY_BIN" <<'PYEOF'
+"$PY_BIN" - "$JSON_MODE" "$STRICT_PY" "$KICAD_BIN" "$PY_BIN" "$SCRIPT_DIR" <<'PYEOF'
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 
@@ -68,6 +69,16 @@ json_mode = sys.argv[1] == "1"
 strict_py = sys.argv[2] == "1"
 kicad_bin = sys.argv[3]
 py_bin = sys.argv[4]
+repo_scripts_dir = Path(sys.argv[5])
+
+kicad_version = None
+if kicad_bin:
+    try:
+        kv = subprocess.run([kicad_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=10)
+        if kv.returncode == 0 and kv.stdout.strip():
+            kicad_version = kv.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        kicad_version = None
 
 def probe_pybert():
     venvs_root = Path.home() / ".local" / "share" / "pcb-tools" / "venvs"
@@ -156,11 +167,19 @@ core_missing = [k for k in ("kicad_cli", "python", "pdftotext") if not bins[k]]
 py_core_missing = [m for m in ("ortools", "scipy", "shapely", "gerbonara", "rtree") if not py_mods[m]]
 failed = bool(core_missing) or (strict_py and bool(py_core_missing))
 
+bundled_in_repo = {
+    "jlc_catalog": str(repo_scripts_dir / "jlc-catalog") if (repo_scripts_dir / "jlc-catalog").is_file() else None,
+    "kicad_sym_pack": str(repo_scripts_dir / "kicad-sym-pack") if (repo_scripts_dir / "kicad-sym-pack").is_file() else None,
+}
+
 payload = {
     "status": "TOOL_MISSING_FAIL_CLOSED" if failed else "OK",
+    "kicad_version": kicad_version,
+    "supported_kicad_versions": ["9.x", "10.x"],
     "core_missing": core_missing,
     "python_core_missing": py_core_missing,
     "binaries": bins,
+    "bundled_in_repo": bundled_in_repo,
     "python_packages": py_mods,
     "stage_capabilities": stages,
 }

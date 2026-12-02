@@ -407,8 +407,8 @@ def run_self_test() -> int:
     return 0 if ok else 1
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v4.1).")
+def _main_inner() -> int:
+    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v5.1).")
     parser.add_argument("--input", type=Path, help="Path to thermal_spec.json")
     parser.add_argument("--layers", type=int, choices=(2, 4, 6), default=None, help="Override default copper layer stackup (2|4|6)")
     parser.add_argument("--strict-cooling", action="store_true", help="Fail (exit 4) if h > 25 W/m^2K without cooling declaration")
@@ -428,6 +428,16 @@ def main() -> int:
     rc, result = evaluate_thermal(spec, strict_cooling=args.strict_cooling, layers_override=args.layers)
     print(json.dumps(result, indent=2))
     return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        return EXIT_INCOMPLETE
 
 
 if __name__ == "__main__":

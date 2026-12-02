@@ -1,0 +1,14 @@
+# Core Python dependencies for pcb-agent-skills (install into a dedicated venv, e.g. pcb-python)
+# Usage:
+#   python3 -m venv "$HOME/.local/share/pcb-tools/venvs/pcb-py"
+#   "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/pip" install -r requirements.txt
+#   ln -sf "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/python" "$HOME/.local/bin/pcb-python"
+
+ortools>=9.8
+scipy>=1.11
+numpy>=1.24
+shapely>=2.0
+gerbonara>=1.6
+rtree>=1.2
+matplotlib>=3.7
+PyYAML>=6.0
