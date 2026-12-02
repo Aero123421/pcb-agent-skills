@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated PCB Agent Skills v4.1.0 Evaluation & Anti-Reward-Hacking Regression Suite.
+"""Automated PCB Agent Skills v5.1.0 Evaluation & Anti-Reward-Hacking Regression Suite.
 
 100% self-contained with generic synthetic fixtures (zero coupling to any specific project
 repository). Emits strict per-case verdicts (`PASS` / `FAIL` / `NOT_RUN` / `ERROR`) with
@@ -46,7 +46,7 @@ FORBIDDEN_OVERFIT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-FORBIDDEN_HOST_PATH_PATTERN = re.compile(r"/home/admister\b")
+FORBIDDEN_HOST_PATH_PATTERN = re.compile(r"(?:/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/)")
 
 
 def _resolve_python() -> str:

@@ -46,9 +46,12 @@ Different model tiers and reasoning budgets excel at distinct phases of hardware
 
 ## Quick Start (Clean-Clone Path)
 
-### 1. Set Up Core Python Dependencies (`requirements.txt`) & System Tools
+### 1. Clone & Set Up Core Python Dependencies (`requirements.txt`) & System Tools
 Install KiCad 9 or 10 (`kicad-cli` / `kicad10-cli`, both officially supported) and `poppler-utils` (`pdftotext`), plus optional solvers (`ngspice`, `gmsh`, `ElmerSolver`, `lineforge`, `PyBERT` + `scikit-rf` for heavy multi-physics gates):
 ```bash
+git clone https://github.com/Aero123421/pcb-agent-skills.git
+cd pcb-agent-skills
+
 # Create a dedicated core Python environment for solver/Gerber gates
 python3 -m venv "$HOME/.local/share/pcb-tools/venvs/pcb-py"
 "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/pip" install -r requirements.txt
