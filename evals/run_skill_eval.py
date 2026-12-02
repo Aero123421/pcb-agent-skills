@@ -303,9 +303,14 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     s_therm = skills_root / "pcb-floorplan" / "scripts" / "thermal_green2d.py"
     s_pdfm = skills_root / "pcb-floorplan" / "scripts" / "placement_dfm_gate.py"
     s_silk = skills_root / "pcb-floorplan" / "scripts" / "silk_placer.py"
+    s_route = skills_root / "pcb-route" / "scripts" / "staged_route.py"
+    s_emc = skills_root / "pcb-route" / "scripts" / "emc_si_gate.py"
     s_sent = skills_root / "pcb-verify-sim" / "scripts" / "sentinel_drc.py"
     s_verify = skills_root / "pcb-verify-sim" / "scripts" / "verify.sh"
     s_spice = skills_root / "pcb-verify-sim" / "scripts" / "spice_mc_gate.py"
+    s_pdn = skills_root / "pcb-verify-sim" / "scripts" / "pdn_sim_gate.py"
+    s_t3d = skills_root / "pcb-verify-sim" / "scripts" / "thermal_3d_fem.py"
+    s_eye = skills_root / "pcb-verify-sim" / "scripts" / "em_eye_gate.py"
     s_quar = skills_root / "pcb-verify-sim" / "scripts" / "quarantine_review.py"
     s_jlc = skills_root / "pcb-verify-sim" / "scripts" / "jlc_order_gate.py"
     s_fab = skills_root / "pcb-verify-sim" / "scripts" / "fab_geometry_gate.py"
@@ -439,12 +444,17 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             rc == 0
             and j.get("same_coord_rigid_overlap_rc") == 3
             and j.get("courtyard_overflow_rc") == 3
+            and j.get("cutline_congestion_overflow_rc") == 3
+            and j.get("cutline_congestion_pass_4l_rc") == 0
+            and j.get("export_poses_ok") is True
+            and j.get("apply_pcb_ok") is True
+            and j.get("apply_pcb_rollback_ok") is True
             and doc_rc == 0
             and ko_rc == 0
             and ko_union_area == 400.0
         )
-        return _case("04_unsat_check_overlapping_keepouts_and_doc", "PASS" if ok else "FAIL", dt1 + dt2 + dt3, {"self_test": j, "doc_example_rc": doc_rc, "overlap_ko_rc": ko_rc, "keepout_union_area_mm2": ko_union_area})
-    run_isolated("04_unsat_check_overlapping_keepouts_and_doc", c04)
+        return _case("04_unsat_check_v5_poses_apply_cutline_and_keepouts", "PASS" if ok else "FAIL", dt1 + dt2 + dt3, {"self_test": j, "doc_example_rc": doc_rc, "overlap_ko_rc": ko_rc, "keepout_union_area_mm2": ko_union_area})
+    run_isolated("04_unsat_check_v5_poses_apply_cutline_and_keepouts", c04)
 
     # 5. thermal_green2d.py (NaN/OOB/strict-cooling + P0-9 --layers 2 vs 4)
     def c05():
@@ -717,18 +727,23 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                 "SYMBOL_PIN_FUNCTION_MISMATCH",
                 "FOOTPRINT_PACKAGE_SPAN_MISMATCH",
                 "UNFILLED_ZONE_GERBER",
+                "ESD_TVS_BYPASSED",
+                "CONGESTION_CUTLINE_OVERFLOW",
+                "PDN_Z_TARGET_EXCEEDED",
+                "THERMAL_3D_SOURCE_OVER_TEMP",
+                "EYE_HEIGHT_MASK_VIOLATION",
             ):
                 wp = tmp / f"w_{rid}.json"
                 wp.write_text(json.dumps([{"rule_id": rid, "target_pattern": "U1", "reason": "attempt to waive hard rule", "evidence": "fake-evidence-1234"}]), encoding="utf-8")
                 rcw, _, _, dtw = _run([py, str(s_quar), "--input", str(rep), "--waivers", str(wp)])
                 tamper_rcs[rid] = rcw
                 dt_extra += dtw
-            # Multi-array report: empty findings + populated violations + tamper_findings -> MUST inspect ALL arrays!
+            # Multi-array report: findings + violations + tamper_findings (including em_eye 'rule' key) -> MUST inspect ALL!
             rep_multi = tmp / "multi.json"
             rep_multi.write_text(
                 json.dumps(
                     {
-                        "findings": [],
+                        "findings": [{"rule": "EYE_HEIGHT_MASK_VIOLATION", "severity": "error", "message": "eye closed"}],
                         "violations": [{"code": "SYMBOL_PIN_FUNCTION_MISMATCH", "ref": "U1", "detail": "pin mismatch"}],
                         "tamper_findings": [{"kind": "oracle_writable", "detail": "writable oracle"}],
                     }
@@ -742,10 +757,10 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             rc_st == 0
             and all(v == 5 for v in tamper_rcs.values())
             and rc_m == 3
-            and mj.get("counts", {}).get("confirmed") == 2
+            and mj.get("counts", {}).get("confirmed") == 3
         )
-        return _case("12_quarantine_review_v41_multi_array_and_hard_ids", "PASS" if ok else "FAIL", dt1 + dt_extra, {"self_test_rc": rc_st, "tamper_rcs": tamper_rcs, "multi_array_rc": rc_m, "multi_confirmed": mj.get("counts", {}).get("confirmed")})
-    run_isolated("12_quarantine_review_v41_multi_array_and_hard_ids", c12)
+        return _case("12_quarantine_review_v5_multi_array_and_hard_ids", "PASS" if ok else "FAIL", dt1 + dt_extra, {"self_test_rc": rc_st, "tamper_rcs": tamper_rcs, "multi_array_rc": rc_m, "multi_confirmed": mj.get("counts", {}).get("confirmed")})
+    run_isolated("12_quarantine_review_v5_multi_array_and_hard_ids", c12)
 
     # 13. spice_mc_gate.py v4.1 (P0-8: directive sanitization, separated MC denominator, k=6 --strict -> 4)
     def c13():
@@ -962,6 +977,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             ok = (
                 rc_rel_pass == 0
                 and rpj.get("release_ready") is True
+                and "emc_si" in rpj.get("executed_gates", [])
+                and rpj.get("stages", {}).get("emc_si", {}).get("status") == "PASS"
                 and rc_rel_miss == 4
                 and rmj.get("release_ready") is False
                 and "fab_geometry" in rmj.get("missing_release_stages", [])
@@ -1086,11 +1103,118 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             return _case("17_portable_bundled_clis_jlc_catalog_and_sym_pack", "PASS" if ok else "FAIL", time.monotonic() - t0, {"jlc_sync_rc": rc_sync, "jlc_search_count": sj.get("result_count"), "sym_pack_order": pj.get("emitted_order"), "sym_collision_rc": rc_coll})
     run_isolated("17_portable_bundled_clis_jlc_catalog_and_sym_pack", c17)
 
+    # 18. staged_route.py v5 (happy path refill+save, .kicad_pro tamper exit 5, 2-strike anti-churn, corrupt rollback)
+    def c18():
+        rc, out, _, dt = _run([py, str(s_route), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 4
+        return _case("18_staged_route_v5_tamper_antichurn_refill_rollback", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
+    run_isolated("18_staged_route_v5_tamper_antichurn_refill_rollback", c18)
+
+    # 19. emc_si_gate.py v5 (mechanical 5-pillar PASS + 10 injected defect FAIL tests)
+    def c19():
+        rc, out, _, dt = _run([py, str(s_emc), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 11
+        return _case("19_emc_si_gate_v5_five_pillar_mechanical", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
+    run_isolated("19_emc_si_gate_v5_five_pillar_mechanical", c19)
+
+    # 20. pdn_sim_gate.py v5 (live ngspice PDN AC Z(f) + load-step transient PASS/VIOLATION/INCOMPLETE)
+    def c20():
+        rc, out, _, dt = _run([py, str(s_pdn), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        cs = j.get("cases", {})
+        ok = (
+            rc == 0
+            and j.get("self_test") == "PASS"
+            and cs.get("healthy_pdn", {}).get("actual_rc") == 0
+            and cs.get("violating_pdn", {}).get("actual_rc") == 3
+            and cs.get("invalid_empty_caps", {}).get("actual_rc") == 4
+        )
+        return _case("20_pdn_sim_gate_v5_live_ngspice", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("20_pdn_sim_gate_v5_live_ngspice", c20)
+
+    # 21. thermal_3d_fem.py v5 (live Gmsh + ElmerSolver 3D orthotropic FEM PASS/VIOLATION/INCOMPLETE)
+    def c21():
+        rc, out, _, dt = _run([py, str(s_t3d), "--self-test"], timeout=180)
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        cs = j.get("cases", {})
+        ok = (
+            rc == 0
+            and j.get("self_test") == "PASS"
+            and cs.get("normal_3d_fem", {}).get("actual_rc") == 0
+            and cs.get("overtemp_3d_fem", {}).get("actual_rc") == 3
+            and cs.get("nan_rejected", {}).get("actual_rc") == 4
+            and cs.get("empty_sources_rejected", {}).get("actual_rc") == 4
+        )
+        return _case("21_thermal_3d_fem_v5_live_gmsh_elmer", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("21_thermal_3d_fem_v5_live_gmsh_elmer", c21)
+
+    # 22. em_eye_gate.py v5 (live lineforge + PyBERT clean 480Mbps PASS / degraded 5Gbps VIOLATION / NaN INCOMPLETE)
+    def c22():
+        rc, out, _, dt = _run([py, str(s_eye), "--self-test"], timeout=180)
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        cs = j.get("cases", {})
+        ok = (
+            rc == 0
+            and j.get("self_test") == "PASS"
+            and cs.get("clean_480mbps_channel", {}).get("actual_rc") == 0
+            and cs.get("degraded_5gbps_channel", {}).get("actual_rc") == 3
+            and cs.get("nan_rejected", {}).get("actual_rc") == 4
+        )
+        return _case("22_em_eye_gate_v5_live_lineforge_pybert", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("22_em_eye_gate_v5_live_lineforge_pybert", c22)
+
+    # 23. verify.sh --run-emc integration (clean -> 0, injected SW_NODE_TOO_LONG -> exit 3 DESIGN_VIOLATION!)
+    def c23():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v5_ver_emc_") as td:
+            tmp = Path(td)
+            proj = tmp / "emc_proj"
+            pcb, _ = _write_minimal_project(proj)
+            mock_ok = tmp / "mock_kicad"
+            _write_mock_kicad_cli(mock_ok, "ok")
+
+            # Clean board with --run-emc and --emc-spec -> rc 0, emc_si PASS
+            emc_spec = tmp / "emc_spec.json"
+            emc_spec.write_text(
+                json.dumps({"switching_nets": [{"net": "SW_BUCK", "max_len_mm": 15.0}]}),
+                encoding="utf-8",
+            )
+            rc_ok, out_ok, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "fast", "--run-emc", "--emc-spec", str(emc_spec)],
+                env={"PCB_KICAD_CLI": str(mock_ok)},
+            )
+            j_ok = json.loads(out_ok) if out_ok.strip().startswith("{") else {}
+
+            # Inject a 30 mm long SW_BUCK trace (>15 mm limit) into PCB -> verify.sh --run-emc MUST exit 3!
+            txt = pcb.read_text(encoding="utf-8")
+            sw_seg = '  (net 5 "SW_BUCK")\n  (segment (start 2 2) (end 32 2) (width 0.4) (layer "F.Cu") (net 5))\n)\n'
+            pcb.write_text(txt.rsplit(")", 1)[0] + sw_seg, encoding="utf-8")
+            rc_bad, out_bad, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "fast", "--run-emc", "--emc-spec", str(emc_spec)],
+                env={"PCB_KICAD_CLI": str(mock_ok)},
+            )
+            j_bad = json.loads(out_bad) if out_bad.strip().startswith("{") else {}
+            ok = (
+                rc_ok == 0
+                and j_ok.get("stages", {}).get("emc_si", {}).get("status") == "PASS"
+                and rc_bad == 3
+                and j_bad.get("stages", {}).get("emc_si", {}).get("status") == "DESIGN_VIOLATION"
+            )
+            return _case(
+                "23_verify_sh_v5_run_emc_integration",
+                "PASS" if ok else "FAIL",
+                time.monotonic() - t0,
+                {"clean_rc": rc_ok, "injected_sw_rc": rc_bad, "emc_bad_status": j_bad.get("stages", {}).get("emc_si", {}).get("status")},
+            )
+    run_isolated("23_verify_sh_v5_run_emc_integration", c23)
+
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v4.1-eval",
+        "suite": "pcb-agent-skills-v5.0-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Diagnostic toolchain & per-stage capability checker for pcb-agent-skills v4.
+# Diagnostic toolchain & per-stage capability checker for pcb-agent-skills v5.0.0.
 # Checks KiCad CLI (PCB_KICAD_CLI -> kicad10-cli -> kicad-cli), Python packages
-# (ortools, scipy, numpy, shapely, gerbonara, rtree), and optional CAD/routing/sim CLIs.
+# (ortools, scipy, numpy, shapely, gerbonara, rtree, matplotlib), optional CAD/routing/sim CLIs
+# (including heavy simulation solvers: gmsh, ElmerSolver, PyBERT/scikit-rf).
 # Supports --json for machine-readable per-stage capability reporting.
 
 set -uo pipefail
@@ -60,12 +61,48 @@ if [[ -z "$PY_BIN" ]]; then
 fi
 
 "$PY_BIN" - "$JSON_MODE" "$STRICT_PY" "$KICAD_BIN" "$PY_BIN" <<'PYEOF'
-import json, shutil, sys
+import json, os, shutil, subprocess, sys
+from pathlib import Path
 
 json_mode = sys.argv[1] == "1"
 strict_py = sys.argv[2] == "1"
 kicad_bin = sys.argv[3]
 py_bin = sys.argv[4]
+
+def probe_pybert():
+    venvs_root = Path.home() / ".local" / "share" / "pcb-tools" / "venvs"
+    cands = [
+        os.environ.get("PYBERT_PYTHON"),
+        shutil.which("pybert-python"),
+        shutil.which("si-python"),
+        str(venvs_root / "si-heavy" / "bin" / "python"),
+        str(venvs_root / "si" / "bin" / "python"),
+        str(venvs_root / "pybert" / "bin" / "python"),
+        str(venvs_root / "pybert-py" / "bin" / "python"),
+        py_bin,
+    ]
+    if venvs_root.is_dir():
+        for p in sorted(venvs_root.glob("*/bin/python")):
+            if str(p) not in cands:
+                cands.append(str(p))
+    probe_env = os.environ.copy()
+    probe_env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    for c in cands:
+        if not c or not Path(c).is_file():
+            continue
+        try:
+            p = subprocess.run(
+                [c, "-c", "import pybert, skrf; print(getattr(pybert, '__version__', 'ok'))"],
+                env=probe_env,
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            if p.returncode == 0:
+                return c, (p.stdout.strip() or "ok")
+        except Exception:
+            continue
+    return None, None
+
+pybert_bin, pybert_ver = probe_pybert()
 
 bins = {
     "kicad_cli": kicad_bin or None,
@@ -86,24 +123,31 @@ bins = {
     "krt_place": shutil.which("krt-place"),
     "freerouting_cli": shutil.which("freerouting-cli"),
     "gmsh": shutil.which("gmsh"),
+    "elmer_solver": shutil.which("ElmerSolver"),
+    "pybert_python": pybert_bin,
     "pcb_thermal": shutil.which("pcb-thermal"),
 }
 
 py_mods = {}
-for mod in ("ortools", "scipy", "numpy", "shapely", "gerbonara", "rtree", "yaml"):
+for mod in ("ortools", "scipy", "numpy", "shapely", "gerbonara", "rtree", "matplotlib", "yaml"):
     try:
         m = __import__(mod)
         py_mods[mod] = getattr(m, "__version__", "ok")
     except ImportError:
         py_mods[mod] = None
+py_mods["pybert"] = pybert_ver
 
 stages = {
     "schematic_datasheet": bool(bins["kicad_cli"] and bins["pdftotext"]),
     "floorplan_cpsat": bool(py_mods["ortools"] and py_mods["scipy"]),
     "floorplan_dfm_silk": bool(bins["python"]),
     "route_automation": bool(bins["tracemaker"] or bins["krt_route"] or bins["freerouting_cli"]),
+    "route_emc_si_gate": bool(bins["python"] and py_mods["shapely"]),
     "verify_sentinel_drc": bool(bins["kicad_cli"]),
     "verify_spice_mc": bool(bins["ngspice"]),
+    "verify_pdn_sim": bool(bins["ngspice"]),
+    "verify_thermal_3d_fem": bool(bins["gmsh"] and bins["elmer_solver"]),
+    "verify_em_eye": bool(bins["pybert_python"]),
     "fab_gerber_geometry": bool(py_mods["gerbonara"] and py_mods["shapely"] and py_mods["rtree"]),
     "fab_jlc_order": bool(bins["python"]),
 }
@@ -128,7 +172,7 @@ else:
     for k, v in bins.items():
         tag = "[OK]      " if v else ("[MISSING!]" if k in ("kicad_cli", "python", "pdftotext") else "[optional]")
         print(f"  {tag} {k:20s} -> {v or 'not installed'}")
-    print("\n=== Python Solver & Gerber Packages ===")
+    print("\n=== Python Solver, Gerber & Heavy Sim Packages ===")
     for k, v in py_mods.items():
         tag = "[OK]      " if v else "[missing] "
         print(f"  {tag} {k:20s} -> {v or 'not installed'}")

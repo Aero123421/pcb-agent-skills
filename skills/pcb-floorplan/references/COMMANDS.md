@@ -1,16 +1,22 @@
-# PCB Floorplanning, Placement & Archetypes Reference (v4)
+# PCB Floorplanning, Placement & Archetypes Reference (v5)
 
-## 1. CP-SAT Feasibility & Sufficient Conflict Core (`scripts/unsat_check.py`)
+## 1. CP-SAT Feasibility, Pose Export, Atomic PCB Apply & Cutline Capacity (`scripts/unsat_check.py`)
 
-Uses OR-Tools CP-SAT pure feasibility (`num_search_workers=1`, conservative `ceil` bounds), enforces physical non-overlap (`internal_clearance_mm >= 0`) inside `rigid_blocks`, and pre-gates single-sided courtyard utilization (`>70%` warning, `>85%` `exit 3`):
+Uses OR-Tools CP-SAT pure feasibility (`num_search_workers=1`, conservative `ceil` bounds) with exact `sufficient_conflict_core` on UNSAT, Stage-2 deterministic pose polish on SAT, clipped union-merged courtyard utilization pre-gate (`>70%` warning, `>85%` `exit 3`), pre-routing **Cutline Routing Channel Capacity Gate** (`routing_budget`: `>85%` warn, `>100%` `exit 3 CONGESTION_CUTLINE_OVERFLOW`), atomic `--export-poses`, and lossless `--apply-pcb` with `kicad-cli` reload verification and automatic rollback:
 
 ```bash
-PY="${PCB_TOOLS_PYTHON:-pcb-python}"
-"$PY" ~/.agents/skills/pcb-floorplan/scripts/unsat_check.py --input intent.json
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
+
+# Feasibility + cutline capacity check + export poses + atomically apply to board.kicad_pcb
+"$PY" ~/.agents/skills/pcb-floorplan/scripts/unsat_check.py \
+  --input intent.json \
+  --export-poses poses.json \
+  --apply-pcb board.kicad_pcb
+
 "$PY" ~/.agents/skills/pcb-floorplan/scripts/unsat_check.py --self-test
 ```
 
-### Runnable `intent.json` Schema Example (All Referenced Refs Defined)
+### Runnable `intent.json` Schema Example (All Referenced Refs Defined + Optional `routing_budget`)
 ```json
 {
   "board": { "width_mm": 60.0, "height_mm": 40.0, "origin_x_mm": 0.0, "origin_y_mm": 0.0 },
@@ -39,7 +45,17 @@ PY="${PCB_TOOLS_PYTHON:-pcb-python}"
         { "ref": "C_IN", "dx_mm": -4.0, "dy_mm": 0.0 }
       ]
     }
-  ]
+  ],
+  "routing_budget": {
+    "signal_layers": 2,
+    "min_pitch_mm": 0.30,
+    "edge_clearance_mm": 0.30,
+    "nets": [
+      { "name": "HOST_IO", "endpoints": ["J1", "U1"], "width_tracks": 8 },
+      ["U1", "Y1"],
+      ["U1", "U2"]
+    ]
+  }
 }
 ```
 

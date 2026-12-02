@@ -1,42 +1,34 @@
 ---
 name: pcb-route
-description: "Execute staged KiCad PCB autorouting and universal EMC/SI return-path auditing (v4): solid reference planes, switching hot-loop and Kelvin separation, 3W and broadside crosstalk avoidance, Terminal->TVS->R->IC ESD topology, CPWG via fences, KiCadRoutingTools (--escalation off), TraceMaker or kce pcb dsn + Freerouting v2.6.0, return-path and check_weird copper hygiene, mandatory zone refill-and-SAVE before Gerber export, and atomic rollback."
+description: "Execute automated staged KiCad PCB autorouting and 5-pillar mechanical EMC/SI auditing (v5): staged_route.py orchestrator (critical nets, TraceMaker/Freerouting bulk routing, anti-churn 2-strike cutoff, .kicad_pro anti-tamper guard, mandatory zone refill-and-SAVE, atomic rollback), emc_si_gate.py mechanical 5-pillar checker (ESD TVS order & Cj, Kelvin/SW & broadside overlap, diff-pair split/coupling/skew, SW length & stitch vias, AVDD digital leakage), and check_weird copper hygiene."
 ---
 
-# PCB Staged Autorouting & EMC/Return-Path Audit (v4 — Stage 4)
+# PCB Staged Autorouting & Mechanical EMC/SI Gate (v5 — Stage 4)
 
-## RUN CONTRACT v4
-- **Refill-and-SAVE Discipline (CRITICAL)**: Running `kicad-cli pcb drc --refill-zones` only refills zones in memory! Before exporting Gerbers or finalizing, you MUST refill zones AND **save** the filled polygons into `.kicad_pcb` (verified by `fab_geometry_gate.py` `UNFILLED_ZONE_GERBER`).
-- **Anti-Churn Routing Cutoff**: If the set of unconnected nets remains unchanged across 2 consecutive autorouter seed/pass retries, **STOP re-seeding** and fix placement congestion or fanout/via sizing instead. Reserve the final 15–20% of wall-clock budget for verification and fab export.
-- **Atomic Rollback**: Always back up `.kicad_pcb` before any router import or script edit; reload-check immediately and roll back on parse failure.
+## RUN CONTRACT v5
+- **Use `scripts/staged_route.py` as Standard Routing Orchestrator**: Automates atomic backup, `.kicad_pro` SHA-256 anti-tamper lock (`exit 5` on rule mutation!), critical-net Stage 1, TraceMaker / Freerouting bulk Stage 2 with **2-strike anti-churn cutoff**, mandatory **zone refill-and-SAVE** into `.kicad_pcb`, `tracemaker return-paths` + `check_weird.py` hygiene, and `kicad-cli` reload verification with automatic rollback.
+- **Mechanical 5-Pillar EMC/SI Verification (`scripts/emc_si_gate.py`)**: Never rely on eyeballing EMC rules — run `emc_si_gate.py --pcb board.kicad_pcb` (auto-enabled inside `verify.sh --tier release`) to mechanically verify ESD topology, broadside/Kelvin crosstalk, diff-pair symmetry, switching length & stitch vias, and analog-rail digital leakage.
+- **Refill-and-SAVE Discipline (CRITICAL)**: Running `kicad-cli pcb drc --refill-zones` only refills zones in memory! Always refill and **save** filled zone polygons into `.kicad_pcb` before exporting Gerbers (enforced by `staged_route.py` and `fab_geometry_gate.py` `UNFILLED_ZONE_GERBER`).
 
-## Staged Routing Pipeline
+## Executable Routing & EMC/SI Scripts
 
-| Stage | Scope | Tools & Verified Flags | Gate Before Next Stage |
-|---|---|---|---|
-| 0. Prep | Stackup, planes, rules, netclasses | `kicad10-cli`, `.kicad_dru` & `.kicad_pro` | Solid reference plane defined; single-token netclasses |
-| 1. Critical | Power hot loops, Kelvin sense, diff pairs, clocks, RF | Manual / `krt-route --escalation off` | Zero skew/impedance errors; unbroken reference plane |
-| 2. Bulk | Remaining general/low-speed nets | `tracemaker route --relax --si-rules --split-cost 4` OR `kce pcb dsn` + `freerouting-cli` | 0 unconnected nets; critical nets undisturbed |
-| 3. Refill & Audit | Save filled zones, return paths, copper hygiene, DRC | Zone refill+save, `tracemaker return-paths --nets '*'`, `check_weird.py`, `kicad10-cli pcb drc` | 0 unbridged splits; 0 fatal copper artifacts; 0 DRC errors |
+1. **Staged Autorouting Orchestrator (`scripts/staged_route.py`)**:
+   - **Stage 0 (Lock & Backup)**: Snapshots `.kicad_pcb` and `.kicad_pro` SHA-256 before any router runs.
+   - **Stage 1 (Critical Nets & Diff Pairs)**: Routes `--critical-nets` / `--diff-pairs` with rule escalation disabled (`--escalation off`), aborting with **`exit 5 (UNSOUND_TAMPER)`** + rollback if `.kicad_pro` is mutated.
+   - **Stage 2 (Bulk Routing + 2-Strike Anti-Churn)**: Runs `--router tracemaker|freerouting|auto`; if the unconnected-net set fails to improve across 2 consecutive passes (`--max-passes`), halts immediately (`exit 3`) instead of burning budget re-seeding.
+   - **Stage 3 (Mandatory Refill-and-SAVE + Reload + Hygiene)**: Refills & saves copper zones into `.kicad_pcb`, verifies `kicad-cli` reload (atomic rollback on corrupt output, `exit 4`), and reports `return-paths` / `check_weird` status.
+2. **Mechanical 5-Pillar EMC/SI Gate (`scripts/emc_si_gate.py`)**:
+   - **Pillar 1 — ESD/TVS Topology**: Graph shortest-path verifies `Connector -> TVS -> Series R/IC` (`ESD_TVS_BYPASSED`) and optional `parts.lock.json` ESD capacitance ceiling (`ESD_CAPACITANCE_EXCEEDED`).
+   - **Pillar 2 — Kelvin & Broadside Crosstalk**: Shapely geometry projection flags Kelvin/sense traces crossing SW copper (`KELVIN_SW_PROJECTION_OVERLAP`) and adjacent-layer parallel broadside overlap (`BROADSIDE_CROSSTALK_OVERLAP`).
+   - **Pillar 3 — Differential Pair Integrity**: Enforces matched layers (`DIFF_PAIR_SPLIT_LAYER`), parallel coupling ratio (`DIFF_PAIR_LOW_COUPLING`), and length skew (`DIFF_PAIR_SKEW`).
+   - **Pillar 4 — SW Length & Reference-Plane Stitch Vias**: Checks switching-node routed length (`SW_NODE_TOO_LONG`) and high-speed layer-transition GND stitch via proximity (`MISSING_STITCH_VIA`).
+   - **Pillar 5 — Analog Rail Isolation**: Detects noisy digital loads sharing dedicated analog rails (`AVDD_DIGITAL_LEAKAGE`).
 
 ## Universal EMC, SI & Physical Routing Rules
 
-1. **Switching Power & Analog Precision**:
-   - Minimize switching-node (SW) copper area while maintaining IPC-2152 thermal ampacity; tighten the high-$di/dt$ hot loop (`C_in -> switches -> return`) on one layer.
-   - Place low-ESL bypass capacitors directly at IC supply pins; route current-sense and feedback nets as **Kelvin pairs** isolated from high-current power returns.
-   - Avoid 4L VIPPO by routing short dog-bones to off-pad vias cleared by `drill/2 + tolerance` from exposed SMD pad edges (unless POFV is explicitly ordered).
-2. **Reference Planes, Layer Transitions & Crosstalk**:
-   - Keep a continuous reference plane (e.g., L2 GND on 4L+) beneath high-speed, clock, and switching traces; add a GND stitching via within `1–2 mm` of every high-speed layer transition (NEVER stitch across declared galvanic isolation moats!).
-   - Apply `>= 3W` spacing on clocks/switching/sensitive analog nets; avoid broadside parallel overlap on adjacent signal layers without an intervening ground plane (cross at $90^\circ$ or separate laterally).
-3. **Protection, RF & THT Solderability**:
-   - Wire ESD/surge strictly `Terminal -> TVS Pad -> Series R/Filter -> IC` with a short local GND via at the TVS return pad.
-   - Match RF transmission lines (e.g., 50 Ω CPWG via `lineforge`) with $\le \lambda/20$ GND via fences and full multi-layer antenna keepouts.
-   - Use thermal reliefs on poured THT pads for clean wave/hand soldering.
-
-## Tool-Specific Guards (Verified CLIs Only)
-- **`KiCadRoutingTools`**: Always pass **`--escalation off`** (defaults to `--escalation fab`, which silently weakens `.kicad_pro` rules!).
-- **`TraceMaker` vs `Freerouting v2.6.0`**: Prefer `tracemaker route --relax --si-rules --split-cost 4`. For Freerouting fallback, export Specctra DSN with **`kce pcb dsn -o "${TMPDIR:-/tmp}/${BOARD_NAME}_$$.dsn"`**, check `(class ...)` tokens, and pass `--router.max_threads=1 --router.autorouter.max_passes=5 --router.fanout.enabled=false --router.optimizer.enabled=false`.
-- **Copper Hygiene & Return Paths**: Run `KRT py_router/check_weird.py` (`stacked-copper=0`, `dangling-end=0`, `dangling-via=0`, `soft-joint=0`) and `tracemaker return-paths --nets '*' board.kicad_pcb`.
+1. **Switching Power & Analog Precision**: Minimize SW copper area while meeting IPC-2152 ampacity; keep high-$di/dt$ hot loop tight on one layer; route current-sense/feedback as Kelvin pairs away from SW & power return; avoid 4L VIPPO with off-pad dog-bone vias.
+2. **Reference Planes, Transitions & Crosstalk**: Keep solid L2 GND beneath high-speed/clock/SW nets; place GND stitch vias within `1–2 mm` of high-speed transitions (never across galvanic isolation moats); keep `>= 3W` spacing and zero broadside parallel overlap without an intervening ground plane.
+3. **Protection, RF & THT Solderability**: Wire `Terminal -> TVS Pad -> Series R -> IC` with a short local TVS GND via; match 50 Ω CPWG via `lineforge` with $\le \lambda/20$ GND via fences; apply thermal reliefs on poured THT pads.
 
 ## Reference
-See [COMMANDS.md](references/COMMANDS.md) for verified PID-scoped CLI recipes, zone refill+save helper, return-path audit, and atomic rollback wrapper.
+See [COMMANDS.md](references/COMMANDS.md) for `staged_route.py`, `emc_si_gate.py`, `krt-route` / `py_router/route.py --escalation off`, `tracemaker`, `kce pcb dsn` + `freerouting-cli` + `kce pcb ses`, and zone refill+save recipes.

@@ -1,45 +1,44 @@
 ---
 name: pcb-floorplan
-description: "Neuro-symbolic KiCad PCB floorplanning, placement, DFM, and silkscreen automation (v4): relational constraints (intent.json/groups.json), OR-Tools CP-SAT feasibility & sufficient conflict cores (unsat_check.py), 2D Neumann Green's function thermal surrogate (thermal_green2d.py), real-disk VIPPO/package-pair/THT annular-ring DFM gate (placement_dfm_gate.py), component-body & keepout-aware zero-overlap silkscreen placer (silk_placer.py), and bounded kce legalize."
+description: "Neuro-symbolic KiCad PCB floorplanning, placement, DFM, and silkscreen automation (v5): OR-Tools CP-SAT feasibility, pose export (--export-poses), atomic PCB apply (--apply-pcb), and pre-routing cutline channel capacity gate (unsat_check.py); 2D Neumann Green's thermal surrogate (--layers 2|4|6, thermal_green2d.py); 2-axis capsule slotted-PTH & VIPPO DFM gate (placement_dfm_gate.py); rollback-safe zero-overlap silkscreen placer (silk_placer.py); and bounded kce legalize."
 ---
 
-# PCB Neuro-Symbolic Floorplanning, Placement & Silkscreen (v4 — Stage 3)
+# PCB Neuro-Symbolic Floorplanning, Placement & Silkscreen (v5 — Stage 3)
 
-## RUN CONTRACT v4
-- **Declarative First**: Express floorplan intent in `intent.json` / `groups.json` rather than guessing dense raw `(x, y)` poses. Lock the critical 20% first (connectors, symmetric mounting holes, RF keepouts, crystals, switching hot loops, central IC/BGA anchors).
-- **Zero Blind UNSAT Retries**: On `unsat_check.py` `UNSAT`, inspect `sufficient_conflict_core` and fix the root cause (compact package, keepout adjustment, or outline) — never blindly retry seeds or break single-sided assembly (`B.Cu` spill).
+## RUN CONTRACT v5
+- **Declarative First + Zero Manual Pose Boilerplate**: Express floorplan intent and optional `routing_budget` in `intent.json`. Run `unsat_check.py --input intent.json --export-poses poses.json --apply-pcb board.kicad_pcb` to verify feasibility, check cutline routing congestion, and atomically write verified coordinates into `.kicad_pcb` with KiCad reload verification.
+- **Zero Blind UNSAT Retries**: On `UNSAT` or `CONGESTION_CUTLINE_OVERFLOW` (`exit 3`), inspect `sufficient_conflict_core` or `cutline_capacity.recommendations` and fix the root cause (layer count, outline width, keepout/fixed layout) before starting autorouting.
 - **Bounded Legalization & 3D Check**: Always bound legalization (`kce pcb legalize --max-dist 5 --strict`) and export STEP for 3D enclosure clearance checks after `tracemaker-place`.
 
 ## Deterministic Floorplan & Placement Gates
 
-1. **Pure Feasibility & Utilization Pre-Gate (`scripts/unsat_check.py`)**:
-   - OR-Tools CP-SAT pure feasibility (`num_search_workers=1`, conservative `ceil` bounds) returning `sufficient_conflict_core` on UNSAT (`exit 3`).
-   - Enforces physical non-overlap (`internal_clearance_mm >= 0`) inside `rigid_blocks` and warns/gates single-sided courtyard congestion (`>70%` warn / `>85%` `exit 3`).
+1. **CP-SAT Feasibility, Pose Export, Atomic PCB Apply & Cutline Capacity (`scripts/unsat_check.py`)**:
+   - Stage-1 pure feasibility (`num_search_workers=1`, conservative `ceil` bounds) returning `sufficient_conflict_core` on UNSAT (`exit 3`); Stage-2 deterministic pose polish on SAT returning `poses: {ref: {x_mm, y_mm, rotation_deg, side}}`.
+   - `--export-poses <poses.json>` writes solved poses atomically; `--apply-pcb <board.kicad_pcb>` losslessly updates footprint `(at x y rot)` with isolated `kicad-cli` reload verification and automatic rollback on failure (`exit 4`).
+   - Enforces physical non-overlap (`internal_clearance_mm >= 0`) inside `rigid_blocks`, clipped union-merged courtyard density pre-gate (`>70%` warn / `>85%` `exit 3`), and **Cutline Routing Channel Capacity Gate** (`routing_budget`: `>85%` warn, `>100%` `exit 3 CONGESTION_CUTLINE_OVERFLOW` with stackup/width recommendations).
 2. **2D Neumann Green's Function Thermal Surrogate (`scripts/thermal_green2d.py`)**:
-   - Computes board hotspot $T_{\text{board}}$ (distinct from junction $T_j = T_{\text{board}} + P \cdot \Psi_{JB}$) using natural convection defaults (`h_top=10, h_bot=8 W/m²K`).
+   - Computes board hotspot $T_{\text{board}}$ (distinct from junction $T_j = T_{\text{board}} + P \cdot \Psi_{JB}$) using natural convection defaults (`h_top=10, h_bot=8 W/m²K`) and `--layers 2|4|6` (or `board.layers`) copper stackups.
    - Rejects `NaN`/`Inf`, out-of-board sources, `sources=[]`, or non-positive power (`exit 4`) and warns (or fails under `--strict-cooling`) on unbacked $h > 25\;\text{W/(m}^2\cdot\text{K)}$.
-3. **Physical DFM, Spacing, THT & Real-Disk VIPPO Gate (`scripts/placement_dfm_gate.py`)**:
+3. **Physical DFM, Spacing, THT & 2-Axis Capsule Slotted-PTH / VIPPO Gate (`scripts/placement_dfm_gate.py`)**:
    - Audits `.kicad_pcb` for:
      - **Assembly Side Policy** (`--sides single|double`): enforces single-sided SMT for Economic PCBA.
      - **JLCPCB 2026-09-09 Package-Pair Spacing**: exact body/pad minimums (`0402-0402: 0.15 mm`, `0402-QFN: 1.00 mm`, `QFN-QFN: 1.00 mm`, `QFP-QFP: 1.25 mm`, `BGA-BGA: 2.00 mm`).
-     - **Edge Stress & Declared Overhangs**: MLCC `< 1.5 mm` hard (`exit 3`), `< 5.0 mm` review; pass `--allowed-overhang-refs` for intentional RF module/connector edge overhangs.
+     - **MLCC vs Electrolytic/Tantalum Edge Stress**: excludes electrolytic/tantalum/film caps and honors `--parts-lock parts.lock.json`; enforces MLCC `< 1.5 mm` hard (`exit 3`), `< 5.0 mm` review, and `--allowed-overhang-refs`.
      - **0402 Tombstone Symmetry**: flags asymmetric pads, wide/narrow trace imbalance, and one-sided direct thermal-sink vias within `0.65 mm`.
-     - **Real-Disk + Tolerance VIPPO & Pad-Edge Encroachment**: checks oriented exposed SMD pads against real drill disks (`drill/2 + tol`) for BOTH standalone `(via ...)` AND footprint-internal plated `(pad ... thru_hole ...)` (excluding true `np_thru_hole` mechanical drills). Supports per-pad `--allow-vippo-pads Ref.Pad`.
-     - **THT Annular Ring & `-0.08 mm` Hole Tolerance**: enforces `>= 0.18 mm` (2L) / `>= 0.13 mm` (4L+) PTH annular ring and flags tight finished holes.
-     - **Large EP Paste (`> 4 mm^2`) & Placeholder 3D Models**: warns on `> 75%` paste coverage (use `50–70%` window-pane stencil) and `XXX`/`TBD` 3D model paths.
+     - **Exact 2-Axis Capsule Slotted-PTH & Real-Disk VIPPO**: models round vias and rotated oval/slotted PTH pads accurately for BOTH annular ring (`>= 0.18 mm` 2L / `>= 0.13 mm` 4L+) and SMD pad-edge encroachment (excluding true `np_thru_hole` mechanical drills).
 4. **Zero Silkscreen-on-Pad / Body / Keepout Placer (`scripts/silk_placer.py`)**:
-   - Blocks silkscreen over solder-mask openings (`+0.20 mm`), OTHER component bodies (`*.Fab`/`*.CrtYd`), large module/connector housings (`>= 6 mm`), and board keepout zones (e.g., RF corridors).
-   - Enforces `>= 0.30 mm` label-to-label spacing, `>= 0.50 mm` edge inset, `>= 1.00 mm` height / `>= 0.15 mm` stroke, `0°/90°` orientation only, atomic `--apply`, and blocks all-silk deletion cheats (`SILK_MISSING_ALL_LABELS`, `exit 3`).
+   - Blocks silkscreen over solder-mask openings (`+0.20 mm`), OTHER component bodies (`*.Fab`/`*.CrtYd`), large housings (`>= 6 mm`), and keepout zones.
+   - Enforces exact `>= 0.30 mm` label-to-label gap, `>= 0.50 mm` edge inset, `>= 1.00 mm` height / `>= 0.15 mm` stroke, `0°/90°` orientation, rollback-safe `--apply` (never overwrites original PCB if post-audit fails), and zero-silk cheat guard (`exit 3`).
 
 ## Workflow Table
 
 | Step | Script / Tool | Exit Gate |
 |---|---|---|
-| 1. Feasibility | `scripts/unsat_check.py --input intent.json` | `0` SAT / `3` UNSAT (`sufficient_conflict_core`) |
-| 2. Thermal | `scripts/thermal_green2d.py --input thermal_spec.json --strict-cooling` | `0` PASS / `3` over-temp / `4` invalid |
+| 1. Feasibility & Cutline | `scripts/unsat_check.py --input intent.json --export-poses poses.json --apply-pcb board.kicad_pcb` | `0` SAT+Applied / `3` UNSAT or Cutline Overflow |
+| 2. 2D Thermal | `scripts/thermal_green2d.py --input thermal_spec.json --layers 4 --strict-cooling` | `0` PASS / `3` over-temp / `4` invalid |
 | 3. Place & Legalize | `tracemaker-place --mode routable` + `kce pcb legalize --max-dist 5 --strict` | Zero overlap; STEP 3D Z-height verified |
-| 4. Physical DFM | `scripts/placement_dfm_gate.py --pcb board.kicad_pcb --sides single` | `0` PASS (0 spacing/VIPPO/annular/edge defects) |
+| 4. Physical DFM | `scripts/placement_dfm_gate.py --pcb board.kicad_pcb --sides single --parts-lock parts.lock.json` | `0` PASS (0 spacing/VIPPO/annular/edge defects) |
 | 5. Clean Silk | `scripts/silk_placer.py --pcb board.kicad_pcb --apply` | `0` PASS (0 pad/body/keepout/text collisions) |
 
 ## Reference
-See [COMMANDS.md](references/COMMANDS.md) for runnable `intent.json`/`thermal_spec.json` schemas, package-pair spacing matrix, THT/fiducial DFM rules, and 3 generic architecture archetypes.
+See [COMMANDS.md](references/COMMANDS.md) for runnable `intent.json`/`routing_budget`/`thermal_spec.json` schemas, package-pair spacing matrix, THT/fiducial DFM rules, and 3 generic architecture archetypes.

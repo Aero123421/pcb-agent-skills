@@ -1,9 +1,9 @@
-# Verification, Simulation, Orderability & Fab Signoff Reference (v4.1)
+# Verification, Multi-Physics Simulation, Orderability & Fab Signoff Reference (v5)
 
-## 1. Anti-Reward-Hacking DRC Sentinel & Unified Gate
+## 1. Anti-Reward-Hacking Unified 13-Stage Gate (`scripts/verify.sh`)
 
 ### 0→1 New Design (`new-audit` Mode — No Pre-Existing Oracle Needed)
-Under `--tier release`, ALL mandatory release gates (`sentinel_drc`, `schematic_erc`, `check_weird`, `placement_dfm`, `--jlc-order`, `--fab-gerber`) MUST execute — omitting any mandatory release gate escalates to `exit 4 (VALIDATION_INCOMPLETE)`.
+Under `--tier release`, ALL mandatory release gates (`sentinel_drc`, `schematic_erc`, `check_weird`, `placement_dfm`, `emc_si`, `--jlc-order`, `--fab-gerber`) MUST execute — omitting any mandatory release gate escalates to `exit 4 (VALIDATION_INCOMPLETE)`.
 
 ```bash
 ~/.agents/skills/pcb-verify-sim/scripts/verify.sh \
@@ -16,7 +16,10 @@ Under `--tier release`, ALL mandatory release gates (`sentinel_drc`, `schematic_
   --parts-lock parts.lock.json \
   --jlc-order fab/jlc_order_spec.json \
   --fab-gerber fab/board-jlcpcb-gerbers.zip \
-  --sim-spec sim/startup_timing.sim.json
+  --sim-spec sim/startup_timing.sim.json \
+  --pdn-spec sim/pdn_spec.json \
+  --eye-spec sim/eye_spec.json \
+  --thermal-3d-spec sim/thermal_spec.json
 ```
 
 ### Existing Board / ECO (`modify` Mode with Read-Only External Oracle)
@@ -39,17 +42,42 @@ PCB_ORACLE_DIR="$ORACLE_DIR" \
   --base-ref main
 ```
 
-### Run Standalone v4.1 Gate Self-Tests
+### Run Standalone v5 Gate Self-Tests
 ```bash
 PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --self-test
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/pdn_sim_gate.py --self-test
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/thermal_3d_fem.py --self-test
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/em_eye_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/jlc_order_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/fab_geometry_gate.py --self-test
 ```
 
-## 2. Fast Inner Loop Physics & Quarantine Tools
+## 2. Multi-Physics Simulation Gates (PDN, 3D Thermal FEM, High-Speed EM + Eye)
+
+```bash
+PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
+
+# 1. ngspice PDN AC Impedance (Z(f) <= Z_target) & Load-Step Transient Droop Gate
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/pdn_sim_gate.py \
+  --spec sim/pdn_spec.json \
+  --plot verify/pdn_response.png
+
+# 2. 3D Orthotropic PCB Thermal FEM Gate (Gmsh + ElmerSolver, compatible with thermal_green2d.py spec!)
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/thermal_3d_fem.py \
+  --spec sim/thermal_spec.json \
+  --strict-cooling \
+  --plot verify/thermal_3d_slices.png
+
+# 3. High-Speed EM (lineforge / Touchstone) + PyBERT Eye Diagram Mask Gate
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/em_eye_gate.py \
+  --spec sim/eye_spec.json \
+  --plot verify/eye_diagram.png
+```
+
+## 3. Fast Inner Loop Physics & Quarantine Tools
 
 ```bash
 WORK_TMP="$(mktemp -d)"
@@ -59,8 +87,6 @@ KICAD_CLI="${PCB_KICAD_CLI:-$(command -v kicad10-cli || command -v kicad-cli)}"
 
 # Impedance solve (analytical fast; reserve --method cgp for final signoff)
 lineforge solve --type microstrip --W 0.25mm --H 0.20mm --T 0.035mm --er 4.4 --method analytical --output json
-# Or from a geometry JSON file:
-# lineforge solve --json geometry.json --method analytical --output json
 
 # Mandatory-corner 2^k + ngspice Monte Carlo joint yield gate (--strict fails exit 4 if k > 5 prevents full 2^k enumeration)
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --input sim/startup_timing.sim.json --strict
@@ -72,7 +98,7 @@ kicad-happy pcb board.kicad_pcb --output "$WORK_TMP/kh_pcb.json"
 kicad-happy emc --pcb "$WORK_TMP/kh_pcb.json" --output "$WORK_TMP/kh_emc.json"
 kicad-happy thermal --schematic "$WORK_TMP/kh_sch.json" --pcb "$WORK_TMP/kh_pcb.json" --output "$WORK_TMP/kh_therm.json"
 
-# Fail-closed false-positive quarantine triage
+# Fail-closed multi-array false-positive quarantine triage
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py \
   --input "$WORK_TMP/kh_emc.json" \
   --netlist "$WORK_TMP/netlist.xml" \
@@ -84,7 +110,7 @@ pcb-inspector analyze board.kicad_pcb
 kicadiff check main board.kicad_pcb
 ```
 
-## 3. Fabrication Package, JLCPCB 11-Row Matrix & Real-Gerber Geometry Gate
+## 4. Fabrication Package, JLCPCB 11-Row Matrix & Real-Gerber Geometry Gate
 
 ### Export JLCPCB Package (After Refilling & Saving Zones!)
 ```bash
@@ -111,7 +137,6 @@ kce fab package --preset jlcpcb --require-lcsc --output-dir fab/
 ### Run Orderability & Real-Gerber Zone-Fill / Geometry Gates
 ```bash
 PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
-# Under --tier release, real bom_csv + cpl_csv and cpl_rotation_evidence matching cpl_csv SHA-256 are required!
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/jlc_order_gate.py --input fab/jlc_order_spec.json --tier release
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/fab_geometry_gate.py \
   --gerber fab/board-jlcpcb-gerbers.zip \
@@ -122,6 +147,7 @@ PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 
 ### Mandatory JLCDFM + Human Fab Signoff Checklist
 - [ ] `fab_geometry_gate.py` passed (`.gbrjob` == X2 `L1..LN`, **0 `UNFILLED_ZONE_GERBER`**, exact polygon copper regions, mask dams `>= 0.10/0.13/0.20 mm`, 0 silk-on-mask, round + G85 slotted PTH annular rings `>= 0.18/0.13 mm`).
+- [ ] `emc_si_gate.py` passed (0 ESD bypasses, 0 Kelvin/broadside overlaps, 0 diff-pair splits/skew, 0 missing stitch vias, 0 AVDD leakage).
 - [ ] `jlc_order_gate.py --tier release` passed (11-row Economic/Standard eligibility, real `bom_csv` == `cpl_csv` == populated, 0 unknown CPL sides, 0 duplicates, live stock/tier re-checked, 4L VIPPO quote resolved if any).
 - [ ] Uploaded Gerber ZIP + BOM + CPL to **JLCDFM** / fab CAM viewer with zero critical CAM flags.
 - [ ] THT finished-hole `±0.08 mm` tolerance stack and stencil area ratio ($\ge 0.66$) verified.

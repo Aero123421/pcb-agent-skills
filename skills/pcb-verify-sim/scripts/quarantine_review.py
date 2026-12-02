@@ -130,6 +130,28 @@ NON_WAIVABLE_HARD_RULES = {
     "pth_annular_ring_insufficient",
     "pth_missing_copper_pad",
     "economic_matrix_or_rule_violation",
+    # v5 floorplan / EMC-SI / PDN / 3D Thermal FEM / High-Speed Eye hard rule IDs
+    "congestion_cutline_overflow",
+    "esd_tvs_bypassed",
+    "diff_pair_split_layer",
+    "diff_pair_low_coupling",
+    "diff_pair_skew",
+    "kelvin_sw_projection_overlap",
+    "broadside_crosstalk_overlap",
+    "sw_node_too_long",
+    "missing_stitch_via",
+    "avdd_digital_leakage",
+    "esd_capacitance_exceeded",
+    "pdn_z_target_exceeded",
+    "pdn_load_step_droop_exceeded",
+    "pdn_load_step_overshoot_exceeded",
+    "thermal_3d_source_over_temp",
+    "thermal_3d_board_over_temp",
+    "eye_height_mask_violation",
+    "eye_width_mask_violation",
+    "ber_error_violation",
+    "nyquist_il_violation",
+    "zdiff_tolerance_violation",
 }
 
 NON_WAIVABLE_PREFIXES = ("dru_", "pro_", "oracle_")
@@ -204,13 +226,14 @@ def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | No
         rule_id = str(
             entry.get("rule_id")
             or entry.get("code")
+            or entry.get("rule")
             or entry.get("kind")
             or entry.get("id")
             or entry.get("type")
             or ""
         ).strip()
         if not rule_id:
-            return None, f"Schema error: finding at index {idx} ({src_key}) missing non-empty rule_id/code/kind/id/type"
+            return None, f"Schema error: finding at index {idx} ({src_key}) missing non-empty rule_id/code/rule/kind/id/type"
         severity = str(entry.get("severity") or entry.get("level") or ("error" if src_key in ("tamper_findings", "violations") else "warning")).strip().lower()
         target = str(
             entry.get("ref")

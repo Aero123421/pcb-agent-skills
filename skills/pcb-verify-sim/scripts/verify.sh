@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Cross-Harness PCB Verification Gate v4.1.0 (fail-closed, anti-reward-hacking).
+# Unified Cross-Harness PCB Verification Gate v5.0.0 (fail-closed, anti-reward-hacking).
 #
 # Unified Semantic Exit Code Precedence:
 #   5 (UNSOUND_TAMPER) > 1 (TOOL_MISSING) > 4 (VALIDATION_INCOMPLETE) > 3 (DESIGN_VIOLATION) > 6 (EXTERNAL_CONFIRMATION) > 0 (PASS)
@@ -7,9 +7,11 @@
 #   - Any unknown non-zero child exit code (2, 124, 127, 137, etc.) ALWAYS maps to 4 (VALIDATION_INCOMPLETE), NEVER 0.
 #   - Any missing or unrecognized stage JSON `status` ALWAYS maps to 4 (VALIDATION_INCOMPLETE), NEVER 0.
 #   - Under `--tier release`, missing/SKIPPED mandatory gates (--fab-gerber, --jlc-order, --placement-dfm, --check-weird,
-#     schematic_erc unless --board-only) ALWAYS escalate to exit 4 (VALIDATION_INCOMPLETE) and NEVER emit release_ready=true.
+#     --run-emc, schematic_erc unless --board-only) ALWAYS escalate to exit 4 (VALIDATION_INCOMPLETE) and NEVER emit release_ready=true.
 #   - `release_ready=true` requires `--tier release`, `final_rc == 0`, `oracle_verified == true`, and 0 missing release stages.
 #   - Supports 3 explicit modes (--mode auto|modify|new-sealed|new-audit) and 3 tiers (--tier fast|milestone|release).
+#   - Integrates v5 full-stack gates: emc_si_gate.py (--run-emc / --emc-spec), pdn_sim_gate.py (--pdn-spec),
+#     em_eye_gate.py (--eye-spec), and thermal_3d_fem.py (--thermal-3d-spec).
 #   - Claude Code Hook Mode (--claude-hook): maps any non-zero failure to exit 2 with stderr feedback.
 
 set -uo pipefail
@@ -22,6 +24,10 @@ SCH_FILE=""
 ORACLE_FILE=""
 BASE_REF=""
 SIM_SPEC=""
+EMC_SPEC=""
+PDN_SPEC=""
+EYE_SPEC=""
+THERMAL_3D_SPEC=""
 JLC_ORDER_SPEC=""
 FAB_GERBER=""
 MODE="auto"
@@ -42,6 +48,7 @@ REQUIRE_CHECK_COMPLETE=0
 SKIP_CHECK_COMPLETE=0
 RUN_CHECK_WEIRD=0
 RUN_PLACEMENT_DFM=0
+RUN_EMC=0
 REQUIRE_KICADIFF=0
 SKIP_ERC=0
 
@@ -62,9 +69,14 @@ Options:
   --board-only                  Skip schematic parity requirement (board-only mode)
   --base-ref REF                Git base ref for kicadiff regression check (e.g. main)
   --sim-spec FILE               Optional .sim.json spec for ngspice Monte Carlo gate
+  --run-emc                     Run 5-pillar EMC/SI geometry gate (emc_si_gate.py; auto-enabled under --tier release)
+  --emc-spec FILE               Optional emc_spec.json for emc_si_gate.py (implies --run-emc)
+  --pdn-spec FILE               Optional pdn_spec.json for ngspice PDN AC/transient gate (pdn_sim_gate.py)
+  --eye-spec FILE               Optional eye_spec.json for EM + PyBERT Eye Diagram gate (em_eye_gate.py)
+  --thermal-3d-spec FILE        Optional thermal_spec.json for 3D orthotropic FEM gate (thermal_3d_fem.py)
   --check-weird                 Run KRT py_router/check_weird.py copper hygiene gate
   --placement-dfm               Run placement_dfm_gate.py on board
-  --parts-lock FILE             Optional parts.lock.json forwarded to placement_dfm_gate.py
+  --parts-lock FILE             Optional parts.lock.json forwarded to placement_dfm_gate.py & emc_si_gate.py
   --sides single|double         Assembly side policy passed to placement_dfm_gate.py (default: single)
   --allow-vippo                 Allow declared VIPPO in placement_dfm_gate.py
   --allow-vippo-pads LIST       Comma-separated Ref.Pad whitelist for declared VIPPO
@@ -103,6 +115,11 @@ while [[ $# -gt 0 ]]; do
     --board-only) BOARD_ONLY=1; shift ;;
     --base-ref) require_arg "$@"; BASE_REF="$2"; shift 2 ;;
     --sim-spec) require_arg "$@"; SIM_SPEC="$2"; shift 2 ;;
+    --run-emc) RUN_EMC=1; shift ;;
+    --emc-spec) require_arg "$@"; EMC_SPEC="$2"; RUN_EMC=1; shift 2 ;;
+    --pdn-spec) require_arg "$@"; PDN_SPEC="$2"; shift 2 ;;
+    --eye-spec) require_arg "$@"; EYE_SPEC="$2"; shift 2 ;;
+    --thermal-3d-spec) require_arg "$@"; THERMAL_3D_SPEC="$2"; shift 2 ;;
     --check-weird) RUN_CHECK_WEIRD=1; shift ;;
     --placement-dfm) RUN_PLACEMENT_DFM=1; shift ;;
     --parts-lock) require_arg "$@"; PARTS_LOCK="$2"; shift 2 ;;
@@ -146,12 +163,13 @@ if [[ ! -d "$PROJECT_DIR" ]]; then
   exit 4
 fi
 
-# Tier presets: fast skips check_complete; release enforces check_weird + placement_dfm + fab_geometry + jlc_order
+# Tier presets: fast skips check_complete; release enforces check_weird + placement_dfm + emc_si + fab_geometry + jlc_order
 if [[ "$TIER" == "fast" ]]; then
   SKIP_CHECK_COMPLETE=1
 elif [[ "$TIER" == "release" ]]; then
   RUN_CHECK_WEIRD=1
   RUN_PLACEMENT_DFM=1
+  RUN_EMC=1
 fi
 
 PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
@@ -173,6 +191,10 @@ PCB_FILE="$(resolve_rel_path "$PCB_FILE")"
 SCH_FILE="$(resolve_rel_path "$SCH_FILE")"
 ORACLE_FILE="$(resolve_rel_path "$ORACLE_FILE")"
 SIM_SPEC="$(resolve_rel_path "$SIM_SPEC")"
+EMC_SPEC="$(resolve_rel_path "$EMC_SPEC")"
+PDN_SPEC="$(resolve_rel_path "$PDN_SPEC")"
+EYE_SPEC="$(resolve_rel_path "$EYE_SPEC")"
+THERMAL_3D_SPEC="$(resolve_rel_path "$THERMAL_3D_SPEC")"
 JLC_ORDER_SPEC="$(resolve_rel_path "$JLC_ORDER_SPEC")"
 FAB_GERBER="$(resolve_rel_path "$FAB_GERBER")"
 PARTS_LOCK="$(resolve_rel_path "$PARTS_LOCK")"
@@ -260,7 +282,7 @@ update_rc() {
   fi
 }
 
-TMP_DIR="$(mktemp -d -t pcb_verify_v4_XXXXXX)" || {
+TMP_DIR="$(mktemp -d -t pcb_verify_v5_XXXXXX)" || {
   echo '{"status":"VALIDATION_INCOMPLETE","error":"Failed to create temporary directory"}'
   [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2
   exit 4
@@ -447,7 +469,6 @@ if not no_weird and not counts and raw_rc == 0:
     Path(sys.argv[4]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "native_rc": raw_rc, "error": err or "Unparseable check_weird output", "stdout_tail": txt[-300:]}), encoding="utf-8")
     sys.exit(4)
 fatal = sum(counts.get(k, 0) for k in ("stacked-copper", "dangling-end", "dangling-via", "soft-joint"))
-# Preserve upstream blocking exit code (raw_rc == 1 means blocking copper defects even outside the 4 summary keys!)
 if fatal > 0 or (raw_rc == 1 and not no_weird):
     status, rc = "DESIGN_VIOLATION", 3
 elif raw_rc not in (0, 1):
@@ -483,7 +504,27 @@ else
 fi
 update_rc "$PDFM_RC"
 
-# Stage 6: Optional jlc_order_gate.py (mandatory under --tier release; forwards --tier release!)
+# Stage 6: 5-pillar EMC/SI geometry gate (emc_si_gate.py; auto-enabled under --tier release!)
+EMC_OUT="$TMP_DIR/emc_si.json"
+EMC_RC=0
+if [[ "$RUN_EMC" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
+  EMC_SCRIPT="$SKILLS_ROOT/pcb-route/scripts/emc_si_gate.py"
+  if [[ -f "$EMC_SCRIPT" ]]; then
+    EMC_ARGS=(--pcb "$PCB_FILE")
+    [[ -n "$EMC_SPEC" ]] && EMC_ARGS+=(--spec "$EMC_SPEC")
+    [[ -n "$PARTS_LOCK" ]] && EMC_ARGS+=(--parts-lock "$PARTS_LOCK")
+    "$PYTHON_BIN" "$EMC_SCRIPT" "${EMC_ARGS[@]}" > "$EMC_OUT" 2>"$TMP_DIR/emc.stderr"
+    EMC_RC=$?
+  else
+    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"emc_si_gate.py not found"}' > "$EMC_OUT"
+    EMC_RC=1
+  fi
+else
+  echo '{"status":"SKIPPED","reason":"--run-emc / --emc-spec not set"}' > "$EMC_OUT"
+fi
+update_rc "$EMC_RC"
+
+# Stage 7: Optional jlc_order_gate.py (mandatory under --tier release; forwards --tier release!)
 JLC_OUT="$TMP_DIR/jlc_order.json"
 JLC_RC=0
 if [[ -n "$JLC_ORDER_SPEC" ]]; then
@@ -496,7 +537,7 @@ else
 fi
 update_rc "$JLC_RC"
 
-# Stage 7: Optional fab_geometry_gate.py (mandatory under --tier release; propagates --copper-oz, --mask-color, --pcb)
+# Stage 8: Optional fab_geometry_gate.py (mandatory under --tier release; propagates --copper-oz, --mask-color, --pcb)
 FABG_OUT="$TMP_DIR/fab_geom.json"
 FABG_RC=0
 if [[ -n "$FAB_GERBER" ]]; then
@@ -509,7 +550,7 @@ else
 fi
 update_rc "$FABG_RC"
 
-# Stage 8: Optional kicadiff regression gate
+# Stage 9: Optional kicadiff regression gate
 KD_OUT="$TMP_DIR/kicadiff.json"
 KD_RC=0
 KICADIFF_BIN="$(command -v kicadiff 2>/dev/null || true)"
@@ -543,7 +584,7 @@ else
 fi
 update_rc "$KD_RC"
 
-# Stage 9: Optional ngspice Monte Carlo gate
+# Stage 10: Optional ngspice Monte Carlo gate
 SIM_OUT="$TMP_DIR/spice_mc.json"
 SIM_RC=0
 if [[ -n "$SIM_SPEC" ]]; then
@@ -556,10 +597,46 @@ else
 fi
 update_rc "$SIM_RC"
 
+# Stage 11: Optional ngspice PDN AC & load-step transient gate (pdn_sim_gate.py)
+PDN_OUT="$TMP_DIR/pdn_sim.json"
+PDN_RC=0
+if [[ -n "$PDN_SPEC" ]]; then
+  "$PYTHON_BIN" "$SCRIPT_DIR/pdn_sim_gate.py" --spec "$PDN_SPEC" > "$PDN_OUT" 2>"$TMP_DIR/pdn.stderr"
+  PDN_RC=$?
+else
+  echo '{"status":"SKIPPED","reason":"--pdn-spec not provided"}' > "$PDN_OUT"
+fi
+update_rc "$PDN_RC"
+
+# Stage 12: Optional EM + PyBERT Eye Diagram gate (em_eye_gate.py)
+EYE_OUT="$TMP_DIR/em_eye.json"
+EYE_RC=0
+if [[ -n "$EYE_SPEC" ]]; then
+  "$PYTHON_BIN" "$SCRIPT_DIR/em_eye_gate.py" --spec "$EYE_SPEC" > "$EYE_OUT" 2>"$TMP_DIR/eye.stderr"
+  EYE_RC=$?
+else
+  echo '{"status":"SKIPPED","reason":"--eye-spec not provided"}' > "$EYE_OUT"
+fi
+update_rc "$EYE_RC"
+
+# Stage 13: Optional 3D orthotropic PCB thermal FEM gate (thermal_3d_fem.py)
+T3D_OUT="$TMP_DIR/thermal_3d.json"
+T3D_RC=0
+if [[ -n "$THERMAL_3D_SPEC" ]]; then
+  T3D_ARGS=(--spec "$THERMAL_3D_SPEC")
+  [[ "$TIER" == "release" ]] && T3D_ARGS+=(--strict-cooling)
+  "$PYTHON_BIN" "$SCRIPT_DIR/thermal_3d_fem.py" "${T3D_ARGS[@]}" > "$T3D_OUT" 2>"$TMP_DIR/t3d.stderr"
+  T3D_RC=$?
+else
+  echo '{"status":"SKIPPED","reason":"--thermal-3d-spec not provided"}' > "$T3D_OUT"
+fi
+update_rc "$T3D_RC"
+
 # Aggregate with STRICT fail-closed JSON integrity & release-tier mandatory-stage enforcement!
 AGG_RC=0
 "$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$BOARD_ONLY" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" \
-  "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" "$SIM_OUT" <<'PYEOF'
+  "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$EMC_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" \
+  "$SIM_OUT" "$PDN_OUT" "$EYE_OUT" "$T3D_OUT" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
@@ -577,6 +654,7 @@ stage_status_rc = {
     "SKIPPED": 0,
     "UNSOUND_TAMPER": 5,
     "TOOL_MISSING_FAIL_CLOSED": 1,
+    "TOOL_MISSING": 1,
     "VALIDATION_INCOMPLETE": 4,
     "CANNOT_VERIFY": 4,
     "QUARANTINE_PENDING": 4,
@@ -594,7 +672,8 @@ board_only = sys.argv[4] == "1"
 
 names = [
     "sentinel_drc", "schematic_erc", "check_complete", "check_weird",
-    "placement_dfm", "jlc_order", "fab_geometry", "kicadiff", "spice_mc",
+    "placement_dfm", "emc_si", "jlc_order", "fab_geometry", "kicadiff",
+    "spice_mc", "pdn_sim", "em_eye", "thermal_3d",
 ]
 stages = {}
 executed = []
@@ -613,10 +692,10 @@ for name, path in zip(names, sys.argv[8:]):
     if rank[cand] > rank[final_rc]:
         final_rc = cand
 
-# P0-1: Under --tier release, EVERY mandatory release gate must actually execute (no SKIPPED -> PASS!)
+# Under --tier release, EVERY mandatory release gate must actually execute (no SKIPPED -> PASS!)
 missing_release_stages = []
 if tier == "release":
-    required_release = ["sentinel_drc", "placement_dfm", "jlc_order", "fab_geometry", "check_weird"]
+    required_release = ["sentinel_drc", "placement_dfm", "emc_si", "jlc_order", "fab_geometry", "check_weird"]
     if not board_only:
         required_release.append("schematic_erc")
     for req_name in required_release:
@@ -629,7 +708,6 @@ if tier == "release":
 drc_stage = stages.get("sentinel_drc", {})
 oracle_verified = bool(drc_stage.get("oracle_verified", False))
 local_passed = final_rc in (0, 6)
-# P0-1: release_ready is ONLY true under --tier release with final_rc==0, oracle_verified, and 0 missing release stages!
 release_ready = (
     tier == "release"
     and final_rc == 0

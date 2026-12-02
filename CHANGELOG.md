@@ -2,6 +2,31 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [5.0.0] — 2026-12-02 (Full-Stack Multi-Physics & Automated Routing Edition)
+
+### Added (Full-Stack Routing, Mechanical EMC/SI, Cutline Capacity & 3 Multi-Physics Sim Gates)
+- **`pcb-route/scripts/staged_route.py` (Automated Staged Autorouting Orchestrator)**:
+  - Atomic backup + `.kicad_pro` SHA-256 anti-tamper lock (`exit 5 UNSOUND_TAMPER` + rollback if any router mutates design rules).
+  - Staged critical-net/diff-pair routing (`--critical-nets`, `--diff-pairs`) followed by bulk routing (`tracemaker` / `freerouting` / `auto`) with **2-strike anti-churn cutoff** (`exit 3` if unconnected nets stop decreasing across consecutive passes).
+  - Mandatory zone **refill-and-SAVE** into `.kicad_pcb` plus `kicad-cli` reload verification with automatic rollback on corrupt output (`exit 4`).
+- **`pcb-route/scripts/emc_si_gate.py` (Mechanical 5-Pillar EMC/SI Verification Gate)**:
+  - Mechanically audits `.kicad_pcb` (with optional `emc_spec.json` & `parts.lock.json`) across 5 physical pillars: (1) ESD `Terminal -> TVS -> Series R/IC` graph topology (`ESD_TVS_BYPASSED`) & TVS capacitance (`ESD_CAPACITANCE_EXCEEDED`), (2) Shapely Kelvin-over-SW projection (`KELVIN_SW_PROJECTION_OVERLAP`) & adjacent-layer broadside parallel overlap (`BROADSIDE_CROSSTALK_OVERLAP`), (3) differential-pair layer splits (`DIFF_PAIR_SPLIT_LAYER`), coupling (`DIFF_PAIR_LOW_COUPLING`), and skew (`DIFF_PAIR_SKEW`), (4) switching-node length (`SW_NODE_TOO_LONG`) & high-speed layer-transition GND stitch vias (`MISSING_STITCH_VIA`), and (5) analog rail digital load leakage (`AVDD_DIGITAL_LEAKAGE`).
+- **`pcb-floorplan/scripts/unsat_check.py` v5 (Pose Export, Atomic PCB Apply & Cutline Channel Capacity Gate)**:
+  - Preserves pure-feasibility Stage-1 CP-SAT (`num_search_workers=1`, exact `sufficient_conflict_core` on UNSAT) and adds Stage-2 deterministic pose polish on SAT, structured `poses` JSON output, atomic `--export-poses <poses.json>`, and lossless `--apply-pcb <board.kicad_pcb>` with isolated `kicad-cli` reload verification and automatic rollback (`exit 4`).
+  - Added pre-routing **Cutline Routing Channel Capacity Gate (`routing_budget`)** evaluating net passable channel width across X/Y cutlines (subtracting keepouts, moats, and fixed/THT bodies per layer), warning at `>85%` and failing closed at `>100%` (`exit 3 CONGESTION_CUTLINE_OVERFLOW`) with actionable layer/width recommendations.
+- **`pcb-verify-sim/scripts/pdn_sim_gate.py` (ngspice PDN AC Impedance & Load-Step Transient Gate)**:
+  - Live `ngspice` multi-capacitor ESL/ESR AC impedance sweep ($Z_{\text{PDN}}(f) \le Z_{\text{target}}$) + transient load-step droop/overshoot verification (`PDN_Z_TARGET_EXCEEDED`, `PDN_LOAD_STEP_DROOP_EXCEEDED`, `PDN_LOAD_STEP_OVERSHOOT_EXCEEDED`) with optional PNG plots.
+- **`pcb-verify-sim/scripts/thermal_3d_fem.py` (3D Orthotropic PCB Thermal FEM Runner)**:
+  - Live **Gmsh** 3D meshing + **ElmerSolver** orthotropic ($k_{xy}/k_z$) steady-state heat transfer with thermal-via array effective conductivity, schema-compatible with `thermal_green2d.py` (`THERMAL_3D_SOURCE_OVER_TEMP`, `THERMAL_3D_BOARD_OVER_TEMP`) and optional top/bottom slice PNG plots.
+- **`pcb-verify-sim/scripts/em_eye_gate.py` (High-Speed EM + PyBERT Eye Diagram Gate)**:
+  - Live `lineforge` RLGC/S-parameter synthesis (or Touchstone `.s4p`/`.s2p`) $\to$ **PyBERT** eye diagram & mask verification (`EYE_HEIGHT_MASK_VIOLATION`, `EYE_WIDTH_MASK_VIOLATION`, `BER_ERROR_VIOLATION`, `NYQUIST_IL_VIOLATION`, `ZDIFF_TOLERANCE_VIOLATION`) with optional eye-diagram PNG plots.
+
+### Changed (Unified 13-Stage Harness, Quarantine Sync, Toolchain Diagnostics & 23-Case Eval Suite)
+- **`verify.sh`**: Integrated 4 new stages (`--run-emc` / `--emc-spec`, `--pdn-spec`, `--eye-spec`, `--thermal-3d-spec`) into the unified 13-stage fail-closed harness (`5 > 1 > 4 > 3 > 6 > 0`); auto-enabled `emc_si` under `--tier release`; mapped both `TOOL_MISSING` and `TOOL_MISSING_FAIL_CLOSED` cleanly to `exit 1`.
+- **`quarantine_review.py`**: Synchronized all 21 new v5 hard violation IDs into `NON_WAIVABLE_HARD_RULES` and added `rule` key support in `_normalize_findings`.
+- **`scripts/check_toolchain.sh`**: Added heavy-simulation diagnostics (`gmsh`, `ElmerSolver`, `PyBERT`/`skrf`) and per-stage capability flags (`route_emc_si_gate`, `verify_pdn_sim`, `verify_thermal_3d_fem`, `verify_em_eye`).
+- **Docs & Evals**: Updated all 4 `SKILL.md` files (frontmatter `description <= 1024`), `references/COMMANDS.md`, `README.md` (17 scripts + 2 portable CLIs), and expanded `evals/run_skill_eval.py` to 23 self-contained live-solver & anti-reward-hacking cases.
+
 ## [4.1.0] — 2026-12-01 (OSS Release Ready)
 
 ### Fixed (10 Pre-Release P0 Blockers + P1 Quality Hardening)
