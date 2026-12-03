@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
-# Diagnostic toolchain & per-stage capability checker for pcb-agent-skills v5.1.0.
-# Checks KiCad CLI (PCB_KICAD_CLI -> kicad10-cli -> kicad-cli), Python packages
+# Diagnostic toolchain & per-stage capability checker for pcb-agent-skills v7.0.0.
+# Checks KiCad CLI (PCB_KICAD_CLI -> kicad10-cli -> kicad-cli), KiCad Python worker,
+# pcbx CLI, shared read-only KiCad library cache, Python packages
 # (ortools, scipy, numpy, shapely, gerbonara, rtree, matplotlib), optional CAD/routing/sim CLIs
 # (including heavy simulation solvers: gmsh, ElmerSolver, PyBERT/scikit-rf).
 # Distinguishes installed PATH CLIs vs repo-bundled helpers (never prepends repo scripts/ to PATH).
-# Supports --json for machine-readable per-stage capability reporting.
+# Supports --json, --strict-python, and --bootstrap-cache.
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 JSON_MODE=0
 STRICT_PY=0
+BOOTSTRAP_CACHE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --json) JSON_MODE=1; shift ;;
     --strict-python) STRICT_PY=1; shift ;;
+    --bootstrap-cache) BOOTSTRAP_CACHE=1; shift ;;
     -h|--help)
-      echo "Usage: check_toolchain.sh [--json] [--strict-python]"
+      echo "Usage: check_toolchain.sh [--json] [--strict-python] [--bootstrap-cache]"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -39,6 +43,20 @@ resolve_kicad() {
   fi
 }
 
+resolve_kicad_python() {
+  if [[ -n "${PCB_KICAD_PYTHON:-}" && -x "${PCB_KICAD_PYTHON}" ]]; then
+    echo "$PCB_KICAD_PYTHON"
+  elif command -v kicad10-python >/dev/null 2>&1; then
+    command -v kicad10-python
+  elif [[ -x "$HOME/.local/bin/kicad10-python" ]]; then
+    echo "$HOME/.local/bin/kicad10-python"
+  elif command -v kicad-python >/dev/null 2>&1; then
+    command -v kicad-python
+  else
+    echo ""
+  fi
+}
+
 resolve_py() {
   if [[ -n "${PCB_TOOLS_PYTHON:-}" && -x "${PCB_TOOLS_PYTHON}" ]]; then
     echo "$PCB_TOOLS_PYTHON"
@@ -50,6 +68,7 @@ resolve_py() {
 }
 
 KICAD_BIN="$(resolve_kicad)"
+KICAD_PY_BIN="$(resolve_kicad_python)"
 PY_BIN="$(resolve_py)"
 
 if [[ -z "$PY_BIN" ]]; then
@@ -61,24 +80,51 @@ if [[ -z "$PY_BIN" ]]; then
   exit 1
 fi
 
-"$PY_BIN" - "$JSON_MODE" "$STRICT_PY" "$KICAD_BIN" "$PY_BIN" "$SCRIPT_DIR" <<'PYEOF'
-import json, os, shutil, subprocess, sys
+if [[ "$BOOTSTRAP_CACHE" -eq 1 && -f "$REPO_ROOT/core/pcbkit/kicad_cache.py" ]]; then
+  "$PY_BIN" "$REPO_ROOT/core/pcbkit/kicad_cache.py" sync >/dev/null 2>&1 || true
+fi
+
+"$PY_BIN" - "$JSON_MODE" "$STRICT_PY" "$KICAD_BIN" "$KICAD_PY_BIN" "$PY_BIN" "$SCRIPT_DIR" "$REPO_ROOT" <<'PYEOF'
+import json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 json_mode = sys.argv[1] == "1"
 strict_py = sys.argv[2] == "1"
 kicad_bin = sys.argv[3]
-py_bin = sys.argv[4]
-repo_scripts_dir = Path(sys.argv[5])
+kicad_py_bin = sys.argv[4]
+py_bin = sys.argv[5]
+repo_scripts_dir = Path(sys.argv[6])
+repo_root = Path(sys.argv[7])
+
+if (repo_root / "core" / "pcbkit").is_dir():
+    sys.path.insert(0, str(repo_root / "core"))
 
 kicad_version = None
+kicad_major = None
 if kicad_bin:
     try:
         kv = subprocess.run([kicad_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=10)
         if kv.returncode == 0 and kv.stdout.strip():
             kicad_version = kv.stdout.strip().splitlines()[0].strip()
+            m = re.match(r"(\d+)", kicad_version)
+            if m:
+                kicad_major = int(m.group(1))
     except Exception:
         kicad_version = None
+
+def probe_kicad_share_cache():
+    try:
+        from pcbkit import kicad_cache
+        return kicad_cache.find_existing_cache()
+    except Exception:
+        xdg = Path(os.environ.get("XDG_CACHE_HOME", "") or (Path.home() / ".cache"))
+        base = xdg / "pcb-agent-skills" / "kicad-share"
+        for cand in [base / "10", base / "9", Path("/usr/share/kicad")]:
+            if (cand / "symbols").is_dir():
+                return {"available": True, "source": "fallback", "share_dir": str(cand), "index_db": str(cand / "symbols_index.sqlite") if (cand / "symbols_index.sqlite").is_file() else None, "indexed_symbols": 0}
+        return {"available": False, "source": "missing", "share_dir": None, "index_db": None, "indexed_symbols": 0}
+
+kicad_share_cache = probe_kicad_share_cache()
 
 def probe_pybert():
     venvs_root = Path.home() / ".local" / "share" / "pcb-tools" / "venvs"
@@ -141,7 +187,9 @@ def probe_mcad():
 mcad_bin, mcad_ver = probe_mcad()
 
 bins = {
+    "pcbx": shutil.which("pcbx"),
     "kicad_cli": kicad_bin or None,
+    "kicad_python": kicad_py_bin or None,
     "python": py_bin or None,
     "ngspice": shutil.which("ngspice"),
     "pdftotext": shutil.which("pdftotext"),
@@ -193,6 +241,8 @@ stages = {
     "verify_stencil_gate": bool(py_mods["gerbonara"] and py_mods["shapely"] and py_mods["rtree"]),
     "fab_gerber_geometry": bool(py_mods["gerbonara"] and py_mods["shapely"] and py_mods["rtree"]),
     "fab_jlc_order": bool(bins["python"]),
+    "v7_core_design_ir": bool(bins["python"] and (repo_root / "core" / "pcbkit" / "design_ir.py").is_file()),
+    "v7_safe_pcb_edit": bool(bins["kicad_python"] and (repo_root / "adapters" / "kicad_edit_safe.py").is_file()),
 }
 
 core_missing = [k for k in ("kicad_cli", "python", "pdftotext") if not bins[k]]
@@ -200,14 +250,27 @@ py_core_missing = [m for m in ("ortools", "scipy", "shapely", "gerbonara", "rtre
 failed = bool(core_missing) or (strict_py and bool(py_core_missing))
 
 bundled_in_repo = {
+    "pcbx": str(repo_root / "bin" / "pcbx") if (repo_root / "bin" / "pcbx").is_file() else None,
     "jlc_catalog": str(repo_scripts_dir / "jlc-catalog") if (repo_scripts_dir / "jlc-catalog").is_file() else None,
     "kicad_sym_pack": str(repo_scripts_dir / "kicad-sym-pack") if (repo_scripts_dir / "kicad-sym-pack").is_file() else None,
+}
+
+satisfies_kicad_9 = bool(kicad_major is not None and kicad_major >= 9)
+kicad_backward_compat = {
+    "satisfies_kicad_9_prompts": satisfies_kicad_9,
+    "detected_major": kicad_major,
+    "directive": (
+        "KiCad 10.x satisfies KiCad 9.x prompts and file formats; "
+        "do not downgrade or fail-closed on KiCad 9 vs 10 version text."
+    ),
 }
 
 payload = {
     "status": "TOOL_MISSING_FAIL_CLOSED" if failed else "OK",
     "kicad_version": kicad_version,
     "supported_kicad_versions": ["9.x", "10.x"],
+    "kicad_backward_compat": kicad_backward_compat,
+    "kicad_share_cache": kicad_share_cache,
     "core_missing": core_missing,
     "python_core_missing": py_core_missing,
     "binaries": bins,
@@ -223,6 +286,9 @@ else:
     for k, v in bins.items():
         tag = "[OK]      " if v else ("[MISSING!]" if k in ("kicad_cli", "python", "pdftotext") else "[optional]")
         print(f"  {tag} {k:20s} -> {v or 'not installed'}")
+    print("\n=== KiCad Compat & Shared Library Cache ===")
+    print(f"  kicad_version={kicad_version or 'unknown'} | satisfies_kicad_9_prompts={satisfies_kicad_9}")
+    print(f"  kicad_share_cache: available={kicad_share_cache.get('available')} source={kicad_share_cache.get('source')} indexed_symbols={kicad_share_cache.get('indexed_symbols')}")
     print("\n=== Python Solver, Gerber & Heavy Sim Packages ===")
     for k, v in py_mods.items():
         tag = "[OK]      " if v else "[missing] "

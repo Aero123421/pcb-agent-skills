@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""pcbx — Unified zero-friction CLI entrypoint for pcb-agent-skills v7.0.0.
+
+Pure-stdlib cross-harness launcher providing:
+  - `pcbx doctor [--project DIR] [--json]`
+  - `pcbx ir build --project-dir DIR [--out FILE] [--force]`
+  - `pcbx lib variants <MPN>` / `show-symbol <LIB:NAME>` / `diff-symbol` / `sync-cache`
+  - `pcbx explain <CODE>`
+  - `pcbx archive <paths...> [--project-dir DIR] [--reason TEXT]`
+  - `pcbx py [--env core|mcad|kicad|pybert] [--project-dir DIR] <script.py> [args...]`
+  - `pcbx edit --pcb FILE --ops FILE [--out FILE] [--dry-run]`
+  - `pcbx run|gate <tool_name> [args...]`
+  - Verb aliases:
+      `pcbx fetch-datasheet`
+      `pcbx datasheet facts|attest`
+      `pcbx lock check`
+      `pcbx check dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir`
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+# ---------------------------------------------------------------------------
+# Portable Core & Skills Discovery (Zero Hardcoded User Paths)
+# ---------------------------------------------------------------------------
+
+
+def _xdg_data_home() -> Path:
+    val = os.environ.get("XDG_DATA_HOME", "").strip()
+    return Path(val).expanduser() if val else (Path.home() / ".local" / "share")
+
+
+def _discover_core_dir() -> Path:
+    self_path = Path(__file__).resolve()
+    candidates = [
+        Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None,
+        self_path.parent.parent / "core",
+        _xdg_data_home() / "pcb-agent-skills" / "core",
+    ]
+    for c in candidates:
+        if c and (c / "pcbkit" / "__init__.py").is_file():
+            return c.resolve()
+    raise RuntimeError(
+        "Unable to locate pcbkit core directory. Set PCBX_CORE_DIR or run scripts/install.sh."
+    )
+
+
+def _load_installed_config() -> dict[str, Any]:
+    cfg_path = _xdg_data_home() / "pcb-agent-skills" / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _discover_skills_dirs() -> list[Path]:
+    self_path = Path(__file__).resolve()
+    cfg = _load_installed_config()
+    cfg_skills = Path(str(cfg["skills_dir"])).expanduser() if cfg.get("skills_dir") else None
+    candidates = [
+        Path(os.environ["PCBX_SKILLS_DIR"]).expanduser() if os.environ.get("PCBX_SKILLS_DIR") else None,
+        self_path.parent.parent / "skills",
+        cfg_skills,
+        Path.home() / ".agents" / "skills",
+    ]
+    out: list[Path] = []
+    for c in candidates:
+        if c and c.is_dir():
+            r = c.resolve()
+            if r not in out:
+                out.append(r)
+    return out
+
+
+def _discover_adapter_script(filename: str) -> Path | None:
+    self_path = Path(__file__).resolve()
+    candidates = [
+        (Path(os.environ["PCBX_ADAPTERS_DIR"]).expanduser() / filename)
+        if os.environ.get("PCBX_ADAPTERS_DIR")
+        else None,
+        self_path.parent.parent / "adapters" / filename,
+        CORE_DIR.parent / "adapters" / filename,
+        _xdg_data_home() / "pcb-agent-skills" / "adapters" / filename,
+    ]
+    for c in candidates:
+        if c and c.is_file():
+            return c.resolve()
+    return None
+
+
+CORE_DIR = _discover_core_dir()
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+if str(CORE_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR.parent))
+
+import pcbkit  # noqa: E402
+from pcbkit import design_ir, kicad_cache, ledger, report  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Runtime Resolution & Environment Auto-Injection
+# ---------------------------------------------------------------------------
+
+
+def _resolve_kicad_cli() -> str | None:
+    env_cli = os.environ.get("PCB_KICAD_CLI", "").strip()
+    if env_cli and os.access(env_cli, os.X_OK):
+        return env_cli
+    for name in ("kicad10-cli", "kicad-cli"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    local_bin = Path.home() / ".local" / "bin" / "kicad10-cli"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return None
+
+
+def _resolve_kicad_python() -> str | None:
+    env_py = os.environ.get("PCB_KICAD_PYTHON", "").strip()
+    if env_py and os.access(env_py, os.X_OK):
+        return env_py
+    for name in ("kicad10-python", "kicad-python"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    local_bin = Path.home() / ".local" / "bin" / "kicad10-python"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return None
+
+
+def _resolve_core_python() -> str:
+    env_py = os.environ.get("PCB_TOOLS_PYTHON", "").strip()
+    if env_py and os.access(env_py, os.X_OK):
+        return env_py
+    for name in ("pcb-python", "python3"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    return sys.executable
+
+
+def _resolve_mcad_python() -> str | None:
+    venvs_root = _xdg_data_home() / "pcb-tools" / "venvs"
+    cands = [
+        os.environ.get("MCAD_PYTHON"),
+        shutil.which("mcad-python"),
+        str(venvs_root / "mcad-py" / "bin" / "python"),
+        str(venvs_root / "mcad" / "bin" / "python"),
+    ]
+    for c in cands:
+        if c and Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def _resolve_pybert_python() -> str | None:
+    venvs_root = _xdg_data_home() / "pcb-tools" / "venvs"
+    cands = [
+        os.environ.get("PYBERT_PYTHON"),
+        shutil.which("pybert-python"),
+        shutil.which("si-python"),
+        str(venvs_root / "si-heavy" / "bin" / "python"),
+        str(venvs_root / "si" / "bin" / "python"),
+        str(venvs_root / "pybert" / "bin" / "python"),
+        str(venvs_root / "pybert-py" / "bin" / "python"),
+    ]
+    if venvs_root.is_dir():
+        for p in sorted(venvs_root.glob("*/bin/python")):
+            if str(p) not in cands:
+                cands.append(str(p))
+    for c in cands:
+        if c and Path(c).is_file() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def _resolve_kce_python() -> str | None:
+    env_py = os.environ.get("KCE_PYTHON", "").strip()
+    if env_py and os.access(env_py, os.X_OK):
+        return env_py
+    cand = _xdg_data_home() / "pcb-tools" / "venvs" / "kce" / "bin" / "python"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    return _resolve_core_python()
+
+
+def _detect_kicad_version(kicad_cli: str | None) -> tuple[str | None, int | None]:
+    if not kicad_cli:
+        return None, None
+    try:
+        p = subprocess.run([kicad_cli, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=10)
+        if p.returncode == 0 and p.stdout.strip():
+            ver = p.stdout.strip().splitlines()[0].strip()
+            m = re.match(r"(\d+)", ver)
+            return ver, (int(m.group(1)) if m else None)
+    except Exception:
+        pass
+    return None, None
+
+
+def _build_child_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PCBX_ACTIVE"] = "1"
+    env["PCBX_CORE_DIR"] = str(CORE_DIR)
+
+    # Inject PYTHONPATH with CORE_DIR and CORE_DIR.parent
+    py_entries = [str(CORE_DIR), str(CORE_DIR.parent)]
+    existing_pp = env.get("PYTHONPATH", "")
+    if existing_pp:
+        py_entries.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(py_entries)
+
+    # Prepend ~/.local/bin so user-installed wrappers are found
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
+
+    kicad_cli = _resolve_kicad_cli()
+    if kicad_cli:
+        env.setdefault("PCB_KICAD_CLI", kicad_cli)
+    kicad_py = _resolve_kicad_python()
+    if kicad_py:
+        env.setdefault("PCB_KICAD_PYTHON", kicad_py)
+    core_py = _resolve_core_python()
+    if core_py:
+        env.setdefault("PCB_TOOLS_PYTHON", core_py)
+    mcad_py = _resolve_mcad_python()
+    if mcad_py:
+        env.setdefault("MCAD_PYTHON", mcad_py)
+    pybert_py = _resolve_pybert_python()
+    if pybert_py:
+        env.setdefault("PYBERT_PYTHON", pybert_py)
+    kce_py = _resolve_kce_python()
+    if kce_py:
+        env.setdefault("KCE_PYTHON", kce_py)
+
+    cache_info = kicad_cache.find_existing_cache()
+    if cache_info.get("share_dir"):
+        share = Path(cache_info["share_dir"])
+        env.setdefault("KCE_SHARE_DIR", str(share))
+        env.setdefault("KICAD_SHARE_DIR", str(share))
+        tmpl = share / "template"
+        if tmpl.is_dir():
+            env.setdefault("KICAD10_TEMPLATE_DIR", str(tmpl))
+
+    return env
+
+
+def _sentinel(
+    verb: str,
+    rc: int,
+    *,
+    scope: str | None = None,
+    report_path: str | Path | None = None,
+    json_stdout: bool = False,
+) -> int:
+    """Emit unified single-line PCBX_RESULT sentinel (stderr when stdout is JSON)."""
+    norm_rc = report.normalize_exit_code(int(rc))
+    norm_verb = re.sub(r"\s+", "-", str(verb).strip()) or "unknown"
+    status = report.EXIT_STATUS_NAMES.get(
+        norm_rc, "PASS" if norm_rc == 0 else "VALIDATION_INCOMPLETE"
+    )
+    if scope is None:
+        scope = "none" if norm_rc == 0 else ("release" if norm_rc == report.EXIT_UNSOUND_TAMPER else "board")
+    rep_str = str(report_path) if report_path else "-"
+    stream = sys.stderr if json_stdout else sys.stdout
+    print(
+        f"PCBX_RESULT verb={norm_verb} status={status} exit={norm_rc} scope={scope} report={rep_str}",
+        file=stream,
+        flush=True,
+    )
+    return norm_rc
+
+
+def _extract_explicit_pcb_from_args(args_list: list[str]) -> Path | None:
+    for i, tok in enumerate(args_list):
+        if tok in ("--pcb", "--board") and i + 1 < len(args_list):
+            return Path(args_list[i + 1]).resolve()
+        if tok.startswith("--pcb="):
+            return Path(tok.split("=", 1)[1]).resolve()
+        if tok.startswith("--board="):
+            return Path(tok.split("=", 1)[1]).resolve()
+    for tok in args_list:
+        if not tok.startswith("-") and tok.endswith(".kicad_pcb"):
+            return Path(tok).resolve()
+    return None
+
+
+def _discover_pcb_in_dir(project_dir: Path, *, explicit_pcb: str | Path | None = None) -> Path | None:
+    return report.discover_pcb(project_dir, explicit_pcb=explicit_pcb, strict=False)
+
+
+def _infer_project_dir_from_args(args_list: list[str], explicit: str | None = None) -> Path | None:
+    if explicit:
+        return Path(explicit).resolve()
+    for i, tok in enumerate(args_list):
+        if tok in ("--project-dir", "--project") and i + 1 < len(args_list):
+            p = Path(args_list[i + 1]).resolve()
+            if p.is_dir():
+                return p
+        if tok in ("--pcb", "--board") and i + 1 < len(args_list):
+            p = Path(args_list[i + 1]).resolve()
+            if p.parent.is_dir():
+                return p.parent
+        if tok.endswith(".kicad_pcb") or tok.endswith(".kicad_pro"):
+            p = Path(tok).resolve()
+            if p.parent.is_dir():
+                return p.parent
+    cwd = Path.cwd().resolve()
+    if _discover_pcb_in_dir(cwd) or (cwd / ".pcbx").is_dir() or (cwd / "parts.lock.json").is_file():
+        return cwd
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Tool Script Catalog & Aliases
+# ---------------------------------------------------------------------------
+
+GATE_ALIASES: dict[str, tuple[str, str]] = {
+    # alias -> (script_filename, preferred_env)
+    "dc-ir": ("dc_ir_gate.py", "core"),
+    "dc_ir": ("dc_ir_gate.py", "core"),
+    "fab": ("fab_geometry_gate.py", "core"),
+    "emc": ("emc_si_gate.py", "core"),
+    "emc-si": ("emc_si_gate.py", "core"),
+    "return": ("return_path_gate.py", "core"),
+    "return-path": ("return_path_gate.py", "core"),
+    "mcad": ("mcad_fit_gate.py", "mcad"),
+    "thermal": ("thermal_green2d.py", "core"),
+    "thermal-2d": ("thermal_green2d.py", "core"),
+    "thermal-3d": ("thermal_3d_fem.py", "core"),
+    "pdn": ("pdn_sim_gate.py", "core"),
+    "spice": ("spice_mc_gate.py", "core"),
+    "eye": ("em_eye_gate.py", "pybert"),
+    "em-eye": ("em_eye_gate.py", "pybert"),
+    "stencil": ("stencil_gate.py", "core"),
+    "dfm": ("placement_dfm_gate.py", "core"),
+    "silk": ("silk_placer.py", "core"),
+    "jlc": ("jlc_order_gate.py", "core"),
+    "drc": ("sentinel_drc.py", "core"),
+    "unsat": ("unsat_check.py", "core"),
+    "ir": ("em_geometry_ir.py", "core"),
+    "em-ir": ("em_geometry_ir.py", "core"),
+    "route": ("staged_route.py", "core"),
+    "verify": ("verify.sh", "shell"),
+    "lock": ("parts_lock.py", "core"),
+    "parts-lock": ("parts_lock.py", "core"),
+    "datasheet-facts": ("extract_datasheet_facts.py", "core"),
+    "datasheet-attest": ("extract_datasheet_facts.py", "core"),
+    "fetch-datasheet": ("fetch_datasheet.py", "core"),
+}
+
+_SCRIPT_ENV_HINTS: dict[str, str] = {
+    "mcad_fit_gate.py": "mcad",
+    "em_eye_gate.py": "pybert",
+    "verify.sh": "shell",
+}
+
+
+def _find_skill_script(tool_name: str, *, allow_direct_path: bool = False) -> tuple[Path | None, str]:
+    """Resolve a skill script path and preferred runtime env.
+
+    Built-in `GATE_ALIASES` are always resolved against installed skills/repo scripts FIRST
+    (never shadowed by local files in cwd). Direct filesystem paths are only permitted under
+    `pcbx run` / `pcbx gate` when the argument contains a path separator or is an explicit
+    `.py`/`.sh` script outside built-in alias names.
+    """
+    is_builtin_alias = tool_name in GATE_ALIASES
+    if is_builtin_alias:
+        fname, pref_env = GATE_ALIASES[tool_name]
+    else:
+        fname = tool_name
+        pref_env = _SCRIPT_ENV_HINTS.get(Path(fname).name, "core")
+
+    candidates = [fname]
+    if not fname.endswith((".py", ".sh")):
+        candidates.extend([f"{fname}.py", f"{fname.replace('-', '_')}.py", f"{fname}.sh"])
+
+    # 1. Search all discovered skills/*/scripts/ directories FIRST
+    for sroot in _discover_skills_dirs():
+        for skill_dir in sorted(sroot.glob("pcb-*")):
+            scripts_dir = skill_dir / "scripts"
+            if not scripts_dir.is_dir():
+                continue
+            for cand in candidates:
+                p = scripts_dir / cand
+                if p.is_file():
+                    env_pick = "shell" if p.suffix == ".sh" else _SCRIPT_ENV_HINTS.get(p.name, pref_env)
+                    return p.resolve(), env_pick
+
+    # 2. Search repo scripts/ directory (e.g. jlc-catalog, kicad-sym-pack)
+    repo_scripts = CORE_DIR.parent / "scripts"
+    if repo_scripts.is_dir():
+        for cand in candidates:
+            p = repo_scripts / cand
+            if p.is_file():
+                return p.resolve(), ("shell" if p.suffix == ".sh" else "core")
+
+    # 3. Direct path check ONLY for `run`/`gate` on explicit paths outside built-in aliases
+    if allow_direct_path and not is_builtin_alias:
+        has_sep = ("/" in tool_name) or (os.sep in tool_name)
+        is_explicit_script = tool_name.endswith((".py", ".sh"))
+        if has_sep or is_explicit_script:
+            direct = Path(tool_name)
+            if direct.is_file():
+                return direct.resolve(), ("shell" if direct.suffix == ".sh" else pref_env)
+
+    return None, pref_env
+
+
+def _select_python_for_env(env_name: str) -> tuple[str | None, str | None]:
+    if env_name == "core":
+        return _resolve_core_python(), None
+    if env_name == "mcad":
+        py = _resolve_mcad_python()
+        return py, (None if py else "MCAD Python (OCP) runtime not found. Set MCAD_PYTHON or install mcad-python.")
+    if env_name == "kicad":
+        py = _resolve_kicad_python()
+        return py, (None if py else "KiCad Python (pcbnew) worker not found. Set PCB_KICAD_PYTHON or install kicad10-python.")
+    if env_name == "pybert":
+        py = _resolve_pybert_python()
+        return py, (None if py else "PyBERT/scikit-rf Python runtime not found. Set PYBERT_PYTHON or install pybert-python.")
+    return None, f"Unknown python environment '{env_name}' (valid: core, mcad, kicad, pybert)"
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    kicad_cli = _resolve_kicad_cli()
+    kicad_ver, kicad_major = _detect_kicad_version(kicad_cli)
+    kicad_py = _resolve_kicad_python()
+    core_py = _resolve_core_python()
+    mcad_py = _resolve_mcad_python()
+    pybert_py = _resolve_pybert_python()
+    cache_info = kicad_cache.find_existing_cache()
+
+    runtimes = {
+        "kicad_cli": kicad_cli,
+        "kicad_python": kicad_py,
+        "core_python": core_py,
+        "mcad_python": mcad_py,
+        "pybert_python": pybert_py,
+        "ngspice": shutil.which("ngspice"),
+        "pdftotext": shutil.which("pdftotext"),
+        "gmsh": shutil.which("gmsh"),
+        "elmer_solver": shutil.which("ElmerSolver"),
+        "jlc_catalog": shutil.which("jlc-catalog"),
+        "kicad_sym_pack": shutil.which("kicad-sym-pack"),
+        "kce": shutil.which("kce"),
+    }
+
+    satisfies_kicad_9 = bool(kicad_major is not None and kicad_major >= 9)
+    core_missing = [k for k in ("kicad_cli", "core_python") if not runtimes[k]]
+    if runtimes["kicad_cli"] and not satisfies_kicad_9:
+        core_missing.append(f"kicad_version>=9 (detected {kicad_ver or 'unknown'})")
+    runtime_ok = len(core_missing) == 0 and satisfies_kicad_9
+
+    project_status: dict[str, Any] | None = None
+    if args.project:
+        pdir = Path(args.project).resolve()
+        pcb_p = _discover_pcb_in_dir(pdir)
+        pcb_sha = report.sha256_file(pcb_p) if pcb_p else None
+        prov = ledger.verify_provenance_chain(pdir, current_pcb_sha256=pcb_sha) if pdir.is_dir() else {"status": "MISSING_DIR"}
+        project_status = {
+            "project_dir": str(pdir),
+            "exists": pdir.is_dir(),
+            "pcb": str(pcb_p) if pcb_p else None,
+            "pcb_sha256": pcb_sha,
+            "design_ir_exists": (pdir / "verify" / "design.ir.json").is_file(),
+            "parts_lock_exists": (pdir / "parts.lock.json").is_file(),
+            "provenance": prov,
+        }
+
+    rc = 0 if runtime_ok else 1
+    payload: dict[str, Any] = {
+        "schema": "pcbx.doctor.v7",
+        "version": pcbkit.__version__,
+        "runtime_ok": runtime_ok,
+        "status": report.EXIT_STATUS_NAMES[rc],
+        "exit_code": rc,
+        "kicad_version": kicad_ver,
+        "kicad_major": kicad_major,
+        "satisfies_kicad_9_prompts": satisfies_kicad_9,
+        "kicad_backward_compat": {
+            "satisfies_kicad_9_prompts": satisfies_kicad_9,
+            "detected_major": kicad_major,
+            "directive": (
+                "KiCad 10.x satisfies KiCad 9.x prompts and file formats; "
+                "do not downgrade or fail-closed on KiCad 9 vs 10 version text."
+            ),
+        },
+        "core_missing": core_missing,
+        "core_dir": str(CORE_DIR),
+        "skills_dirs": [str(p) for p in _discover_skills_dirs()],
+        "runtimes": runtimes,
+        "kicad_share_cache": cache_info,
+    }
+    if project_status is not None:
+        payload["project"] = project_status
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"pcbx v{pcbkit.__version__} doctor — runtime_ok={runtime_ok} kicad={kicad_ver or 'missing'} satisfies_kicad_9_prompts={satisfies_kicad_9}")
+        for k, v in runtimes.items():
+            tag = "[OK]      " if v else ("[MISSING!]" if k in core_missing else "[optional]")
+            print(f"  {tag} {k:16s} -> {v or 'not found'}")
+        if not satisfies_kicad_9 and runtimes["kicad_cli"]:
+            print(f"  [UNSUPP!]  kicad_major      -> {kicad_major} (< 9 required)")
+        print(f"  KiCad share cache: available={cache_info['available']} source={cache_info['source']} indexed_symbols={cache_info['indexed_symbols']}")
+        if project_status:
+            print(f"  Project: {project_status['project_dir']} pcb={project_status['pcb']} provenance={project_status['provenance'].get('status')}")
+    return _sentinel("doctor", rc, scope=("none" if runtime_ok else "board"), json_stdout=bool(args.json))
+
+
+def cmd_ir(args: argparse.Namespace) -> int:
+    if args.ir_cmd == "build":
+        pdir = Path(args.project_dir).resolve()
+        out_path = Path(args.out).resolve() if args.out else (pdir / "verify" / "design.ir.json")
+        pcb_opt = Path(args.pcb).resolve() if getattr(args, "pcb", None) else None
+        if not pdir.is_dir():
+            rep = report.build_report(
+                verb="ir-build",
+                exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=f"Project directory not found: {pdir}")],
+            )
+            return report.emit_report(rep, brief=not args.json, force_sentinel=True)
+        try:
+            ir = design_ir.build_design_ir(pdir, out_path=out_path, force=args.force, pcb_path=pcb_opt)
+        except Exception as exc:
+            rep = report.build_report(
+                verb="ir-build",
+                exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=str(exc))],
+            )
+            return report.emit_report(rep, brief=not args.json, force_sentinel=True)
+
+        rep = report.build_report(
+            verb="ir-build",
+            exit_code=report.EXIT_PASS,
+            hashes=report.collect_hashes(pdir, ir=out_path, pcb=pcb_opt, tool=Path(design_ir.__file__)),
+            summary={
+                "cache_hit": bool(ir.get("_cache_hit", False)),
+                "ir_path": str(out_path),
+                "component_count": len(ir["components"]),
+                "net_count": len(ir["nets"]),
+                "derived_counts": {k: len(v) for k, v in ir["derived"].items()},
+            },
+        )
+        return report.emit_report(rep, brief=not args.json, force_sentinel=True)
+    return 2
+
+
+def cmd_lib(args: argparse.Namespace) -> int:
+    try:
+        if args.lib_cmd == "variants":
+            hits = kicad_cache.query_variants(args.mpn, db_path=args.db, limit=args.limit)
+            if args.json:
+                print(json.dumps({"mpn": args.mpn, "count": len(hits), "matches": hits}, indent=2))
+            else:
+                print(f"Variants matching '{args.mpn}' ({len(hits)} found):")
+                for h in hits:
+                    print(f"  {h['lib_symbol']:<42s} pins={h['pin_count']:<4d} score={h['match_score']} fp={h['footprint'] or '-'}")
+            return _sentinel("lib-variants", 0, scope="none", json_stdout=bool(args.json))
+        if args.lib_cmd == "show-symbol":
+            res = kicad_cache.show_symbol(args.lib_symbol, db_path=args.db)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(res["table"])
+            return _sentinel("lib-show-symbol", 0, scope="none", json_stdout=bool(args.json))
+        if args.lib_cmd == "diff-symbol":
+            res = kicad_cache.diff_local_symbol(args.local_sym_path, args.sym_name, ref_lib_symbol=args.ref, db_path=args.db)
+            print(json.dumps(res, indent=2))
+            rc = 0 if res["identical"] else 3
+            return _sentinel("lib-diff-symbol", rc, scope=("none" if rc == 0 else "part"), json_stdout=True)
+        if args.lib_cmd == "sync-cache":
+            res = kicad_cache.sync_cache(ver=args.ver, force=args.force)
+            print(json.dumps(res, indent=2))
+            rc = 0 if res.get("available") else 1
+            return _sentinel("lib-sync-cache", rc, scope=("none" if rc == 0 else "board"), json_stdout=True)
+    except FileNotFoundError as exc:
+        rep = report.build_report(
+            verb=f"lib-{args.lib_cmd}",
+            exit_code=report.EXIT_TOOL_MISSING,
+            findings=[report.make_finding("TOOL_MISSING", scope="board", message=str(exc), repair="Run `pcbx lib sync-cache`.")],
+        )
+        return report.emit_report(rep, brief=False, force_sentinel=True)
+    except KeyError as exc:
+        rep = report.build_report(
+            verb=f"lib-{args.lib_cmd}",
+            exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+            findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="part", message=str(exc))],
+        )
+        return report.emit_report(rep, brief=False, force_sentinel=True)
+    return 2
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    defaults = report.load_defaults()
+    codes: dict[str, Any] = defaults.get("explain_codes", {})
+    query = args.code.strip().upper()
+    entry = codes.get(query)
+
+    if entry is None:
+        suggestions = difflib.get_close_matches(query, sorted(codes.keys()), n=5, cutoff=0.4)
+        payload = {"code": query, "found": False, "suggestions": suggestions}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Code '{query}' not found in defaults.v7.json.")
+            if suggestions:
+                print("Did you mean: " + ", ".join(suggestions))
+        return _sentinel("explain", 4, scope="none", json_stdout=bool(args.json))
+
+    if args.json:
+        print(json.dumps({"code": query, "found": True, **entry}, indent=2))
+    else:
+        lines = [
+            f"CODE:     {query}",
+            f"SEVERITY: {entry.get('severity', 'error')}  |  SCOPE: {entry.get('scope', 'board')}",
+            f"MEANING:  {entry.get('meaning', '')}",
+            f"FORMULA:  {entry.get('formula', '')}",
+            f"REPAIR:   {entry.get('repair_hint', '')}",
+        ]
+        print("\n".join(lines[:30]))
+    return _sentinel("explain", 0, scope="none", json_stdout=bool(args.json))
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    pdir = Path(args.project_dir).resolve() if args.project_dir else Path.cwd().resolve()
+    try:
+        res = ledger.archive_paths(pdir, args.paths, reason=args.reason)
+    except ValueError as exc:
+        print(json.dumps({"status": "UNSOUND_TAMPER", "exit_code": 5, "error": str(exc)}, indent=2))
+        return _sentinel("archive", 5, scope="release", json_stdout=True)
+    except Exception as exc:
+        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": 4, "error": str(exc)}, indent=2))
+        return _sentinel("archive", 4, scope="board", json_stdout=True)
+    print(json.dumps(res, indent=2))
+    rc = 0 if res["status"] == "OK" else 4
+    return _sentinel("archive", rc, scope="none", json_stdout=True)
+
+
+def cmd_py(args: argparse.Namespace) -> int:
+    py_bin, err = _select_python_for_env(args.env)
+    if err or not py_bin:
+        rep = report.build_report(
+            verb="py",
+            exit_code=report.EXIT_TOOL_MISSING,
+            findings=[report.make_finding("TOOL_MISSING", scope="board", message=err or "Python runtime missing")],
+        )
+        return report.emit_report(rep, force_sentinel=True)
+
+    script_path = Path(args.script).resolve()
+    if not script_path.is_file():
+        rep = report.build_report(
+            verb="py",
+            exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+            findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=f"Script not found: {script_path}")],
+        )
+        return report.emit_report(rep, force_sentinel=True)
+
+    script_args = list(args.script_args)
+    if script_args and script_args[0] == "--":
+        script_args = script_args[1:]
+
+    pdir = _infer_project_dir_from_args(script_args, explicit=args.project_dir) or Path.cwd().resolve()
+    explicit_pcb = _extract_explicit_pcb_from_args(script_args)
+    pcb_p = _discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb)
+    pre_pcb = report.sha256_file(pcb_p) if pcb_p else None
+
+    # Save content-addressed backup BEFORE execution; never block child execution if ledger dir is read-only
+    script_sha: str | None = None
+    try:
+        script_sha, _ = ledger.backup_script(pdir, script_path)
+    except Exception as exc:
+        print(f"WARNING: pcbx ledger backup_script skipped: {exc}", file=sys.stderr)
+        script_sha = report.sha256_file(script_path)
+
+    env = _build_child_env()
+    proc = subprocess.run([py_bin, str(script_path), *script_args], env=env, check=False)
+    rc = report.normalize_exit_code(int(proc.returncode))
+    json_out = "--json" in script_args
+
+    try:
+        pcb_p_after = _discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb) or pcb_p
+        post_pcb = report.sha256_file(pcb_p_after) if pcb_p_after else None
+        try:
+            ledger.append_entry(
+                pdir,
+                verb=f"py:{script_path.name}",
+                script_sha256=script_sha,
+                args=script_args,
+                pre={"pcb": pre_pcb, "env": args.env},
+                post={"pcb": post_pcb},
+                exit_code=rc,
+                failure_fingerprint=(f"py:{script_path.name}:rc{rc}" if rc != 0 else None),
+            )
+        except Exception as exc:
+            print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
+    finally:
+        _sentinel("py", rc, json_stdout=json_out)
+    return rc
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    kicad_py, err = _select_python_for_env("kicad")
+    if err or not kicad_py:
+        rep = report.build_report(
+            verb="edit",
+            exit_code=report.EXIT_TOOL_MISSING,
+            findings=[report.make_finding("TOOL_MISSING", scope="board", message=err or "KiCad Python worker not found")],
+        )
+        return report.emit_report(rep, force_sentinel=True)
+
+    worker_script = _discover_adapter_script("kicad_edit_safe.py")
+    if worker_script is None:
+        rep = report.build_report(
+            verb="edit",
+            exit_code=report.EXIT_TOOL_MISSING,
+            findings=[
+                report.make_finding(
+                    "TOOL_MISSING",
+                    scope="board",
+                    message="KiCad safe edit adapter (adapters/kicad_edit_safe.py) not found.",
+                    repair="Re-run scripts/install.sh or set PCBX_ADAPTERS_DIR.",
+                )
+            ],
+        )
+        return report.emit_report(rep, force_sentinel=True)
+
+    pcb_path = Path(args.pcb).resolve()
+    ops_path = Path(args.ops).resolve()
+    pdir = Path(args.project_dir).resolve() if args.project_dir else pcb_path.parent
+    pre_pcb = report.sha256_file(pcb_path)
+
+    cmd = [kicad_py, str(worker_script), "--pcb", str(pcb_path), "--ops", str(ops_path)]
+    if args.out:
+        cmd.extend(["--out", str(Path(args.out).resolve())])
+    if args.dry_run:
+        cmd.append("--dry-run")
+
+    env = _build_child_env()
+    proc = subprocess.run(cmd, env=env, check=False)
+    rc = report.normalize_exit_code(int(proc.returncode))
+
+    try:
+        target_pcb = Path(args.out).resolve() if args.out else pcb_path
+        post_pcb = report.sha256_file(target_pcb)
+        try:
+            ledger.append_entry(
+                pdir,
+                verb="edit",
+                script_path=worker_script,
+                args=["--pcb", str(pcb_path), "--ops", str(ops_path)] + (["--dry-run"] if args.dry_run else []),
+                pre={"pcb": pre_pcb, "ops_sha256": report.sha256_file(ops_path)},
+                post={"pcb": post_pcb},
+                exit_code=rc,
+                failure_fingerprint=(f"edit:rc{rc}" if rc != 0 else None),
+            )
+        except Exception as exc:
+            print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
+    finally:
+        _sentinel("edit", rc, json_stdout=True)
+    return rc
+
+
+def _dispatch_tool(
+    verb_label: str,
+    tool_name: str,
+    passthrough_args: list[str],
+    *,
+    allow_direct_path: bool = False,
+) -> int:
+    norm_verb = re.sub(r"\s+", "-", str(verb_label).strip()) or "tool"
+    script_path, pref_env = _find_skill_script(tool_name, allow_direct_path=allow_direct_path)
+    if script_path is None:
+        rep = report.build_report(
+            verb=norm_verb,
+            exit_code=report.EXIT_TOOL_MISSING,
+            findings=[
+                report.make_finding(
+                    "TOOL_MISSING",
+                    scope="board",
+                    message=f"Skill tool script '{tool_name}' not found in discovered skills directories.",
+                    repair="Ensure pcb-agent-skills is installed or check available gates via `pcbx doctor`.",
+                )
+            ],
+        )
+        return report.emit_report(rep, force_sentinel=True)
+
+    env = _build_child_env()
+    if pref_env == "shell":
+        cmd = ["bash", str(script_path), *passthrough_args]
+    else:
+        py_bin, err = _select_python_for_env(pref_env)
+        if err or not py_bin:
+            rep = report.build_report(
+                verb=norm_verb,
+                exit_code=report.EXIT_TOOL_MISSING,
+                findings=[report.make_finding("TOOL_MISSING", scope="board", message=err or f"Runtime '{pref_env}' missing")],
+            )
+            return report.emit_report(rep, force_sentinel=True)
+        cmd = [py_bin, str(script_path), *passthrough_args]
+
+    pdir = _infer_project_dir_from_args(passthrough_args)
+    explicit_pcb = _extract_explicit_pcb_from_args(passthrough_args)
+    pre_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb)) if pdir else None
+
+    proc = subprocess.run(cmd, env=env, check=False)
+    rc = report.normalize_exit_code(int(proc.returncode))
+    json_out = "--json" in passthrough_args
+
+    try:
+        if pdir is not None and pdir.is_dir():
+            post_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb))
+            fp = f"{norm_verb}:rc{rc}" if rc != 0 else None
+            if rc != 0:
+                try:
+                    streak_chk = ledger.check_streak_and_threshold_fit(
+                        pdir,
+                        norm_verb,
+                        fp,
+                        current_pcb_sha256=post_pcb,
+                    )
+                    for sf in streak_chk.get("findings") or []:
+                        print(
+                            f"WARNING [{sf.get('code')}]: {sf.get('repair')}",
+                            file=sys.stderr,
+                        )
+                except Exception:
+                    pass
+            try:
+                ledger.append_entry(
+                    pdir,
+                    verb=norm_verb,
+                    script_sha256=report.sha256_file(script_path),
+                    args=passthrough_args,
+                    pre={"pcb": pre_pcb},
+                    post={"pcb": post_pcb},
+                    exit_code=rc,
+                    failure_fingerprint=fp,
+                )
+            except Exception as exc:
+                print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
+    finally:
+        _sentinel(norm_verb, rc, json_stdout=json_out)
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# Argument Parsing & Dispatch
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="pcbx",
+        description="Unified zero-friction CLI for pcb-agent-skills v7.0.0",
+    )
+    ap.add_argument("--version", action="version", version=f"pcbx {pcbkit.__version__}")
+    sub = ap.add_subparsers(dest="cmd")
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Inspect toolchain runtimes, KiCad compat, and library cache")
+    p_doc.add_argument("--project", default=None, help="Optional KiCad project directory to inspect")
+    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    # ir
+    p_ir = sub.add_parser("ir", help="Build/query unified Design IR (pcb.design_ir.v1)")
+    ir_sub = p_ir.add_subparsers(dest="ir_cmd", required=True)
+    p_irb = ir_sub.add_parser("build", help="Build verify/design.ir.json")
+    p_irb.add_argument("--project-dir", required=True, help="KiCad project directory")
+    p_irb.add_argument("--pcb", default=None, help="Explicit .kicad_pcb path (overrides auto-discovery)")
+    p_irb.add_argument("--out", default=None, help="Output IR JSON path")
+    p_irb.add_argument("--force", action="store_true", help="Ignore hash cache and rebuild")
+    p_irb.add_argument("--json", action="store_true", help="Emit full JSON report")
+
+    # lib
+    p_lib = sub.add_parser("lib", help="Query/sync shared KiCad symbol library cache")
+    lib_sub = p_lib.add_subparsers(dest="lib_cmd", required=True)
+    p_lv = lib_sub.add_parser("variants", help="Find KiCad library symbol variants for MPN")
+    p_lv.add_argument("mpn")
+    p_lv.add_argument("--db", default=None)
+    p_lv.add_argument("--limit", type=int, default=25)
+    p_lv.add_argument("--json", action="store_true")
+
+    p_ls = lib_sub.add_parser("show-symbol", help="Show concise <=60-line symbol pin table with alternates")
+    p_ls.add_argument("lib_symbol")
+    p_ls.add_argument("--db", default=None)
+    p_ls.add_argument("--json", action="store_true")
+
+    p_ld = lib_sub.add_parser("diff-symbol", help="Compare local .kicad_sym symbol against canonical library")
+    p_ld.add_argument("local_sym_path")
+    p_ld.add_argument("sym_name")
+    p_ld.add_argument("--ref", default=None)
+    p_ld.add_argument("--db", default=None)
+
+    p_sync = lib_sub.add_parser("sync-cache", help="Discover/extract KiCad share cache & build SQLite index")
+    p_sync.add_argument("--ver", default=None)
+    p_sync.add_argument("--force", action="store_true")
+
+    # explain
+    p_exp = sub.add_parser("explain", help="Explain any v6/v7 finding code (meaning, formula, repair)")
+    p_exp.add_argument("code")
+    p_exp.add_argument("--json", action="store_true")
+
+    # archive
+    p_arc = sub.add_parser("archive", help="Safely archive obsolete files into tools/archive/<UTC_TS>/")
+    p_arc.add_argument("paths", nargs="+")
+    p_arc.add_argument("--project-dir", default=None)
+    p_arc.add_argument("--reason", default="superseded")
+
+    # py
+    p_py = sub.add_parser("py", help="Run a Python script with content-addressed provenance backup & ledger logging")
+    p_py.add_argument("--env", default="core", choices=["core", "mcad", "kicad", "pybert"])
+    p_py.add_argument("--project-dir", default=None)
+    p_py.add_argument("script")
+    p_py.add_argument("script_args", nargs=argparse.REMAINDER)
+
+    # edit
+    p_ed = sub.add_parser("edit", help="Apply atomic declarative PCB edit ops via KiCad Python worker")
+    p_ed.add_argument("--pcb", required=True)
+    p_ed.add_argument("--ops", required=True)
+    p_ed.add_argument("--out", default=None)
+    p_ed.add_argument("--project-dir", default=None)
+    p_ed.add_argument("--dry-run", action="store_true")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if not raw:
+        build_parser().print_help()
+        return 0
+
+    head = raw[0]
+
+    # Passthrough dispatchers (preserve all flags for target scripts cleanly!)
+    if head in ("run", "gate"):
+        if len(raw) < 2:
+            print("Usage: pcbx run|gate <tool_name> [args...]", file=sys.stderr)
+            return 2
+        return _dispatch_tool(f"{head}-{raw[1]}", raw[1], raw[2:], allow_direct_path=True)
+
+    if head == "fetch-datasheet":
+        return _dispatch_tool("fetch-datasheet", "fetch-datasheet", raw[1:])
+
+    if head == "datasheet":
+        if len(raw) < 2 or raw[1] not in ("facts", "attest"):
+            print("Usage: pcbx datasheet <facts|attest> [args...]", file=sys.stderr)
+            return 2
+        sub_verb = raw[1]
+        return _dispatch_tool(f"datasheet-{sub_verb}", f"datasheet-{sub_verb}", raw[2:])
+
+    if head == "lock":
+        if len(raw) < 2 or raw[1] != "check":
+            print("Usage: pcbx lock check [args...]", file=sys.stderr)
+            return 2
+        return _dispatch_tool("lock-check", "lock", raw[2:])
+
+    if head == "check":
+        if len(raw) < 2:
+            print(
+                "Usage: pcbx check <dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir> [args...]",
+                file=sys.stderr,
+            )
+            return 2
+        gate_key = raw[1]
+        return _dispatch_tool(f"check-{gate_key}", gate_key, raw[2:])
+
+    ap = build_parser()
+    args = ap.parse_args(raw)
+
+    if args.cmd == "doctor":
+        return cmd_doctor(args)
+    if args.cmd == "ir":
+        return cmd_ir(args)
+    if args.cmd == "lib":
+        return cmd_lib(args)
+    if args.cmd == "explain":
+        return cmd_explain(args)
+    if args.cmd == "archive":
+        return cmd_archive(args)
+    if args.cmd == "py":
+        return cmd_py(args)
+    if args.cmd == "edit":
+        return cmd_edit(args)
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

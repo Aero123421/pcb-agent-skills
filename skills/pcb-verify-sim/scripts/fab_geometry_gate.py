@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-Gerber manufacturing geometry, zone-fill, paste-stencil & stackup gate powered by gerbonara + shapely + rtree (v6.2.0).
+"""Real-Gerber manufacturing geometry, zone-fill, paste-stencil & stackup gate powered by gerbonara + shapely + rtree (v7.0.0).
 
 Audits the ACTUAL exported Gerber ZIP or folder:
   1. `.gbrjob` LayerNumber & L1..LN vs Gerber X2 `%TF.FileFunction` stackup consistency + duplicate-layer guard.
@@ -19,7 +19,9 @@ Audits the ACTUAL exported Gerber ZIP or folder:
        - 1 oz green/red/yellow/blue/purple: >= 0.10 mm
        - 1 oz black/white/matte_black/matte_green: >= 0.13 mm
        - 2 oz all colors: >= 0.20 mm
-  5. Zero silkscreen-on-solder-mask-opening overlap + silkscreen >= 0.15 mm stroke / >= 1.00 mm height.
+  5. Zero silkscreen-on-solder-mask-opening overlap + silkscreen >= 0.15 mm stroke / >= 1.00 mm real
+     baseline-orthogonal glyph height + representation-independent filled-Region morphological opening &
+     medial-axis neck width check (`SILK_POLYGON_THIN_FEATURE`).
   6. Plated through-hole & routed-slot (Excellon `.drl` `Flash` + `G85` `Line`) minimum copper annular ring
      audit across ALL plated diameters (no naive `<= 0.45 mm` skip!) on L1 & bottom copper layers
      (2L >= 0.18 mm, 4L+ >= 0.13 mm). Fails closed (`exit 4`) on unparseable Excellon files.
@@ -87,6 +89,8 @@ def _report_json(report: dict[str, Any], exit_code: int) -> str:
     return json.dumps(report, indent=2)
 
 
+FAB_GEOMETRY_GATE_VERSION = "v7.0.0"
+
 EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
 EXIT_DESIGN_VIOLATION = 3
@@ -104,13 +108,24 @@ try:
     from gerbonara import graphic_primitives as gp
     from gerbonara.graphic_objects import Arc, Flash, Line, Region
     from rtree import index as rtree_index
-    from shapely.geometry import LineString, Point, Polygon
+    import shapely
+    from shapely.geometry import LineString, Point, Polygon, box as shp_box
     from shapely.ops import unary_union
     DEPS_OK = True
     DEPS_ERR = ""
 except Exception as _exc:
     DEPS_OK = False
     DEPS_ERR = str(_exc)
+
+try:
+    import numpy as np
+    from scipy.ndimage import distance_transform_edt as _nd_edt, label as _nd_label
+    SCIPY_NDIMAGE_OK = True
+except Exception:
+    np = None  # type: ignore[assignment]
+    _nd_edt = None  # type: ignore[assignment]
+    _nd_label = None  # type: ignore[assignment]
+    SCIPY_NDIMAGE_OK = False
 
 
 def min_mask_dam_mm(copper_oz: float, mask_color: str) -> float:
@@ -693,6 +708,741 @@ def _audit_pcb_silk_coverage(
     return coverage, cov_violations, cov_warnings
 
 
+def _extract_pcb_silk_texts(pcb_path: Path) -> list[dict[str, Any]]:
+    """Extract visible F.SilkS/B.SilkS text objects with world position, angle, font size & justification."""
+    txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    tree = _parse_pcb_sexpr_simple(txt)
+    pcb_node = next((n for n in tree if isinstance(n, list) and n and _unq_tok(n[0]) == "kicad_pcb"), None)
+    if pcb_node is None:
+        return []
+
+    texts: list[dict[str, Any]] = []
+
+    def _font_size_and_justify(tnode: list[Any]) -> tuple[float, float, str, str, bool]:
+        fh, fw = 1.0, 1.0
+        jh, jv, mirror = "center", "center", False
+        eff = _s_child(tnode, "effects")
+        if eff:
+            fnt = _s_child(eff, "font")
+            if fnt:
+                sz = _s_child(fnt, "size")
+                if sz and len(sz) >= 3:
+                    try:
+                        fh = max(0.1, float(_unq_tok(sz[1])))
+                        fw = max(0.1, float(_unq_tok(sz[2])))
+                    except Exception:
+                        pass
+            jst = _s_child(eff, "justify")
+            if jst:
+                for tok in jst[1:]:
+                    v = _unq_tok(tok).lower()
+                    if v in ("left", "right"):
+                        jh = v
+                    elif v in ("top", "bottom"):
+                        jv = v
+                    elif v == "mirror":
+                        mirror = True
+        return fh, fw, jh, jv, mirror
+
+    def _silk_side(lstr: str) -> str | None:
+        if lstr in ("F.SilkS", "F.Silkscreen"):
+            return "Top"
+        if lstr in ("B.SilkS", "B.Silkscreen"):
+            return "Bot"
+        return None
+
+    # Top-level board graphics text (gr_text)
+    for gt in _s_children(pcb_node, "gr_text"):
+        if len(gt) < 2 or _s_is_hidden(gt):
+            continue
+        tval = _unq_tok(gt[1]).strip()
+        if not tval:
+            continue
+        lay = _s_child(gt, "layer")
+        side = _silk_side(_unq_tok(lay[1]) if lay and len(lay) >= 2 else "")
+        if side is None:
+            continue
+        at_n = _s_child(gt, "at")
+        if not at_n or len(at_n) < 3:
+            continue
+        try:
+            wx, wy = float(_unq_tok(at_n[1])), float(_unq_tok(at_n[2]))
+            ang = float(_unq_tok(at_n[3])) if len(at_n) >= 4 else 0.0
+        except Exception:
+            continue
+        fh, fw, jh, jv, mirror = _font_size_and_justify(gt)
+        texts.append(
+            {
+                "side": side,
+                "text": tval,
+                "x_mm": wx,
+                "y_mm": wy,
+                "angle_deg": ang,
+                "font_h_mm": fh,
+                "font_w_mm": fw,
+                "justify_h": jh,
+                "justify_v": jv,
+                "mirror": mirror,
+            }
+        )
+
+    # Footprint text (property / fp_text)
+    for fp in _s_children(pcb_node, "footprint") + _s_children(pcb_node, "module"):
+        fat = _s_child(fp, "at")
+        try:
+            fx = float(_unq_tok(fat[1])) if fat and len(fat) >= 3 else 0.0
+            fy = float(_unq_tok(fat[2])) if fat and len(fat) >= 3 else 0.0
+            frot = float(_unq_tok(fat[3])) if fat and len(fat) >= 4 else 0.0
+        except Exception:
+            fx, fy, frot = 0.0, 0.0, 0.0
+        frad = math.radians(frot)
+        cos_r, sin_r = math.cos(frad), math.sin(frad)
+
+        for tag_kind in ("property", "fp_text"):
+            for tnode in _s_children(fp, tag_kind):
+                if len(tnode) < 3 or _s_is_hidden(tnode):
+                    continue
+                tval = _unq_tok(tnode[2]).strip()
+                if not tval:
+                    continue
+                lay = _s_child(tnode, "layer")
+                side = _silk_side(_unq_tok(lay[1]) if lay and len(lay) >= 2 else "")
+                if side is None:
+                    continue
+                at_n = _s_child(tnode, "at")
+                if not at_n or len(at_n) < 3:
+                    continue
+                try:
+                    lx, ly = float(_unq_tok(at_n[1])), float(_unq_tok(at_n[2]))
+                    ang = float(_unq_tok(at_n[3])) if len(at_n) >= 4 else 0.0
+                except Exception:
+                    continue
+                wx = fx + lx * cos_r + ly * sin_r
+                wy = fy - lx * sin_r + ly * cos_r
+                fh, fw, jh, jv, mirror = _font_size_and_justify(tnode)
+                texts.append(
+                    {
+                        "side": side,
+                        "text": tval,
+                        "x_mm": wx,
+                        "y_mm": wy,
+                        "angle_deg": ang,
+                        "font_h_mm": fh,
+                        "font_w_mm": fw,
+                        "justify_h": jh,
+                        "justify_v": jv,
+                        "mirror": mirror,
+                    }
+                )
+    return texts
+
+
+def _compute_gerber_sha256(
+    gerber_path: Path,
+    raw_files: list[tuple[str, bytes]],
+    drill_files: list[tuple[str, bytes]],
+    gbrjob: dict[str, Any] | None,
+) -> str:
+    if gerber_path.is_file():
+        return hashlib.sha256(gerber_path.read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    for fname, data in sorted(raw_files, key=lambda x: x[0]):
+        h.update(b"G:")
+        h.update(fname.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+    for fname, data in sorted(drill_files, key=lambda x: x[0]):
+        h.update(b"D:")
+        h.update(fname.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+    if gbrjob is not None:
+        h.update(b"J:")
+        h.update(json.dumps(gbrjob, sort_keys=True).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _iter_geom_coords(geom: Any) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    if geom is None or geom.is_empty:
+        return pts
+    gtype = geom.geom_type
+    if gtype == "Polygon":
+        pts.extend((float(x), float(y)) for x, y in geom.exterior.coords)
+    elif gtype in ("LineString", "LinearRing"):
+        pts.extend((float(x), float(y)) for x, y in geom.coords)
+    elif gtype == "Point":
+        pts.append((float(geom.x), float(geom.y)))
+    elif hasattr(geom, "geoms"):
+        for sub in geom.geoms:
+            pts.extend(_iter_geom_coords(sub))
+    return pts
+
+
+def _project_geoms_span(geoms: list[Any], ux: float, uy: float) -> float:
+    lo = float("inf")
+    hi = float("-inf")
+    for g in geoms:
+        for x, y in _iter_geom_coords(g):
+            v = x * ux + y * uy
+            if v < lo:
+                lo = v
+            if v > hi:
+                hi = v
+    return max(0.0, hi - lo) if hi >= lo else 0.0
+
+
+def _mrr_dims(geom: Any) -> tuple[float, float, float]:
+    """Return rotation-invariant (minor_side, major_side, mrr_area) from minimum_rotated_rectangle."""
+    try:
+        mrr = geom.minimum_rotated_rectangle
+        if mrr is not None and mrr.geom_type == "Polygon":
+            coords = list(mrr.exterior.coords)
+            if len(coords) >= 4:
+                d0 = math.hypot(coords[1][0] - coords[0][0], coords[1][1] - coords[0][1])
+                d1 = math.hypot(coords[2][0] - coords[1][0], coords[2][1] - coords[1][1])
+                minor_s, major_s = (d0, d1) if d0 <= d1 else (d1, d0)
+                return minor_s, major_s, max(minor_s * major_s, 1e-12)
+    except Exception:
+        pass
+    x0, y0, x1, y1 = geom.bounds
+    dx, dy = abs(x1 - x0), abs(y1 - y0)
+    minor_s, major_s = (dx, dy) if dx <= dy else (dy, dx)
+    return minor_s, major_s, max(minor_s * major_s, 1e-12)
+
+
+def _pcb_text_obb_distance(
+    cx: float,
+    cy: float,
+    t: dict[str, Any],
+    y_sign: float,
+) -> tuple[float, float, float]:
+    """Return (obb_dist, v_abs_offset, center_dist) from cluster center (cx, cy) to PCB text OBB."""
+    th = math.radians(float(t["angle_deg"]))
+    ubx, uby = math.cos(th), math.sin(th)
+    uhx, uhy = -uby, ubx
+    tx = float(t["x_mm"])
+    ty = y_sign * float(t["y_mm"])
+    dx, dy = cx - tx, cy - ty
+    s = dx * ubx + dy * uby
+    v = dx * uhx + dy * uhy
+
+    fh = max(0.3, float(t.get("font_h_mm", 1.0)))
+    fw = max(0.3, float(t.get("font_w_mm", fh)))
+    n_ch = max(1, len(str(t.get("text", ""))))
+    est_w = max(0.65 * fw, n_ch * 1.0 * fw)
+    est_h = fh
+
+    jh = str(t.get("justify_h", "center")).lower()
+    jv = str(t.get("justify_v", "center")).lower()
+    if bool(t.get("mirror", False)):
+        if jh == "left":
+            jh = "right"
+        elif jh == "right":
+            jh = "left"
+
+    if jh == "left":
+        s_min, s_max = 0.0, est_w
+    elif jh == "right":
+        s_min, s_max = -est_w, 0.0
+    else:
+        s_min, s_max = -0.5 * est_w, 0.5 * est_w
+
+    if jv == "top":
+        v_min, v_max = (-est_h, 0.0) if y_sign < 0 else (0.0, est_h)
+    elif jv == "bottom":
+        v_min, v_max = (0.0, est_h) if y_sign < 0 else (-est_h, 0.0)
+    else:
+        v_min, v_max = -0.5 * est_h, 0.5 * est_h
+
+    ds = max(0.0, s_min - s, s - s_max)
+    dv = max(0.0, v_min - v, v - v_max)
+    obb_dist = math.hypot(ds, dv)
+    s_mid = 0.5 * (s_min + s_max)
+    v_mid = 0.5 * (v_min + v_max)
+    return obb_dist, abs(v - v_mid), math.hypot(s - s_mid, v - v_mid)
+
+
+def _measure_silk_glyph_heights(
+    silk_geoms: list[Any],
+    silk_layer_name: str,
+    side: str,
+    min_silk_height_mm: float,
+    pcb_silk_texts: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Measure true baseline-orthogonal glyph heights for silkscreen clusters (v7.0.0).
+
+    - Matches Gerber clusters against `--pcb` SilkS text oriented bounding boxes (respecting
+      alignment/justification) BEFORE primitive-count or Pin-1 marker exclusion so single-stroke
+      'I', single-Region 'I', and 4-segment 'E' glyphs are always measured.
+    - Excludes unmatched small solid Pin-1 dots/triangles using rotation-invariant MRR and
+      closed-loop stroked Pin-1 markers (preserving open letters like 4-segment 'E').
+    - In Gerber-only mode, requires >= 3 collinear same-scale glyphs with text-consistent
+      character pitch & aspect ratio before inferring a shared line baseline (never inferring
+      a baseline from just 2 stacked clusters); otherwise falls back to MRR major axis for
+      single-primitive or narrow glyphs.
+    """
+    if not silk_geoms:
+        return []
+
+    s_idx = rtree_index.Index()
+    for i, sg in enumerate(silk_geoms):
+        s_idx.insert(i, sg.bounds)
+    parent = list(range(len(silk_geoms)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for i, sg in enumerate(silk_geoms):
+        b = sg.bounds
+        for j in s_idx.intersection((b[0] - 0.12, b[1] - 0.12, b[2] + 0.12, b[3] + 0.12)):
+            if j > i and sg.distance(silk_geoms[j]) <= 0.12:
+                union(i, j)
+
+    clusters: dict[int, list[Any]] = {}
+    for i, sg in enumerate(silk_geoms):
+        clusters.setdefault(find(i), []).append(sg)
+
+    raw_clusters: list[dict[str, Any]] = []
+    for c_geoms in clusters.values():
+        bbs = [g.bounds for g in c_geoms]
+        x0 = min(b[0] for b in bbs)
+        y0 = min(b[1] for b in bbs)
+        x1 = max(b[2] for b in bbs)
+        y1 = max(b[3] for b in bbs)
+        dx, dy = x1 - x0, y1 - y0
+        minor, major = min(dx, dy), max(dx, dy)
+        # Ignore giant board/courtyard silkscreen outlines
+        if major > 6.0:
+            continue
+        try:
+            u_poly = c_geoms[0] if len(c_geoms) == 1 else unary_union(c_geoms)
+        except Exception:
+            u_poly = c_geoms[0]
+        mrr_minor, mrr_major, mrr_area = _mrr_dims(u_poly)
+        raw_clusters.append(
+            {
+                "geoms": c_geoms,
+                "u_poly": u_poly,
+                "bbox": (x0, y0, x1, y1),
+                "cx": 0.5 * (x0 + x1),
+                "cy": 0.5 * (y0 + y1),
+                "dx": dx,
+                "dy": dy,
+                "minor": minor,
+                "major": major,
+                "mrr_minor": mrr_minor,
+                "mrr_major": mrr_major,
+                "mrr_area": mrr_area,
+                "u_base": None,
+                "method": None,
+                "pcb_matched": False,
+            }
+        )
+
+    if not raw_clusters:
+        return []
+
+    # 1. Match ALL clusters against `--pcb` SilkS text oriented bounding boxes FIRST
+    #    (before any primitive-count or Pin-1 marker exclusion!)
+    side_texts = [t for t in (pcb_silk_texts or []) if t.get("side") == side]
+    if side_texts:
+        def _total_min_obb_dist(y_sign: float) -> float:
+            tot = 0.0
+            for cl in raw_clusters:
+                tot += min(_pcb_text_obb_distance(cl["cx"], cl["cy"], t, y_sign)[0] for t in side_texts)
+            return tot
+
+        y_sign = -1.0 if _total_min_obb_dist(-1.0) <= _total_min_obb_dist(1.0) else 1.0
+        for cl in raw_clusters:
+            best_t: dict[str, Any] | None = None
+            best_key = (float("inf"), float("inf"), float("inf"))
+            for t in side_texts:
+                obb_d, v_off, c_dist = _pcb_text_obb_distance(cl["cx"], cl["cy"], t, y_sign)
+                max_obb = max(0.75, 0.85 * float(t.get("font_h_mm", 1.0)))
+                if obb_d <= max_obb:
+                    cand_key = (obb_d, v_off, c_dist)
+                    if cand_key < best_key:
+                        best_key = cand_key
+                        best_t = t
+            if best_t is not None:
+                th = math.radians(float(best_t["angle_deg"]))
+                cl["u_base"] = (math.cos(th), math.sin(th))
+                cl["method"] = "pcb_text_baseline"
+                cl["pcb_matched"] = True
+
+    # 2. Apply rotation-invariant Pin-1 marker exclusion ONLY to unmatched clusters
+    cand_clusters: list[dict[str, Any]] = []
+    for cl in raw_clusters:
+        if cl["pcb_matched"]:
+            cand_clusters.append(cl)
+            continue
+        c_geoms = cl["geoms"]
+        mrr_minor = cl["mrr_minor"]
+        mrr_major = cl["mrr_major"]
+        mrr_area = cl["mrr_area"]
+        u_poly = cl["u_poly"]
+        if len(c_geoms) <= 4 and mrr_major <= 0.90 + 1e-6:
+            is_pin1_marker = False
+            if len(c_geoms) == 1:
+                # Compact solid Pin-1 dot / triangle / diamond (rotation-invariant MRR)
+                # Exclude narrow bar glyphs like single-stroke / single-Region 'I' (aspect > 2.2)
+                aspect_mrr = mrr_major / max(mrr_minor, 1e-6)
+                if aspect_mrr <= 2.2 and (float(u_poly.area) / mrr_area) >= 0.45:
+                    is_pin1_marker = True
+            elif len(c_geoms) >= 3:
+                # Closed stroked polygon loop (e.g. 3-segment Pin-1 triangle or 4-segment square)
+                touch_deg = [
+                    sum(1 for j, gj in enumerate(c_geoms) if j != idx and gi.distance(gj) <= 0.05)
+                    for idx, gi in enumerate(c_geoms)
+                ]
+                if all(d >= 2 for d in touch_deg):
+                    is_pin1_marker = True
+                else:
+                    has_interior = False
+                    if u_poly.geom_type == "Polygon":
+                        has_interior = len(u_poly.interiors) > 0
+                    elif u_poly.geom_type == "MultiPolygon":
+                        has_interior = any(len(p.interiors) > 0 for p in u_poly.geoms)
+                    if has_interior:
+                        is_pin1_marker = True
+            if is_pin1_marker:
+                continue
+        cand_clusters.append(cl)
+
+    if not cand_clusters:
+        return []
+
+    # 3. For unmatched clusters (Gerber-only mode), infer a shared baseline ONLY from
+    #    >= 3 collinear same-scale glyphs with text-consistent pitch and orientation
+    #    (NEVER infer a text baseline from only 2 nearby clusters!).
+    unmatched_ids = [i for i, cl in enumerate(cand_clusters) if cl["u_base"] is None and 0.30 <= cl["mrr_major"] <= 5.0]
+    if len(unmatched_ids) >= 3:
+        g_parent = {i: i for i in unmatched_ids}
+
+        def g_find(x: int) -> int:
+            while g_parent[x] != x:
+                g_parent[x] = g_parent[g_parent[x]]
+                x = g_parent[x]
+            return x
+
+        for a_idx in range(len(unmatched_ids)):
+            ia = unmatched_ids[a_idx]
+            ca = cand_clusters[ia]
+            for b_idx in range(a_idx + 1, len(unmatched_ids)):
+                ib = unmatched_ids[b_idx]
+                cb = cand_clusters[ib]
+                m_hi = max(ca["mrr_major"], cb["mrr_major"], 1e-6)
+                m_lo = min(ca["mrr_major"], cb["mrr_major"])
+                if (m_lo / m_hi) < 0.55:
+                    continue
+                dist = math.hypot(ca["cx"] - cb["cx"], ca["cy"] - cb["cy"])
+                if dist <= max(1.8 * m_hi, 1.5):
+                    ra, rb = g_find(ia), g_find(ib)
+                    if ra != rb:
+                        g_parent[ra] = rb
+
+        line_groups: dict[int, list[int]] = {}
+        for i in unmatched_ids:
+            line_groups.setdefault(g_find(i), []).append(i)
+
+        for members in line_groups.values():
+            if len(members) < 3:
+                continue
+            mx = sum(cand_clusters[i]["cx"] for i in members) / len(members)
+            my = sum(cand_clusters[i]["cy"] for i in members) / len(members)
+            sxx = sum((cand_clusters[i]["cx"] - mx) ** 2 for i in members)
+            syy = sum((cand_clusters[i]["cy"] - my) ** 2 for i in members)
+            sxy = sum((cand_clusters[i]["cx"] - mx) * (cand_clusters[i]["cy"] - my) for i in members)
+            tr = sxx + syy
+            disc = math.sqrt(max(0.0, (sxx - syy) ** 2 + 4.0 * sxy * sxy))
+            lam1 = 0.5 * (tr + disc)
+            lam2 = max(0.0, 0.5 * (tr - disc))
+            # Collinear text line check: sqrt(lam1 / lam2) >= 2.5 -> lam1 >= 6.25 * lam2
+            if not (lam1 > 1e-6 and (lam2 <= 1e-9 or lam1 >= 6.25 * lam2)):
+                continue
+            if abs(sxy) > 1e-12:
+                vx, vy = lam1 - syy, sxy
+            elif sxx >= syy:
+                vx, vy = 1.0, 0.0
+            else:
+                vx, vy = 0.0, 1.0
+            L = math.hypot(vx, vy)
+            if L <= 1e-9:
+                continue
+            ubx, uby = vx / L, vy / L
+            uhx, uhy = -uby, ubx
+            # Sanity-check that glyphs stand upright across u_base (not vertically stacked narrow '1's!)
+            # and that adjacent center-to-center spacing along u_base matches character pitch.
+            w_alongs: list[float] = []
+            h_perps: list[float] = []
+            s_coords: list[float] = []
+            for i in members:
+                cl_m = cand_clusters[i]
+                w_alongs.append(_project_geoms_span(cl_m["geoms"], ubx, uby))
+                h_perps.append(_project_geoms_span(cl_m["geoms"], uhx, uhy))
+                s_coords.append(cl_m["cx"] * ubx + cl_m["cy"] * uby)
+            ratios = sorted(wa / max(hp, 1e-6) for wa, hp in zip(w_alongs, h_perps))
+            med_ratio = ratios[len(ratios) // 2]
+            h_sorted = sorted(h_perps)
+            med_h = h_sorted[len(h_sorted) // 2]
+            s_coords.sort()
+            pitches = sorted(b - a for a, b in zip(s_coords[:-1], s_coords[1:]))
+            med_pitch = pitches[len(pitches) // 2] if pitches else 0.0
+            if med_ratio <= 1.6 and med_pitch <= 1.6 * max(med_h, 0.5):
+                for i in members:
+                    cand_clusters[i]["u_base"] = (ubx, uby)
+                    cand_clusters[i]["method"] = "gerber_text_line"
+
+    # 4. Compute real glyph height for every candidate cluster
+    tiny_cluster_samples: list[dict[str, Any]] = []
+    for cl in cand_clusters:
+        x0, y0, x1, y1 = cl["bbox"]
+        minor, major = cl["minor"], cl["major"]
+        mrr_minor, mrr_major = cl["mrr_minor"], cl["mrr_major"]
+        if cl["u_base"] is not None:
+            ubx, uby = cl["u_base"]
+            uhx, uhy = -uby, ubx
+            h_true = _project_geoms_span(cl["geoms"], uhx, uhy)
+            w_true = _project_geoms_span(cl["geoms"], ubx, uby)
+            is_tiny = (0.35 <= h_true < min_silk_height_mm - 0.05) and (w_true < 12.0 * h_true)
+            method_name = cl["method"]
+        else:
+            aspect = mrr_major / max(mrr_minor, 1e-6)
+            if len(cl["geoms"]) == 1 or aspect > 2.2:
+                # Single-primitive glyph ('I', filled Region 'H'/'I') or isolated narrow glyph ('1'):
+                # measure rotation-invariant major span as character height!
+                h_true = mrr_major
+                is_tiny = 0.35 <= h_true < min_silk_height_mm - 0.05
+                method_name = "isolated_single_or_narrow_major"
+            else:
+                h_true = minor
+                is_tiny = (0.35 <= h_true < min_silk_height_mm - 0.05) and (major < 4.0 * minor)
+                method_name = "isolated_minor"
+        if is_tiny:
+            tiny_cluster_samples.append(
+                {
+                    "layer": silk_layer_name,
+                    "x_mm": round(cl["cx"], 3),
+                    "y_mm": round(cl["cy"], 3),
+                    "bbox_mm": [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)],
+                    "height_mm": round(h_true, 3),
+                    "required_min_mm": min_silk_height_mm,
+                    "method": method_name,
+                }
+            )
+    return tiny_cluster_samples
+
+
+def _flatten_polygons(geom: Any) -> list[Polygon]:
+    out: list[Polygon] = []
+    if geom is None or geom.is_empty:
+        return out
+    if geom.geom_type == "Polygon":
+        p = geom if geom.is_valid else geom.buffer(0)
+        if p.geom_type == "Polygon" and not p.is_empty and p.area > 1e-6:
+            out.append(p)
+        elif hasattr(p, "geoms"):
+            for sub in p.geoms:
+                out.extend(_flatten_polygons(sub))
+    elif hasattr(geom, "geoms"):
+        for sub in geom.geoms:
+            out.extend(_flatten_polygons(sub))
+    return out
+
+
+def _audit_silk_region_polygons(
+    silk_objects: list[Any],
+    silk_layer_name: str,
+    min_silk_stroke_mm: float,
+) -> tuple[int, list[dict[str, Any]], str | None]:
+    """Representation-independent morphological opening + erosion-split + EDT medial-axis
+    neck width check for ALL filled dark silkscreen shapes (Regions + Flashes) after
+    exposure-order polarity compositing and geometric union (v7.0.0).
+
+    Returns (polygon_count, thin_samples, tool_missing_error).
+    Fails closed (returns non-None tool_missing_error) if `scipy.ndimage` is unavailable
+    when filled-polygon width/neck verification is required.
+    """
+    shape_and_clear = [
+        o for o in silk_objects if isinstance(o, (Region, Flash)) or not getattr(o, "polarity_dark", True)
+    ]
+    if not any(isinstance(o, (Region, Flash)) and getattr(o, "polarity_dark", True) for o in shape_and_clear):
+        return 0, [], None
+
+    raw_geoms, _ = _composite_polarity_geoms(shape_and_clear)
+    if not raw_geoms:
+        return 0, [], None
+
+    # Union touching/overlapping dark Regions & Flashes into true printed ink polygons
+    merged = unary_union(raw_geoms)
+    polys = _flatten_polygons(merged)
+    if not polys:
+        return 0, [], None
+
+    r_open = 0.5 * max(min_silk_stroke_mm - 0.01, 0.01)
+    neck_thresh = min_silk_stroke_mm - 0.015
+    thin_samples: list[dict[str, Any]] = []
+
+    for poly in polys:
+        x0, y0, x1, y1 = poly.bounds
+        area = float(poly.area)
+        mrr_minor, mrr_major, mrr_area = _mrr_dims(poly)
+        # Rotation-invariant exclusion of small solid Pin-1 dots/triangles
+        # (must be solid & have minor side >= min_silk_stroke_mm, NEVER a thin bar!)
+        if mrr_major <= 0.90 + 1e-6 and mrr_minor >= min_silk_stroke_mm - 0.01 and (area / mrr_area) >= 0.45:
+            continue
+
+        eroded = poly.buffer(-r_open, quad_segs=16)
+        p_open = eroded.buffer(r_open, quad_segs=16) if (eroded is not None and not eroded.is_empty) else Polygon()
+        p_lost = poly.difference(p_open) if (p_open is not None and not p_open.is_empty) else poly
+        lost_area = float(p_lost.area) if (p_lost is not None and not p_lost.is_empty) else 0.0
+        retained_ratio = max(0.0, min(1.0, (area - lost_area) / max(area, 1e-12)))
+
+        # Quick skip when polygon survived opening nearly completely (no lost material at all)
+        if lost_area < 0.001 and retained_ratio >= 0.995:
+            continue
+
+        # Check if morphological erosion splits this connected dark polygon into >= 2 blobs
+        # (immediately catches short thin necks like 0.09 mm wide x 0.10 mm long!)
+        sig_eroded = [ep for ep in _flatten_polygons(eroded) if ep.area >= 0.005]
+        has_erosion_split = len(sig_eroded) >= 2
+
+        # Fail closed if scipy.ndimage is unavailable when EDT width/neck check is required
+        if not SCIPY_NDIMAGE_OK:
+            return (
+                len(polys),
+                thin_samples,
+                (
+                    f"Required dependency 'scipy.ndimage' is unavailable for filled silkscreen polygon "
+                    f"width/neck EDT verification on layer '{silk_layer_name}'; refusing to silently skip."
+                ),
+            )
+
+        # Local rasterized Euclidean Distance Transform + medial-axis ridge neck width check
+        max_neck_len = 0.0
+        neck_min_width: float | None = None
+        neck_witness: tuple[float, float] | None = None
+        split_min_width: float | None = None
+        split_witness: tuple[float, float] | None = None
+
+        if lost_area >= 0.001:
+            lost_pieces = _flatten_polygons(p_lost)
+            pad = max(0.30, 2.5 * min_silk_stroke_mm)
+            for pc in lost_pieces:
+                if pc.area < 1e-4:
+                    continue
+                lx0, ly0, lx1, ly1 = pc.bounds
+                span_x = (lx1 - lx0) + 2.0 * pad
+                span_y = (ly1 - ly0) + 2.0 * pad
+                px = max(0.01, max(span_x, span_y) / 480.0)
+                if px > 0.025:
+                    # Clip large thin feature to its representative neighborhood for crisp EDT resolution
+                    px = 0.015
+                    rp = pc.representative_point()
+                    half_win = 3.0
+                    clip = shp_box(rp.x - half_win, rp.y - half_win, rp.x + half_win, rp.y + half_win)
+                else:
+                    clip = shp_box(lx0 - pad, ly0 - pad, lx1 + pad, ly1 + pad)
+                cx0, cy0, cx1, cy1 = clip.bounds
+                ploc = poly.intersection(clip)
+                xs = np.arange(cx0, cx1 + px, px)
+                ys = np.arange(cy0, cy1 + px, px)
+                if len(xs) < 5 or len(ys) < 5:
+                    continue
+                xx, yy = np.meshgrid(xs, ys)
+                m = shapely.contains_xy(ploc, xx, yy)
+                if not np.any(m):
+                    continue
+                edt = _nd_edt(m) * px
+                edt_corr = np.maximum(0.0, edt - 0.5 * px)
+                ridge = np.zeros_like(m, dtype=bool)
+                for di, dj in ((1, 0), (0, 1), (1, 1), (1, -1)):
+                    e0 = edt[1:-1, 1:-1]
+                    ep = edt[1 - di : edt.shape[0] - 1 - di, 1 - dj : edt.shape[1] - 1 - dj]
+                    en = edt[1 + di : edt.shape[0] - 1 + di, 1 + dj : edt.shape[1] - 1 + dj]
+                    ridge[1:-1, 1:-1] |= (e0 >= ep) & (e0 >= en) & ((e0 > ep) | (e0 > en))
+                in_lost = shapely.contains_xy(pc.intersection(clip), xx, yy)
+                if has_erosion_split and np.any(in_lost & m):
+                    # Check if this lost piece bridges >= 2 distinct eroded blobs
+                    near_blobs = sum(1 for eb in sig_eroded if pc.distance(eb) <= r_open + 0.05)
+                    if near_blobs >= 2:
+                        bridge_vals = 2.0 * edt_corr[in_lost & m]
+                        if len(bridge_vals) > 0:
+                            bw = float(np.median(bridge_vals))
+                            if split_min_width is None or bw < split_min_width:
+                                split_min_width = bw
+                                rp_pc = pc.representative_point()
+                                split_witness = (float(rp_pc.x), float(rp_pc.y))
+                thin_ridge = m & ridge & (2.0 * edt_corr < neck_thresh)
+                lbl, ncomp = _nd_label(thin_ridge, structure=np.ones((3, 3), dtype=int))
+                for k in range(1, ncomp + 1):
+                    comp_mask = lbl == k
+                    if not np.any(comp_mask & in_lost):
+                        continue
+                    ys_k, xs_k = np.where(comp_mask)
+                    if len(xs_k) < 3:
+                        continue
+                    pts_x = xs[xs_k]
+                    pts_y = ys[ys_k]
+                    span = float(np.hypot(pts_x.max() - pts_x.min(), pts_y.max() - pts_y.min()))
+                    w_med = float(np.median(2.0 * edt_corr[ys_k, xs_k]))
+                    if span > max_neck_len:
+                        max_neck_len = span
+                        neck_min_width = w_med
+                        neck_witness = (float(np.mean(pts_x)), float(np.mean(pts_y)))
+
+        has_thin_neck = (
+            neck_min_width is not None
+            and neck_min_width < neck_thresh
+            and max_neck_len >= 0.20
+        )
+        has_thin_opening = (retained_ratio < 0.85) and (lost_area >= 0.015)
+
+        # Ignore tiny corner-rounding slivers when no interior skeleton neck or erosion split exists
+        if lost_area < 0.015 and retained_ratio >= 0.90 and not has_thin_neck and not has_erosion_split:
+            continue
+
+        if has_thin_opening or has_thin_neck or has_erosion_split:
+            if has_erosion_split and split_witness is not None and not has_thin_opening:
+                wx, wy = split_witness
+                est_w = split_min_width if split_min_width is not None else round(2.0 * r_open, 4)
+                reason = "erosion_disconnect_thin_neck"
+            elif neck_witness is not None:
+                wx, wy = neck_witness
+                est_w = neck_min_width if neck_min_width is not None else round(2.0 * r_open, 4)
+                reason = "medial_axis_thin_neck" if (has_thin_neck and not has_thin_opening) else "morphological_opening"
+            else:
+                rp = p_lost.representative_point() if (p_lost is not None and not p_lost.is_empty) else poly.centroid
+                wx, wy = float(rp.x), float(rp.y)
+                est_w = neck_min_width if neck_min_width is not None else round(2.0 * r_open, 4)
+                reason = "erosion_disconnect_thin_neck" if has_erosion_split else "morphological_opening"
+            thin_samples.append(
+                {
+                    "layer": silk_layer_name,
+                    "x_mm": round(wx, 3),
+                    "y_mm": round(wy, 3),
+                    "bbox_mm": [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)],
+                    "min_width_mm": round(float(est_w), 4),
+                    "retained_ratio": round(retained_ratio, 4),
+                    "lost_area_mm2": round(lost_area, 5),
+                    "neck_length_mm": round(max_neck_len, 4),
+                    "required_min_mm": min_silk_stroke_mm,
+                    "reason": reason,
+                }
+            )
+
+    return len(polys), thin_samples, None
+
+
 def _kicad_layer_to_lnum(layer_name: str, total_layers: int) -> str:
     if layer_name == "F.Cu":
         return "L1"
@@ -826,19 +1576,28 @@ def audit_gerbers(
 
     pcb_zone_layers: set[str] | None = None
     silk_coverage: dict[str, Any] | None = None
+    pcb_silk_texts: list[dict[str, Any]] = []
+    pcb_sha256: str | None = None
     cov_violations: list[dict[str, Any]] = []
     cov_warnings: list[dict[str, Any]] = []
     if pcb_path is not None:
         pcb_zone_layers, pcb_err = _extract_pcb_zone_layers(pcb_path)
         if pcb_err:
             return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": pcb_err}
+        pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
         silk_coverage, cov_violations, cov_warnings = _audit_pcb_silk_coverage(
             pcb_path, assembly_drawing_only=assembly_drawing_only
         )
+        pcb_silk_texts = _extract_pcb_silk_texts(pcb_path)
 
     raw_files, drill_files, gbrjob, err = _load_gerber_inputs(gerber_path)
     if err:
-        return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": err}
+        err_rep: dict[str, Any] = {"status": "VALIDATION_INCOMPLETE", "error": err}
+        if pcb_sha256 is not None:
+            err_rep["pcb_sha256"] = pcb_sha256
+        return EXIT_VALIDATION_INCOMPLETE, err_rep
+
+    gerber_sha256 = _compute_gerber_sha256(gerber_path, raw_files, drill_files, gbrjob)
 
     req_dam = min_mask_dam_mm(copper_oz, mask_color)
     violations: list[dict[str, Any]] = list(cov_violations)
@@ -1110,88 +1869,31 @@ def audit_gerbers(
                             silk_on_mask_hits += 1
                             break
 
-            tiny_cluster_samples: list[dict[str, Any]] = []
-            if silk_geoms:
-                s_idx = rtree_index.Index()
-                for i, sg in enumerate(silk_geoms):
-                    s_idx.insert(i, sg.bounds)
-                parent = list(range(len(silk_geoms)))
-
-                def find(x: int) -> int:
-                    while parent[x] != x:
-                        parent[x] = parent[parent[x]]
-                        x = parent[x]
-                    return x
-
-                def union(a: int, b: int) -> None:
-                    ra, rb = find(a), find(b)
-                    if ra != rb:
-                        parent[ra] = rb
-
-                for i, sg in enumerate(silk_geoms):
-                    b = sg.bounds
-                    for j in s_idx.intersection((b[0] - 0.12, b[1] - 0.12, b[2] + 0.12, b[3] + 0.12)):
-                        if j > i and sg.distance(silk_geoms[j]) <= 0.12:
-                            union(i, j)
-
-                clusters: dict[int, list[Any]] = {}
-                for i, sg in enumerate(silk_geoms):
-                    clusters.setdefault(find(i), []).append(sg)
-
-                for c_geoms in clusters.values():
-                    if len(c_geoms) < 2:
-                        continue
-                    bbs = [g.bounds for g in c_geoms]
-                    x0 = min(b[0] for b in bbs)
-                    y0 = min(b[1] for b in bbs)
-                    x1 = max(b[2] for b in bbs)
-                    y1 = max(b[3] for b in bbs)
-                    minor, major = min(x1 - x0, y1 - y0), max(x1 - x0, y1 - y0)
-                    # Exclude small standalone geometric Pin-1 markers (tiny closed triangle/diamond/dot:
-                    # <= 4 primitives, bbox <= 0.9 mm) so real Pin-1 markers aren't flagged as tiny text.
-                    if len(c_geoms) <= 4 and major <= 0.90 + 1e-6:
-                        is_pin1_marker = False
-                        if len(c_geoms) >= 3:
-                            # Closed triangle / diamond / square / arc-circle: every primitive touches >= 2 others
-                            touch_deg = [
-                                sum(
-                                    1
-                                    for j, gj in enumerate(c_geoms)
-                                    if j != idx and gi.distance(gj) <= 0.05
-                                )
-                                for idx, gi in enumerate(c_geoms)
-                            ]
-                            if all(d >= 2 for d in touch_deg):
-                                is_pin1_marker = True
-                        if not is_pin1_marker:
-                            try:
-                                u_poly = unary_union(c_geoms)
-                                bbox_area = max((x1 - x0) * (y1 - y0), 1e-9)
-                                has_interior = False
-                                if u_poly.geom_type == "Polygon":
-                                    has_interior = len(u_poly.interiors) > 0
-                                elif u_poly.geom_type == "MultiPolygon":
-                                    has_interior = any(len(p.interiors) > 0 for p in u_poly.geoms)
-                                if has_interior or (u_poly.area / bbox_area) >= 0.65:
-                                    is_pin1_marker = True
-                            except Exception:
-                                pass
-                        if is_pin1_marker:
-                            continue
-                    if 0.35 <= minor < min_silk_height_mm - 0.05 and major < 4.0 * minor:
-                        cx = round(0.5 * (x0 + x1), 3)
-                        cy = round(0.5 * (y0 + y1), 3)
-                        tiny_cluster_samples.append(
-                            {
-                                "layer": silk_layer_name,
-                                "x_mm": cx,
-                                "y_mm": cy,
-                                "bbox_mm": [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)],
-                                "height_mm": round(minor, 3),
-                                "required_min_mm": min_silk_height_mm,
-                            }
-                        )
+            tiny_cluster_samples = _measure_silk_glyph_heights(
+                silk_geoms,
+                silk_layer_name=silk_layer_name,
+                side=side,
+                min_silk_height_mm=min_silk_height_mm,
+                pcb_silk_texts=pcb_silk_texts if pcb_path is not None else None,
+            )
             tiny_clusters = len(tiny_cluster_samples)
+
+            region_poly_count, thin_poly_samples, silk_edt_err = _audit_silk_region_polygons(
+                silk_files[side].objects,
+                silk_layer_name=silk_layer_name,
+                min_silk_stroke_mm=min_silk_stroke_mm,
+            )
+            if silk_edt_err is not None:
+                return EXIT_TOOL_MISSING, {
+                    "schema_version": FAB_GEOMETRY_GATE_VERSION,
+                    "status": "TOOL_MISSING_FAIL_CLOSED",
+                    "exit_code": EXIT_TOOL_MISSING,
+                    "code": "SILK_REGION_EDT_TOOL_MISSING",
+                    "gerber_source": str(gerber_path),
+                    "gerber_sha256": gerber_sha256,
+                    **({"pcb_sha256": pcb_sha256} if pcb_sha256 is not None else {}),
+                    "error": silk_edt_err,
+                }
 
             silk_stats[side] = {
                 "primitives": len(silk_geoms),
@@ -1199,6 +1901,8 @@ def audit_gerbers(
                 "silk_on_mask_hits": silk_on_mask_hits,
                 "thin_stroke_count": len(thin_strokes),
                 "tiny_glyph_clusters": tiny_clusters,
+                "region_polygon_count": region_poly_count,
+                "thin_polygon_feature_count": len(thin_poly_samples),
             }
             if silk_on_mask_hits > 0:
                 violations.append(
@@ -1232,6 +1936,35 @@ def audit_gerbers(
                         "detail": (
                             f"{side} silkscreen ({silk_layer_name}) has {len(thin_strokes)} stroke(s) thinner than "
                             f"{min_silk_stroke_mm:.2f} mm (worst at ({worst_st['x_mm']:.2f}, {worst_st['y_mm']:.2f}) mm)."
+                        ),
+                    }
+                )
+            if thin_poly_samples:
+                worst_tp = min(thin_poly_samples, key=lambda x: (x["min_width_mm"], x["retained_ratio"]))
+                violations.append(
+                    {
+                        "code": "SILK_POLYGON_THIN_FEATURE",
+                        "side": side,
+                        "layer": silk_layer_name,
+                        "x_mm": worst_tp["x_mm"],
+                        "y_mm": worst_tp["y_mm"],
+                        "bbox_mm": worst_tp["bbox_mm"],
+                        "min_width_mm": worst_tp["min_width_mm"],
+                        "retained_ratio": worst_tp["retained_ratio"],
+                        "required_min_mm": min_silk_stroke_mm,
+                        "location_hint": (
+                            f"{silk_layer_name} @ ({worst_tp['x_mm']:.2f}, {worst_tp['y_mm']:.2f}) mm "
+                            f"(min_width {worst_tp['min_width_mm']:.3f} mm < {min_silk_stroke_mm:.2f} mm, "
+                            f"retained_ratio {worst_tp['retained_ratio']:.3f}): "
+                            "widen filled silkscreen polygon strokes/necks to >= 0.15 mm or use standard vector strokes"
+                        ),
+                        "count": len(thin_poly_samples),
+                        "samples": thin_poly_samples[:15],
+                        "detail": (
+                            f"{side} silkscreen ({silk_layer_name}) has {len(thin_poly_samples)} filled Region polygon(s) "
+                            f"with thin features/necks below {min_silk_stroke_mm:.2f} mm "
+                            f"(worst at ({worst_tp['x_mm']:.2f}, {worst_tp['y_mm']:.2f}) mm, "
+                            f"min_width={worst_tp['min_width_mm']:.3f} mm, retained_ratio={worst_tp['retained_ratio']:.3f})."
                         ),
                     }
                 )
@@ -1513,9 +2246,12 @@ def audit_gerbers(
         + [{**w, "severity": w.get("severity", "warning")} for w in warnings_out]
     )
     out: dict[str, Any] = {
+        "schema_version": FAB_GEOMETRY_GATE_VERSION,
         "status": status,
         "exit_code": rc,
         "gerber_source": str(gerber_path),
+        "gerber_sha256": gerber_sha256,
+        **({"pcb_sha256": pcb_sha256} if pcb_sha256 is not None else {}),
         "copper_oz": copper_oz,
         "mask_color": mask_color,
         "required_mask_dam_mm": req_dam,
@@ -1803,6 +2539,257 @@ def run_self_test(out: Path | None = None) -> int:
         silk_strip_codes = {v["code"] for v in out_silk_strip["violations"]}
         silk_ado_warns = {w["code"] for w in out_silk_ado["warnings"]}
 
+        # 12. v7.0.0 Silkscreen Geometry & Representation-Independent Polygon Regression Tests
+        # 12a. Narrow '1'/'I' glyph (1.10 mm tall x 0.25/0.40 mm wide) upright & 90 deg rotated -> PASS (NO false SILK_HEIGHT_BELOW_MIN!)
+        narrow_glyph_zip = root / "narrow_glyph_2l.zip"
+        _make_gerber_zip(narrow_glyph_zip, gbrjob_layers=2, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False)
+        f_silk_narrow = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n%ADD10C,0.15*%\nG01*\nD10*\n"
+            # Upright narrow '1' at (4.0, 4.5): 1.10 mm tall x 0.25 mm wide (stem 4.0..4.95 + serif)
+            "X4000000Y4000000D02*\nX4000000Y4950000D01*\n"
+            "X3900000Y4850000D02*\nX4000000Y4950000D01*\n"
+            # Upright '1' with serif base at (6.0, 4.5): 1.10 mm tall x 0.40 mm wide (would fail naive minor < 0.95!)
+            "X6000000Y4000000D02*\nX6000000Y4950000D01*\n"
+            "X5875000Y4000000D02*\nX6125000Y4000000D01*\n"
+            "X5900000Y4850000D02*\nX6000000Y4950000D01*\n"
+            # 90-deg rotated narrow '1' at (4.5, 7.0): 1.10 mm along X x 0.40 mm along Y
+            "X4000000Y7000000D02*\nX4950000Y7000000D01*\n"
+            "X4000000Y6875000D02*\nX4000000Y7125000D01*\n"
+            "X4850000Y6900000D02*\nX4950000Y7000000D01*\n"
+            "M02*\n"
+        )
+        with zipfile.ZipFile(narrow_glyph_zip, "w") as zf:
+            with zipfile.ZipFile(clean_zip, "r") as zin:
+                for info in zin.infolist():
+                    if info.filename == "board-F_Silkscreen.gbr":
+                        zf.writestr(info.filename, f_silk_narrow)
+                    elif info.filename == "board-job.gbrjob":
+                        zf.writestr(info.filename, json.dumps({"GeneralSpecs": {"LayerNumber": 4}}))
+                    else:
+                        zf.writestr(info.filename, zin.read(info))
+        rc_narrow_only, out_narrow_only = audit_gerbers(narrow_glyph_zip, copper_oz=1.0, mask_color="green")
+        narrow_pcb = root / "narrow_glyph.kicad_pcb"
+        narrow_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))\n'
+            '  (gr_text "1" (at 4.0 4.5 0) (layer "F.SilkS") (effects (font (size 1.1 1.1) (thickness 0.15))))\n'
+            '  (gr_text "I" (at 6.0 4.5 0) (layer "F.SilkS") (effects (font (size 1.1 1.1) (thickness 0.15))))\n'
+            '  (gr_text "1" (at 4.5 7.0 90) (layer "F.SilkS") (effects (font (size 1.1 1.1) (thickness 0.15))))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_narrow_pcb, out_narrow_pcb = audit_gerbers(narrow_glyph_zip, copper_oz=1.0, mask_color="green", pcb_path=narrow_pcb)
+        narrow_glyph_ok = (
+            rc_narrow_only == EXIT_PASS
+            and rc_narrow_pcb == EXIT_PASS
+            and not any(v["code"] == "SILK_HEIGHT_BELOW_MIN" for v in out_narrow_only["violations"])
+            and not any(v["code"] == "SILK_HEIGHT_BELOW_MIN" for v in out_narrow_pcb["violations"])
+            and bool(out_narrow_pcb.get("pcb_sha256"))
+            and bool(out_narrow_pcb.get("gerber_sha256"))
+        )
+
+        # 12b. Filled Region polygon 0.10 mm stroke FAILS (SILK_POLYGON_THIN_FEATURE), 0.18 mm PASSES
+        def _zip_with_silk(dst: Path, silk_gbr: str) -> None:
+            with zipfile.ZipFile(dst, "w") as zf:
+                with zipfile.ZipFile(clean_zip, "r") as zin:
+                    for info in zin.infolist():
+                        if info.filename == "board-F_Silkscreen.gbr":
+                            zf.writestr(info.filename, silk_gbr)
+                        else:
+                            zf.writestr(info.filename, zin.read(info))
+
+        poly_thin_zip = root / "poly_silk_010.zip"
+        poly_ok_zip = root / "poly_silk_018.zip"
+        poly_neck_zip = root / "poly_silk_neck_009.zip"
+
+        # 0.10 mm x 2.0 mm filled Region polygon (0 stroked lines!)
+        _zip_with_silk(
+            poly_thin_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\nG01*\n"
+            "G36*\nX2000000Y4000000D02*\nX4000000Y4000000D01*\nX4000000Y4100000D01*\nX2000000Y4100000D01*\nX2000000Y4000000D01*\nG37*\nM02*\n",
+        )
+        # 0.18 mm x 2.0 mm filled Region polygon -> PASS
+        _zip_with_silk(
+            poly_ok_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\nG01*\n"
+            "G36*\nX2000000Y4000000D02*\nX4000000Y4000000D01*\nX4000000Y4180000D01*\nX2000000Y4180000D01*\nX2000000Y4000000D01*\nG37*\nM02*\n",
+        )
+        # 12c. Thin 0.09 mm neck (length 0.40 mm) connecting two wide 0.60 mm x 0.60 mm blobs
+        _zip_with_silk(
+            poly_neck_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\nG01*\n"
+            "G36*\n"
+            "X2000000Y4000000D02*\nX2600000Y4000000D01*\nX2600000Y4255000D01*\n"
+            "X3000000Y4255000D01*\nX3000000Y4000000D01*\nX3600000Y4000000D01*\n"
+            "X3600000Y4600000D01*\nX3000000Y4600000D01*\nX3000000Y4345000D01*\n"
+            "X2600000Y4345000D01*\nX2600000Y4600000D01*\nX2000000Y4600000D01*\n"
+            "X2000000Y4000000D01*\nG37*\nM02*\n",
+        )
+        rc_poly_thin, out_poly_thin = audit_gerbers(poly_thin_zip, copper_oz=1.0, mask_color="green")
+        rc_poly_ok, out_poly_ok = audit_gerbers(poly_ok_zip, copper_oz=1.0, mask_color="green")
+        rc_poly_neck, out_poly_neck = audit_gerbers(poly_neck_zip, copper_oz=1.0, mask_color="green")
+        poly_thin_codes = {v["code"] for v in out_poly_thin["violations"]}
+        poly_neck_codes = {v["code"] for v in out_poly_neck["violations"]}
+
+        # 13a (P1-1): 0.65 mm single-stroke 'I', single-Region 'I', and 4-segment 'E' caught (Gerber-only & --pcb)
+        single_i_zip = root / "single_stroke_I_065.zip"
+        _zip_with_silk(
+            single_i_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n%ADD10C,0.15*%\nG01*\nD10*\n"
+            "X4000000Y4000000D02*\nX4000000Y4500000D01*\nM02*\n",  # 0.50 mm + 0.15 stroke = 0.65 mm tall!
+        )
+        single_i_pcb = root / "single_i.kicad_pcb"
+        single_i_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))\n'
+            '  (gr_text "I" (at 4.0 4.25 0) (layer "F.SilkS") (effects (font (size 0.65 0.65) (thickness 0.15))))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_si_only, out_si_only = audit_gerbers(single_i_zip, copper_oz=1.0, mask_color="green")
+        rc_si_pcb, out_si_pcb = audit_gerbers(single_i_zip, copper_oz=1.0, mask_color="green", pcb_path=single_i_pcb)
+
+        region_i_zip = root / "single_region_I_065.zip"
+        _zip_with_silk(
+            region_i_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\nG01*\n"
+            "G36*\nX3920000Y3925000D02*\nX4080000Y3925000D01*\nX4080000Y4575000D01*\nX3920000Y4575000D01*\nX3920000Y3925000D01*\nG37*\nM02*\n",
+        )
+        rc_ri_only, out_ri_only = audit_gerbers(region_i_zip, copper_oz=1.0, mask_color="green")
+        rc_ri_pcb, out_ri_pcb = audit_gerbers(region_i_zip, copper_oz=1.0, mask_color="green", pcb_path=single_i_pcb)
+
+        four_e_zip = root / "four_seg_E_065.zip"
+        _zip_with_silk(
+            four_e_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n%ADD10C,0.15*%\nG01*\nD10*\n"
+            "X4000000Y4000000D02*\nX4000000Y4500000D01*\n"
+            "X4000000Y4500000D02*\nX4250000Y4500000D01*\n"
+            "X4000000Y4250000D02*\nX4220000Y4250000D01*\n"
+            "X4000000Y4000000D02*\nX4250000Y4000000D01*\nM02*\n",
+        )
+        rc_fe_only, out_fe_only = audit_gerbers(four_e_zip, copper_oz=1.0, mask_color="green")
+        p1_1_ok = (
+            rc_si_only == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_HEIGHT_BELOW_MIN" for v in out_si_only["violations"])
+            and rc_si_pcb == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_HEIGHT_BELOW_MIN" for v in out_si_pcb["violations"])
+            and rc_ri_only == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_HEIGHT_BELOW_MIN" for v in out_ri_only["violations"])
+            and rc_ri_pcb == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_HEIGHT_BELOW_MIN" for v in out_ri_pcb["violations"])
+            and rc_fe_only == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_HEIGHT_BELOW_MIN" for v in out_fe_only["violations"])
+        )
+
+        # 13b (P1-2): 2 stacked upright 1.10 mm '1's PASS (Gerber-only), and left-justified string near 90-deg '1' PASSES (--pcb)
+        stacked_1_zip = root / "stacked_ones.zip"
+        _zip_with_silk(
+            stacked_1_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n%ADD10C,0.15*%\nG01*\nD10*\n"
+            "X4000000Y4000000D02*\nX4000000Y4950000D01*\n"
+            "X3875000Y4000000D02*\nX4125000Y4000000D01*\n"
+            "X3900000Y4850000D02*\nX4000000Y4950000D01*\n"
+            "X4000000Y5500000D02*\nX4000000Y6450000D01*\n"
+            "X3875000Y5500000D02*\nX4125000Y5500000D01*\n"
+            "X3900000Y6350000D02*\nX4000000Y6450000D01*\nM02*\n",
+        )
+        rc_st1, out_st1 = audit_gerbers(stacked_1_zip, copper_oz=1.0, mask_color="green")
+
+        just_zip = root / "left_justify_near_rot90.zip"
+        _zip_with_silk(
+            just_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n%ADD10C,0.15*%\nG01*\nD10*\n"
+            # Upright '1' (1.10 tall x 0.40 wide) at end of left-justified 8-char 0-deg string (x=7.5, y=4.5)
+            "X7500000Y4000000D02*\nX7500000Y4950000D01*\n"
+            "X7375000Y4000000D02*\nX7625000Y4000000D01*\n"
+            # Nearby 90-deg '1' at (8.8, 4.5)
+            "X8325000Y4500000D02*\nX9275000Y4500000D01*\n"
+            "X8325000Y4375000D02*\nX8325000Y4625000D01*\nM02*\n",
+        )
+        just_pcb = root / "left_justify.kicad_pcb"
+        just_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))\n'
+            '  (gr_text "LABEL_01" (at 0.0 4.5 0) (layer "F.SilkS") (effects (font (size 1.1 1.0) (thickness 0.15)) (justify left)))\n'
+            '  (gr_text "1" (at 8.8 4.5 90) (layer "F.SilkS") (effects (font (size 1.1 1.0) (thickness 0.15))))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_just, out_just = audit_gerbers(just_zip, copper_oz=1.0, mask_color="green", pcb_path=just_pcb)
+        p1_2_ok = rc_st1 == EXIT_PASS and rc_just == EXIT_PASS
+
+        # 13c (P1-3): 2.00 x 0.10 mm rectangular Flash CAUGHT, and 2 touching 0.09 mm Regions (= 0.18 mm) PASS
+        flash_010_zip = root / "rect_flash_010.zip"
+        _zip_with_silk(
+            flash_010_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n%ADD10R,2.00X0.10*%\nD10*\nX5000000Y5000000D03*\nM02*\n",
+        )
+        rc_f010, out_f010 = audit_gerbers(flash_010_zip, copper_oz=1.0, mask_color="green")
+
+        touch_009_zip = root / "touching_2x009.zip"
+        _zip_with_silk(
+            touch_009_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\nG01*\n"
+            "G36*\nX2000000Y4000000D02*\nX4000000Y4000000D01*\nX4000000Y4090000D01*\nX2000000Y4090000D01*\nX2000000Y4000000D01*\nG37*\n"
+            "G36*\nX2000000Y4090000D02*\nX4000000Y4090000D01*\nX4000000Y4180000D01*\nX2000000Y4180000D01*\nX2000000Y4090000D01*\nG37*\nM02*\n",
+        )
+        rc_t009, out_t009 = audit_gerbers(touch_009_zip, copper_oz=1.0, mask_color="green")
+        p1_3_ok = (
+            rc_f010 == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_POLYGON_THIN_FEATURE" for v in out_f010["violations"])
+            and rc_t009 == EXIT_PASS
+        )
+
+        # 13d (P1-4): Short 0.09 x 0.10 mm neck CAUGHT, 10-deg rotated 0.60 x 0.30 mm Pin-1 triangle PASSES,
+        #             and missing scipy.ndimage fails closed (EXIT_TOOL_MISSING)
+        short_neck_zip = root / "short_neck_009x010.zip"
+        _zip_with_silk(
+            short_neck_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\nG01*\n"
+            "G36*\n"
+            "X2000000Y4000000D02*\nX2600000Y4000000D01*\nX2600000Y4255000D01*\n"
+            "X2700000Y4255000D01*\nX2700000Y4000000D01*\nX3300000Y4000000D01*\n"
+            "X3300000Y4600000D01*\nX2700000Y4600000D01*\nX2700000Y4345000D01*\n"
+            "X2600000Y4345000D01*\nX2600000Y4600000D01*\nX2000000Y4600000D01*\n"
+            "X2000000Y4000000D01*\nG37*\nM02*\n",
+        )
+        rc_sn, out_sn = audit_gerbers(short_neck_zip, copper_oz=1.0, mask_color="green")
+
+        # 10-deg rotated 0.60 x 0.30 mm filled Pin-1 triangle centered near (5.0, 5.0)
+        ang10 = math.radians(10.0)
+        c10, s10 = math.cos(ang10), math.sin(ang10)
+        tri_pts_local = [(-0.30, -0.15), (0.30, -0.15), (0.0, 0.15)]
+        tri_pts_rot = [
+            (int(round((5.0 + lx * c10 - ly * s10) * 1_000_000)), int(round((5.0 + lx * s10 + ly * c10) * 1_000_000)))
+            for lx, ly in tri_pts_local
+        ]
+        rot_tri_zip = root / "rot10_pin1_tri.zip"
+        _zip_with_silk(
+            rot_tri_zip,
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\nG01*\nG36*\n"
+            f"X{tri_pts_rot[0][0]}Y{tri_pts_rot[0][1]}D02*\n"
+            f"X{tri_pts_rot[1][0]}Y{tri_pts_rot[1][1]}D01*\n"
+            f"X{tri_pts_rot[2][0]}Y{tri_pts_rot[2][1]}D01*\n"
+            f"X{tri_pts_rot[0][0]}Y{tri_pts_rot[0][1]}D01*\nG37*\nM02*\n",
+        )
+        rc_rtri, out_rtri = audit_gerbers(rot_tri_zip, copper_oz=1.0, mask_color="green")
+
+        # Fail-closed check when scipy.ndimage is unavailable
+        global SCIPY_NDIMAGE_OK
+        _saved_nd = SCIPY_NDIMAGE_OK
+        try:
+            SCIPY_NDIMAGE_OK = False
+            rc_no_edt, out_no_edt = audit_gerbers(poly_neck_zip, copper_oz=1.0, mask_color="green")
+        finally:
+            SCIPY_NDIMAGE_OK = _saved_nd
+        p1_4_ok = (
+            rc_sn == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "SILK_POLYGON_THIN_FEATURE" for v in out_sn["violations"])
+            and rc_rtri == EXIT_PASS
+            and rc_no_edt == EXIT_TOOL_MISSING
+            and out_no_edt.get("code") == "SILK_REGION_EDT_TOOL_MISSING"
+        )
+
         # Check every chord, including a full turn requiring more than 128 segments.
         arc_errors = []
         for radius, end_angle, clockwise in ((70.0, math.pi / 2, False), (310.0, 0.0, True)):
@@ -1844,9 +2831,20 @@ def run_self_test(out: Path | None = None) -> int:
             and {"SILK_REFDES_STRIPPED", "SILK_PIN1_MARKER_MISSING"}.issubset(silk_strip_codes)
             and rc_silk_ado == EXIT_PASS
             and "SILK_ASSEMBLY_DRAWING_ONLY" in silk_ado_warns
+            and narrow_glyph_ok
+            and rc_poly_thin == EXIT_DESIGN_VIOLATION
+            and "SILK_POLYGON_THIN_FEATURE" in poly_thin_codes
+            and rc_poly_ok == EXIT_PASS
+            and rc_poly_neck == EXIT_DESIGN_VIOLATION
+            and "SILK_POLYGON_THIN_FEATURE" in poly_neck_codes
+            and p1_1_ok
+            and p1_2_ok
+            and p1_3_ok
+            and p1_4_ok
         )
         _emit_report(
             {
+                "schema_version": FAB_GEOMETRY_GATE_VERSION,
                 "self_test": "PASS" if ok else "FAIL",
                 "max_test_arc_chord_error_mm": max(arc_errors),
                 "clean_4l_rc": rc_clean,
@@ -1870,6 +2868,14 @@ def run_self_test(out: Path | None = None) -> int:
                 "lpc_holed_flash_over_empty_is_empty": lpc_hole_empty,
                 "unconverted_macro_rc": rc_bad_macro,
                 "integrated_stencil_rc": rc_stencil_int,
+                "v7_narrow_glyph_ok": narrow_glyph_ok,
+                "v7_poly_010_thin_rc": rc_poly_thin,
+                "v7_poly_018_ok_rc": rc_poly_ok,
+                "v7_poly_neck_009_rc": rc_poly_neck,
+                "v7_p1_1_single_prim_I_and_4seg_E_ok": p1_1_ok,
+                "v7_p1_2_stacked_ones_and_obb_justify_ok": p1_2_ok,
+                "v7_p1_3_flash_010_and_touching_009_ok": p1_3_ok,
+                "v7_p1_4_short_neck_rot10_tri_no_edt_ok": p1_4_ok,
             },
             0 if ok else EXIT_VALIDATION_INCOMPLETE,
             out,
@@ -1879,7 +2885,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Real-Gerber manufacturing geometry, exact primitive, zone-fill, paste-stencil & stackup gate (v6.2.0)."
+        description="Real-Gerber manufacturing geometry, exact primitive, zone-fill, silkscreen polygon, paste-stencil & stackup gate (v7.0.0)."
     )
     parser.add_argument("--gerber", type=Path, help="Path to Gerber .zip archive or extracted directory")
     parser.add_argument("--pcb", type=Path, help="Optional .kicad_pcb to cross-check declared zone layers and silkscreen coverage against shipped Gerbers")

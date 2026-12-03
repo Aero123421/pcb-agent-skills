@@ -1,0 +1,1568 @@
+{
+  "schema": "pcb.defaults.v7",
+  "version": "7.0.0",
+  "exit_codes": {
+    "0": "PASS",
+    "1": "TOOL_MISSING",
+    "3": "DESIGN_VIOLATION",
+    "4": "VALIDATION_INCOMPLETE",
+    "5": "UNSOUND_TAMPER",
+    "6": "EXTERNAL_CONFIRMATION"
+  },
+  "exit_precedence": [5, 1, 4, 3, 6, 0],
+  "blocking_scopes": ["none", "part", "block", "board", "release"],
+  "copper_current_density": {
+    "1oz": {
+      "thickness_mm": 0.035,
+      "nominal_a_per_mm2": 45.0,
+      "max_a_per_mm2": 65.0,
+      "ipc2152_10c_external_a_per_mm": 1.6,
+      "ipc2152_10c_internal_a_per_mm": 0.8
+    },
+    "2oz": {
+      "thickness_mm": 0.070,
+      "nominal_a_per_mm2": 40.0,
+      "max_a_per_mm2": 60.0,
+      "ipc2152_10c_external_a_per_mm": 2.6,
+      "ipc2152_10c_internal_a_per_mm": 1.3
+    }
+  },
+  "dc_ir": {
+    "default_max_drop_mv": 50.0,
+    "default_max_via_current_a": 1.0,
+    "series_bridge_min_vias": 2,
+    "kcl_conservation_tol_pct": 1.0,
+    "power_balance_tol_pct": 2.0,
+    "relaxation_bounds": {
+      "max_drop_mv_cap": 150.0,
+      "max_via_current_a_cap": 2.0,
+      "min_via_current_a_floor": 0.5
+    }
+  },
+  "silk": {
+    "min_height_mm": 1.0,
+    "min_stroke_mm": 0.15,
+    "min_edge_clearance_mm": 0.25,
+    "min_pad_clearance_mm": 0.15,
+    "min_mask_clearance_mm": 0.12,
+    "relaxation_bounds": {
+      "min_height_floor_mm": 0.8,
+      "min_stroke_floor_mm": 0.12
+    }
+  },
+  "diff_pair_skew_mm": {
+    "usb2_hs": 0.25,
+    "default_hs": 0.50,
+    "usb2_fs": 1.50,
+    "can_fd": 1.50,
+    "rs485": 1.50
+  },
+  "diff_pair_coupling": {
+    "min_coupled_fraction": 0.80,
+    "max_gap_inflation_ratio": 1.50
+  },
+  "pdn": {
+    "f_start_hz": 100.0,
+    "f_stop_hz": 100000000.0,
+    "points_per_decade": 40,
+    "default_ripple_pct": 5.0,
+    "default_step_load_fraction": 0.50,
+    "relaxation_bounds": {
+      "max_ripple_pct_cap": 10.0
+    }
+  },
+  "return_path": {
+    "max_void_mm": 0.50,
+    "launch_pad_exclusion_mm": 0.75,
+    "launch_pad_exclusion_max_mm": 2.50,
+    "max_detour_ratio": 1.50,
+    "stitch_via_max_dist_mm": 2.50,
+    "relaxation_bounds": {
+      "max_void_mm_cap": 1.00,
+      "launch_pad_exclusion_max_mm": 2.50
+    }
+  },
+  "thermal": {
+    "h_top": 9.5,
+    "h_bot": 7.0,
+    "h_units": "W/(m^2*K)",
+    "ambient_c": 25.0,
+    "max_board_temp_c": 85.0,
+    "max_junction_temp_c": 105.0,
+    "relaxation_bounds": {
+      "h_top_max": 12.0,
+      "h_bot_max": 9.5,
+      "forced_air_requires_evidence": true
+    }
+  },
+  "mcad": {
+    "anchor_axial_tol_mm": 0.25,
+    "anchor_lateral_tol_mm": 0.50,
+    "min_clearance_mm": 0.50,
+    "relaxation_bounds": {
+      "min_clearance_floor_mm": 0.20,
+      "anchor_axial_tol_max_mm": 0.50,
+      "anchor_lateral_tol_max_mm": 1.00
+    }
+  },
+  "stencil": {
+    "min_area_ratio": 0.66,
+    "min_aspect_ratio": 1.50,
+    "min_web_mm": 0.15,
+    "default_thickness_mm": 0.12
+  },
+  "capacitor_derating": {
+    "error_ratio": 1.50,
+    "warn_ratio": 2.00,
+    "lossy_dielectrics": ["Y5V", "Z5U", "Y5U"]
+  },
+  "anti_cheat": {
+    "streak_limit": 3,
+    "threshold_fit_margin_pct": 5.0,
+    "catalog_stale_days": 30
+  },
+  "explain_codes": {
+    "SINGLE_VIA_SERIES_BOTTLENECK": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A high-current series power path or series bridge (MOSFET, shunt, inductor, fuse) relies on only a single via between copper layers, creating a thermal and IR-drop bottleneck with zero redundancy.",
+      "formula": "via_count_on_power_bridge < 2 OR I_path / N_vias > I_via_max (default 1.0 A/via; copper density <= 45 A/mm^2 for 1oz, <= 40 A/mm^2 for 2oz)",
+      "repair_hint": "Add parallel stitching/power vias (>= 2, sized so I_path / N_vias <= 1.0 A) directly on or adjacent to the power pad/pour without violating SMD VIPPO rules."
+    },
+    "DC_IR_DROP_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Simulated real-copper DC voltage drop between source and sink exceeds the rail budget.",
+      "formula": "dV = V_source - V_sink > max_drop_mv (default 50 mV)",
+      "repair_hint": "Widen power traces/pours, move regulator closer to load, add parallel vias on layer transitions, or upgrade copper weight (1oz -> 2oz)."
+    },
+    "DC_IR_VIA_OVERCURRENT": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "One or more vias carry DC current exceeding the per-via current limit.",
+      "formula": "I_via > max_via_current_a (default 1.0 A; hard cap 2.0 A)",
+      "repair_hint": "Place additional parallel vias at the layer transition to share current evenly."
+    },
+    "DC_IR_HOTSPOT_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Local copper current density exceeds safe temperature-rise limits.",
+      "formula": "J = |I| / (w * t_cu) > J_max (1oz: 45-65 A/mm^2, 2oz: 40-60 A/mm^2)",
+      "repair_hint": "Eliminate narrow necks/slits in copper pours and widen high-current tracks or thermal-relief spokes."
+    },
+    "DC_IR_KCL_CONSERVATION_FAILED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Finite-element DC-IR solver failed Kirchhoff's current law conservation check.",
+      "formula": "|sum(I_sources) + sum(I_sinks)| / sum(|I_sources|) > 1%",
+      "repair_hint": "Verify source/sink port pads physically contact the same connected copper network and check for floating islands."
+    },
+    "DC_IR_POWER_BALANCE_FAILED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Joule heating integral disagrees with port V*I power balance.",
+      "formula": "|P_ports - P_joule| / P_ports > 2%",
+      "repair_hint": "Refine mesh or inspect disconnected copper fragments and overlapping port definitions."
+    },
+    "DC_IR_MESH_RESOLUTION_DISCONNECTED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Two terminals on the same net are electrically disconnected in real copper (or bridged only by sub-mesh geometry).",
+      "formula": "graph_connected(port_a, port_b) == False",
+      "repair_hint": "Refill zones in KiCad, check track-to-pad overlap, and confirm via spans cover both target layers."
+    },
+    "RETURN_VOID_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A high-speed or critical trace crosses an unreferenced gap/void in its adjacent return plane longer than allowed.",
+      "formula": "void_length_mm > max_void_mm (default 0.50 mm outside launch_pad_exclusion_mm=0.75 mm)",
+      "repair_hint": "Reroute trace over continuous solid ground plane, close plane splits/antipads, or add a stitching via/return capacitor next to the transition."
+    },
+    "RETURN_PLANE_SPLIT_CROSSING": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A signal trace crosses between two disconnected reference-plane islands, forcing return current around a large loop.",
+      "formula": "adjacent_plane_component_ids(trace) > 1",
+      "repair_hint": "Keep the trace over a single continuous reference plane or unite the plane islands beneath the route."
+    },
+    "RETURN_PATH_DETOUR": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Shortest physical return path through reference copper is significantly longer than the signal path.",
+      "formula": "L_return / L_signal > max_detour_ratio (default 1.50)",
+      "repair_hint": "Remove plane slots blocking the return path and add ground stitching vias near layer transitions."
+    },
+    "RETURN_CAP_BRIDGE_MISSING": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Signal transitions between two different DC reference planes (e.g. GND and PWR) without a nearby AC return stitching capacitor.",
+      "formula": "min_dist(layer_transition_via, ac_return_cap) > stitch_via_max_dist_mm (2.50 mm)",
+      "repair_hint": "Place a 10nF-100nF low-ESL MLCC bridging the two reference planes within 2.5 mm of the signal via."
+    },
+    "MISSING_STITCH_VIA": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Signal changes layers between two same-net reference planes without a nearby ground stitching via.",
+      "formula": "min_dist(signal_via, same_net_stitch_via) > stitch_via_max_dist_mm (2.50 mm)",
+      "repair_hint": "Add a GND stitching via within 1.0-2.5 mm of the signal layer-change via."
+    },
+    "MISSING_REFERENCE_PLANE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Signal layer lacks an adjacent continuous copper reference plane.",
+      "formula": "adjacent_plane_coverage < required_minimum",
+      "repair_hint": "Assign an adjacent inner layer as a solid GND plane and refill zones."
+    },
+    "LAUNCH_EXCLUSION_EXCESSIVE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Configured launch_pad_exclusion_mm exceeds the anti-tamper bound, masking real return-path voids.",
+      "formula": "launch_pad_exclusion_mm > launch_pad_exclusion_max_mm (2.50 mm)",
+      "repair_hint": "Reset launch_pad_exclusion_mm to default 0.75 mm (never above 2.50 mm) and fix underlying plane voids."
+    },
+    "DIFF_PAIR_SKEW": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Intra-pair length mismatch between P and N traces exceeds the interface timing budget.",
+      "formula": "|L_P - L_N| > max_skew_mm (usb2_hs: 0.25, default_hs: 0.50, usb2_fs/can_fd/rs485: 1.50 mm)",
+      "repair_hint": "Add small trombone/serpentine length-matching meanders on the shorter leg near the source of skew."
+    },
+    "DIFF_PAIR_LOW_COUPLING": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Differential pair legs run uncoupled for too large a fraction of their route length.",
+      "formula": "coupled_fraction < 0.80",
+      "repair_hint": "Route P and N tightly parallel at target pair gap across the full path from connector to IC."
+    },
+    "DIFF_PAIR_SPLIT_LAYER": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "P and N legs of a differential pair reside on different copper layers over a significant span.",
+      "formula": "layer(P) != layer(N)",
+      "repair_hint": "Route both legs on the same copper layer and pair-match any via transitions symmetrically."
+    },
+    "DIFF_PAIR_TARGET_GAP_INFLATED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Declared differential target gap was inflated above physical impedance rules to artificially pass coupling.",
+      "formula": "declared_gap / nominal_gap > 1.50",
+      "repair_hint": "Restore stackup-calculated differential spacing in the spec and reroute the pair tightly."
+    },
+    "ESD_TVS_BYPASSED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "ESD/TVS protection device is wired as a long stub or placed after the protected IC instead of flow-through between connector and IC.",
+      "formula": "order != Connector -> TVS -> Series -> IC",
+      "repair_hint": "Place the TVS directly at the connector entry and route traces straight through TVS pads toward the IC."
+    },
+    "ESD_CAPACITANCE_EXCEEDED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Selected TVS diode junction capacitance exceeds the high-speed interface budget.",
+      "formula": "C_j_pf > interface_max_cj_pf",
+      "repair_hint": "Replace TVS with an ultra-low-capacitance part (< 0.5 pF for USB2 HS / high-speed links)."
+    },
+    "CLOCK_3W_SPACING_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Clock trace runs closer than 3x trace width (edge-to-edge) to a victim signal trace.",
+      "formula": "clearance_mm < 3 * W_clock_mm",
+      "repair_hint": "Push victim traces away to >= 3W edge-to-edge clearance or shield with ground guard."
+    },
+    "CRYSTAL_NET_HAS_VIAS": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Crystal oscillator trace changes layers through vias, adding parasitic capacitance and noise pickup.",
+      "formula": "via_count(xtal_net) > 0",
+      "repair_hint": "Place crystal and load capacitors on the same side immediately adjacent to MCU XTAL pins with zero vias."
+    },
+    "CRYSTAL_NET_TOO_LONG": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Crystal trace length exceeds the recommended keep-short limit.",
+      "formula": "L_xtal_mm > max_xtal_len_mm",
+      "repair_hint": "Move crystal and load caps closer to the IC oscillator pins and minimize stub/trace length."
+    },
+    "BROADSIDE_CROSSTALK_OVERLAP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Two unshielded signal layers carry parallel overlapping traces directly on top of each other.",
+      "formula": "parallel_overlap_mm > max_broadside_overlap_mm on adjacent signal layers",
+      "repair_hint": "Route adjacent signal layers orthogonally (X on one layer, Y on the other) or separate with a reference plane."
+    },
+    "SW_NODE_TOO_LONG": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Switching regulator SW node copper is too long/wide, increasing radiated EMI.",
+      "formula": "sw_span_mm > max_sw_span_mm",
+      "repair_hint": "Pack inductor, switching IC, and catch diode/boot cap tightly together to keep the SW copper island compact."
+    },
+    "KELVIN_SW_PROJECTION_OVERLAP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Sensitive Kelvin/feedback/analog sense trace overlaps the switching node vertically across layers.",
+      "formula": "intersection(kelvin_trace, sw_node_projection) > 0",
+      "repair_hint": "Route feedback/Kelvin traces away from the SW node and shield with a solid ground plane."
+    },
+    "AVDD_DIGITAL_LEAKAGE": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Digital signals cross or couple into the sensitive analog supply/reference domain.",
+      "formula": "overlap(digital_net, analog_domain) > 0",
+      "repair_hint": "Partition analog and digital blocks cleanly and keep noisy digital routes outside the analog region."
+    },
+    "SILK_BELOW_FAB_MIN": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen text height or stroke width falls below fabrication legibility minimums.",
+      "formula": "height_mm < 1.0 OR stroke_mm < 0.15",
+      "repair_hint": "Set silkscreen font height >= 1.0 mm and stroke width >= 0.15 mm (use `pcbx edit` `set_font`)."
+    },
+    "SILK_HEIGHT_BELOW_MIN": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen character height is smaller than the 1.0 mm minimum.",
+      "formula": "height_mm < 1.0 mm",
+      "repair_hint": "Increase silkscreen text height to at least 1.0 mm."
+    },
+    "SILK_STROKE_TOO_THIN": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen line stroke thickness is narrower than the 0.15 mm minimum.",
+      "formula": "stroke_mm < 0.15 mm",
+      "repair_hint": "Increase silkscreen stroke thickness to at least 0.15 mm."
+    },
+    "SILK_ON_PAD_OR_MASK": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen ink overlaps exposed solder pads or solder-mask openings, risking poor solder joints or clipped legends.",
+      "formula": "dist(silk, pad_or_mask) < 0.12 mm",
+      "repair_hint": "Move reference designator outside pad/mask openings using silk_placer.py."
+    },
+    "SILK_OVER_COMPONENT_BODY": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen text sits beneath an assembled component body and will be unreadable after reflow.",
+      "formula": "intersects(silk_text, body_bbox)",
+      "repair_hint": "Relocate RefDes outside the component courtyard/body outline."
+    },
+    "SILK_TEXT_OVERLAP": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Two silkscreen text labels overlap each other, making legends illegible.",
+      "formula": "intersects(text_a, text_b)",
+      "repair_hint": "Run silk_placer.py to resolve silkscreen label collisions."
+    },
+    "SILK_MISSING_ALL_LABELS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Populated board has no visible silkscreen labels (anti-cheat guard against hiding all RefDes).",
+      "formula": "visible_silk_labels == 0 on populated board",
+      "repair_hint": "Restore visible RefDes silkscreen labels on F.SilkS/B.SilkS and place them cleanly."
+    },
+    "SILK_REFDES_STRIPPED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Most component reference designators were hidden on silkscreen without declaring assembly-drawing-only mode.",
+      "formula": "visible_refdes_ratio < minimum_coverage",
+      "repair_hint": "Unhide component RefDes on silkscreen and place cleanly, or explicitly opt into assembly drawing mode when justified."
+    },
+    "SILK_PIN1_MARKER_MISSING": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Polarized component or IC lacks a visible pin-1 / polarity marker on silkscreen.",
+      "formula": "pin1_marker_count == 0 for polarized/IC footprint",
+      "repair_hint": "Add a clear pin-1 dot or chamfer mark on F.SilkS/B.SilkS outside the component body."
+    },
+    "MCAD_COLLISION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Exact 3D B-Rep solid intersection detected between a PCB component and the enclosure or another component.",
+      "formula": "solid_intersection_volume > 0",
+      "repair_hint": "Reposition the colliding component, choose a lower-profile package, or adjust mounting/keepout geometry."
+    },
+    "MCAD_CONTAINMENT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "PCB or component geometry protrudes outside the enclosure interior boundary.",
+      "formula": "outside_enclosure_distance > 0",
+      "repair_hint": "Shrink board outline or move protruding components inside the enclosure envelope."
+    },
+    "MCAD_CLEARANCE_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "3D minimum clearance between component and enclosure is below the specified clearance budget.",
+      "formula": "min_3d_distance_mm < min_clearance_mm (default 0.50 mm)",
+      "repair_hint": "Increase mechanical clearance by moving tall parts away from bosses/ribs/walls."
+    },
+    "MCAD_ACCESS_ENVELOPE_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Swept plug/tool/cable insertion envelope for an external connector collides with the enclosure wall or nearby PCB parts.",
+      "formula": "swept_envelope_intersects(enclosure_or_parts) == True",
+      "repair_hint": "Align connector to enclosure cutout within axial 0.25 mm / lateral 0.50 mm and clear nearby tall components."
+    },
+    "MCAD_MISSING_CRITICAL_MODEL": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A mechanically critical component lacks a valid 3D STEP model.",
+      "formula": "missing_step_model in critical_refs",
+      "repair_hint": "Assign a verified vendor STEP model to the footprint and verify its 3D offset/rotation."
+    },
+    "MCAD_RECEPTACLE_RECESS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "External connector is recessed too far from or protrudes past the enclosure wall cutout.",
+      "formula": "|connector_face - cutout_plane| > anchor_axial_tol_mm (0.25 mm)",
+      "repair_hint": "Move connector axially along board edge to match the enclosure cutout plane within +/-0.25 mm."
+    },
+    "MCAD_ENVELOPE_UNANCHORED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "An access envelope in the MCAD spec is not anchored to a real connector reference on the PCB.",
+      "formula": "envelope_center - connector_pos > tolerance",
+      "repair_hint": "Bind every access envelope to its exact connector RefDes and verify board-to-enclosure registration."
+    },
+    "MCAD_ZERO_TOLERANCE_ASSUMED": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "MCAD spec set clearance or tolerance to zero, leaving no margin for manufacturing stackup.",
+      "formula": "min_clearance_mm == 0",
+      "repair_hint": "Set realistic clearance (>= 0.50 mm nominal, >= 0.20 mm floor) in the MCAD spec."
+    },
+    "STENCIL_AREA_RATIO_LOW": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Solder paste stencil aperture area ratio is below IPC-7525 minimum, causing poor paste release and insufficient solder.",
+      "formula": "Area_Ratio = (L * W) / (2 * (L + W) * t_stencil) < 0.66",
+      "repair_hint": "Use a thinner stencil (e.g. 0.10 mm instead of 0.12 mm), step-down region, or slightly enlarge paste aperture."
+    },
+    "STENCIL_ASPECT_RATIO_LOW": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Stencil aperture width-to-thickness aspect ratio is below IPC-7525 minimum.",
+      "formula": "Aspect_Ratio = W / t_stencil < 1.50",
+      "repair_hint": "Reduce stencil thickness or widen narrow rectangular paste apertures."
+    },
+    "STENCIL_WEB_TOO_NARROW": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Remaining metal web between adjacent stencil apertures is too narrow and risks bending or solder bridging.",
+      "formula": "web_mm < 0.15 mm",
+      "repair_hint": "Apply slight paste aperture reduction on fine-pitch pins while keeping Area Ratio >= 0.66."
+    },
+    "STENCIL_STEP_KEEPOUT_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A pad lies too close to a stencil step-thickness transition boundary.",
+      "formula": "dist(aperture, step_edge) < step_keepout_mm",
+      "repair_hint": "Move nearby fine-pitch components outside the stencil step-down transition keepout."
+    },
+    "EP_WINDOW_PANE_PASTE_WARNING": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Exposed thermal pad has excessive contiguous solder paste coverage, risking IC floating or voiding.",
+      "formula": "ep_paste_coverage > 70% OR unsegmented_single_aperture",
+      "repair_hint": "Segment exposed pad paste into a window-pane grid targeting 50%-65% total coverage."
+    },
+    "THERMAL_H_OPTIMISTIC": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Convection coefficient h exceeds natural-convection bounds without verified forced-air evidence.",
+      "formula": "h_top > 12.0 OR h_bot > 9.5 W/(m^2*K) without forced-air evidence (defaults: h_top=9.5, h_bot=7.0)",
+      "repair_hint": "Reset natural convection to h_top=9.5, h_bot=7.0 W/(m^2*K) or document active cooling hardware."
+    },
+    "BOARD_TEMP_EXCEEDED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Peak PCB temperature exceeds the board thermal limit.",
+      "formula": "T_board_max > max_board_temp_c (default 85 C)",
+      "repair_hint": "Spread heat sources, enlarge copper pouring/thermal vias, increase copper weight, or reduce dissipation."
+    },
+    "SOURCE_TEMP_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Estimated component/junction temperature exceeds its thermal budget.",
+      "formula": "T_source > max_source_temp_c (default 105 C)",
+      "repair_hint": "Add thermal via arrays beneath the exposed pad, widen copper heat-spreader planes, or pick a lower-Rds(on) / higher-efficiency part."
+    },
+    "THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Remaining thermal margin is smaller than the FEM mesh discretization error.",
+      "formula": "(T_limit - T_max) < mesh_uncertainty_c",
+      "repair_hint": "Refine the FEM mesh and increase physical thermal margin."
+    },
+    "THERMAL_CONVERGENCE_INCOMPLETE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "3D thermal FEM solver did not meet mesh/residual convergence criteria.",
+      "formula": "residual > tol OR mesh_refinement_delta > limit",
+      "repair_hint": "Check boundary conditions, heat-source geometry, and rerun with finer mesh."
+    },
+    "UNBACKED_COOLING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Thermal model assumes a heatsink, TIM, or forced airflow not backed by BOM/MCAD evidence.",
+      "formula": "cooling_assumption not in verified_hardware",
+      "repair_hint": "Remove unbacked cooling assumptions or add the physical heatsink/fan to BOM and MCAD."
+    },
+    "PDN_IMPEDANCE_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Power distribution network impedance |Z(f)| exceeds target impedance Z_target across 100 Hz - 100 MHz.",
+      "formula": "max(|Z(f)|) > Z_target = (V_nom * ripple_pct) / (I_max * step_fraction)",
+      "repair_hint": "Add low-ESL decoupling capacitors spanning the antiresonance frequency or damp parallel resonances with controlled-ESR bulk caps."
+    },
+    "Z_MAX_AT_BAND_EDGE": {
+      "severity": "warning",
+      "scope": "block",
+      "meaning": "Peak PDN impedance occurs at the sweep boundary (100 Hz or 100 MHz), indicating an unresolved resonance or VRM bandwidth boundary.",
+      "formula": "argmax(|Z(f)|) in {f_start, f_stop}",
+      "repair_hint": "Inspect VRM output inductance/bandwidth at low frequency and plane/MLCC ESL at high frequency."
+    },
+    "VRM_DEFAULTS_USED": {
+      "severity": "warning",
+      "scope": "block",
+      "meaning": "PDN simulation used generic VRM defaults instead of datasheet-derived regulator impedance parameters.",
+      "formula": "vrm_params == default",
+      "repair_hint": "Populate VRM output inductance, ESR, and loop bandwidth from the regulator datasheet."
+    },
+    "CAP_VOLTAGE_DERATING_INSUFFICIENT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Capacitor voltage rating provides insufficient derating margin above working voltage (causes severe MLCC DC-bias loss and reliability risk).",
+      "formula": "V_rated / V_working < 1.50 (warning < 2.00)",
+      "repair_hint": "Select a capacitor with V_rated >= 2x V_working (minimum 1.5x)."
+    },
+    "CAP_VOLTAGE_DERATING_MARGINAL": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Capacitor voltage derating ratio is between 1.5x and 2.0x; verify effective capacitance under DC bias.",
+      "formula": "1.50 <= V_rated / V_working < 2.00",
+      "repair_hint": "Upgrade to >= 2x voltage rating or verify DC-bias derated capacitance from manufacturer curves."
+    },
+    "LOSSY_CAP_DIELECTRIC": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Capacitor uses a lossy/unstable dielectric (Y5V, Z5U, Y5U) that loses most capacitance over temperature and DC bias.",
+      "formula": "dielectric in {Y5V, Z5U, Y5U}",
+      "repair_hint": "Replace with X7R, X5R, or C0G/NP0 dielectric."
+    },
+    "PRECISION_CAP_NOT_C0G": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Timing, oscillator, filter, or RF capacitor does not use C0G/NP0 dielectric.",
+      "formula": "role in {timing, oscillator, filter, rf, crystal, pll} AND dielectric not in {C0G, NP0}",
+      "repair_hint": "Replace with a C0G/NP0 ceramic capacitor."
+    },
+    "SYMBOL_PIN_COUNT_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Locked component symbol pin count disagrees with footprint pad count or datasheet pin count.",
+      "formula": "len(symbol_pins) != len(expected_pins)",
+      "repair_hint": "Cross-check symbol against datasheet pin table (use `pcbx lib show-symbol`) and fix pin definitions."
+    },
+    "SYMBOL_PIN_FUNCTION_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Symbol pin number-to-function mapping disagrees with attested datasheet facts.",
+      "formula": "symbol_pin[n].name != datasheet_pin[n].name",
+      "repair_hint": "Update symbol pin assignments to match the verified datasheet pinout."
+    },
+    "FOOTPRINT_PIN_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Symbol pin numbers do not match the footprint pad numbers (causes miswired or floating pads).",
+      "formula": "symbol_pin_set != footprint_pad_set",
+      "repair_hint": "Select the matching package footprint or fix pad numbering (especially exposed pad EP / pin numbering)."
+    },
+    "FOOTPRINT_PACKAGE_SPAN_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Footprint physical pad span disagrees with the datasheet mechanical package dimensions.",
+      "formula": "|footprint_span_mm - datasheet_span_mm| > tol",
+      "repair_hint": "Verify footprint pitch, body width, and pad span against the datasheet mechanical drawing."
+    },
+    "OUTPUT_CAP_OUT_OF_RANGE": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Total non-DNP capacitance on a regulator output rail falls outside the datasheet stability range.",
+      "formula": "total_cap_uf < C_out_min_uf OR total_cap_uf > C_out_max_uf",
+      "repair_hint": "Adjust total decoupling/bulk capacitance on the rail (accounting for DC-bias derating) to stay within datasheet bounds."
+    },
+    "OUTPUT_CAP_NET_TOTAL_UNSPECIFIED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Regulator entry requires output capacitance verification but the rail's total capacitance was not computed or declared.",
+      "formula": "net.total_cap_uf missing for regulator output rail",
+      "repair_hint": "Rebuild Design IR (`pcbx ir build`) or provide net-level total output capacitance."
+    },
+    "GERBER_GEOMETRY_MISMATCH": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Exported Gerber copper geometry disagrees with the `.kicad_pcb` source copper.",
+      "formula": "sym_diff_area(pcb_copper, gerber_copper) > tol",
+      "repair_hint": "Refill zones, re-export Gerbers from the latest saved `.kicad_pcb`, and rerun fab gate."
+    },
+    "UNFILLED_ZONE_GERBER": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "One or more copper zones in `.kicad_pcb` have no filled copper in the exported Gerbers.",
+      "formula": "zone_defined AND zone_filled_area == 0",
+      "repair_hint": "Refill all zones in KiCad (`kicad-cli pcb drc` / `pcbnew.ZONE_FILLER`) before exporting Gerbers."
+    },
+    "FLOATING_COPPER_POUR_ISLAND": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "An isolated copper pour island has no pad or via connection to its net.",
+      "formula": "connected_terminals(pour_island) == 0",
+      "repair_hint": "Stitch the island to its reference net with vias or remove dead copper islands."
+    },
+    "SOLDER_MASK_DAM_TOO_NARROW": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Solder mask sliver between adjacent mask openings is narrower than fab capability, risking solder bridges.",
+      "formula": "mask_dam_mm < fab_min_sliver_mm (typically 0.08-0.10 mm)",
+      "repair_hint": "Reduce solder mask expansion (e.g. 0.04 mm) or adjust fine-pitch pad width."
+    },
+    "GANG_MASK_MERGED_OPENINGS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Adjacent solder mask openings merged into a single gang opening with no mask dam between pads.",
+      "formula": "mask_opening_count < pad_count_in_row",
+      "repair_hint": "Tighten solder mask expansion to restore mask dams between adjacent fine-pitch pads."
+    },
+    "PTH_ANNULAR_RING_INSUFFICIENT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Plated through-hole annular ring is below fabrication minimum.",
+      "formula": "(pad_dia_mm - drill_mm) / 2 < min_annular_ring_mm",
+      "repair_hint": "Enlarge the PTH pad diameter or reduce drill diameter within lead clearance limits."
+    },
+    "UNDECLARED_VIPPO_ON_SMD_PAD": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A via lands inside an SMD pad without explicit VIPPO (via-in-pad plated over) declaration, risking solder wicking.",
+      "formula": "via_inside_smd_pad AND not vippo_declared",
+      "repair_hint": "Move the via out of the SMD pad (dog-bone fanout) or explicitly declare VIPPO and verify fab tier cost."
+    },
+    "MLCC_EDGE_FLEX_CRACK_RISK": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Large MLCC sits close to the board edge or mounting hole oriented parallel to flex stress, risking ceramic cracking.",
+      "formula": "dist(mlcc, board_edge_or_hole) < min_flex_clearance_mm",
+      "repair_hint": "Move MLCC >= 3 mm from board edge/mounting holes or rotate perpendicular to the edge."
+    },
+    "MOUNTING_HOLE_PAD_COLLISION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A component or copper feature collides with a mounting hole screw-head / standoff keepout.",
+      "formula": "dist(feature, mounting_hole) < screw_head_radius + clearance",
+      "repair_hint": "Move components and copper outside the fastener head/standoff keepout diameter."
+    },
+    "PLACEMENT_UNSAT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "CP-SAT floorplan solver proved placement constraints have no feasible solution.",
+      "formula": "cp_sat_status == INFEASIBLE",
+      "repair_hint": "Inspect the UNSAT core (overlapping fixed parts, tight keepouts, or excessive courtyard utilization) and relax conflicting constraints."
+    },
+    "CONGESTION_CUTLINE_OVERFLOW": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "More nets must cross a board cutline than physical routing channel tracks allow.",
+      "formula": "nets_crossing_cutline > available_tracks_across_cutline",
+      "repair_hint": "Swap block positions to shorten high-fanout buses or add routing layers."
+    },
+    "ESCAPE_RING_OVERFLOW": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "High-pin-count package perimeter cannot escape all signal pins on the available layers.",
+      "formula": "required_escape_tracks > perimeter_track_capacity",
+      "repair_hint": "Add inner routing layers, enable finer trace/space rules, or reduce pin fanout congestion."
+    },
+    "BOM_CPL_REF_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Bill of Materials (BOM) and Component Placement List (CPL) contain mismatched reference designators.",
+      "formula": "set(bom_refs) != set(cpl_refs)",
+      "repair_hint": "Regenerate BOM and CPL from the same saved schematic/PCB and mark DNP components consistently."
+    },
+    "CPL_ROTATION_SIGNOFF_PENDING": {
+      "severity": "warning",
+      "scope": "release",
+      "meaning": "Component CPL rotation offsets against vendor pin-1 conventions have not been signed off.",
+      "formula": "rotation_signoff_verified == False",
+      "repair_hint": "Verify pin-1 orientation in assembly preview/CPL table and record rotation signoff."
+    },
+    "STREAK": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Anti-loop guard triggered: 3 consecutive identical failure fingerprints occurred for the same gate/verb.",
+      "formula": "consecutive_identical_failures >= 3",
+      "repair_hint": "STOP repeating the same edit/command. Read the witness coordinates, run `pcbx explain <CODE>`, and change strategy."
+    },
+    "THRESHOLD_FIT_TO_MEASUREMENT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Anti-tamper guard: a spec threshold appears tuned right above a failing measurement instead of fixing the hardware.",
+      "formula": "spec_relaxed AND abs(threshold - measured) / threshold < 5%",
+      "repair_hint": "Restore engineering thresholds from `defaults.v7.json` and fix the underlying PCB layout."
+    },
+    "THRESHOLD_FIT_ACROSS_ATTEMPTS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Anti-tamper guard: across attempts in `.pcbx/ledger.jsonl`, spec thresholds were loosened after a failure without modifying the PCB.",
+      "formula": "pcb_sha256_unchanged AND threshold_loosened_after_failure",
+      "repair_hint": "Revert spec relaxations and modify the actual `.kicad_pcb` / `.kicad_sch` to satisfy the specification."
+    },
+    "PROVENANCE_GAP": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Current `.kicad_pcb` SHA-256 is not accounted for by the hash-chained `.pcbx/ledger.jsonl` provenance log.",
+      "formula": "current_pcb_sha256 not in ledger_chain OR hash_chain_corrupt",
+      "repair_hint": "Run mutations via `pcbx py` / `pcbx edit` and re-run release verification on the current PCB."
+    },
+    "SPEC_RELAXED": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "A verification spec threshold is looser than the default engineering bound in `defaults.v7.json`.",
+      "formula": "spec_value > default_bound (or < lower_bound)",
+      "repair_hint": "Confirm the relaxation has an explicit engineering rationale or tighten back to default."
+    },
+    "EXAMPLE_SPEC_UNMODIFIED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "An example template spec (`_example_template: true`) was passed without customizing it for the actual board.",
+      "formula": "_example_template == True",
+      "repair_hint": "Replace the template with real board-specific parameters and remove `_example_template`."
+    },
+    "DATASHEET_UNATTESTED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Component datasheet facts have not been attested against extracted PDF text/tables.",
+      "formula": "attestation_status != VERIFIED",
+      "repair_hint": "Run `pcbx datasheet facts` and `pcbx datasheet attest` against the downloaded vendor PDF."
+    },
+    "BARRIER_CREEPAGE_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Copper clearance/creepage across a galvanic isolation barrier is below the required safety distance.",
+      "formula": "min_dist(domain_A, domain_B) < required_creepage_mm",
+      "repair_hint": "Increase isolation gap between domains, remove copper/silk under isolators, or add routing slots."
+    },
+    "KELVIN_SENSE_ROUTING_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Current-shunt or voltage-regulator Kelvin sense trace taps a high-current pour instead of routing directly from the dedicated sense pad.",
+      "formula": "sense_tap_not_at_pad_center OR shared_high_current_segment",
+      "repair_hint": "Route differential sense traces directly from inner edges of the shunt pads as a tight pair to the amplifier."
+    },
+    "TOOL_MISSING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A required toolchain binary, Python environment, or KiCad library cache is missing (fail-closed).",
+      "formula": "required_runtime is None",
+      "repair_hint": "Run `pcbx doctor` and `scripts/check_toolchain.sh` to see which runtime to install or configure."
+    },
+    "VALIDATION_INCOMPLETE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Gate could not complete validation due to missing input, malformed spec/PCB, or solver failure (fail-closed).",
+      "formula": "exit_code == 4",
+      "repair_hint": "Inspect the finding message/witness, fix the missing or malformed artifact, and rerun the gate."
+    },
+    "UNSOUND_TAMPER": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Hard fail-closed anti-tamper condition detected (e.g., forged provenance, out-of-bounds relaxation, or invalid override).",
+      "formula": "exit_code == 5",
+      "repair_hint": "Remove tamper/override flags, restore unmodified defaults/specs, and resolve the real design issue."
+    },
+    "MPN_SYMBOL_VARIANT_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Locked MPN variant differs from the assigned KiCad schematic symbol variant (e.g. different pinout or package suffix).",
+      "formula": "symbol_variant(lib_id) != mpn_variant(mpn)",
+      "repair_hint": "Query exact matching library symbols via `pcbx lib variants <MPN>` and `pcbx lib show-symbol <LIB:NAME>` and bind the exact variant."
+    },
+    "LOCAL_SYMBOL_DIVERGES_FROM_LIBRARY": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Project-local `.kicad_sym` symbol diverges from the official KiCad library symbol (pin name/type/shape/hide/alternates or Footprint changed).",
+      "formula": "diff_local_symbol(local_sym, official_sym).identical == False",
+      "repair_hint": "Run `pcbx lib diff-symbol <local.kicad_sym> <SYM>` to inspect unauthorized edits and restore the canonical official symbol."
+    },
+    "PIN_FUNCTION_NOT_AVAILABLE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A required peripheral/alternate function declared in `parts.lock.json` is not supported on the assigned IC pin.",
+      "formula": "required_af not in (pin.name | pin.alternates)",
+      "repair_hint": "Inspect supported alternate functions via `pcbx lib show-symbol <LIB:NAME>` and remap the signal to a pin supporting that peripheral."
+    },
+    "AF_TABLE_UNAVAILABLE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Alternate-function verification was requested for a part whose symbol lacks `(alternate ...)` metadata and no verified AF table was supplied.",
+      "formula": "len(symbol.alternates) == 0 AND verified_af_table is None",
+      "repair_hint": "Provide verified datasheet AF facts or use an official KiCad symbol with alternate-function entries."
+    },
+    "CONNECTOR_PCB_THICKNESS_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Board thickness does not match the connector's rated PCB thickness range (e.g. edge-card/press-fit/mid-mount/solder-tail length).",
+      "formula": "board_thickness_mm not in [min_pcb_thickness_mm, max_pcb_thickness_mm]",
+      "repair_hint": "Select a connector rated for the target PCB thickness or adjust board stackup thickness in `.kicad_pcb`."
+    },
+    "BOARD_THICKNESS_CONFLICT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Declared board thickness in `parts.lock.json` conflicts with the thickness stored in `.kicad_pcb`.",
+      "formula": "|lock_thickness_mm - pcb_thickness_mm| > tol",
+      "repair_hint": "Synchronize `board_thickness_mm` in `parts.lock.json` with `(general (thickness ...))` in `.kicad_pcb`."
+    },
+    "BOARD_THICKNESS_UNSPECIFIED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Connector PCB thickness verification is required, but neither `.kicad_pcb` nor `parts.lock.json` specifies board thickness.",
+      "formula": "board_thickness_mm is None",
+      "repair_hint": "Pass `--pcb <board.kicad_pcb>` or specify `board_thickness_mm` in `parts.lock.json`."
+    },
+    "ISOLATION_RATING_INSUFFICIENT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Component's verified galvanic isolation withstand rating (Vrms) is below the barrier's required isolation voltage.",
+      "formula": "component_isolation_vrms < barrier_required_vrms",
+      "repair_hint": "Replace the isolator/optocoupler/transformer with a device rated >= required Vrms and re-extract datasheet facts."
+    },
+    "ISOLATION_RATING_UNVERIFIED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Component spans a galvanic isolation barrier without a verified datasheet isolation withstand rating.",
+      "formula": "isolation_withstand_vrms.status != VERIFIED",
+      "repair_hint": "Run `pcbx datasheet facts` on the isolator's vendor PDF and link the verified facts JSON in `parts.lock.json`."
+    },
+    "ISOLATION_RATING_CONFLICT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Manual isolation rating in `parts.lock.json` exceeds or conflicts with the verified datasheet value.",
+      "formula": "lock_isolation_vrms != verified_datasheet_vrms",
+      "repair_hint": "Align `parts.lock.json` isolation rating with the verified datasheet withstand value."
+    },
+    "INVALID_ISOLATION_BARRIER": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "An entry in `isolation_barriers` in `parts.lock.json` is malformed or missing required fields (`required_vrms`, `refs`).",
+      "formula": "not valid_isolation_barrier_schema(entry)",
+      "repair_hint": "Provide a dict with positive numeric `required_vrms` and non-empty `refs` list for each isolation barrier."
+    },
+    "INVALID_ISOLATION_BARRIERS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Top-level `isolation_barriers` field in `parts.lock.json` is not a list.",
+      "formula": "not isinstance(isolation_barriers, list)",
+      "repair_hint": "Set `isolation_barriers` to a JSON list of barrier definitions."
+    },
+    "ISOLATION_BARRIER_EMPTY_REFS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "An isolation barrier definition in `parts.lock.json` lists zero crossing component references.",
+      "formula": "len(barrier.refs) == 0",
+      "repair_hint": "List every isolator, optocoupler, transformer, or Y-capacitor bridging the barrier in `refs`."
+    },
+    "DECLARED_CAP_MISMATCH": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Manually declared output capacitance in `parts.lock.json` disagrees with the actual summed capacitance traced from the schematic/netlist.",
+      "formula": "|declared_cap_uf - traced_cap_uf| / max(traced_cap_uf, 1e-6) > tol",
+      "repair_hint": "Update schematic capacitors or remove stale manual capacitance overrides so netlist and lock match."
+    },
+    "OUTPUT_NET_NOT_FOUND": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Regulator `output_net` declared in `parts.lock.json` does not exist or is not connected to the regulator in the schematic/netlist.",
+      "formula": "output_net not in netlist OR regulator_ref not in net.pins",
+      "repair_hint": "Verify the regulator output net name and schematic connection, then re-export the netlist."
+    },
+    "UNPARSEABLE_CAP_VALUE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A capacitor connected to a verified regulator output rail has an unparseable capacitance value string.",
+      "formula": "parse_capacitance_uf(cap.value) is None",
+      "repair_hint": "Set a standard capacitance value (e.g. `10uF`, `100nF`, `4.7uF`) on the capacitor in the schematic."
+    },
+    "DNP_CONFLICT": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Component DNP (Do Not Populate) status disagrees across PCB, schematic, and `parts.lock.json`.",
+      "formula": "len({pcb.dnp, sch.dnp, lock.dnp}) > 1",
+      "repair_hint": "Reconcile DNP flags across `.kicad_sch`, `.kicad_pcb`, and `parts.lock.json` so all sources agree."
+    },
+    "AMBIGUOUS_PCB_FILE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Multiple `.kicad_pcb` files exist in the project directory without a matching `.kicad_pro` stem.",
+      "formula": "len(non_autosave_pcbs) > 1 AND no unique <pro.stem>.kicad_pcb",
+      "repair_hint": "Archive superseded `.kicad_pcb` files via `pcbx archive` or pass an explicit `--pcb <file>` argument."
+    },
+    "BODY_WIDTH_WITHOUT_FOOTPRINT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Package body width verification was requested in `parts.lock.json`, but no footprint file was provided.",
+      "formula": "expected_body_width_mm is not None AND footprint_file is None",
+      "repair_hint": "Supply `--fp-dir` or explicit `footprint_file` for the locked part."
+    },
+    "PACKAGE_SPAN_WITHOUT_FOOTPRINT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Package pad-span verification was requested in `parts.lock.json`, but no footprint file was provided.",
+      "formula": "expected_pad_span_mm is not None AND footprint_file is None",
+      "repair_hint": "Supply `--fp-dir` or explicit `footprint_file` for the locked part."
+    },
+    "FOOTPRINT_MISSING_FAB_OUTLINE": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Footprint lacks F.Fab/B.Fab body outline graphics needed to measure package body width.",
+      "formula": "len(fab_outline_primitives) == 0",
+      "repair_hint": "Add an accurate F.Fab body outline to the footprint or verify against the official KiCad library footprint."
+    },
+    "FOOTPRINT_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Failed to parse a `.kicad_mod` footprint S-expression file.",
+      "formula": "parse_footprint(path) raised error",
+      "repair_hint": "Verify the `.kicad_mod` file syntax and regenerate or re-copy from KiCad libraries."
+    },
+    "MISSING_FOOTPRINT_FILE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Referenced `.kicad_mod` footprint file does not exist.",
+      "formula": "not footprint_path.is_file()",
+      "repair_hint": "Verify the footprint library path or configure KiCad share cache via `pcbx lib sync-cache`."
+    },
+    "MISSING_SYMBOL_FILE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Referenced local or library `.kicad_sym` file does not exist.",
+      "formula": "not symbol_path.is_file()",
+      "repair_hint": "Check `symbol_file` / `--sym-lib-dir` paths and ensure the symbol library is present."
+    },
+    "MISSING_OFFICIAL_SYMBOL_FILE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Declared `official_symbol_file` for library divergence check does not exist.",
+      "formula": "not official_symbol_path.is_file()",
+      "repair_hint": "Sync the official KiCad library cache via `pcbx lib sync-cache` or point to a valid trusted library."
+    },
+    "OFFICIAL_SYMBOL_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Failed to parse the official KiCad `.kicad_sym` file during local-vs-official symbol diff.",
+      "formula": "parse_symbol(official_path) raised error",
+      "repair_hint": "Re-sync the KiCad share cache via `pcbx lib sync-cache --force`."
+    },
+    "SYMBOL_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Failed to parse a `.kicad_sym` symbol S-expression file.",
+      "formula": "parse_symbol(path) raised error",
+      "repair_hint": "Inspect the `.kicad_sym` file for truncated or invalid S-expression syntax."
+    },
+    "SCHEMATIC_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Failed to parse a `.kicad_sch` schematic file.",
+      "formula": "parse_schematic(path) raised error",
+      "repair_hint": "Open and re-save the schematic in KiCad or fix truncated S-expression syntax."
+    },
+    "PCB_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Failed to parse a `.kicad_pcb` board file.",
+      "formula": "parse_pcb(path) raised error",
+      "repair_hint": "Verify `.kicad_pcb` integrity (no truncation or invalid S-expression tokens)."
+    },
+    "NETLIST_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Failed to parse the KiCad XML netlist file.",
+      "formula": "ET.parse(netlist_xml) raised error",
+      "repair_hint": "Re-export the netlist via `kicad-cli sch export netlist --format kicadxml`."
+    },
+    "DATASHEET_FACTS_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Referenced datasheet facts JSON file could not be parsed.",
+      "formula": "json.loads(facts_file) raised error",
+      "repair_hint": "Regenerate the facts file via `pcbx datasheet facts`."
+    },
+    "MISSING_DATASHEET_FACTS_FILE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Datasheet facts JSON file referenced by `parts.lock.json` does not exist.",
+      "formula": "not facts_path.is_file()",
+      "repair_hint": "Run `pcbx datasheet facts` on the vendor PDF and reference the generated JSON path."
+    },
+    "FIRMWARE_PINOUT_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Firmware pinout CSV/JSON mapping file could not be parsed.",
+      "formula": "parse_firmware_pinout(path) raised error",
+      "repair_hint": "Verify CSV/JSON formatting (UTF-8, valid headers `ref,pin,signal`)."
+    },
+    "FIRMWARE_PINOUT_UNKNOWN_REF": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Firmware pinout mapping references a RefDes not present in `parts.lock.json`.",
+      "formula": "fw_ref not in locked_refs",
+      "repair_hint": "Add the missing RefDes to `parts.lock.json` or correct the reference typo in the firmware pinout file."
+    },
+    "PIN_FUNCTIONS_WITHOUT_SYMBOL": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Pin function checks were requested for a part without an available schematic symbol.",
+      "formula": "pin_functions declared AND symbol is None",
+      "repair_hint": "Provide `--sym-lib-dir` or `symbol_file` so pin functions can be verified."
+    },
+    "REQUIRED_PIN_FUNCTIONS_WITHOUT_SYMBOL": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Required alternate pin functions were declared in `parts.lock.json`, but no symbol was loaded to verify them.",
+      "formula": "required_pin_functions declared AND symbol is None",
+      "repair_hint": "Supply the symbol library or sync KiCad share cache via `pcbx lib sync-cache`."
+    },
+    "CATALOG_FRESHNESS_NOTE": {
+      "severity": "info",
+      "scope": "board",
+      "meaning": "Informational timestamp record of the local parts catalog age.",
+      "formula": "catalog_age_days <= 30",
+      "repair_hint": "No action needed while catalog is within the 30-day freshness window."
+    },
+    "CATALOG_STALE_OVER_30D": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Local JLCPCB/LCSC parts catalog snapshot is older than 30 days; stock and tier status may have drifted.",
+      "formula": "catalog_age_days > 30",
+      "repair_hint": "Refresh the local catalog index with `jlc-catalog sync` or verify live stock/pricing."
+    },
+    "CATALOG_TIER_MISMATCH": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Component's actual assembly tier (Basic / Preferred / Extended) in the catalog differs from the declared tier in `parts.lock.json`.",
+      "formula": "catalog.tier != lock.expected_tier",
+      "repair_hint": "Update `parts.lock.json` or swap to an in-stock Basic/Preferred component to avoid extended feeder fees."
+    },
+    "EXPECTED_BASIC_OR_PREFERRED_NOT_IN_CATALOG": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Part was declared as Basic or Preferred assembly tier, but its LCSC number was not found in the local catalog.",
+      "formula": "lcsc not in catalog AND expected_tier in {basic, preferred}",
+      "repair_hint": "Verify the LCSC part number via `jlc-catalog search` or sync the latest catalog."
+    },
+    "ECONOMIC_FORBIDDEN_PACKAGE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Selected package violates JLCPCB Economic PCBA assembly rules (e.g. 0201/BGA/fine-pitch requiring Standard PCBA).",
+      "formula": "pcba_tier == economic AND package in forbidden_packages",
+      "repair_hint": "Use a supported Economic PCBA package or explicitly switch the assembly profile to Standard PCBA."
+    },
+    "DUPLICATE_REF": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "The same component reference designator appears more than once in `parts.lock.json`.",
+      "formula": "count(ref in parts) > 1",
+      "repair_hint": "Deduplicate entries in `parts.lock.json` so every RefDes appears exactly once."
+    },
+    "INVALID_ENTRY": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "An entry in `parts.lock.json` is not a valid JSON object.",
+      "formula": "not isinstance(entry, dict)",
+      "repair_hint": "Fix the malformed item in `parts.lock.json`'s `parts` array."
+    },
+    "INVALID_LCSC_FORMAT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "LCSC part number does not match the canonical `C<digits>` format.",
+      "formula": "not fullmatch(r'C[0-9]+', lcsc)",
+      "repair_hint": "Provide a valid LCSC part number like `C25804`."
+    },
+    "INVALID_MOUNT_STYLE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Connector or part `mount_style` field uses an unrecognized value.",
+      "formula": "mount_style not in valid_mount_styles",
+      "repair_hint": "Set `mount_style` to a valid value (e.g. `smd`, `tht`, `edge`, `mid_mount`, `press_fit`)."
+    },
+    "INVALID_NUMERIC_FIELD": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A numeric field in `parts.lock.json` is non-numeric, NaN/Inf, or has an inverted min/max range.",
+      "formula": "not isfinite(val) OR min_val > max_val",
+      "repair_hint": "Provide finite numeric values (not strings with units) with `min <= max`."
+    },
+    "MISSING_MPN": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Locked component entry is missing a manufacturer part number (`mpn`).",
+      "formula": "not entry.get('mpn')",
+      "repair_hint": "Populate the exact orderable `mpn` in `parts.lock.json`."
+    },
+    "MISSING_REF": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Locked component entry is missing its reference designator (`ref`).",
+      "formula": "not entry.get('ref')",
+      "repair_hint": "Set the component `ref` (e.g. `U1`, `J1`, `R1`) on every `parts.lock.json` entry."
+    },
+    "PART_LOCK_UNVERIFIABLE_ENTRY": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A `parts.lock.json` entry could not be verified because required artifacts (symbol, footprint, datasheet facts, or netlist) were missing or skipped.",
+      "formula": "len(checks_skipped) > 0 for applicable check",
+      "repair_hint": "Provide the required schematic/netlist/library/datasheet artifacts so every applicable lock check executes."
+    },
+    "ATTEST_INSUFFICIENT_PINS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Pinout attestation contains too few pins to verify the package.",
+      "formula": "len(attested_pins) < min_required_pins",
+      "repair_hint": "Transcribe the complete pinout table from the datasheet page and re-run `pcbx datasheet attest`."
+    },
+    "ATTEST_INVALID_PIN_NAME": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "One or more attested pin names contain disallowed or placeholder characters.",
+      "formula": "not valid_pin_name(pin_name)",
+      "repair_hint": "Use exact datasheet pin names (alphanumeric and `_/+-#~.()[]`) without prose or placeholders."
+    },
+    "ATTEST_MISSING_PINS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Attestation JSON is missing the `pins` mapping.",
+      "formula": "not attest.get('pins')",
+      "repair_hint": "Include a non-empty `pins` dict mapping pin numbers to exact datasheet pin names."
+    },
+    "ATTEST_NON_CONTIGUOUS_PINS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Attested numeric pin numbers have unexplained gaps without declaring `omitted_pins`.",
+      "formula": "pin_numbers != range(1, N+1) - omitted_pins",
+      "repair_hint": "Transcribe all pins in the package or explicitly declare physically omitted pins in `omitted_pins`."
+    },
+    "ATTEST_PIN_COUNT_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Number of attested pins disagrees with `--expected-pin-count` or the datasheet package pin count.",
+      "formula": "len(attested_pins) != expected_pin_count",
+      "repair_hint": "Verify you selected the right package variant (e.g. QFN-32 vs LQFP-48) and transcribed all pins including EP."
+    },
+    "ATTEST_SYMBOL_PIN_COUNT_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Attested datasheet pin count disagrees with the KiCad symbol pin count.",
+      "formula": "len(attested_pins) != len(symbol_pins)",
+      "repair_hint": "Select the matching package symbol via `pcbx lib variants <MPN>` or fix missing/extra symbol pins."
+    },
+    "ATTEST_SYMBOL_PIN_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Attested datasheet pin names disagree with the KiCad symbol's pinout.",
+      "formula": "attested_pins[n] != symbol_pins[n]",
+      "repair_hint": "Inspect pin-by-pin diffs against the rendered datasheet PNG and fix either the symbol or transcription."
+    },
+    "INVALID_ATTEST_JSON": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Attestation file is not valid JSON or lacks required attestation schema fields.",
+      "formula": "not valid_attest_json(path)",
+      "repair_hint": "Provide a valid JSON object containing `pdf_sha256`, `png_sha256`, `page`, and `pins`."
+    },
+    "INVALID_EXPECTED_PIN_COUNT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`--expected-pin-count` was non-positive or non-integer.",
+      "formula": "expected_pin_count <= 0",
+      "repair_hint": "Pass a positive integer matching the package pin count."
+    },
+    "MISSING_ATTEST_FILE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Path passed to `--attest` does not exist.",
+      "formula": "not attest_path.is_file()",
+      "repair_hint": "Write the attestation JSON first, then pass its exact path to `pcbx datasheet attest --attest <file>`."
+    },
+    "MISSING_OR_INVALID_PAGE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`--page` is missing, <= 0, or exceeds the PDF page count.",
+      "formula": "page < 1 OR page > pdf_page_count",
+      "repair_hint": "Pass a valid 1-based page number showing the datasheet pinout table."
+    },
+    "MISSING_PNG_FILE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Rendered datasheet page PNG referenced by attestation does not exist.",
+      "formula": "not png_path.is_file()",
+      "repair_hint": "Render the target PDF page first using `pcbx datasheet facts --pdf <file> --render-pages`."
+    },
+    "MISSING_SOURCE_FILE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Datasheet source PDF/text file passed to `extract_datasheet_facts.py` does not exist.",
+      "formula": "not source_path.is_file()",
+      "repair_hint": "Download the datasheet first via `pcbx fetch-datasheet` and pass the saved PDF path."
+    },
+    "PDF_SHA256_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Attestation `pdf_sha256` does not match the actual SHA-256 of the datasheet PDF (anti-tamper guard).",
+      "formula": "attest.pdf_sha256 != sha256(pdf_file)",
+      "repair_hint": "Re-render and re-attest against the exact PDF file without altering the hash."
+    },
+    "PNG_SHA256_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Attestation `png_sha256` does not match the rendered page PNG (anti-tamper guard).",
+      "formula": "attest.png_sha256 != sha256(rendered_page_png)",
+      "repair_hint": "Re-render the target page directly from the PDF and record its genuine SHA-256."
+    },
+    "PARTIAL_SINGLE_SOURCE": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Pinout attestation was corroborated by only a single source (e.g. symbol only without independent PDF text/render match).",
+      "formula": "corroborating_sources < 2",
+      "repair_hint": "Corroborate against the rendered datasheet page PNG and extracted PDF table text."
+    },
+    "SPEC_BUILTIN_KEY_CONFLICT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Custom `--spec` attempted to override a built-in safety-critical datasheet extraction key (e.g. `isolation_withstand_vrms`).",
+      "formula": "custom_spec_key in BUILTIN_KEYS",
+      "repair_hint": "Remove built-in keys from custom `--spec`; use the built-in verified extractor for safety parameters."
+    },
+    "CURL_NOT_AVAILABLE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "`curl` binary was unavailable when falling back from Python urllib during datasheet fetch.",
+      "formula": "shutil.which('curl') is None",
+      "repair_hint": "Install `curl` or ensure Python TLS/network access is available."
+    },
+    "FETCH_BUDGET_EXHAUSTED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Per-MPN datasheet fetch retry budget was exhausted after repeated failed downloads.",
+      "formula": "attempts_for_mpn >= max_attempts_per_mpn",
+      "repair_hint": "Inspect the failed URLs and try an alternative official manufacturer/distributor PDF mirror."
+    },
+    "TOTAL_BUDGET_EXHAUSTED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Total datasheet fetch attempt budget for the session was exhausted.",
+      "formula": "total_fetch_attempts >= max_total_attempts",
+      "repair_hint": "Stop looping on broken URLs; verify network connectivity or supply pre-downloaded vendor PDFs."
+    },
+    "FETCH_FAILED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Datasheet download failed across all candidate URLs (HTTP error or blocked response).",
+      "formula": "all_urls_failed",
+      "repair_hint": "Try a direct manufacturer PDF URL or distributor datasheet link (e.g. TI, ST, Analog, Mouser, LCSC)."
+    },
+    "FETCH_NETWORK_ERROR": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Network or TLS error occurred while fetching the datasheet URL.",
+      "formula": "URLError / SSLError / ConnectionError",
+      "repair_hint": "Verify DNS/TLS connectivity and URL validity (self-signed TLS certificates are rejected)."
+    },
+    "FETCH_TIMEOUT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Datasheet download timed out before completing.",
+      "formula": "elapsed_s > timeout_s",
+      "repair_hint": "Retry with a faster official mirror URL or increase `--timeout` moderately."
+    },
+    "FETCH_TRUNCATED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Downloaded PDF was truncated mid-transfer (byte length disagrees with `Content-Length` or lacks `%%EOF`).",
+      "formula": "bytes_read != content_length OR '%%EOF' not in tail",
+      "repair_hint": "Re-fetch the datasheet from a reliable mirror and confirm a complete PDF file."
+    },
+    "NOT_A_VALID_PDF": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Downloaded response is not a genuine PDF (e.g. HTML landing page, bot wall, or corrupt binary lacking `%PDF-` / `%%EOF`).",
+      "formula": "not content.startswith(b'%PDF-') OR b'%%EOF' not in content",
+      "repair_hint": "Find the direct PDF URL rather than an HTML product landing page."
+    },
+    "UNSUPPORTED_URL_SCHEME": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Datasheet fetch URL uses a disallowed scheme (only `http://` and `https://` are permitted; `file://` and `data:` are blocked).",
+      "formula": "url.scheme not in {'http', 'https'}",
+      "repair_hint": "Provide a genuine `https://` vendor or distributor datasheet URL."
+    },
+    "NO_URLS_PROVIDED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`fetch_datasheet.py` was invoked without any candidate URLs.",
+      "formula": "len(urls) == 0",
+      "repair_hint": "Pass one or more `--url <https://...>` arguments."
+    },
+    "MISSING_OUT_PATH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`fetch_datasheet.py` was invoked without an output file path (`--out`).",
+      "formula": "out_path is None",
+      "repair_hint": "Pass `--out <dest.pdf>`."
+    },
+    "PDF_SIZE_LIMIT_EXCEEDED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Downloaded file exceeded the configured maximum datasheet PDF size limit.",
+      "formula": "pdf_bytes > max_bytes",
+      "repair_hint": "Verify the URL points to the specific component datasheet rather than a full catalog archive."
+    },
+    "UNEXPECTED_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "An unexpected runtime error occurred inside a fetch or verification tool.",
+      "formula": "unhandled_exception",
+      "repair_hint": "Inspect the error detail in the JSON output and verify input paths and environment."
+    },
+    "SERIES_PATH_SINGLE_VIA": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A high-current series power path transitions copper layers through only a single via.",
+      "formula": "via_count_on_series_path < 2",
+      "repair_hint": "Add >= 2 parallel power vias along the series path (sized so I_path / N_vias <= 1.0 A)."
+    },
+    "UNAUDITED_POWER_PATH_NET": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A high-current power-path net discovered on the PCB was omitted from the DC-IR verification spec.",
+      "formula": "derived.power_path_net not in spec.rails",
+      "repair_hint": "Add the unaudited power-path net (with realistic load current and source/sink ports) to the DC-IR spec."
+    },
+    "DC_IR_OPEN_PATH": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "No continuous real-copper conduction path connects the specified DC-IR source and sink pads.",
+      "formula": "R_eff == inf (disconnected copper components)",
+      "repair_hint": "Complete routing, refill copper zones, and verify via layer spans connect source and sink pads."
+    },
+    "INVALID_DC_IR_SPEC": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "DC-IR specification JSON is malformed or missing required rail/source/sink parameters.",
+      "formula": "not valid_dc_ir_spec(spec)",
+      "repair_hint": "Fix the DC-IR spec schema (define `rails` with `net`, `sources`, `sinks`, and positive currents)."
+    },
+    "MULTIPLE_GND_DIRICHLET_CLAMPS": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Multiple GND reference clamps were specified on the same rail simulation, which can mask real return-path IR drop.",
+      "formula": "len(dirichlet_clamps) > 1 on return net",
+      "repair_hint": "Clamp only the true power-entry GND reference terminal so return-path IR drop is measured accurately."
+    },
+    "RELAXED_MAX_DROP_MV": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "DC-IR spec relaxed `max_drop_mv` above the default 50 mV engineering bound.",
+      "formula": "spec.max_drop_mv > 50.0 mV",
+      "repair_hint": "Document the engineering justification or widen power copper to stay within 50 mV."
+    },
+    "RELAXED_MAX_VIA_CURRENT": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "DC-IR spec relaxed `max_via_current_a` above the default 1.0 A/via engineering bound.",
+      "formula": "spec.max_via_current_a > 1.0 A",
+      "repair_hint": "Add parallel vias so per-via current stays <= 1.0 A (never exceed hard cap 2.0 A)."
+    },
+    "SILK_POLYGON_THIN_FEATURE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A rendered Gerber silkscreen polygon stroke or feature is thinner than fab legibility minimums.",
+      "formula": "min_polygon_feature_width_mm < min_stroke_mm (0.15 mm)",
+      "repair_hint": "Increase silkscreen font stroke thickness (>= 0.15 mm) and graphic line widths, then re-export Gerbers."
+    },
+    "SILK_ON_MASK_OPENING": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen ink in exported Gerbers encroaches on a solder-mask opening and will be clipped or contaminate pads.",
+      "formula": "intersects(silk_gerber, mask_opening_gerber)",
+      "repair_hint": "Move RefDes/graphics away from pads (use `silk_placer.py`) and enable subtract-solder-mask when plotting."
+    },
+    "SILK_ASSEMBLY_DRAWING_ONLY": {
+      "severity": "info",
+      "scope": "board",
+      "meaning": "Board explicitly opted into assembly-drawing-only mode with reduced silkscreen RefDes coverage.",
+      "formula": "assembly_drawing_only == True",
+      "repair_hint": "Ensure an F.Fab/B.Fab assembly drawing PDF is included in the manufacturing release package."
+    },
+    "PTH_MISSING_COPPER_PAD": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "An Excellon plated through-hole drill has no surrounding copper pad in the exported copper Gerbers.",
+      "formula": "pth_drill_center not covered by copper_gerber",
+      "repair_hint": "Verify pad layers include `*.Cu` and re-export both copper Gerbers and Excellon drill files."
+    },
+    "DUPLICATE_GERBER_LAYER": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Fabrication directory contains multiple Gerber files claiming the same copper/mask/silk layer.",
+      "formula": "count(layer_role) > 1",
+      "repair_hint": "Archive stale Gerber files with `pcbx archive` and plot a clean single set of Gerbers."
+    },
+    "EXCELLON_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Failed to parse an Excellon `.drl` drill file.",
+      "formula": "parse_excellon(path) raised error",
+      "repair_hint": "Re-export Excellon drill files in KiCad using standard metric decimal format."
+    },
+    "FAB_PACKAGE_NO_COPPER_LAYERS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Fabrication output directory contains zero copper layer Gerber files.",
+      "formula": "len(copper_gerbers) == 0",
+      "repair_hint": "Plot all copper layers (`F.Cu`, inner layers, `B.Cu`) via `kicad-cli pcb export gerbers`."
+    },
+    "GBRJOB_MISSING_COPPER_X2_LAYERS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "`.gbrjob` manifest or Gerber X2 attributes are missing expected copper layer definitions.",
+      "formula": "expected_copper_layers - gbrjob_copper_layers != empty",
+      "repair_hint": "Re-export Gerbers with `--use-drill-file-origin` and Gerber X2 job file enabled."
+    },
+    "GBRJOB_STACKUP_MISMATCH": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "`.gbrjob` stackup layer count or thickness disagrees with `.kicad_pcb`.",
+      "formula": "gbrjob.stackup != pcb.stackup",
+      "repair_hint": "Re-export Gerbers and `.gbrjob` directly from the latest saved `.kicad_pcb`."
+    },
+    "MISSING_PROFILE_OUTLINE_GERBER": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Fabrication package is missing the `Edge.Cuts` board outline profile Gerber.",
+      "formula": "edge_cuts_gerber is None",
+      "repair_hint": "Include `Edge.Cuts` when exporting Gerbers."
+    },
+    "UNCONVERTED_GERBER_PRIMITIVES": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Gerber file contains unsupported or unconverted aperture/macro primitives that prevented exact geometry verification.",
+      "formula": "unconverted_primitive_count > 0",
+      "repair_hint": "Re-export Gerbers with standard KiCad Gerber X2 settings and inspect custom footprint graphics."
+    },
+    "SILK_REGION_EDT_TOOL_MISSING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Euclidean distance transform solver (`scipy.ndimage` / `numpy`) required for silkscreen polygon thickness measurement is missing.",
+      "formula": "scipy_edt_unavailable",
+      "repair_hint": "Run `fab_geometry_gate.py` under the `core` / `pcb-python` environment with numpy and scipy installed."
+    },
+    "ATTEST_OMITTED_PIN_CONFLICT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Attestation `omitted_pins` overlaps with pins also present in `pins`.",
+      "formula": "set(attested_pins) & set(omitted_pins) != empty",
+      "repair_hint": "Remove any pin present in `pins` from `omitted_pins` so the two sets are disjoint."
+    },
+    "ATTEST_PDF_PIN_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Attested pin numbers/names disagree with the pinout table text extracted from the datasheet PDF page.",
+      "formula": "pdf_text_line_match_ratio < 0.80",
+      "repair_hint": "Verify every pin number and name against the exact datasheet page (`--page N`) and fix transcription mismatches."
+    },
+    "INVALID_CUSTOM_SPEC": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Custom `--spec` JSON passed to `extract_datasheet_facts.py` is malformed.",
+      "formula": "not valid_custom_spec_json(spec)",
+      "repair_hint": "Provide a valid JSON dict mapping custom fact keys to pattern definitions."
+    },
+    "INVALID_OMITTED_PINS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`omitted_pins` field in attestation JSON is not a valid list of pin numbers.",
+      "formula": "not valid_pin_number_list(omitted_pins)",
+      "repair_hint": "Set `omitted_pins` to a list of positive integer/string pin numbers physically absent on the package."
+    },
+    "PAGE_EXTRACT_FAILED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Failed to extract text or render the requested page from the datasheet PDF.",
+      "formula": "pdftotext_or_pdftoppm_failed(pdf, page)",
+      "repair_hint": "Confirm `pdftotext`/`pdftoppm` are installed and the PDF is not corrupted or encrypted."
+    },
+    "PAGE_OUT_OF_RANGE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Requested `--page` number exceeds the total page count of the datasheet PDF.",
+      "formula": "page < 1 OR page > pdf_page_count",
+      "repair_hint": "Pass a valid 1-based page number within the PDF's actual page range."
+    },
+    "PNG_PAGE_RENDER_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Attested PNG does not match a fresh deterministic re-render of the claimed PDF page (anti-tamper guard).",
+      "formula": "sha256(attested_png) != sha256(rerender(pdf, page))",
+      "repair_hint": "Re-render the target PDF page with `pcbx datasheet facts --render-pages` and re-attest against that exact PNG."
+    },
+    "SOURCE_SHA256_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Text datasheet's actual SHA-256 disagrees with its accompanying `.source.json` provenance sidecar.",
+      "formula": "sha256(source_txt) != sidecar.source_sha256",
+      "repair_hint": "Use the original unmodified datasheet PDF or regenerate the text extract with matching `.source.json`."
+    },
+    "SPEC_BUILTIN_KEY_COLLISION": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Custom `--spec` attempted to override a built-in safety-critical datasheet extraction key.",
+      "formula": "custom_spec_key in BUILTIN_FACT_KEYS",
+      "repair_hint": "Remove built-in keys (such as `isolation_withstand_vrms`) from `--spec`; built-in extractors cannot be overridden."
+    },
+    "INVALID_BOOLEAN_FIELD": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A boolean field (such as `dnp`) in `parts.lock.json` was given a non-boolean value (e.g. string `'no'`, which Python `bool()` would evaluate as True).",
+      "formula": "not isinstance(field_value, bool)",
+      "repair_hint": "Use strict JSON booleans (`true` or `false`) instead of strings or integers."
+    },
+    "OFFICIAL_SYMBOL_SAME_AS_LOCAL": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`official_symbol_file` resolves to the exact same file as the local symbol library (self-comparison bypass).",
+      "formula": "resolve(official_symbol_file) == resolve(local_symbol_file)",
+      "repair_hint": "Point `official_symbol_file` to the canonical KiCad system/cache library (or omit it to auto-resolve from `pcbx lib sync-cache`)."
+    },
+    "MPN_TRAILING_REEL_SUFFIX_AMBIGUOUS": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "MPN trailing `R`/`T` tape-and-reel packaging suffix is ambiguous with a package-variant letter in the KiCad symbol library.",
+      "formula": "mpn_ends_with_R_or_T AND variant_ambiguous",
+      "repair_hint": "Confirm the selected symbol matches the datasheet package pinout (ignore pure tape-and-reel suffixes when pinout is identical)."
+    },
+    "CONNECTOR_THT_TAIL_MARGINAL": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Through-hole connector solder-tail protrusion is marginal for the board thickness even though board thickness is within the connector's rated range.",
+      "formula": "tail_length_mm - board_thickness_mm < recommended_protrusion_mm",
+      "repair_hint": "Confirm solder-fillet protrusion meets IPC-A-610 or choose a longer-tail variant for wave/hand soldering."
+    },
+    "OUTPUT_PIN_OR_NET_MISSING": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Regulator entry requires output capacitance verification, but `output_pin` or `output_net` was omitted or disconnected from the regulator.",
+      "formula": "output_net is None OR (output_pin is None AND ambiguous_output_pins)",
+      "repair_hint": "Declare `output_net` (and `output_pin`) on the regulator entry in `parts.lock.json` and confirm it connects in the schematic."
+    }
+  }
+}

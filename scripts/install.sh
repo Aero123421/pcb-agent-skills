@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Safe cross-harness installer for pcb-agent-skills v4.1.0 (Antigravity / Claude Code / Codex).
+# Safe cross-harness installer for pcb-agent-skills v7.0.0 (Antigravity / Claude Code / Codex).
 # Installs canonical skills into ~/.agents/skills/pcb-* and symlinks into
 # ~/.claude/skills/ and ~/.codex/skills/ WITHOUT modifying ~/.claude/settings.json
-# or ~/.codex/config.toml. Optionally installs portable helper CLIs (jlc-catalog, kicad-sym-pack)
-# into ~/.local/bin via --with-tools.
+# or ~/.codex/config.toml. Also installs MIT core (`core/pcbkit`) into
+# ${XDG_DATA_HOME:-$HOME/.local/share}/pcb-agent-skills/core.
+# Optionally installs portable helper CLIs (`pcbx`, `jlc-catalog`, `kicad-sym-pack`)
+# into ~/.local/bin via --with-tools, and optionally bootstraps the shared read-only
+# KiCad library cache via --with-kicad-share.
 #
-# Safety guarantees (v4.1):
+# Safety guarantees (v4.1+ / v7.0):
 #   - Supports --dry-run to preview actions before touching disk.
 #   - Tracks managed directories with a .pcb-agent-skills-managed manifest marker.
 #   - Backs up any pre-existing unmanaged directory or file (in canonical, Claude, AND Codex dirs)
@@ -22,22 +25,28 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="copy"
 DRY_RUN=0
 WITH_TOOLS=0
+WITH_KICAD_SHARE=0
 AGENTS_DIR="${HOME}/.agents/skills"
 CLAUDE_DIR="${HOME}/.claude/skills"
 CODEX_DIR="${HOME}/.codex/skills"
 BIN_DIR="${HOME}/.local/bin"
+DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/pcb-agent-skills"
+CORE_DST="${DATA_DIR}/core"
+ADAPTERS_DST="${DATA_DIR}/adapters"
+CONFIG_FILE="${DATA_DIR}/config.json"
 MANIFEST_FILE=".pcb-agent-skills-managed"
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [--copy | --symlink] [--agents-dir DIR] [--with-tools] [--bin-dir DIR] [--dry-run]
+Usage: install.sh [--copy | --symlink] [--agents-dir DIR] [--with-tools] [--bin-dir DIR] [--with-kicad-share] [--dry-run]
 
 Options:
-  --copy              Copy skills/pcb-* into ~/.agents/skills/ (default, standalone safe)
-  --symlink           Symlink ~/.agents/skills/pcb-* directly to this repository
+  --copy              Copy skills/pcb-* and core/pcbkit into target dirs (default, standalone safe)
+  --symlink           Symlink ~/.agents/skills/pcb-* and core/pcbkit directly to this repository
   --agents-dir DIR    Override canonical skills directory (default: ~/.agents/skills)
-  --with-tools        Also install portable scripts/jlc-catalog and scripts/kicad-sym-pack to --bin-dir
+  --with-tools        Also install bin/pcbx, scripts/jlc-catalog, and scripts/kicad-sym-pack to --bin-dir
   --bin-dir DIR       Target bin directory for --with-tools (default: ~/.local/bin)
+  --with-kicad-share  Bootstrap shared read-only KiCad library cache & SQLite symbol index
   --dry-run           Print planned install actions without modifying files
   -h, --help          Show this help
 EOF
@@ -51,6 +60,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Missing value for --agents-dir" >&2; exit 2; }
       AGENTS_DIR="$2"; shift 2 ;;
     --with-tools) WITH_TOOLS=1; shift ;;
+    --with-kicad-share) WITH_KICAD_SHARE=1; shift ;;
     --bin-dir)
       [[ $# -ge 2 ]] || { echo "Missing value for --bin-dir" >&2; exit 2; }
       BIN_DIR="$2"; shift 2 ;;
@@ -180,10 +190,114 @@ for skill in "${SKILLS[@]}"; do
   atomic_link "$dst" "$CODEX_DIR/$skill"
 done
 
+# Install MIT core/pcbkit into ${XDG_DATA_HOME:-$HOME/.local/share}/pcb-agent-skills/core
+CORE_SRC="$REPO_ROOT/core/pcbkit"
+if [[ -d "$CORE_SRC" ]]; then
+  CORE_PKT_DST="${CORE_DST}/pcbkit"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] core/pcbkit: mode=$MODE src=$CORE_SRC -> dst=$CORE_PKT_DST"
+    backup_unmanaged_path "$CORE_PKT_DST" "core/pcbkit directory"
+  else
+    mkdir -p "$CORE_DST"
+    backup_unmanaged_path "$CORE_PKT_DST" "core/pcbkit directory"
+    if [[ "$MODE" == "symlink" ]]; then
+      rollback=""
+      if [[ -e "$CORE_PKT_DST" && ! -L "$CORE_PKT_DST" ]]; then
+        rollback="$(mktemp -d "${CORE_DST}/.pcbkit.rollback.XXXXXX")"
+        rmdir "$rollback"
+        mv "$CORE_PKT_DST" "$rollback"
+      fi
+      if ! atomic_link "$CORE_SRC" "$CORE_PKT_DST"; then
+        [[ -n "$rollback" && -e "$rollback" ]] && mv "$rollback" "$CORE_PKT_DST"
+        echo "ERROR: failed to symlink core/pcbkit; rolled back." >&2
+        exit 1
+      fi
+      [[ -n "$rollback" ]] && rm -rf "$rollback"
+    else
+      stage_parent="$(mktemp -d "${CORE_DST}/.pcbkit.stage.XXXXXX")"
+      stage="${stage_parent}/pcbkit"
+      cp -a "$CORE_SRC" "$stage"
+      printf "managed_by=pcb-agent-skills\ninstalled_utc=%s\n" "$STAMP" > "$stage/$MANIFEST_FILE"
+      rollback=""
+      if [[ -e "$CORE_PKT_DST" || -L "$CORE_PKT_DST" ]]; then
+        rollback="${stage_parent}/previous"
+        mv "$CORE_PKT_DST" "$rollback"
+      fi
+      if ! mv "$stage" "$CORE_PKT_DST"; then
+        [[ -n "$rollback" && ( -e "$rollback" || -L "$rollback" ) ]] && mv "$rollback" "$CORE_PKT_DST"
+        rm -rf "$stage_parent"
+        echo "ERROR: atomic swap failed for core/pcbkit; restored previous copy." >&2
+        exit 1
+      fi
+      rm -rf "$stage_parent"
+    fi
+  fi
+fi
+
+# Install isolated KiCad SWIG adapters into ${XDG_DATA_HOME:-$HOME/.local/share}/pcb-agent-skills/adapters
+ADAPTERS_SRC="$REPO_ROOT/adapters"
+if [[ -d "$ADAPTERS_SRC" ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] adapters: mode=$MODE src=$ADAPTERS_SRC -> dst=$ADAPTERS_DST"
+    backup_unmanaged_path "$ADAPTERS_DST" "adapters directory"
+  else
+    mkdir -p "$DATA_DIR"
+    backup_unmanaged_path "$ADAPTERS_DST" "adapters directory"
+    if [[ "$MODE" == "symlink" ]]; then
+      rollback=""
+      if [[ -e "$ADAPTERS_DST" && ! -L "$ADAPTERS_DST" ]]; then
+        rollback="$(mktemp -d "${DATA_DIR}/.adapters.rollback.XXXXXX")"
+        rmdir "$rollback"
+        mv "$ADAPTERS_DST" "$rollback"
+      fi
+      if ! atomic_link "$ADAPTERS_SRC" "$ADAPTERS_DST"; then
+        [[ -n "$rollback" && -e "$rollback" ]] && mv "$rollback" "$ADAPTERS_DST"
+        echo "ERROR: failed to symlink adapters; rolled back." >&2
+        exit 1
+      fi
+      [[ -n "$rollback" ]] && rm -rf "$rollback"
+    else
+      stage_parent="$(mktemp -d "${DATA_DIR}/.adapters.stage.XXXXXX")"
+      stage="${stage_parent}/adapters"
+      cp -a "$ADAPTERS_SRC" "$stage"
+      chmod +x "$stage"/*.py 2>/dev/null || true
+      printf "managed_by=pcb-agent-skills\ninstalled_utc=%s\n" "$STAMP" > "$stage/$MANIFEST_FILE"
+      rollback=""
+      if [[ -e "$ADAPTERS_DST" || -L "$ADAPTERS_DST" ]]; then
+        rollback="${stage_parent}/previous"
+        mv "$ADAPTERS_DST" "$rollback"
+      fi
+      if ! mv "$stage" "$ADAPTERS_DST"; then
+        [[ -n "$rollback" && ( -e "$rollback" || -L "$rollback" ) ]] && mv "$rollback" "$ADAPTERS_DST"
+        rm -rf "$stage_parent"
+        echo "ERROR: atomic swap failed for adapters; restored previous copy." >&2
+        exit 1
+      fi
+      rm -rf "$stage_parent"
+    fi
+  fi
+fi
+
+# Persist installed skills directory so standalone `pcbx` resolves custom `--agents-dir` paths cleanly
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] config: would write skills_dir=$AGENTS_DIR to $CONFIG_FILE"
+else
+  mkdir -p "$DATA_DIR"
+  tmp_cfg="$(mktemp "${DATA_DIR}/.config.tmp.XXXXXX")"
+  python3 -c 'import json,sys; print(json.dumps({"skills_dir": sys.argv[1], "mode": sys.argv[2], "installed_utc": sys.argv[3]}, indent=2))' \
+    "$AGENTS_DIR" "$MODE" "$STAMP" > "$tmp_cfg"
+  mv -f "$tmp_cfg" "$CONFIG_FILE"
+fi
+
 if [[ "$WITH_TOOLS" -eq 1 ]]; then
-  TOOLS=(jlc-catalog kicad-sym-pack)
-  for tool in "${TOOLS[@]}"; do
-    tsrc="$REPO_ROOT/scripts/$tool"
+  TOOL_SPECS=(
+    "pcbx:$REPO_ROOT/bin/pcbx"
+    "jlc-catalog:$REPO_ROOT/scripts/jlc-catalog"
+    "kicad-sym-pack:$REPO_ROOT/scripts/kicad-sym-pack"
+  )
+  for spec in "${TOOL_SPECS[@]}"; do
+    tool="${spec%%:*}"
+    tsrc="${spec#*:}"
     tdst="$BIN_DIR/$tool"
     if [[ ! -f "$tsrc" ]]; then
       echo "ERROR: missing helper tool $tsrc" >&2
@@ -194,12 +308,24 @@ if [[ "$WITH_TOOLS" -eq 1 ]]; then
       continue
     fi
     mkdir -p "$BIN_DIR"
-    tmp_tool="$(mktemp "${BIN_DIR}/.${tool}.tmp.XXXXXX")"
-    cp "$tsrc" "$tmp_tool"
-    chmod +x "$tmp_tool"
-    mv -f "$tmp_tool" "$tdst"
+    if [[ "$MODE" == "symlink" ]]; then
+      atomic_link "$tsrc" "$tdst"
+    else
+      tmp_tool="$(mktemp "${BIN_DIR}/.${tool}.tmp.XXXXXX")"
+      cp "$tsrc" "$tmp_tool"
+      chmod +x "$tmp_tool"
+      mv -f "$tmp_tool" "$tdst"
+    fi
     echo "Installed portable helper CLI: $tdst"
   done
+fi
+
+if [[ "$WITH_KICAD_SHARE" -eq 1 ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] kicad-share cache: would sync via core/pcbkit/kicad_cache.py sync"
+  else
+    python3 "$REPO_ROOT/core/pcbkit/kicad_cache.py" sync || echo "WARNING: KiCad share cache sync did not complete (run 'pcbx lib sync-cache' later)." >&2
+  fi
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -207,9 +333,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-echo "Installed ${#SKILLS[@]} PCB skills (mode=$MODE, target=$AGENTS_DIR):"
+echo "Installed ${#SKILLS[@]} PCB skills + core/pcbkit + adapters (mode=$MODE, target=$AGENTS_DIR, core=$CORE_DST, adapters=$ADAPTERS_DST):"
 ls -la "$CLAUDE_DIR"/pcb-* "$CODEX_DIR"/pcb-*
 echo ""
 echo "Note: Global ~/.claude/settings.json and ~/.codex/config.toml were NOT modified."
-echo "Portable helper CLIs (jlc-catalog, kicad-sym-pack) are bundled in scripts/ (pass --with-tools to install to ~/.local/bin)."
+echo "Portable CLIs (pcbx, jlc-catalog, kicad-sym-pack) are bundled (pass --with-tools to install to ~/.local/bin)."
 echo "See skills/pcb-verify-sim/references/HOOKS_AND_CI.md for project-level Stop/PostToolUse hooks."
