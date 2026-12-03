@@ -582,6 +582,299 @@ def _release_route_lock(fh: Any, lock_path: Path) -> None:
         pass
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_TIME_NOISE_RE = re.compile(
+    r"\[\s*\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|min|mins)\s*\]"
+    r"|\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|min|mins)\b",
+    re.I,
+)
+_ZERO_PROGRESS_RE = re.compile(
+    r"\b0\s+expansions?\b|\bexpansions?\s*[:=]\s*0\b"
+    r"|\bsearches?\s*[:=]\s*0\b|\b0\s+searches?\b",
+    re.I,
+)
+_ACTION_PROGRESS_RE = re.compile(
+    r"\+\s*[1-9]\d*\s+(?:seg|via)"
+    r"|\brouting\s+net\b|\brouted\s+as\s+a\s+unit\b|\bconnections?\s+improved\b",
+    re.I,
+)
+_ACTION_IGNORE_RE = re.compile(
+    r"\b(?:0\s+expansions?|0\s+searches?|0\s+connections?\s+improved|boxed-in|failed|stalled|waiting|heartbeat|elapsed)\b",
+    re.I,
+)
+
+_TRACEMAKER_SOFT_ZONES_CACHE: dict[str, bool] = {}
+
+
+def _strip_zone_filled_polygons(pcb_text: str) -> tuple[str, int]:
+    """Strip saved `(filled_polygon ...)` blocks from copper zones in an isolated scratch PCB.
+
+    Prevents stale pre-filled pours from boxing in bulk autorouters (`tracemaker`, `krt`,
+    `freerouting`). All zones are cleanly refilled during candidate DRC and Stage 3 save.
+    """
+    if "(filled_polygon" not in pcb_text:
+        return pcb_text, 0
+    n = len(pcb_text)
+    i = 0
+    in_str = False
+    esc = False
+    line_start = True
+    delete_spans: list[tuple[int, int]] = []
+
+    while i < n:
+        c = pcb_text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            if c == "\n":
+                line_start = True
+            i += 1
+            continue
+        if (c == "#" and line_start) or c == ";":
+            nl = pcb_text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            line_start = True
+            continue
+        if c == '"':
+            in_str = True
+            line_start = False
+            i += 1
+            continue
+        if c == "\n":
+            line_start = True
+            i += 1
+            continue
+        if c in " \t\r":
+            i += 1
+            continue
+        line_start = False
+        if c == "(":
+            j = i + 1
+            while j < n and pcb_text[j] in " \t\r\n":
+                j += 1
+            k = j
+            while k < n and pcb_text[k] not in ' \t\r\n()"':
+                k += 1
+            if pcb_text[j:k] == "filled_polygon":
+                # Consume the entire balanced `(filled_polygon ...)` subtree
+                depth = 1
+                p = k
+                s_in = False
+                s_esc = False
+                s_ls = False
+                while p < n and depth > 0:
+                    ch = pcb_text[p]
+                    if s_in:
+                        if s_esc:
+                            s_esc = False
+                        elif ch == "\\":
+                            s_esc = True
+                        elif ch == '"':
+                            s_in = False
+                        if ch == "\n":
+                            s_ls = True
+                        p += 1
+                        continue
+                    if (ch == "#" and s_ls) or ch == ";":
+                        nl = pcb_text.find("\n", p)
+                        if nl == -1:
+                            p = n
+                            break
+                        p = nl + 1
+                        s_ls = True
+                        continue
+                    if ch == '"':
+                        s_in = True
+                        s_ls = False
+                    elif ch == "\n":
+                        s_ls = True
+                    elif ch not in " \t\r":
+                        s_ls = False
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                    p += 1
+                if depth == 0:
+                    delete_spans.append((i, p))
+                    i = p
+                    continue
+        i += 1
+
+    if not delete_spans:
+        return pcb_text, 0
+    out = pcb_text
+    for s, e in reversed(delete_spans):
+        ls = s
+        while ls > 0 and out[ls - 1] in " \t":
+            ls -= 1
+        le = e
+        if le < len(out) and out[le] == "\r":
+            le += 1
+        if le < len(out) and out[le] == "\n":
+            le += 1
+        if ls == 0 or out[ls - 1] == "\n":
+            out = out[:ls] + out[le:]
+        else:
+            out = out[:s] + out[e:]
+    return out, len(delete_spans)
+
+
+def _repair_starved_thermal_zones(pcb_text: str, mode: str = "thru_hole_only") -> tuple[str, int]:
+    """Repair copper zone thermal-relief settings when routing triggers benign `starved_thermal`.
+
+    Modes (applied progressively, NEVER touching foreign-net clearances or keepouts):
+      - `thru_hole_only`: upgrade `(connect_pads thru_hole_only ...)` -> `(connect_pads ...)`
+        so both SMD and THT pads receive standard thermal reliefs.
+      - `tighten_spokes`: additionally reduce overly wide `(thermal_gap > 0.30)` and
+        `(thermal_bridge_width > 0.30)` to `0.25` mm so >=2 spokes fit around crowded pads.
+      - `solid`: switch copper-zone pad connections to solid `(connect_pads yes ...)` to
+        eliminate remaining starved-thermal errors while keeping foreign-net clearance intact.
+    """
+    if "(zone" not in pcb_text:
+        return pcb_text, 0
+
+    n = len(pcb_text)
+    i = 0
+    in_str = False
+    esc = False
+    line_start = True
+    zone_spans: list[tuple[int, int]] = []
+
+    while i < n:
+        c = pcb_text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            if c == "\n":
+                line_start = True
+            i += 1
+            continue
+        if (c == "#" and line_start) or c == ";":
+            nl = pcb_text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl + 1
+            line_start = True
+            continue
+        if c == '"':
+            in_str = True
+            line_start = False
+            i += 1
+            continue
+        if c == "\n":
+            line_start = True
+            i += 1
+            continue
+        if c in " \t\r":
+            i += 1
+            continue
+        line_start = False
+        if c == "(":
+            j = i + 1
+            while j < n and pcb_text[j] in " \t\r\n":
+                j += 1
+            k = j
+            while k < n and pcb_text[k] not in ' \t\r\n()"':
+                k += 1
+            if pcb_text[j:k] == "zone":
+                depth = 1
+                p = k
+                s_in = False
+                s_esc = False
+                s_ls = False
+                while p < n and depth > 0:
+                    ch = pcb_text[p]
+                    if s_in:
+                        if s_esc:
+                            s_esc = False
+                        elif ch == "\\":
+                            s_esc = True
+                        elif ch == '"':
+                            s_in = False
+                        if ch == "\n":
+                            s_ls = True
+                        p += 1
+                        continue
+                    if (ch == "#" and s_ls) or ch == ";":
+                        nl = pcb_text.find("\n", p)
+                        if nl == -1:
+                            p = n
+                            break
+                        p = nl + 1
+                        s_ls = True
+                        continue
+                    if ch == '"':
+                        s_in = True
+                        s_ls = False
+                    elif ch == "\n":
+                        s_ls = True
+                    elif ch not in " \t\r":
+                        s_ls = False
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                    p += 1
+                if depth == 0:
+                    zone_spans.append((i, p))
+                    i = p
+                    continue
+        i += 1
+
+    replacements: list[tuple[int, int, str]] = []
+    for s, e in zone_spans:
+        raw = pcb_text[s:e]
+        if "(keepout" in raw:
+            continue
+        new_raw = raw
+        if mode in ("thru_hole_only", "tighten_spokes"):
+            new_raw = re.sub(r"\(connect_pads\s+thru_hole_only\b", "(connect_pads", new_raw)
+        if mode == "tighten_spokes":
+            new_raw = re.sub(
+                r"\(thermal_gap\s+([0-9.]+)\)",
+                lambda m: "(thermal_gap 0.25)" if float(m.group(1)) > 0.30 else m.group(0),
+                new_raw,
+            )
+            new_raw = re.sub(
+                r"\(thermal_bridge_width\s+([0-9.]+)\)",
+                lambda m: "(thermal_bridge_width 0.25)" if float(m.group(1)) > 0.30 else m.group(0),
+                new_raw,
+            )
+        if mode == "solid":
+            new_raw = re.sub(r"\(connect_pads\s+(?:thru_hole_only|no)\b", "(connect_pads yes", new_raw)
+            new_raw = re.sub(r"\(connect_pads(\s*\(clearance\b)", r"(connect_pads yes\1", new_raw)
+        if new_raw != raw:
+            replacements.append((s, e, new_raw))
+
+    if not replacements:
+        return pcb_text, 0
+    out = pcb_text
+    for s, e, new_raw in reversed(replacements):
+        out = out[:s] + new_raw + out[e:]
+    return out, len(replacements)
+
+
+def _tracemaker_supports_soft_zones(tracemaker_bin: str) -> bool:
+    if tracemaker_bin in _TRACEMAKER_SOFT_ZONES_CACHE:
+        return _TRACEMAKER_SOFT_ZONES_CACHE[tracemaker_bin]
+    rc, so, se, timed_out = run_subprocess([tracemaker_bin, "route", "--help"], timeout=10)
+    supported = (not timed_out) and (rc == 0) and ("--soft-zones" in f"{so}\n{se}")
+    _TRACEMAKER_SOFT_ZONES_CACHE[tracemaker_bin] = supported
+    return supported
+
+
 def run_subprocess_with_stagnation(
     cmd: list[str],
     *,
@@ -631,33 +924,109 @@ def run_subprocess_with_stagnation(
     last_progress = t0
     best_opens: int | None = None
     best_routed: int | None = None
-    last_line_sig = ""
+    best_expansions: int | None = None
+    best_searches: int | None = None
+    best_nets: int | None = None
+    best_pass: int | None = None
+    best_ripups: int | None = None
+    seen_action_sigs: set[str] = set()
     last_file_stat: tuple[int, int] | None = None
     timed_out = False
     stagnated = False
 
     def _check_progress_text(chunk: str) -> bool:
-        nonlocal best_opens, best_routed, last_line_sig
+        nonlocal best_opens, best_routed, best_expansions, best_searches
+        nonlocal best_nets, best_pass, best_ripups
         progressed = False
-        for line in chunk.splitlines():
-            s = line.strip()
+        for raw_line in chunk.splitlines():
+            s = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
             if not s:
                 continue
-            m_open = re.search(r"(?:unrouted|opens|remaining|unconnected)\s*[:=]\s*(\d+)", s, re.I)
-            m_routed = re.search(r"(?:routed|completed|connected)\s*[:=]\s*(\d+)", s, re.I)
+            # Explicit zero-progress heartbeat/summary lines NEVER count as forward progress!
+            if _ZERO_PROGRESS_RE.search(s):
+                continue
+
+            matched_counter = False
+
+            # Decreasing counter: unrouted / opens / remaining / unconnected
+            m_open = re.search(r"\b(?:unrouted|opens|remaining|unconnected)\b\s*[:=\s]\s*(\d+)", s, re.I)
             if m_open:
+                matched_counter = True
                 val = int(m_open.group(1))
-                if best_opens is None or val < best_opens:
+                if best_opens is None:
+                    best_opens = val
+                    if val == 0:
+                        progressed = True
+                elif val < best_opens:
                     best_opens = val
                     progressed = True
-            elif m_routed:
-                val = int(m_routed.group(1))
-                if best_routed is None or val > best_routed:
+
+            # Increasing counter: expansions (> 0)
+            m_exp = re.search(r"\b(\d+)\s+expansions?\b|\bexpansions?\b\s*[:=]\s*(\d+)", s, re.I)
+            if m_exp:
+                matched_counter = True
+                val = int(m_exp.group(1) or m_exp.group(2))
+                if val > 0 and (best_expansions is None or val > best_expansions):
+                    best_expansions = val
+                    progressed = True
+
+            # Increasing counter: searches (> 0)
+            m_srch = re.search(r"\bsearches?\b\s*[:=]\s*(\d+)|\b(\d+)\s+searches?\b", s, re.I)
+            if m_srch:
+                matched_counter = True
+                val = int(m_srch.group(1) or m_srch.group(2))
+                if val > 0 and (best_searches is None or val > best_searches):
+                    best_searches = val
+                    progressed = True
+
+            # Increasing counter: routed / completed / connected / successful (> 0)
+            m_routed = re.search(
+                r"\b(?:routed|completed|connected|successful)\b\s*[:=\s]\s*(\d+)"
+                r"|\b(\d+)\s*/\s*\d+\s+(?:nets?|pads?|connections?)\b",
+                s,
+                re.I,
+            )
+            if m_routed:
+                matched_counter = True
+                val = int(m_routed.group(1) or m_routed.group(2))
+                if val > 0 and (best_routed is None or val > best_routed):
                     best_routed = val
                     progressed = True
-            elif s != last_line_sig:
-                last_line_sig = s
-                progressed = True
+
+            # Increasing counter: net index / nets (> 0)
+            m_nets = re.search(r"\bnets?\b\s*[:=#\s]\s*(\d+)", s, re.I)
+            if m_nets:
+                matched_counter = True
+                val = int(m_nets.group(1))
+                if val > 0 and (best_nets is None or val > best_nets):
+                    best_nets = val
+                    progressed = True
+
+            # Increasing counter: pass / round / iteration (> 0)
+            m_pass = re.search(r"\b(?:pass|round|iteration)\b\s*[:=#\s]\s*(\d+)", s, re.I)
+            if m_pass:
+                matched_counter = True
+                val = int(m_pass.group(1))
+                if val > 0 and (best_pass is None or val > best_pass):
+                    best_pass = val
+                    progressed = True
+
+            # Increasing counter: ripup / rips (> 0)
+            m_rip = re.search(r"\b(?:ripups?|rips?)\b\s*[:=\s]\s*(\d+)", s, re.I)
+            if m_rip:
+                matched_counter = True
+                val = int(m_rip.group(1))
+                if val > 0 and (best_ripups is None or val > best_ripups):
+                    best_ripups = val
+                    progressed = True
+
+            # Deduplicated positive routing-action signature (stripped of timestamps/elapsed-time noise).
+            # Alternating heartbeat lines repeat inside `seen_action_sigs` and NEVER reset stagnation!
+            if not matched_counter and _ACTION_PROGRESS_RE.search(s) and not _ACTION_IGNORE_RE.search(s):
+                norm_sig = re.sub(r"\s+", " ", _TIME_NOISE_RE.sub("", s)).strip().lower()
+                if norm_sig and norm_sig not in seen_action_sigs and len(seen_action_sigs) < 4096:
+                    seen_action_sigs.add(norm_sig)
+                    progressed = True
         return progressed
 
     try:
@@ -1237,12 +1606,19 @@ def _compare_drc_pair(best_drc: dict[str, Any], cand_drc: dict[str, Any]) -> dic
     added_types = sorted(t for t, cnt in c_types.items() if cnt > b_types.get(t, 0))
     critical = {"shorting_items", "clearance", "solder_mask_bridge", "malformed_outline", "unconnected_items"}
     added_crit = sorted(t for t in added_types if t in critical)
-    b_trunc = bool((best_drc.get("truncation") or {}).get("possibly_truncated"))
-    c_trunc = bool((cand_drc.get("truncation") or {}).get("possibly_truncated"))
-    unresolved = sorted(
-        set((best_drc.get("truncation") or {}).get("capped_types") or [])
-        | set((cand_drc.get("truncation") or {}).get("capped_types") or [])
-    )
+    b_tr_obj = best_drc.get("truncation") or {}
+    c_tr_obj = cand_drc.get("truncation") or {}
+    if "blocking_capped_types" in b_tr_obj or "blocking_capped_types" in c_tr_obj:
+        b_capped = list(b_tr_obj.get("blocking_capped_types") or [])
+        c_capped = list(c_tr_obj.get("blocking_capped_types") or [])
+        b_trunc = bool(b_capped)
+        c_trunc = bool(c_capped)
+    else:
+        b_capped = list(b_tr_obj.get("capped_types") or [])
+        c_capped = list(c_tr_obj.get("capped_types") or [])
+        b_trunc = bool(b_tr_obj.get("possibly_truncated"))
+        c_trunc = bool(c_tr_obj.get("possibly_truncated"))
+    unresolved = sorted(set(b_capped) | set(c_capped))
     if added_types or (cand_drc.get("drc_errors") or 0) > (best_drc.get("drc_errors") or 0):
         no_new: bool | str = False
     elif isinstance(c_raw, dict) and all(c_raw.get(key) == [] for key in ("violations", "unconnected_items", "schematic_parity")):
@@ -1405,7 +1781,9 @@ def run_kicad_drc(
         ),
         "truncation": {
             "possibly_truncated": bool(trunc.get("possibly_truncated")),
+            "blocking_possibly_truncated": bool(trunc.get("blocking_capped_types")),
             "capped_types": list(trunc.get("capped_types") or []),
+            "blocking_capped_types": list(trunc.get("blocking_capped_types") or []),
             "unconnected_possibly_truncated": bool(trunc.get("unconnected_possibly_truncated")),
         },
         "_raw_drc": data,
@@ -1678,6 +2056,56 @@ def _diff_vippo_contacts(base_sig: dict[str, Any], cand_sig: dict[str, Any]) -> 
     return delta, []
 
 
+def _extract_copper_zone_net_names(pcb_path: Path | None) -> set[str]:
+    """Return normalized net names of all non-keepout copper zones declared in `pcb_path`."""
+    if pcb_path is None or not pcb_path.exists():
+        return set()
+    try:
+        txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    zone_nets: set[str] = set()
+    for m in re.finditer(r"\(zone\b", txt):
+        chunk = txt[m.start() : m.start() + 360]
+        if "(keepout" in chunk:
+            continue
+        m_nn = re.search(r'\(net_name\s+"([^"]+)"\)', chunk)
+        if m_nn and m_nn.group(1).strip():
+            zone_nets.add(m_nn.group(1).strip().lstrip("/"))
+            continue
+        m_n = re.search(r'\(net\s+"([^"]+)"\)', chunk)
+        if m_n and m_n.group(1).strip():
+            zone_nets.add(m_n.group(1).strip().lstrip("/"))
+    return zone_nets
+
+
+def _is_zone_pour_split_only_diff(
+    diff: dict[str, Any],
+    best_drc: dict[str, Any],
+    cand_drc: dict[str, Any],
+    zone_nets: set[str],
+) -> bool:
+    """True when the ONLY DRC diff is regressed opens on copper-zone nets (outer pour split by routing)
+    while total opens dropped substantially (>= 50%) and zero actual DRC errors were introduced.
+    """
+    if diff.get("no_new_violations") is not False:
+        return False
+    if set(diff.get("added_types") or []) != {"unconnected_items"}:
+        return False
+    if set(diff.get("added_critical_types") or []) != {"unconnected_items"}:
+        return False
+    if int(cand_drc.get("drc_errors") or 0) > int(best_drc.get("drc_errors") or 0):
+        return False
+    b_unc = int(best_drc.get("unconnected_count") or 0)
+    c_unc = int(cand_drc.get("unconnected_count") or 0)
+    if b_unc <= 0 or c_unc >= b_unc or c_unc > 0.50 * b_unc:
+        return False
+    reg = diff.get("regressed_open_nets") or {}
+    if not reg or not zone_nets:
+        return False
+    return all(net.strip().lstrip("/") in zone_nets for net in reg.keys())
+
+
 def _accept_candidate(
     cand_drc: dict[str, Any],
     best_drc: dict[str, Any],
@@ -1716,6 +2144,9 @@ def _accept_candidate(
     # Multiset violation diff & KiCad 199/499 saturation guard (prevents track_width->shorting_items swap & 499->499 blind acceptance!)
     diff = _compare_drc_pair(best_drc, cand_drc)
     no_new = diff["no_new_violations"]
+    zone_nets_ctx = _extract_copper_zone_net_names(cand_pcb_path or base_pcb_path)
+    if no_new is False and _is_zone_pour_split_only_diff(diff, best_drc, cand_drc, zone_nets_ctx):
+        no_new = True
     if no_new is False:
         crit = diff.get("added_critical_types") or []
         atypes = diff.get("added_types") or []
@@ -1728,7 +2159,13 @@ def _accept_candidate(
                 f"Rejected new DRC violation(s) detected by multiset diff (added_count={diff.get('added_count')}, added_types={atypes}, added_critical={crit})"
             )
     elif no_new is not True:
-        capped = diff.get("unresolved_truncated_types") or (cand_drc.get("truncation") or {}).get("capped_types") or []
+        tr_obj = cand_drc.get("truncation") or {}
+        capped = (
+            diff.get("unresolved_truncated_types")
+            or tr_obj.get("blocking_capped_types")
+            or tr_obj.get("capped_types")
+            or []
+        )
         reasons.append(
             f"Rejected unproven candidate: DRC saturation prevents proving no_new_violations (capped_types={capped})"
         )
@@ -1760,6 +2197,278 @@ def _accept_candidate(
             return True, []
         return False, ["No strict improvement in unconnected items or DRC errors"]
     return True, []
+
+
+def _repair_candidate_before_acceptance(
+    eval_pcb: Path,
+    cand_sig: dict[str, Any],
+    cand_drc: dict[str, Any],
+    best_drc: dict[str, Any],
+    base_sig: dict[str, Any],
+    *,
+    ra: Any,
+    kicad_cli: str,
+    kicad_py: str | None,
+    work_dir: Path,
+    tag: str,
+    timeout: int,
+    allow_vippo: bool,
+    allowed_layers: list[str] | None,
+    stage: str,
+    info_dict: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Pre-acceptance scratch repairs: off-pad VIPPO nudging + benign `starved_thermal` zone repair.
+
+    Operates strictly on the isolated scratch `eval_pcb` and ALWAYS re-runs full KiCad DRC
+    (with `--refill-zones`) and structural signature verification before `_accept_candidate()`.
+    """
+    if not cand_drc.get("ok") or not best_drc.get("ok"):
+        return cand_sig, cand_drc
+
+    prev_unc = int(best_drc.get("unconnected_count") or 0)
+    cand_unc = int(cand_drc.get("unconnected_count") or 0)
+    reduced_opens = cand_unc < prev_unc
+    substantial_reduction = (
+        reduced_opens
+        if stage == "stage1"
+        else (prev_unc > 0 and (cand_unc <= 10 or (prev_unc - cand_unc) >= 0.50 * prev_unc))
+    )
+
+    # 1. Automatic Off-Pad VIPPO Nudger when candidate substantially reduces opens & introduces VIPPOs
+    new_v_cnt, _ = _diff_vippo_contacts(base_sig, cand_sig)
+    has_new_vippos = (new_v_cnt > 0) or (int(cand_sig.get("vippo_count") or 0) > int(base_sig.get("vippo_count") or 0))
+    if (
+        (not allow_vippo)
+        and substantial_reduction
+        and has_new_vippos
+        and ra is not None
+        and hasattr(ra, "nudge_vippos_off_pads")
+    ):
+        try:
+            rules = ra._extract_design_rules(eval_pcb) if hasattr(ra, "_extract_design_rules") else {}
+            clr_mm = max(0.20, float(rules.get("clearance_mm", 0.20)))
+            nudge_res = ra.nudge_vippos_off_pads(
+                eval_pcb.read_text(encoding="utf-8"),
+                clearance_mm=clr_mm,
+                rules=rules,
+                allowed_layers=allowed_layers,
+            )
+            vippo_rep_meta: dict[str, Any] = {
+                "attempted": True,
+                "vippos_detected": int(nudge_res.get("vippos_detected", 0)),
+                "vippos_repaired": int(nudge_res.get("vippos_repaired", 0)),
+                "vippos_remaining": int(nudge_res.get("vippos_remaining", 0)),
+                "applied": False,
+            }
+            if nudge_res.get("ok") and nudge_res.get("vippos_repaired", 0) > 0:
+                rep_dir = work_dir / f"vippo_repair_{tag}"
+                rep_pcb, _, _ = _mirror_project_dir(eval_pcb, rep_dir)
+                rep_pcb.write_text(nudge_res["pcb_text"], encoding="utf-8")
+                rep_sig = extract_board_signature(rep_pcb)
+                rep_drc = run_kicad_drc(
+                    kicad_cli,
+                    rep_pcb,
+                    work_dir / f"drc_vippo_repair_{tag}.json",
+                    timeout=min(180, timeout),
+                    kicad_python=kicad_py,
+                )
+                vippo_rep_meta["post_repair_vippo_count"] = rep_sig.get("vippo_count")
+                vippo_rep_meta["post_repair_drc_errors"] = rep_drc.get("drc_errors")
+                vippo_rep_meta["post_repair_unconnected"] = rep_drc.get("unconnected_count")
+                if (
+                    rep_drc.get("ok")
+                    and rep_sig.get("ok")
+                    and int(rep_sig.get("vippo_count") or 0) < int(cand_sig.get("vippo_count") or 0)
+                    and int(rep_drc.get("unconnected_count") or 0) <= cand_unc + max(2, int(0.05 * max(prev_unc, 1)))
+                ):
+                    shutil.copy2(rep_pcb, eval_pcb)
+                    cand_sig = rep_sig
+                    cand_drc = rep_drc
+                    cand_unc = int(cand_drc.get("unconnected_count") or 0)
+                    vippo_rep_meta["applied"] = True
+            info_dict["vippo_repair"] = vippo_rep_meta
+        except Exception as exc:
+            info_dict["vippo_repair"] = {"attempted": True, "applied": False, "error": str(exc)}
+
+    # 2. Auto-stitch isolated copper-pour islands & unconnected SMD pads on regressed zone nets!
+    # When `--soft-zones` bulk routing cleanly routes signal nets across outer pours, previously
+    # connected outer-layer plane pours (e.g. GND/PWR) can split into islands that just need
+    # off-pad stitching vias down to the inner plane.
+    if cand_drc.get("ok") and cand_unc < prev_unc and ra is not None:
+        diff_z = _compare_drc_pair(best_drc, cand_drc)
+        reg_open_nets = diff_z.get("regressed_open_nets") or {}
+        if reg_open_nets:
+            # Identify which regressed open nets actually own copper zones on this board (generic!)
+            zone_nets_norm = _extract_copper_zone_net_names(eval_pcb)
+            reg_zone_nets = sorted(
+                net for net in reg_open_nets.keys()
+                if net.strip().lstrip("/") in zone_nets_norm
+            )
+            if reg_zone_nets:
+                zone_stitch_meta: dict[str, Any] = {
+                    "attempted": True,
+                    "regressed_zone_nets": reg_zone_nets,
+                    "opens_before": cand_unc,
+                    "island_vias_added": 0,
+                    "pad_fanout_vias_added": 0,
+                    "applied": False,
+                }
+                try:
+                    rules_z = ra._extract_design_rules(eval_pcb) if hasattr(ra, "_extract_design_rules") else {}
+                    clr_z = max(0.20, float(rules_z.get("clearance_mm", 0.20)))
+                    # Substep 2a: Refill zones and stitch isolated copper-pour islands
+                    if hasattr(ra, "stitch_isolated_islands"):
+                        st_dir = work_dir / f"zone_stitch_{tag}"
+                        st_pcb, _, _ = _mirror_project_dir(eval_pcb, st_dir)
+                        st_ref = refill_and_save_zones(
+                            kicad_cli, kicad_py, st_pcb, work_dir / f"zone_stitch_ref_{tag}", timeout=min(180, timeout)
+                        )
+                        if st_ref.get("ok"):
+                            st_res = ra.stitch_isolated_islands(st_pcb, stitch_nets=reg_zone_nets, out_pcb=st_pcb)
+                            if int(st_res.get("vias_added") or 0) > 0:
+                                st_sig = extract_board_signature(st_pcb)
+                                st_drc = run_kicad_drc(
+                                    kicad_cli,
+                                    st_pcb,
+                                    work_dir / f"drc_zone_stitch_{tag}.json",
+                                    timeout=min(180, timeout),
+                                    kicad_python=kicad_py,
+                                )
+                                st_err_ok = (
+                                    int(st_drc.get("drc_errors") or 0) <= int(cand_drc.get("drc_errors") or 0)
+                                    or set((_compare_drc_pair(cand_drc, st_drc).get("added_types") or [])) <= {"starved_thermal", "unconnected_items"}
+                                )
+                                if (
+                                    st_drc.get("ok")
+                                    and st_sig.get("ok")
+                                    and int(st_drc.get("unconnected_count") or 0) < cand_unc
+                                    and st_err_ok
+                                    and (allow_vippo or int(st_sig.get("vippo_count") or 0) <= int(cand_sig.get("vippo_count") or 0))
+                                ):
+                                    shutil.copy2(st_pcb, eval_pcb)
+                                    cand_sig = st_sig
+                                    cand_drc = st_drc
+                                    cand_unc = int(cand_drc.get("unconnected_count") or 0)
+                                    zone_stitch_meta["island_vias_added"] = int(st_res.get("vias_added") or 0)
+                                    zone_stitch_meta["applied"] = True
+
+                    # Substep 2b: Drop off-pad plane-stitch vias for any remaining unconnected SMD pads on reg_zone_nets
+                    if hasattr(ra, "fanout_unconnected_zone_pads"):
+                        raw_unc = (cand_drc.get("_raw_drc") or {}).get("unconnected_items") or []
+                        reg_zn_set = {n.strip().lstrip("/") for n in reg_zone_nets}
+                        unc_pad_coords: list[tuple[str, float, float]] = []
+                        for u_item in raw_unc:
+                            if not isinstance(u_item, dict):
+                                continue
+                            unet = _extract_unconnected_net_name(u_item)
+                            if unet.strip().lstrip("/") not in reg_zn_set:
+                                continue
+                            for sub in u_item.get("items") or []:
+                                if not isinstance(sub, dict):
+                                    continue
+                                pos = sub.get("pos")
+                                if isinstance(pos, dict) and "x" in pos and "y" in pos:
+                                    try:
+                                        unc_pad_coords.append((unet, float(pos["x"]), float(pos["y"])))
+                                    except (TypeError, ValueError):
+                                        pass
+                        # Also expand Zone [NET] (0.3, 0.3) anchors into exact isolated SMD pad coordinates!
+                        for blk in _unrouted_blockers(eval_pcb, cand_drc):
+                            bnet = str(blk.get("net") or "")
+                            if bnet.strip().lstrip("/") in reg_zn_set and blk.get("x_mm") is not None and blk.get("y_mm") is not None:
+                                unc_pad_coords.append((bnet, float(blk["x_mm"]), float(blk["y_mm"])))
+                        if unc_pad_coords:
+                            fo_res = ra.fanout_unconnected_zone_pads(
+                                eval_pcb.read_text(encoding="utf-8"),
+                                unc_pad_coords,
+                                clearance_mm=clr_z,
+                                rules=rules_z,
+                                allowed_layers=allowed_layers,
+                            )
+                            if fo_res.get("ok") and int(fo_res.get("vias_added") or 0) > 0:
+                                fo_dir = work_dir / f"zone_fanout_{tag}"
+                                fo_pcb, _, _ = _mirror_project_dir(eval_pcb, fo_dir)
+                                fo_pcb.write_text(fo_res["pcb_text"], encoding="utf-8")
+                                fo_sig = extract_board_signature(fo_pcb)
+                                fo_drc = run_kicad_drc(
+                                    kicad_cli,
+                                    fo_pcb,
+                                    work_dir / f"drc_zone_fanout_{tag}.json",
+                                    timeout=min(180, timeout),
+                                    kicad_python=kicad_py,
+                                )
+                                fo_err_ok = (
+                                    int(fo_drc.get("drc_errors") or 0) <= int(cand_drc.get("drc_errors") or 0)
+                                    or set((_compare_drc_pair(cand_drc, fo_drc).get("added_types") or [])) <= {"starved_thermal", "unconnected_items"}
+                                )
+                                if (
+                                    fo_drc.get("ok")
+                                    and fo_sig.get("ok")
+                                    and int(fo_drc.get("unconnected_count") or 0) < cand_unc
+                                    and fo_err_ok
+                                    and (allow_vippo or int(fo_sig.get("vippo_count") or 0) <= int(cand_sig.get("vippo_count") or 0))
+                                ):
+                                    shutil.copy2(fo_pcb, eval_pcb)
+                                    cand_sig = fo_sig
+                                    cand_drc = fo_drc
+                                    cand_unc = int(cand_drc.get("unconnected_count") or 0)
+                                    zone_stitch_meta["pad_fanout_vias_added"] = int(fo_res.get("vias_added") or 0)
+                                    zone_stitch_meta["applied"] = True
+                    zone_stitch_meta["opens_after"] = cand_unc
+                    info_dict["zone_stitch_repair"] = zone_stitch_meta
+                except Exception as exc:
+                    zone_stitch_meta["error"] = str(exc)
+                    info_dict["zone_stitch_repair"] = zone_stitch_meta
+
+    # 3. Progressive thermal-zone repair if candidate reduced opens and `starved_thermal` is the only error delta
+    if cand_drc.get("ok") and cand_unc < prev_unc:
+        diff = _compare_drc_pair(best_drc, cand_drc)
+        added_types = set(diff.get("added_types") or [])
+        non_unc_crit = [t for t in (diff.get("added_critical_types") or []) if t != "unconnected_items"]
+        if (
+            diff.get("no_new_violations") is False
+            and "starved_thermal" in added_types
+            and (added_types - {"starved_thermal", "unconnected_items"}) == set()
+            and not non_unc_crit
+        ):
+            orig_txt = eval_pcb.read_text(encoding="utf-8")
+            therm_meta: dict[str, Any] = {"attempted": True, "resolved": False, "modes_tried": []}
+            for mode in ("thru_hole_only", "tighten_spokes", "solid"):
+                patched_txt, mod_cnt = _repair_starved_thermal_zones(orig_txt, mode=mode)
+                if mod_cnt <= 0:
+                    continue
+                therm_meta["modes_tried"].append({"mode": mode, "zones_modified": mod_cnt})
+                t_dir = work_dir / f"thermal_repair_{tag}_{mode}"
+                t_pcb, _, _ = _mirror_project_dir(eval_pcb, t_dir)
+                t_pcb.write_text(patched_txt, encoding="utf-8")
+                t_sig = extract_board_signature(t_pcb)
+                t_drc = run_kicad_drc(
+                    kicad_cli,
+                    t_pcb,
+                    work_dir / f"drc_thermal_repair_{tag}_{mode}.json",
+                    timeout=min(180, timeout),
+                    kicad_python=kicad_py,
+                )
+                if not t_drc.get("ok") or not t_sig.get("ok"):
+                    continue
+                t_diff = _compare_drc_pair(best_drc, t_drc)
+                t_added = set(t_diff.get("added_types") or [])
+                if (
+                    "starved_thermal" not in t_added
+                    and int(t_drc.get("drc_errors") or 0) <= int(best_drc.get("drc_errors") or 0)
+                    and int(t_drc.get("unconnected_count") or 0) <= cand_unc
+                ):
+                    shutil.copy2(t_pcb, eval_pcb)
+                    cand_sig = t_sig
+                    cand_drc = t_drc
+                    cand_unc = int(cand_drc.get("unconnected_count") or 0)
+                    therm_meta["resolved"] = True
+                    therm_meta["applied_mode"] = mode
+                    therm_meta["zones_modified"] = mod_cnt
+                    break
+            info_dict["thermal_zone_repair"] = therm_meta
+
+    return cand_sig, cand_drc
 
 
 # ---------------------------------------------------------------------------
@@ -1969,10 +2678,11 @@ def _run_bulk_tracemaker(
     use_relax: bool,
     extra_args: list[str],
     excluded_layers: list[str] | None = None,
+    has_copper_zones: bool = False,
     stagnation_timeout_s: float = 0.0,
 ) -> dict[str, Any]:
-    router_time = max(15, timeout)
-    sub_timeout = router_time + max(25, int(0.25 * router_time))
+    router_time = max(15, int(timeout))
+    sub_timeout = router_time + min(15, max(5, int(0.10 * router_time)))
     cmd = [
         tracemaker_bin,
         "route",
@@ -1991,6 +2701,12 @@ def _run_bulk_tracemaker(
         cmd.append("--keep-vias-off-pads")
     if has_diff_pairs:
         cmd.append("--diff-pairs")
+    if (
+        has_copper_zones
+        and not any(arg.split("=", 1)[0] in ("--soft-zones", "--no-soft-zones") for arg in extra_args)
+        and _tracemaker_supports_soft_zones(tracemaker_bin)
+    ):
+        cmd.append("--soft-zones")
     if use_relax:
         cmd.extend(["--relax", "--relax-late"])
     if excluded_layers and not any(arg.split("=", 1)[0] == "--no-tracks-on" for arg in extra_args):
@@ -2083,7 +2799,7 @@ def _run_bulk_krt(
         }
 
     t0 = time.monotonic()
-    sub_timeout = timeout + max(25, int(0.25 * timeout))
+    sub_timeout = max(15, int(timeout))
     rc, so, se, timed_out, stagnated = run_subprocess_with_stagnation(
         cmd,
         cwd=iso_pcb.parent,
@@ -2169,7 +2885,7 @@ def _run_bulk_freerouting(
         "--router.fanout.enabled=false",
         "--router.optimizer.enabled=false",
     ]
-    sub_timeout = timeout + max(25, int(0.25 * timeout))
+    sub_timeout = max(15, int(timeout))
     rc_fr, so_fr, se_fr, to_fr, stag_fr = run_subprocess_with_stagnation(
         fr_cmd,
         cwd=work_dir,
@@ -2264,7 +2980,7 @@ def run_staged_route(
     critical_nets: list[str],
     diff_pairs: list[tuple[str, str]],
     router: str = "auto",
-    max_passes: int = 2,
+    max_passes: int | None = None,
     timeout: int = 300,
     keep_vias_off_pads: bool = True,
     allow_vippo: bool = False,
@@ -2326,7 +3042,7 @@ def _run_staged_route_impl(
     critical_nets: list[str],
     diff_pairs: list[tuple[str, str]],
     router: str = "auto",
-    max_passes: int = 2,
+    max_passes: int | None = None,
     timeout: int = 300,
     keep_vias_off_pads: bool = True,
     allow_vippo: bool = False,
@@ -2411,7 +3127,7 @@ def _run_staged_route_locked(
     critical_nets: list[str],
     diff_pairs: list[tuple[str, str]],
     router: str,
-    max_passes: int,
+    max_passes: int | None,
     timeout: int,
     keep_vias_off_pads: bool,
     allow_vippo: bool,
@@ -2584,6 +3300,13 @@ def _run_staged_route_locked(
     orig_dru_exists = dru_path.exists()
     orig_dru_sha = sha256_file(dru_path)
 
+    resolved_max_passes = (3 if router == "auto" else 2) if max_passes is None else max(1, int(max_passes))
+    effective_max_passes = (
+        max(resolved_max_passes, len(router_schedule))
+        if (router == "auto" and len(router_schedule) > 1)
+        else resolved_max_passes
+    )
+
     report: dict[str, Any] = {
         "status": "VALIDATION_INCOMPLETE",
         "exit_code": EXIT_VALIDATION_INCOMPLETE,
@@ -2593,7 +3316,7 @@ def _run_staged_route_locked(
         "layers_policy_arg": layers,
         "layer_policy": None,
         "stagnation_timeout_s": stagnation_timeout_s,
-        "max_passes": max_passes,
+        "max_passes": effective_max_passes,
         "timeout_s": timeout,
         "keep_vias_off_pads": keep_vias_off_pads,
         "allow_vippo": allow_vippo,
@@ -2766,6 +3489,9 @@ def _run_staged_route_locked(
             if not standalone_mode and (critical_nets or diff_pairs):
                 s1_dir = work_dir / "stage1_proj"
                 s1_pcb, s1_pro, s1_dru = _mirror_project_dir(iso_pcb, s1_dir)
+                s1_txt_stripped, s1_stripped_cnt = _strip_zone_filled_polygons(s1_pcb.read_text(encoding="utf-8"))
+                if s1_stripped_cnt > 0:
+                    s1_pcb.write_text(s1_txt_stripped, encoding="utf-8")
                 if diff_pairs:
                     from emc_si_gate import parse_board
                     locked_before = parse_board(iso_pcb).locked_track_counts
@@ -2777,6 +3503,8 @@ def _run_staged_route_locked(
                     timeout=timeout,
                     allowed_layers=allowed_layers,
                 )
+                if s1_stripped_cnt > 0:
+                    s1["stripped_filled_polygons"] = s1_stripped_cnt
                 report["stages"]["stage1_critical"] = s1
                 if s1.get("tool_missing"):
                     report["status"] = "TOOL_MISSING"
@@ -2812,6 +3540,23 @@ def _run_staged_route_locked(
                         work_dir / "drc_stage1.json",
                         timeout=min(180, timeout),
                         kicad_python=kicad_py,
+                    )
+                    s1_sig, s1_drc = _repair_candidate_before_acceptance(
+                        eval_pcb,
+                        s1_sig,
+                        s1_drc,
+                        best_drc,
+                        base_sig,
+                        ra=ra,
+                        kicad_cli=kicad_cli,
+                        kicad_py=kicad_py,
+                        work_dir=work_dir,
+                        tag="stage1",
+                        timeout=timeout,
+                        allow_vippo=allow_vippo,
+                        allowed_layers=allowed_layers,
+                        stage="stage1",
+                        info_dict=s1,
                     )
                     s1["drc"] = _public_drc_dict(s1_drc)
                     s1["vippo_count"] = s1_sig.get("vippo_count")
@@ -2976,16 +3721,33 @@ def _run_staged_route_locked(
             backend_idx = 0
 
             if not standalone_mode:
-                for pass_idx in range(1, max(1, max_passes) + 1):
+                t_stage2_start = time.monotonic()
+                has_copper_zones = int(base_sig.get("copper_zone_count") or 0) > 0
+                base_unc_total = int(base_drc.get("unconnected_count") or 0)
+                for pass_idx in range(1, effective_max_passes + 1):
                     if best_drc["ok"] and best_drc["unconnected_count"] == 0 and best_drc["drc_errors"] == 0:
                         break
 
                     p_mirror_dir = work_dir / f"pass_{pass_idx}_proj"
                     p_iso_pcb, p_iso_pro, p_iso_dru = _mirror_project_dir(iso_pcb, p_mirror_dir)
                     shutil.copy2(best_pcb_snap, p_iso_pcb)
+                    stripped_txt, stripped_cnt = _strip_zone_filled_polygons(p_iso_pcb.read_text(encoding="utf-8"))
+                    if stripped_cnt > 0:
+                        p_iso_pcb.write_text(stripped_txt, encoding="utf-8")
                     cand_pcb = work_dir / f"pass_{pass_idx}_out.kicad_pcb"
 
                     use_router = router_schedule[min(backend_idx, len(router_schedule) - 1)]
+                    if len(router_schedule) > 1:
+                        elapsed_s2 = time.monotonic() - t_stage2_start
+                        rem_backends_after = max(0, len(router_schedule) - 1 - backend_idx)
+                        reserve_s = rem_backends_after * min(45.0, 0.25 * float(timeout))
+                        pass_timeout = max(
+                            15,
+                            min(int(timeout), int(max(30.0, float(timeout) - elapsed_s2 - reserve_s))),
+                        )
+                    else:
+                        pass_timeout = max(15, int(timeout))
+
                     if use_router == "tracemaker":
                         assert tracemaker_bin is not None
                         p_info = _run_bulk_tracemaker(
@@ -2993,19 +3755,20 @@ def _run_staged_route_locked(
                             p_iso_pcb,
                             cand_pcb,
                             seed=pass_idx,
-                            timeout=timeout,
+                            timeout=pass_timeout,
                             has_diff_pairs=bool(diff_pairs),
                             keep_vias_off_pads=keep_vias_off_pads,
                             use_relax=(pass_idx >= 2),
                             extra_args=extra_r_args,
                             excluded_layers=excluded_layers,
+                            has_copper_zones=has_copper_zones,
                             stagnation_timeout_s=stagnation_timeout_s,
                         )
                     elif use_router == "krt":
                         p_info = _run_bulk_krt(
                             p_iso_pcb,
                             cand_pcb,
-                            timeout=timeout,
+                            timeout=pass_timeout,
                             allowed_layers=allowed_layers,
                             stagnation_timeout_s=stagnation_timeout_s,
                         )
@@ -3020,10 +3783,13 @@ def _run_staged_route_locked(
                             p_iso_pro,
                             cand_pcb,
                             fr_work,
-                            timeout=timeout,
+                            timeout=pass_timeout,
                             excluded_layers=excluded_layers,
                             stagnation_timeout_s=stagnation_timeout_s,
                         )
+                    p_info["pass_timeout_s"] = pass_timeout
+                    if stripped_cnt > 0:
+                        p_info["stripped_filled_polygons"] = stripped_cnt
 
                     if p_info.get("budget_starved") or p_info.get("expansions") == 0:
                         report["budget_starved"] = True
@@ -3058,6 +3824,23 @@ def _run_staged_route_locked(
                             work_dir / f"drc_pass_{pass_idx}.json",
                             timeout=min(180, timeout),
                             kicad_python=kicad_py,
+                        )
+                        p_sig, p_drc = _repair_candidate_before_acceptance(
+                            eval_pcb,
+                            p_sig,
+                            p_drc,
+                            best_drc,
+                            base_sig,
+                            ra=ra,
+                            kicad_cli=kicad_cli,
+                            kicad_py=kicad_py,
+                            work_dir=work_dir,
+                            tag=f"pass_{pass_idx}",
+                            timeout=timeout,
+                            allow_vippo=allow_vippo,
+                            allowed_layers=allowed_layers,
+                            stage="stage2",
+                            info_dict=p_info,
                         )
                         p_info["drc"] = _public_drc_dict(p_drc)
                         p_info["vippo_count"] = p_sig.get("vippo_count")
@@ -3114,14 +3897,29 @@ def _run_staged_route_locked(
                     else:
                         p_info["accepted"] = False
 
-                    # Stagnation-Aware Multi-Backend Escalation: if stagnated or failed to reduce opens,
-                    # escalate to the next available backend in `router_schedule`!
-                    if (p_info.get("stagnated") or not reduced_opens) and backend_idx + 1 < len(router_schedule):
+                    # Stagnation-Aware Multi-Backend Escalation: escalate to the next available backend
+                    # in `router_schedule` whenever the active backend stagnates, budget-starves, fails
+                    # to reduce opens, OR `tracemaker` leaves > 20% of baseline opens unrouted!
+                    cur_unc_after = int(best_drc.get("unconnected_count") or 0)
+                    tracemaker_insufficient = (
+                        use_router == "tracemaker"
+                        and base_unc_total > 0
+                        and cur_unc_after > 0.20 * base_unc_total
+                    )
+                    if (
+                        p_info.get("stagnated")
+                        or p_info.get("budget_starved")
+                        or not reduced_opens
+                        or tracemaker_insufficient
+                    ) and backend_idx + 1 < len(router_schedule):
                         backend_idx += 1
                         p_info["escalated_to"] = router_schedule[backend_idx]
+                        if tracemaker_insufficient and reduced_opens:
+                            p_info["escalation_reason"] = (
+                                f"tracemaker left {cur_unc_after}/{base_unc_total} opens (>20% of baseline)"
+                            )
                         # Reset 2-strike counter when switching to a fresh backend so it gets a clean shot
-                        if p_info.get("stagnated"):
-                            consecutive_same_terms = 0
+                        consecutive_same_terms = 0
 
                     pass_history.append(p_info)
 
@@ -3446,8 +4244,13 @@ def _run_staged_route_locked(
                 return EXIT_VALIDATION_INCOMPLETE, report
 
             final_diff = _compare_drc_pair(base_drc, final_drc)
+            final_no_new = final_diff["no_new_violations"]
+            if final_no_new is False and _is_zone_pour_split_only_diff(
+                final_diff, base_drc, final_drc, _extract_copper_zone_net_names(iso_pcb)
+            ):
+                final_no_new = True
             report["stages"]["stage4_audit"]["drc_diff_vs_baseline"] = {
-                "no_new_violations": final_diff["no_new_violations"],
+                "no_new_violations": final_no_new,
                 "added_count": final_diff["added_count"],
                 "removed_count": final_diff["removed_count"],
                 "added_types": final_diff["added_types"],
@@ -3455,7 +4258,7 @@ def _run_staged_route_locked(
                 "unresolved_truncated_types": final_diff["unresolved_truncated_types"],
             }
             if (
-                final_diff["no_new_violations"] is not True
+                final_no_new is not True
                 or final_drc["drc_errors"] > base_drc["drc_errors"]
                 or final_drc["unconnected_count"] > base_drc["unconnected_count"]
             ):
@@ -5063,6 +5866,176 @@ sys.exit(0)
                 "net_count": sig25.get("net_count"),
                 "vippo_move_rejected": not ok25_move,
             })
+
+            # Test 26 (rc2): Pre-silk warning saturation accept + alternating heartbeat stagnation kill +
+            # partial-progress >20% opens escalation (with max_passes=2 decoupled to 3) + VIPPO auto-repair!
+            silk_w_199 = [
+                {"type": "silk_over_copper", "severity": "warning", "description": "Silk over copper", "items": []}
+                for _ in range(199)
+            ]
+            base_silk_drc = {
+                "ok": True,
+                "drc_errors": 0,
+                "unconnected_count": 2,
+                "error_types": {},
+                "truncation": {"possibly_truncated": True, "blocking_possibly_truncated": False, "capped_types": ["silk_over_copper"], "blocking_capped_types": [], "unconnected_possibly_truncated": False},
+                "_raw_drc": {
+                    "violations": silk_w_199,
+                    "unconnected_items": [
+                        {"type": "unconnected_items", "items": [{"description": "Pad 1 [SIG_A] of U1"}]},
+                        {"type": "unconnected_items", "items": [{"description": "Pad 2 [SIG_A] of U2"}]},
+                    ],
+                    "schematic_parity": [],
+                },
+            }
+            cand_silk_drc = {
+                "ok": True,
+                "drc_errors": 0,
+                "unconnected_count": 1,
+                "error_types": {},
+                "truncation": {"possibly_truncated": True, "blocking_possibly_truncated": False, "capped_types": ["silk_over_copper"], "blocking_capped_types": [], "unconnected_possibly_truncated": False},
+                "_raw_drc": {
+                    "violations": silk_w_199,
+                    "unconnected_items": [
+                        {"type": "unconnected_items", "items": [{"description": "Pad 1 [SIG_A] of U1"}]},
+                    ],
+                    "schematic_parity": [],
+                },
+            }
+            ok26_silk, rej26_silk = _accept_candidate(
+                cand_silk_drc, base_silk_drc, sig_dummy, sig_dummy, allow_vippo=False, require_strict_improvement=True
+            )
+
+            # Alternating heartbeat/timestamp + 0 expansions script MUST trigger stagnated=True!
+            mock_heartbeat_spin = bin_dir / "mock_heartbeat_spin"
+            _write_exec(
+                mock_heartbeat_spin,
+                f"""#!{sys.executable}
+import sys, time
+i = 0
+while True:
+    i += 1
+    if i % 2 == 0:
+        print(f"[00:{{i:02d}}] searches: 0 ok (0 expansions) elapsed {{i * 0.1:.1f}}s", flush=True)
+    else:
+        print(f"heartbeat tick {{i * 0.1:.1f}}s waiting...", flush=True)
+    time.sleep(0.08)
+""",
+            )
+            rc26_hb, _, _, to26_hb, stag26_hb = run_subprocess_with_stagnation(
+                [str(mock_heartbeat_spin)],
+                timeout=5,
+                stagnation_timeout_s=0.5,
+            )
+
+            # Zone fill strip verification
+            z_stripped, z_strip_cnt = _strip_zone_filled_polygons(pcb24.read_text(encoding="utf-8"))
+            z_strip_ok = (z_strip_cnt == 2) and ("(filled_polygon" not in z_stripped) and (z_stripped.count("(") == z_stripped.count(")"))
+
+            # Partial progress (>20% opens remaining) under --router auto --max-passes 2 still escalates all 3 tiers + VIPPO auto-repair!
+            mock_tm_partial = bin_dir / "mock_tm_partial"
+            _write_exec(
+                mock_tm_partial,
+                f"""#!{sys.executable}
+import re, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args and args[0] == "return-paths":
+    sys.exit(0)
+if "--help" in args:
+    print("Usage: tracemaker route [--soft-zones] [--keep-vias-off-pads] board")
+    sys.exit(0)
+in_pcb = Path(args[1])
+out_pcb = Path(args[args.index("--output") + 1])
+txt = in_pcb.read_text(encoding="utf-8")
+assert "(filled_polygon" not in txt, "Pre-filled zone polygons must be stripped before bulk router!"
+assert "--soft-zones" in args, f"Expected --soft-zones when supported: {{args}}"
+# Route only 1 of 5 opens (leaving 4/5 = 80% > 20%)
+txt = re.sub(r"MOCK_UNCONNECTED=[A-Za-z0-9_,/:-]*", "MOCK_UNCONNECTED=N1:1,N2:1,N3:1,N4:1", txt)
+out_pcb.write_text(txt, encoding="utf-8")
+print("500 expansions")
+sys.exit(0)
+""",
+            )
+            mock_krt_vippo = bin_dir / "mock_krt_vippo"
+            _write_exec(
+                mock_krt_vippo,
+                f"""#!{sys.executable}
+import re, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--help" in args:
+    print("usage: route.py [--output OUT] [--escalation {{off,board,fab}}] [--layers ...]")
+    sys.exit(0)
+txt = Path(args[0]).read_text(encoding="utf-8")
+# Route all 5 opens, but drop a VIPPO right on top of U1.1 at (10, 10)!
+txt = re.sub(r"MOCK_UNCONNECTED=[A-Za-z0-9_,/:-]*", "MOCK_UNCONNECTED=", txt)
+txt = txt.replace(
+    '  (zone ',
+    '  (via (at 10 10) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net 1))\\n'
+    '  (segment (start 10 10) (end 20 10) (width 0.2) (layer "B.Cu") (net 1))\\n'
+    '  (zone '
+)
+Path(args[args.index("--output") + 1]).write_text(txt, encoding="utf-8")
+sys.exit(0)
+""",
+            )
+            t26 = td / "t26_rc2"
+            t26.mkdir()
+            pcb26 = t26 / "rc2_board.kicad_pcb"
+            pcb26.write_text(
+                '(kicad_pcb (version 20241229) ; MOCK_UNCONNECTED=N1:1,N2:1,N3:1,N4:1,N5:1\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "SIG_A") (net 2 "GND")\n'
+                '  (footprint "Generic:FP" (layer "F.Cu") (at 10 10)\n'
+                '    (property "Reference" "U1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG_A"))\n'
+                '  )\n'
+                '  (zone (net 2) (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n'
+                '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (t26 / "rc2_board.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            os.environ["PCB_KICAD_CLI"] = str(mock_kicad)
+            os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_partial)
+            os.environ["PCB_KRT_CMD"] = str(mock_krt_vippo)
+            rc26, rep26 = run_staged_route(
+                pcb26,
+                critical_nets=[],
+                diff_pairs=[],
+                router="auto",
+                max_passes=2,
+                timeout=30,
+            )
+            passes26 = rep26.get("stages", {}).get("stage2_bulk_passes") or []
+            p26_krt = passes26[1] if len(passes26) >= 2 else {}
+            tests.append({
+                "name": "rc2_presilk_accept_heartbeat_stagnation_partial_escalate_vippo_repair",
+                "passed": (
+                    ok26_silk is True
+                    and rc26_hb == 124
+                    and to26_hb is True
+                    and stag26_hb is True
+                    and z_strip_ok is True
+                    and rc26 == EXIT_PASS
+                    and rep26.get("max_passes") == 3
+                    and len(passes26) == 2
+                    and passes26[0].get("escalated_to") == "krt"
+                    and p26_krt.get("accepted") is True
+                    and (p26_krt.get("vippo_repair") or {}).get("vippos_repaired") == 1
+                    and (p26_krt.get("vippo_repair") or {}).get("vippos_remaining") == 0
+                    and p26_krt.get("vippo_count") == 0
+                ),
+                "ok26_silk": ok26_silk,
+                "stag26_hb": stag26_hb,
+                "z_strip_ok": z_strip_ok,
+                "rc26": rc26,
+                "passes26": [{"router": p.get("router"), "escalated_to": p.get("escalated_to"), "accepted": p.get("accepted"), "vippo_repair": p.get("vippo_repair")} for p in passes26],
+            })
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -5149,7 +6122,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--via-bank-near", default="", help="Optional target anchor coordinates 'X,Y' in mm for via-bank placement")
     p.add_argument("--via-bank-between", default="", help="Optional pad pair 'REF1.PIN1,REF2.PIN2' to anchor via-bank at bottleneck between pads")
     p.add_argument("--via-bank-max-a", type=float, default=1.0, help="Maximum current per via in Amps for via-bank sizing (default: 1.0)")
-    p.add_argument("--max-passes", type=int, default=2, help="Maximum bulk routing passes (default: 2)")
+    p.add_argument(
+        "--max-passes",
+        type=int,
+        default=None,
+        help="Maximum bulk routing passes (default: 3 for --router auto, 2 otherwise)",
+    )
     p.add_argument("--timeout", type=int, default=300, help="Per-stage timeout in seconds (default: 300)")
     p.add_argument("--allow-vippo", action="store_true", help="Allow vias on SMD pads (disables default --keep-vias-off-pads)")
     p.add_argument("--router-arg", action="append", default=[], help="Extra flag passed to bulk router (repeatable)")

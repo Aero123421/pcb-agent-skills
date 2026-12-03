@@ -1350,9 +1350,23 @@
     "NO_URLS_PROVIDED": {
       "severity": "error",
       "scope": "part",
-      "meaning": "`fetch_datasheet.py` was invoked without any candidate URLs.",
-      "formula": "len(urls) == 0",
-      "repair_hint": "Pass one or more `--url <https://...>` arguments."
+      "meaning": "`fetch_datasheet.py` was invoked without any candidate URLs or LCSC code.",
+      "formula": "len(urls) == 0 AND not lcsc",
+      "repair_hint": "Pass one or more `--url <https://...>` arguments or a valid `--lcsc C<digits>` code."
+    },
+    "INVALID_LCSC_CODE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`fetch_datasheet.py` received a malformed `--lcsc` part code that does not match `C<digits>`.",
+      "formula": "not re.fullmatch(r'C\\d+', lcsc.upper())",
+      "repair_hint": "Supply a valid LCSC part number formatted as `C<digits>` (e.g. `C165948`) or pass direct `--url` PDF links."
+    },
+    "LCSC_DATASHEET_NOT_FOUND": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "`fetch_datasheet.py` could not resolve any downloadable datasheet PDF URL from the given `--lcsc` code.",
+      "formula": "lcsc_provided AND len(resolved_urls) == 0",
+      "repair_hint": "Verify the LCSC part code exists and pass a direct vendor or distributor `--url <https://...>` PDF link as fallback."
     },
     "MISSING_OUT_PATH": {
       "severity": "error",

@@ -930,12 +930,13 @@ def _write_stream_bytes(stream: Any, data: bytes) -> None:
 
 
 def _extract_spec_path_from_args(args_list: list[str]) -> Path | None:
-    """Extract `--spec` or `--input` JSON file path from passthrough CLI args for ledger threshold tracking."""
+    """Extract JSON spec/intent file path from passthrough CLI args for ledger threshold tracking."""
+    spec_flags = ("--spec", "--input", "--emc-spec", "--intent", "--placement-intent")
     n = len(args_list)
     i = 0
     while i < n:
         tok = args_list[i]
-        if tok in ("--spec", "--input") and i + 1 < n:
+        if tok in spec_flags and i + 1 < n:
             val = args_list[i + 1].strip()
             if val and val.lower().endswith(".json"):
                 p = Path(val).resolve()
@@ -943,7 +944,7 @@ def _extract_spec_path_from_args(args_list: list[str]) -> Path | None:
                     return p
             i += 2
             continue
-        for flag in ("--spec=", "--input="):
+        for flag in tuple(f"{f}=" for f in spec_flags):
             if tok.startswith(flag):
                 val = tok.split("=", 1)[1].strip()
                 if val and val.lower().endswith(".json"):

@@ -997,7 +997,7 @@ def check_intent(
         if isinstance(rail, dict):
             rname = str(rail.get("net") or f"rail_{idx}")
             _require_strict_finite(f"power.rails[{idx}].peak_current_a", rail.get("peak_current_a"), f"Rail '{rname}' peak_current_a", min_val=0.0)
-            _require_strict_finite(f"power.rails[{idx}].nominal_v", rail.get("nominal_v"), f"Rail '{rname}' nominal_v", strictly_positive=True)
+            _require_strict_finite(f"power.rails[{idx}].nominal_v", rail.get("nominal_v"), f"Rail '{rname}' nominal_v", min_val=0.0)
 
     _require_strict_finite("thermal.ambient_max_c", thermal.get("ambient_max_c"), "Thermal ambient_max_c", min_val=-65.0)
     for idx, hs in enumerate(thermal.get("heat_sources") or []):
@@ -1376,6 +1376,14 @@ def self_test() -> dict[str, Any]:
         _write_json_atomic(intent_out, clean_doc)
         rep_ok = check_intent(intent_out, ir_path=ir_out, strict=True)
         assert rep_ok["exit_code"] == 0 and rep_ok["summary"]["todo_count"] == 0, f"Unexpected strict failures: {rep_ok['findings']}"
+
+        # Positive 0V reference/Kelvin return rail (nominal_v == 0.0) must pass under --strict
+        zero_v_doc = json.loads(json.dumps(clean_doc))
+        zero_v_doc["power"]["rails"][0]["nominal_v"] = 0.0
+        zero_v_path = proj / "zero_v.intent.json"
+        _write_json_atomic(zero_v_path, zero_v_doc)
+        rep_zv = check_intent(zero_v_path, ir_path=ir_out, strict=True)
+        assert rep_zv["exit_code"] == 0, f"Expected nominal_v=0.0 to pass strict check: {rep_zv['findings']}"
 
         # Negative 0: String/bool/empty-section bypass must fail under --strict
         bad_type = json.loads(json.dumps(clean_doc))

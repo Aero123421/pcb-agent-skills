@@ -1422,41 +1422,88 @@ def _mitered_parallel_offsets(
     half_pitch: float,
     side_sign: float,
 ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """Compute exact mitered parallel offset polylines (+/- half_pitch) from an octilinear centerline."""
+    """Compute exact mitered parallel offset polylines (+/- half_pitch) from an octilinear centerline.
+
+    Guards against short-segment inner-miter inversions and extreme-angle narrowing so P/N spacing
+    never collapses below `2 * half_pitch` around diagonal 45-deg / 90-deg miter corners.
+    """
     pts = _simplify_collinear_pts(centerline)
     if len(pts) < 2:
         return list(pts), list(pts)
 
     normals: list[tuple[float, float]] = []
+    tangents: list[tuple[float, float]] = []
     for i in range(len(pts) - 1):
         dx = pts[i + 1][0] - pts[i][0]
         dy = pts[i + 1][1] - pts[i][1]
         L = math.hypot(dx, dy)
         if L < 1e-9:
+            tangents.append((1.0, 0.0))
             normals.append((0.0, side_sign))
         else:
-            normals.append((side_sign * (-dy / L), side_sign * (dx / L)))
+            tx, ty = dx / L, dy / L
+            tangents.append((tx, ty))
+            normals.append((side_sign * (-ty), side_sign * tx))
 
-    p_pts: list[tuple[float, float]] = []
-    n_pts: list[tuple[float, float]] = []
-    for i, (wx, wy) in enumerate(pts):
-        if i == 0:
-            mx, my = normals[0]
-        elif i == len(pts) - 1:
-            mx, my = normals[-1]
-        else:
-            n0x, n0y = normals[i - 1]
-            n1x, n1y = normals[i]
-            denom = 1.0 + (n0x * n1x + n0y * n1y)
-            if denom < 0.25:
-                # Guard against extreme turns (should never happen for <=90 deg octilinear paths)
-                mx, my = n1x, n1y
+    def _build_side(sign: float) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        off = sign * half_pitch
+        for i, (wx, wy) in enumerate(pts):
+            if i == 0:
+                nx, ny = normals[0]
+                out.append((wx + off * nx, wy + off * ny))
+            elif i == len(pts) - 1:
+                nx, ny = normals[-1]
+                out.append((wx + off * nx, wy + off * ny))
             else:
-                mx = (n0x + n1x) / denom
-                my = (n0y + n1y) / denom
-        p_pts.append((wx + half_pitch * mx, wy + half_pitch * my))
-        n_pts.append((wx - half_pitch * mx, wy - half_pitch * my))
-    return _simplify_collinear_pts(p_pts), _simplify_collinear_pts(n_pts)
+                n0x, n0y = normals[i - 1]
+                n1x, n1y = normals[i]
+                denom = 1.0 + (n0x * n1x + n0y * n1y)
+                if denom < 0.25:
+                    # Bevel extreme turns cleanly instead of collapsing to a single normal
+                    out.append((wx + off * n0x, wy + off * n0y))
+                    out.append((wx + off * n1x, wy + off * n1y))
+                else:
+                    mx = (n0x + n1x) / denom
+                    my = (n0y + n1y) / denom
+                    out.append((wx + off * mx, wy + off * my))
+
+        # Remove any inner-miter bow-tie inversion where a very short centerline segment
+        # causes consecutive miter vertices to cross past each other.
+        if len(out) == len(pts) and len(out) >= 4:
+            cleaned = list(out)
+            changed = True
+            iters = 0
+            while changed and iters < 8 and len(cleaned) >= 4:
+                changed = False
+                iters += 1
+                for j in range(1, len(cleaned) - 2):
+                    if j >= len(tangents):
+                        break
+                    sdx = cleaned[j + 1][0] - cleaned[j][0]
+                    sdy = cleaned[j + 1][1] - cleaned[j][1]
+                    tx, ty = tangents[j]
+                    if sdx * tx + sdy * ty < -1e-6:
+                        # Intersect incoming offset line (j-1 -> j) with outgoing (j+1 -> j+2)
+                        p1, p2 = cleaned[j - 1], cleaned[j]
+                        p3, p4 = cleaned[j + 1], cleaned[j + 2]
+                        d1x, d1y = p2[0] - p1[0], p2[1] - p1[1]
+                        d2x, d2y = p4[0] - p3[0], p4[1] - p3[1]
+                        det = d1x * d2y - d1y * d2x
+                        if abs(det) > 1e-9:
+                            t = ((p3[0] - p1[0]) * d2y - (p3[1] - p1[1]) * d2x) / det
+                            ix = p1[0] + t * d1x
+                            iy = p1[1] + t * d1y
+                            cleaned[j : j + 2] = [(ix, iy)]
+                        else:
+                            mid = (0.5 * (p2[0] + p3[0]), 0.5 * (p2[1] + p3[1]))
+                            cleaned[j : j + 2] = [mid]
+                        changed = True
+                        break
+            out = cleaned
+        return _simplify_collinear_pts(out)
+
+    return _build_side(1.0), _build_side(-1.0)
 
 
 def _symmetric_45_escape(
@@ -1590,8 +1637,13 @@ def _octilinear_centerline_astar(
     w_mm = max(maxx - minx, grid_step * 4)
     h_mm = max(maxy - miny, grid_step * 4)
     ds = max(grid_step, w_mm / 240.0, h_mm / 240.0)
-    nx = max(4, int(math.ceil(w_mm / ds)) + 1)
-    ny = max(4, int(math.ceil(h_mm / ds)) + 1)
+    # Align grid origin directly to start_xy so the first A* step is strictly octilinear
+    sx_pad = max(1, int(math.ceil((start_xy[0] - minx) / ds)))
+    sy_pad = max(1, int(math.ceil((start_xy[1] - miny) / ds)))
+    minx = start_xy[0] - sx_pad * ds
+    miny = start_xy[1] - sy_pad * ds
+    nx = max(4, int(math.ceil((maxx - minx) / ds)) + 1)
+    ny = max(4, int(math.ceil((maxy - miny) / ds)) + 1)
 
     def _to_grid(xy: tuple[float, float]) -> tuple[int, int]:
         gx = max(0, min(nx - 1, int(round((xy[0] - minx) / ds))))
@@ -1927,12 +1979,16 @@ def _build_aligned_pad_escape(
     half_pitch: float,
     side_sign: float,
     pad_lead: float,
+    min_bypass_lat: float = 0.0,
 ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], tuple[float, float], tuple[float, float]]:
     """Build symmetric DRC-clean 0/45-degree escape from (p_pad, n_pad) along `out_axis`.
 
     Advances both pads along `out_axis` past any longitudinal pad stagger to a shared
     perpendicular launch plane, then symmetrically converges/expands at 45 degrees to
-    exact coupled spacing `2 * half_pitch` around the coupled corridor centerline!
+    exact coupled spacing `2 * half_pitch` around the coupled corridor centerline.
+    When pads are inline/collinear along `out_axis` (`abs(lp - ln) < 2*half_pitch` with
+    longitudinal offset `abs(tp - tn) > 0.15`), routes the trailing pad laterally around
+    the leading pad into its own side lane so P and N never collide or narrow at 45 deg!
     Returns `(p_esc_pts, n_esc_pts, c_coupled_entry, c_corridor_launch)`.
     """
     ax, ay = out_axis
@@ -1944,17 +2000,65 @@ def _build_aligned_pad_escape(
     lp = p_pad[0] * nx + p_pad[1] * ny
     ln = n_pad[0] * nx + n_pad[1] * ny
 
-    # Shared launch plane strictly ahead of BOTH pads (eliminates staggered-pad diagonal clashes!)
-    t_plane = max(tp, tn) + pad_lead
-    l_mid = 0.5 * (lp + ln)
-    lat_sep = abs(lp - ln)
-    # 45-degree symmetric convergence/expansion distance from lat_sep -> 2*half_pitch
-    delta_half = abs(0.5 * lat_sep - half_pitch)
-    t_coupled = t_plane + max(delta_half, 0.10)
-    t_corridor = t_coupled + 0.35
-
     def _to_xy(t_val: float, l_val: float) -> tuple[float, float]:
         return (t_val * ax + l_val * nx, t_val * ay + l_val * ny)
+
+    t_plane = max(tp, tn) + pad_lead
+    l_mid = 0.5 * (lp + ln)
+    lat_sep = lp - ln
+    req_sep = 2.0 * half_pitch
+
+    # Inline / collinear or laterally-overlapping longitudinally-staggered pads (e.g. rotated inline TVS)
+    if lat_sep < req_sep - 1e-4 and abs(tp - tn) > 0.15:
+        bypass_clear = max(req_sep + 0.10, min_bypass_lat)
+        if tp < tn:
+            # P is trailing, N is leading: step P laterally into +side past N's pad, step N into -side
+            l_p_bypass = max(l_mid + half_pitch, ln + bypass_clear)
+            l_n_lane = min(ln, l_mid - half_pitch)
+            delta_p = abs(l_p_bypass - (l_mid + half_pitch))
+            delta_n = abs(l_n_lane - (l_mid - half_pitch))
+            t_coupled = t_plane + max(delta_p, delta_n, half_pitch, 0.15)
+            t_corridor = t_coupled + 0.35
+            p_pts = _simplify_collinear_pts([
+                p_pad,
+                _to_xy(tp, l_p_bypass),
+                _to_xy(t_plane, l_p_bypass),
+                _to_xy(t_coupled, l_mid + half_pitch),
+            ])
+            n_pts = _simplify_collinear_pts([
+                n_pad,
+                _to_xy(tn, l_n_lane),
+                _to_xy(t_plane, l_n_lane),
+                _to_xy(t_coupled, l_mid - half_pitch),
+            ])
+        else:
+            # N is trailing, P is leading: step N laterally into -side past P's pad, step P into +side
+            l_n_bypass = min(l_mid - half_pitch, lp - bypass_clear)
+            l_p_lane = max(lp, l_mid + half_pitch)
+            delta_p = abs(l_p_lane - (l_mid + half_pitch))
+            delta_n = abs(l_n_bypass - (l_mid - half_pitch))
+            t_coupled = t_plane + max(delta_p, delta_n, half_pitch, 0.15)
+            t_corridor = t_coupled + 0.35
+            p_pts = _simplify_collinear_pts([
+                p_pad,
+                _to_xy(tp, l_p_lane),
+                _to_xy(t_plane, l_p_lane),
+                _to_xy(t_coupled, l_mid + half_pitch),
+            ])
+            n_pts = _simplify_collinear_pts([
+                n_pad,
+                _to_xy(tn, l_n_bypass),
+                _to_xy(t_plane, l_n_bypass),
+                _to_xy(t_coupled, l_mid - half_pitch),
+            ])
+        c_coupled = _to_xy(t_coupled, l_mid)
+        c_corridor = _to_xy(t_corridor, l_mid)
+        return p_pts, n_pts, c_coupled, c_corridor
+
+    # Standard well-separated (or tightly side-by-side) pads: advance to launch plane then 45-deg fan/converge
+    delta_half = abs(0.5 * abs(lat_sep) - half_pitch)
+    t_coupled = t_plane + max(delta_half, 0.10)
+    t_corridor = t_coupled + 0.35
 
     p_plane = _to_xy(t_plane, lp)
     n_plane = _to_xy(t_plane, ln)
@@ -2232,12 +2336,21 @@ def route_coupled_diff_chain(
             side_sign = 1.0 if side_dot_0 >= 0.0 else -1.0
 
         pad_lead = min(hop_dist * 0.15, max(0.35, 0.5 * track_width_mm + clearance_mm + 0.15))
+
+        def _wp_pad_bypass_lat(wp_dict: dict[str, Any]) -> float:
+            max_r = 0.35
+            for pd in list(wp_dict.get("p_pads") or []) + list(wp_dict.get("n_pads") or []):
+                sx = float(pd.get("sx", 0.5)) if isinstance(pd, dict) else 0.5
+                sy = float(pd.get("sy", 0.5)) if isinstance(pd, dict) else 0.5
+                max_r = max(max_r, 0.5 * max(sx, sy))
+            return max(2.0 * half_pitch + 0.10, max_r + 0.5 * track_width_mm + clearance_mm + 0.15)
+
         p_esc_0, n_esc_0, c_coupled_0, c_start = _build_aligned_pad_escape(
-            p0, n0, esc_axis_0, half_pitch, side_sign, pad_lead
+            p0, n0, esc_axis_0, half_pitch, side_sign, pad_lead, min_bypass_lat=_wp_pad_bypass_lat(w0)
         )
         # Note: at destination (reversed axis esc_axis_1 = -esc_axis_0), left normal flips sign!
         p_esc_1_rev, n_esc_1_rev, c_coupled_1, c_goal = _build_aligned_pad_escape(
-            p1, n1, esc_axis_1, half_pitch, -side_sign, pad_lead
+            p1, n1, esc_axis_1, half_pitch, -side_sign, pad_lead, min_bypass_lat=_wp_pad_bypass_lat(w1)
         )
 
         # If hop is very short and c_start overshoots c_goal, fall back to direct midpoint join
@@ -4276,14 +4389,31 @@ def stitch_isolated_islands(
                 smd_excl_list.append(p.polygon.buffer(via_foreign_buf, quad_segs=12))
         global_excl = _safe_union([base_global_excl, *smd_excl_list])
 
-        # Foreign copper on ALL spanned layers inflated by max(via_r + clr, 0.5*v_drill + hole_clr)
+        # Fixed foreign copper (segments, arcs, vias) on ALL spanned layers inflated by
+        # max(via_r + clr, 0.5*v_drill + hole_clr). Refillable foreign copper zones (e.g.
+        # inner power planes on In2.Cu) are NOT treated as immovable obstacles because
+        # KiCad automatically clears antipads around through-vias upon zone refill!
         foreign_geoms: list[Any] = []
-        for lyr in cu_layers:
-            for other_net, ocomps in ir.conductors.get(lyr, {}).items():
-                if _net_matches(other_net, net):
-                    continue
-                for oc in ocomps:
-                    foreign_geoms.append(oc.polygon.buffer(via_foreign_buf, quad_segs=8))
+        for seg in getattr(ir, "segments", []):
+            if seg.layer not in cu_layers or _net_matches(seg.net, net):
+                continue
+            foreign_geoms.append(
+                seg.centerline().buffer(max(float(seg.width_mm) * 0.5, 0.05) + via_foreign_buf, cap_style=1, quad_segs=8)
+            )
+        for arc in getattr(ir, "arcs", []):
+            if arc.layer not in cu_layers or _net_matches(arc.net, net):
+                continue
+            pts = getattr(arc, "points", None)
+            if pts and len(pts) >= 2:
+                foreign_geoms.append(
+                    LineString(pts).buffer(max(float(arc.width_mm) * 0.5, 0.05) + via_foreign_buf, cap_style=1, quad_segs=8)
+                )
+        for via in getattr(ir, "vias", []):
+            if _net_matches(via.net, net):
+                continue
+            if set(via.span_layers).intersection(cu_layers):
+                vr_f = max(float(via.size_mm) * 0.5, float(via.drill_mm) * 0.5)
+                foreign_geoms.append(Point(via.x_mm, via.y_mm).buffer(vr_f + via_foreign_buf, quad_segs=10))
         foreign_excl = _safe_union(foreign_geoms)
         net_tok = _net_token_str(net, net_to_id)
 
@@ -5084,6 +5214,1331 @@ def reinforce_via_bank(
 
 
 # ---------------------------------------------------------------------------
+# Algorithm F: Pure-MIT Off-Pad VIPPO Nudger (`nudge_vippos_off_pads`)
+# ---------------------------------------------------------------------------
+
+def _parse_node_net_info(
+    node: list[Any],
+    id_to_net: dict[int, str],
+    net_to_id: dict[str, int],
+) -> tuple[str, str]:
+    nn = _find_child(node, "net")
+    if not nn or len(nn) < 2:
+        return "", "(net 0)"
+    if len(nn) >= 3:
+        name = str(nn[2])
+        return name, f"(net {nn[1]})"
+    raw = str(nn[1])
+    try:
+        nid = int(raw)
+        return id_to_net.get(nid, ""), f"(net {nid})"
+    except ValueError:
+        return raw, _net_token_str(raw, net_to_id)
+
+
+def _extract_copper_zones_from_root(
+    root: list[Any],
+    board_cu_layers: list[str],
+    id_to_net: dict[int, str],
+) -> dict[tuple[str, str], list[Polygon]]:
+    """Extract non-keepout copper zone outline polygons keyed by `(net_norm, layer)`."""
+    by_nl: dict[tuple[str, str], list[Polygon]] = defaultdict(list)
+    for zn in _find_children(root, "zone"):
+        if _find_child(zn, "keepout") is not None:
+            continue
+        nn_name = _find_child(zn, "net_name")
+        if nn_name and len(nn_name) >= 2:
+            z_net = str(nn_name[1])
+        else:
+            z_net, _ = _parse_node_net_info(zn, id_to_net, {})
+        if not z_net:
+            continue
+        raw_lyrs: list[str] = []
+        ln = _find_child(zn, "layer")
+        if ln and len(ln) >= 2:
+            raw_lyrs = [str(ln[1])]
+        else:
+            lsn = _find_child(zn, "layers")
+            if lsn:
+                raw_lyrs = [str(x) for x in lsn[1:]]
+        lyrs = _expand_zone_layers(raw_lyrs, board_cu_layers)
+        if not lyrs:
+            continue
+        poly_n = _find_child(zn, "polygon")
+        pts_n = _find_child(poly_n, "pts") if poly_n else None
+        if not pts_n:
+            continue
+        coords: list[tuple[float, float]] = []
+        for xy in _find_children(pts_n, "xy"):
+            if len(xy) >= 3:
+                cx, cy = _try_float(xy[1]), _try_float(xy[2])
+                if cx is not None and cy is not None:
+                    coords.append((cx, cy))
+        if len(coords) < 3:
+            continue
+        z_norm = z_net.strip().lstrip("/")
+        for poly in _clean_polygons(Polygon(coords)):
+            for lyr in lyrs:
+                by_nl[(z_norm, lyr)].append(poly)
+    return by_nl
+
+
+def nudge_vippos_off_pads(
+    pcb_text: str,
+    clearance_mm: float = 0.20,
+    search_radii_mm: tuple[float, ...] = (0.45, 0.65, 0.85, 1.10, 1.40),
+    *,
+    rules: dict[str, float] | None = None,
+    allowed_layers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic pure-MIT off-pad VIPPO nudger.
+
+    Detects every unlocked `(via ...)` whose drill circle overlaps any SMD pad on
+    `F.Cu`/`B.Cu`, searches deterministic radial/octilinear offsets outside ALL SMD
+    pads, foreign tracks/arcs/vias/pads, drills, keepouts, and board edge margin,
+    relocates the via, cleanly re-attaches/bridges incident segments on every layer,
+    adds a short same-layer neck segment from the SMD pad to the new via center, and
+    verifies connectivity + zero pad-overlap on all repaired vias.
+    """
+    emir = _load_em_geometry_ir()
+    tree = _parse_kicad_sexpr(emir, pcb_text)
+    root = next((n for n in tree if isinstance(n, list) and n and n[0] == "kicad_pcb"), None)
+    if root is None:
+        return {
+            "ok": False,
+            "error": "Missing (kicad_pcb ...) root",
+            "pcb_text": pcb_text,
+            "vippos_detected": 0,
+            "vippos_repaired": 0,
+            "vippos_remaining": 0,
+            "repaired_vias": [],
+            "unrepaired_vias": [],
+        }
+
+    # Extract board outline, drills, and arcs via BoardIR on a transient temp file
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".kicad_pcb", encoding="utf-8", delete=True) as tf:
+        tf.write(pcb_text)
+        tf.flush()
+        tmp_path = Path(tf.name)
+        ir = _extract_board_ir_safe(emir, tmp_path)
+        base_rules = dict(rules) if isinstance(rules, dict) else _extract_design_rules(tmp_path)
+
+    eff_clr = max(float(clearance_mm), float(base_rules.get("clearance_mm", 0.15)))
+    edge_clr = float(base_rules.get("edge_clearance_mm", 0.30))
+    hole_to_hole = float(base_rules.get("min_hole_to_hole_mm", 0.25))
+    hole_clr = max(float(base_rules.get("min_hole_clearance_mm", 0.20)), eff_clr)
+    default_track_w = max(0.15, min(0.30, float(base_rules.get("track_width_mm", 0.20))))
+
+    board_cu_layers: list[str] = []
+    lyrs_node = _find_child(root, "layers")
+    if lyrs_node:
+        for ch in lyrs_node[1:]:
+            if isinstance(ch, list) and len(ch) >= 2 and str(ch[1]).endswith(".Cu"):
+                board_cu_layers.append(str(ch[1]))
+    if not board_cu_layers:
+        board_cu_layers = ["F.Cu", "B.Cu"]
+
+    id_to_net, net_to_id = _parse_net_table(root)
+    exact_pads = _extract_exact_pads_from_root(root, board_cu_layers, emir)
+    keepouts = _extract_keepouts(root, board_cu_layers)
+    zone_polys_by_nl = _extract_copper_zones_from_root(root, board_cu_layers, id_to_net)
+    board_outline = ir.board_outline if (ir.board_outline is not None and not ir.board_outline.is_empty) else None
+
+    # Build static per-layer pad, drill, arc, and keepout structures with bounding boxes for fast queries
+    smd_pads: list[dict[str, Any]] = []
+    pads_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    tht_drill_items: list[tuple[Any, tuple[float, float, float, float], str]] = []
+    npth_drill_items: list[tuple[Any, tuple[float, float, float, float]]] = []
+
+    for ep in exact_pads:
+        poly = ep.get("polygon")
+        if poly is None or poly.is_empty:
+            continue
+        ep_rec = {
+            "pad_key": ep["pad_key"],
+            "net": ep["net"],
+            "pad_type": ep["pad_type"],
+            "layers": set(ep["layers"]),
+            "x_mm": float(ep["x_mm"]),
+            "y_mm": float(ep["y_mm"]),
+            "polygon": poly,
+            "bounds": poly.bounds,
+        }
+        if ep["pad_type"] == "smd":
+            smd_pads.append(ep_rec)
+        for lyr in ep_rec["layers"]:
+            pads_by_layer[lyr].append(ep_rec)
+
+    for dr in getattr(ir, "drills", []):
+        dg = _drill_geom_exact(dr.x_mm, dr.y_mm, dr.drill_mm, dr.drill_y_mm, dr.rot_deg)
+        if dr.plated:
+            tht_drill_items.append((dg, dg.bounds, getattr(dr, "net", "") or ""))
+        else:
+            npth_drill_items.append((dg, dg.bounds))
+
+    arcs_by_layer: dict[str, list[tuple[LineString, tuple[float, float, float, float], float, str]]] = defaultdict(list)
+    for arc in getattr(ir, "arcs", []):
+        pts = getattr(arc, "points", None)
+        if pts and len(pts) >= 2:
+            ls = LineString(pts)
+            arcs_by_layer[arc.layer].append((ls, ls.bounds, max(float(arc.width_mm), 0.10), arc.net))
+
+    ko_vias_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)
+    ko_tracks_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)
+    for ko in keepouts:
+        kb = ko.polygon.bounds
+        for lyr in ko.layers:
+            if ko.no_vias:
+                ko_vias_by_layer[lyr].append((ko.polygon, kb))
+            if ko.no_tracks:
+                ko_tracks_by_layer[lyr].append((ko.polygon, kb))
+
+    # Index all top-level (via ...) and (segment ...) spans from exact PCB text
+    top_spans = _extract_top_level_spans(pcb_text)
+    via_records: list[dict[str, Any]] = []
+    seg_records: list[dict[str, Any]] = []
+
+    for span_idx, (tag, s, e, raw) in enumerate(top_spans):
+        if tag == "via":
+            try:
+                v_nodes = _parse_kicad_sexpr(emir, raw)
+                vn = v_nodes[0]
+            except Exception:
+                continue
+            vx, vy, _ = _parse_at_xy_rot(_find_child(vn, "at"))
+            sz_n = _find_child(vn, "size")
+            dr_n = _find_child(vn, "drill")
+            v_size = float(sz_n[1]) if sz_n and len(sz_n) >= 2 else float(base_rules.get("via_dia_mm", 0.50))
+            v_drill = float(dr_n[1]) if dr_n and len(dr_n) >= 2 else float(base_rules.get("via_drill_mm", 0.25))
+            ly_n = _find_child(vn, "layers")
+            if ly_n and len(ly_n) >= 3:
+                l1, l2 = str(ly_n[1]), str(ly_n[2])
+                if l1 in board_cu_layers and l2 in board_cu_layers:
+                    i1, i2 = board_cu_layers.index(l1), board_cu_layers.index(l2)
+                    v_lyrs = set(board_cu_layers[min(i1, i2) : max(i1, i2) + 1])
+                else:
+                    v_lyrs = set(board_cu_layers)
+            else:
+                v_lyrs = set(board_cu_layers)
+            v_net, v_net_tok = _parse_node_net_info(vn, id_to_net, net_to_id)
+            v_locked = bool(re.search(r"\(locked\s+yes\)|\block\b|\(locked\)", raw))
+            via_records.append(
+                {
+                    "id": len(via_records),
+                    "span_idx": span_idx,
+                    "s": s,
+                    "e": e,
+                    "raw": raw,
+                    "vx": vx,
+                    "vy": vy,
+                    "orig_vx": vx,
+                    "orig_vy": vy,
+                    "size": v_size,
+                    "drill": v_drill,
+                    "layers": v_lyrs,
+                    "net": v_net,
+                    "net_tok": v_net_tok,
+                    "locked": v_locked,
+                    "moved": False,
+                }
+            )
+        elif tag == "segment":
+            try:
+                s_nodes = _parse_kicad_sexpr(emir, raw)
+                sn = s_nodes[0]
+            except Exception:
+                continue
+            st_n = _find_child(sn, "start")
+            en_n = _find_child(sn, "end")
+            w_n = _find_child(sn, "width")
+            ly_n = _find_child(sn, "layer")
+            if not (st_n and en_n and ly_n and len(st_n) >= 3 and len(en_n) >= 3 and len(ly_n) >= 2):
+                continue
+            x1, y1 = float(st_n[1]), float(st_n[2])
+            x2, y2 = float(en_n[1]), float(en_n[2])
+            sw = float(w_n[1]) if w_n and len(w_n) >= 2 else default_track_w
+            s_lyr = str(ly_n[1])
+            s_net, s_net_tok = _parse_node_net_info(sn, id_to_net, net_to_id)
+            s_locked = bool(re.search(r"\(locked\s+yes\)|\block\b|\(locked\)", raw))
+            ls = LineString([(x1, y1), (x2, y2)])
+            seg_records.append(
+                {
+                    "id": len(seg_records),
+                    "span_idx": span_idx,
+                    "s": s,
+                    "e": e,
+                    "raw": raw,
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "width": sw,
+                    "layer": s_lyr,
+                    "net": s_net,
+                    "net_tok": s_net_tok,
+                    "locked": s_locked,
+                    "line": ls,
+                    "bounds": ls.bounds,
+                    "modified": False,
+                }
+            )
+
+    segs_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sr in seg_records:
+        segs_by_layer[sr["layer"]].append(sr)
+
+    # Identify all VIPPO vias (matching extract_vippo_contacts drill_r = 0.5*drill + 0.02)
+    vippo_vias: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for vr in via_records:
+        drill_r = 0.5 * vr["drill"] + 0.02
+        vpt = Point(vr["vx"], vr["vy"])
+        hits: list[dict[str, Any]] = []
+        for sp in smd_pads:
+            if not (vr["layers"] & sp["layers"]):
+                continue
+            bx0, by0, bx1, by1 = sp["bounds"]
+            if vr["vx"] < bx0 - drill_r - 0.05 or vr["vx"] > bx1 + drill_r + 0.05:
+                continue
+            if vr["vy"] < by0 - drill_r - 0.05 or vr["vy"] > by1 + drill_r + 0.05:
+                continue
+            if sp["polygon"].distance(vpt) < drill_r:
+                hits.append(sp)
+        if hits:
+            vippo_vias.append((vr, hits))
+
+    if not vippo_vias:
+        return {
+            "ok": True,
+            "pcb_text": pcb_text,
+            "vippos_detected": 0,
+            "vippos_repaired": 0,
+            "vippos_remaining": 0,
+            "repaired_vias": [],
+            "unrepaired_vias": [],
+        }
+
+    # Helper: check whether a segment `line` of width `w` on `lyr` for `net` is DRC-clean
+    def _segment_is_clean(
+        line: LineString,
+        w: float,
+        lyr: str,
+        net: str,
+        *,
+        ignore_seg_ids: set[int] | None = None,
+        ignore_via_id: int = -1,
+    ) -> bool:
+        if line.length < 1e-6:
+            return True
+        half_w = 0.5 * w
+        if board_outline is not None:
+            inset_seg = board_outline.buffer(-(edge_clr + half_w + 0.005))
+            if not inset_seg.is_empty and not inset_seg.covers(line):
+                return False
+        lx0, ly0, lx1, ly1 = line.bounds
+        pad_margin = half_w + eff_clr + 0.05
+
+        for kpoly, (kx0, ky0, kx1, ky1) in ko_tracks_by_layer.get(lyr, []):
+            if lx1 + half_w + 0.02 < kx0 or lx0 - half_w - 0.02 > kx1 or ly1 + half_w + 0.02 < ky0 or ly0 - half_w - 0.02 > ky1:
+                continue
+            if kpoly.distance(line) < half_w + 0.01:
+                return False
+
+        for pd in pads_by_layer.get(lyr, []):
+            if _net_matches(pd["net"], net):
+                continue
+            px0, py0, px1, py1 = pd["bounds"]
+            if lx1 + pad_margin < px0 or lx0 - pad_margin > px1 or ly1 + pad_margin < py0 or ly0 - pad_margin > py1:
+                continue
+            if pd["polygon"].distance(line) < half_w + eff_clr + 0.008:
+                return False
+
+        for dg, (dx0, dy0, dx1, dy1) in npth_drill_items:
+            m_dr = half_w + hole_clr + 0.05
+            if lx1 + m_dr < dx0 or lx0 - m_dr > dx1 or ly1 + m_dr < dy0 or ly0 - m_dr > dy1:
+                continue
+            if dg.distance(line) < half_w + hole_clr + 0.008:
+                return False
+
+        for ov in via_records:
+            if ov["id"] == ignore_via_id or lyr not in ov["layers"]:
+                continue
+            if _net_matches(ov["net"], net):
+                continue
+            req = half_w + 0.5 * ov["size"] + eff_clr + 0.008
+            if ov["vx"] < lx0 - req - 0.05 or ov["vx"] > lx1 + req + 0.05 or ov["vy"] < ly0 - req - 0.05 or ov["vy"] > ly1 + req + 0.05:
+                continue
+            if line.distance(Point(ov["vx"], ov["vy"])) < req:
+                return False
+
+        ign = ignore_seg_ids or set()
+        for sr in segs_by_layer.get(lyr, []):
+            if sr["id"] in ign or _net_matches(sr["net"], net):
+                continue
+            req = half_w + 0.5 * sr["width"] + eff_clr + 0.008
+            sx0, sy0, sx1, sy1 = sr["bounds"]
+            if lx1 + req < sx0 or lx0 - req > sx1 or ly1 + req < sy0 or ly0 - req > sy1:
+                continue
+            if line.distance(sr["line"]) < req:
+                return False
+
+        for als, (ax0, ay0, ax1, ay1), aw, anet in arcs_by_layer.get(lyr, []):
+            if _net_matches(anet, net):
+                continue
+            req = half_w + 0.5 * aw + eff_clr + 0.008
+            if lx1 + req < ax0 or lx0 - req > ax1 or ly1 + req < ay0 or ly0 - req > ay1:
+                continue
+            if line.distance(als) < req:
+                return False
+
+        return True
+
+    # 16 deterministic directions: 8 octilinear first, then 8 intermediate 22.5-deg directions
+    dir_angles_deg = (
+        0.0, 90.0, 180.0, 270.0,
+        45.0, 135.0, 225.0, 315.0,
+        22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5,
+    )
+    dir_vecs = [(math.cos(math.radians(a)), math.sin(math.radians(a)), idx < 8) for idx, a in enumerate(dir_angles_deg)]
+
+    # Deterministic order: process VIPPO vias sorted by (vx, vy, net)
+    vippo_vias.sort(key=lambda item: (round(item[0]["vx"], 4), round(item[0]["vy"], 4), item[0]["net"]))
+
+    new_seg_lines: list[str] = []
+    repaired_vias: list[dict[str, Any]] = []
+    unrepaired_vias: list[dict[str, Any]] = []
+    allowed_set = set(allowed_layers) if allowed_layers else None
+
+    for vr, hit_pads in vippo_vias:
+        if vr["locked"]:
+            unrepaired_vias.append({"via_xy": [vr["vx"], vr["vy"]], "net": vr["net"], "reason": "via_locked"})
+            continue
+
+        vx, vy = vr["vx"], vr["vy"]
+        v_size = vr["size"]
+        v_drill = vr["drill"]
+        v_half_s = 0.5 * v_size
+        v_half_d = 0.5 * v_drill
+        v_net = vr["net"]
+        v_net_norm = v_net.strip().lstrip("/")
+        v_lyrs = vr["layers"]
+        vpt_old = Point(vx, vy)
+
+        # Pad layers where this via overlapped same-net SMD pad(s)
+        pad_layers_needed: set[str] = set()
+        pad_anchor_by_layer: dict[str, tuple[float, float]] = {}
+        for sp in hit_pads:
+            if _net_matches(sp["net"], v_net):
+                for lyr in sorted(v_lyrs & sp["layers"]):
+                    pad_layers_needed.add(lyr)
+                    if lyr not in pad_anchor_by_layer:
+                        if sp["polygon"].contains(vpt_old):
+                            pad_anchor_by_layer[lyr] = (vx, vy)
+                        else:
+                            pad_anchor_by_layer[lyr] = (sp["x_mm"], sp["y_mm"])
+        if not pad_layers_needed:
+            # Foreign-only SMD pad overlap (rare): still try to nudge off pad
+            for sp in hit_pads:
+                for lyr in sorted(v_lyrs & sp["layers"]):
+                    pad_layers_needed.add(lyr)
+                    pad_anchor_by_layer.setdefault(lyr, (vx, vy))
+
+        # Find all same-net segments touching or passing through (vx, vy) per layer
+        incident_by_layer: dict[str, list[tuple[dict[str, Any], str]]] = defaultdict(list)
+        for lyr in v_lyrs:
+            for sr in segs_by_layer.get(lyr, []):
+                if not _net_matches(sr["net"], v_net):
+                    continue
+                d1 = math.hypot(sr["x1"] - vx, sr["y1"] - vy)
+                d2 = math.hypot(sr["x2"] - vx, sr["y2"] - vy)
+                if d1 <= 0.025 and d2 <= 0.025:
+                    incident_by_layer[lyr].append((sr, "both"))
+                elif d1 <= 0.025:
+                    incident_by_layer[lyr].append((sr, "start"))
+                elif d2 <= 0.025:
+                    incident_by_layer[lyr].append((sr, "end"))
+                elif sr["line"].distance(vpt_old) <= 0.025:
+                    incident_by_layer[lyr].append((sr, "pass"))
+
+        # Inner plane zones containing the old via (must keep moved via inside those zones!)
+        required_zones: list[Polygon] = []
+        for lyr in v_lyrs:
+            if lyr in ("F.Cu", "B.Cu"):
+                continue
+            if incident_by_layer.get(lyr):
+                continue
+            for zp in zone_polys_by_nl.get((v_net_norm, lyr), []):
+                if zp.contains(vpt_old):
+                    required_zones.append(zp)
+                    break
+
+        # Combined overlapping pad union (to compute exact pad exit distance along each ray)
+        hit_union = _safe_union([sp["polygon"] for sp in hit_pads])
+
+        # Determine preferred neck width per layer
+        def _neck_width_for_layer(lyr: str) -> float:
+            inc = incident_by_layer.get(lyr) or []
+            if inc:
+                return max(0.15, min(0.35, min(sr["width"] for sr, _ in inc)))
+            return default_track_w
+
+        # Inset board outline for via center
+        via_inset_board = (
+            board_outline.buffer(-(edge_clr + v_half_s + 0.008))
+            if board_outline is not None
+            else None
+        )
+
+        # Evaluate candidate (nx, ny)
+        best_cand: tuple[tuple[int, int, int, float], dict[str, Any]] | None = None
+        seen_cands: set[tuple[int, int]] = set()
+
+        for dx, dy, is_oct in dir_vecs:
+            # Find exact ray exit distance from overlapping SMD pad(s)
+            d_exit = 0.0
+            if hit_union is not None and not hit_union.is_empty:
+                ray = LineString([(vx, vy), (vx + 15.0 * dx, vy + 15.0 * dy)])
+                inter = ray.intersection(hit_union)
+                if not inter.is_empty:
+                    # Furthest point of intersection from (vx, vy)
+                    b = inter.bounds
+                    corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])]
+                    d_exit = max(
+                        max(0.0, (cx - vx) * dx + (cy - vy) * dy)
+                        for cx, cy in corners
+                    )
+
+            radii_try: list[float] = []
+            min_r = d_exit + v_half_d + 0.055
+            for r in search_radii_mm:
+                if r >= min_r:
+                    radii_try.append(float(r))
+            for off in (v_half_s + 0.06, v_half_s + 0.18, *search_radii_mm, 1.80, 2.20):
+                cand_r = d_exit + float(off)
+                if cand_r >= min_r:
+                    radii_try.append(cand_r)
+            # Deduplicate radii within 0.02 mm
+            radii_clean: list[float] = []
+            for r in sorted(radii_try):
+                if not radii_clean or r - radii_clean[-1] >= 0.025:
+                    radii_clean.append(r)
+
+            for r in radii_clean:
+                nx = round(vx + r * dx, 4)
+                ny = round(vy + r * dy, 4)
+                qkey = (int(round(nx * 200)), int(round(ny * 200)))
+                if qkey in seen_cands:
+                    continue
+                seen_cands.add(qkey)
+                npt = Point(nx, ny)
+
+                # 1. Board outline margin
+                if via_inset_board is not None and not via_inset_board.is_empty and not via_inset_board.covers(npt):
+                    continue
+
+                # 2. Inner plane zone containment
+                if required_zones and not all(zp.contains(npt) for zp in required_zones):
+                    continue
+
+                # 3. Via keepouts
+                ko_hit = False
+                for lyr in v_lyrs:
+                    for kpoly, (kx0, ky0, kx1, ky1) in ko_vias_by_layer.get(lyr, []):
+                        if nx + v_half_s + 0.02 < kx0 or nx - v_half_s - 0.02 > kx1 or ny + v_half_s + 0.02 < ky0 or ny - v_half_s - 0.02 > ky1:
+                            continue
+                        if kpoly.distance(npt) < v_half_s + 0.01:
+                            ko_hit = True
+                            break
+                    if ko_hit:
+                        break
+                if ko_hit:
+                    continue
+
+                # 4. ALL SMD & THT pads on every via layer (strict 0 VIPPO + foreign clearance!)
+                pad_bad = False
+                annular_clear_all = True
+                pad_req_f = max(v_half_s + eff_clr + 0.01, v_half_d + hole_clr + 0.01)
+                for lyr in v_lyrs:
+                    for pd in pads_by_layer.get(lyr, []):
+                        px0, py0, px1, py1 = pd["bounds"]
+                        if nx + pad_req_f + 0.05 < px0 or nx - pad_req_f - 0.05 > px1 or ny + pad_req_f + 0.05 < py0 or ny - pad_req_f - 0.05 > py1:
+                            continue
+                        dp = pd["polygon"].distance(npt)
+                        if pd["pad_type"] == "smd":
+                            if _net_matches(pd["net"], v_net):
+                                if dp < v_half_d + 0.045:
+                                    pad_bad = True
+                                    break
+                                if dp < v_half_s + 0.02:
+                                    annular_clear_all = False
+                            else:
+                                if dp < pad_req_f:
+                                    pad_bad = True
+                                    break
+                        else:
+                            if not _net_matches(pd["net"], v_net) and dp < pad_req_f:
+                                pad_bad = True
+                                break
+                    if pad_bad:
+                        break
+                if pad_bad:
+                    continue
+
+                # 5. THT & NPTH drill-to-drill and hole-to-copper clearances
+                drill_bad = False
+                req_h2h = v_half_d + hole_to_hole + 0.01
+                for dg, (dx0, dy0, dx1, dy1), _dnet in tht_drill_items:
+                    if nx + req_h2h + 0.05 < dx0 or nx - req_h2h - 0.05 > dx1 or ny + req_h2h + 0.05 < dy0 or ny - req_h2h - 0.05 > dy1:
+                        continue
+                    if dg.distance(npt) < req_h2h:
+                        drill_bad = True
+                        break
+                if drill_bad:
+                    continue
+                req_npth = max(req_h2h, v_half_s + hole_clr + 0.01)
+                for dg, (dx0, dy0, dx1, dy1) in npth_drill_items:
+                    if nx + req_npth + 0.05 < dx0 or nx - req_npth - 0.05 > dx1 or ny + req_npth + 0.05 < dy0 or ny - req_npth - 0.05 > dy1:
+                        continue
+                    if dg.distance(npt) < req_npth:
+                        drill_bad = True
+                        break
+                if drill_bad:
+                    continue
+
+                # 6. ALL other vias (both same-net and foreign-net)
+                via_bad = False
+                for ov in via_records:
+                    if ov["id"] == vr["id"]:
+                        continue
+                    d_cc = math.hypot(nx - ov["vx"], ny - ov["vy"])
+                    if d_cc < v_half_d + 0.5 * ov["drill"] + hole_to_hole + 0.01:
+                        via_bad = True
+                        break
+                    if v_lyrs & ov["layers"]:
+                        if _net_matches(ov["net"], v_net):
+                            if d_cc < v_half_s + 0.5 * ov["size"] + 0.04:
+                                via_bad = True
+                                break
+                        else:
+                            if d_cc < v_half_s + 0.5 * ov["size"] + eff_clr + 0.01:
+                                via_bad = True
+                                break
+                if via_bad:
+                    continue
+
+                # 7. Foreign segments & arcs on every via layer
+                seg_bad = False
+                for lyr in v_lyrs:
+                    for sr in segs_by_layer.get(lyr, []):
+                        if _net_matches(sr["net"], v_net):
+                            continue
+                        req = v_half_s + 0.5 * sr["width"] + eff_clr + 0.01
+                        sx0, sy0, sx1, sy1 = sr["bounds"]
+                        if nx + req + 0.05 < sx0 or nx - req - 0.05 > sx1 or ny + req + 0.05 < sy0 or ny - req - 0.05 > sy1:
+                            continue
+                        if sr["line"].distance(npt) < req:
+                            seg_bad = True
+                            break
+                    if seg_bad:
+                        break
+                    for als, (ax0, ay0, ax1, ay1), aw, anet in arcs_by_layer.get(lyr, []):
+                        if _net_matches(anet, v_net):
+                            continue
+                        req = v_half_s + 0.5 * aw + eff_clr + 0.01
+                        if nx + req + 0.05 < ax0 or nx - req - 0.05 > ax1 or ny + req + 0.05 < ay0 or ny - req - 0.05 > ay1:
+                            continue
+                        if als.distance(npt) < req:
+                            seg_bad = True
+                            break
+                    if seg_bad:
+                        break
+                if seg_bad:
+                    continue
+
+                # 8. Validate neck segment(s) on pad_layer(s)
+                neck_plan: list[tuple[tuple[float, float], tuple[float, float], float, str]] = []
+                neck_ok = True
+                for plyr in sorted(pad_layers_needed):
+                    if allowed_set is not None and plyr not in allowed_set:
+                        neck_ok = False
+                        break
+                    nw = _neck_width_for_layer(plyr)
+                    anchor = pad_anchor_by_layer[plyr]
+                    nline = LineString([anchor, (nx, ny)])
+                    if not _segment_is_clean(nline, nw, plyr, v_net, ignore_via_id=vr["id"]):
+                        neck_ok = False
+                        break
+                    neck_plan.append((anchor, (nx, ny), nw, plyr))
+                    # If anchor != (vx, vy) and there are incident segments at (vx, vy) on plyr, connect them too
+                    if math.hypot(anchor[0] - vx, anchor[1] - vy) > 0.02 and incident_by_layer.get(plyr):
+                        bline = LineString([(vx, vy), (nx, ny)])
+                        if not _segment_is_clean(bline, nw, plyr, v_net, ignore_via_id=vr["id"]):
+                            neck_ok = False
+                            break
+                        neck_plan.append(((vx, vy), (nx, ny), nw, plyr))
+                if not neck_ok:
+                    continue
+
+                # 9. Validate incident/passing segments on every OTHER copper layer (direct re-attach or clean bridge)
+                reattach_plan: list[tuple[dict[str, Any], str]] = []
+                bridge_plan: list[tuple[tuple[float, float], tuple[float, float], float, str]] = []
+                other_ok = True
+                used_bridge = False
+
+                for lyr, inc_list in incident_by_layer.items():
+                    if lyr in pad_layers_needed or not inc_list:
+                        continue
+                    if allowed_set is not None and lyr not in allowed_set:
+                        other_ok = False
+                        break
+                    # Try direct endpoint re-attach if ALL incident segments on this layer are unlocked single-endpoint
+                    can_direct = all((not sr["locked"]) and (kind in ("start", "end")) for sr, kind in inc_list)
+                    if can_direct:
+                        for sr, kind in inc_list:
+                            other_pt = (sr["x2"], sr["y2"]) if kind == "start" else (sr["x1"], sr["y1"])
+                            shifted = LineString([other_pt, (nx, ny)])
+                            if not _segment_is_clean(shifted, sr["width"], lyr, v_net, ignore_seg_ids={sr["id"]}, ignore_via_id=vr["id"]):
+                                can_direct = False
+                                break
+                    if can_direct:
+                        for sr, kind in inc_list:
+                            reattach_plan.append((sr, kind))
+                    else:
+                        bw = _neck_width_for_layer(lyr)
+                        bline = LineString([(vx, vy), (nx, ny)])
+                        if _segment_is_clean(bline, bw, lyr, v_net, ignore_via_id=vr["id"]):
+                            bridge_plan.append(((vx, vy), (nx, ny), bw, lyr))
+                            used_bridge = True
+                        else:
+                            other_ok = False
+                            break
+                if not other_ok:
+                    continue
+
+                # Score candidate: prefer annular-clear off-pad > direct re-attach > octilinear > shortest move
+                score = (
+                    0 if annular_clear_all else 1,
+                    0 if not used_bridge else 1,
+                    0 if is_oct else 1,
+                    round(r, 4),
+                )
+                if best_cand is None or score < best_cand[0]:
+                    best_cand = (
+                        score,
+                        {
+                            "nx": nx,
+                            "ny": ny,
+                            "dist_mm": round(r, 4),
+                            "annular_clear": annular_clear_all,
+                            "neck_plan": neck_plan,
+                            "reattach_plan": reattach_plan,
+                            "bridge_plan": bridge_plan,
+                        },
+                    )
+                    # Early exit once we find a clean annular-clear direct octilinear spot at minimum radius
+                    if score[0] == 0 and score[1] == 0 and score[2] == 0 and r <= d_exit + 0.70:
+                        break
+            if best_cand is not None and best_cand[0][0] == 0 and best_cand[0][1] == 0 and best_cand[0][2] == 0 and best_cand[0][3] <= 0.85:
+                break
+
+        if best_cand is None:
+            unrepaired_vias.append(
+                {
+                    "via_xy": [round(vx, 4), round(vy, 4)],
+                    "net": v_net,
+                    "pads": [sp["pad_key"] for sp in hit_pads[:3]],
+                    "reason": "no_drc_clean_offpad_candidate",
+                }
+            )
+            continue
+
+        chosen = best_cand[1]
+        nx, ny = chosen["nx"], chosen["ny"]
+
+        # Commit move to live records so subsequent VIPPOs respect this moved via & its new segments!
+        vr["vx"] = nx
+        vr["vy"] = ny
+        vr["moved"] = True
+
+        for sr, kind in chosen["reattach_plan"]:
+            if kind == "start":
+                sr["x1"], sr["y1"] = nx, ny
+            else:
+                sr["x2"], sr["y2"] = nx, ny
+            sr["line"] = LineString([(sr["x1"], sr["y1"]), (sr["x2"], sr["y2"])])
+            sr["bounds"] = sr["line"].bounds
+            sr["modified"] = True
+
+        for seg_idx, (pa, pb, sw, slyr) in enumerate(chosen["neck_plan"] + chosen["bridge_plan"]):
+            if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) < 1e-5:
+                continue
+            uid = _deterministic_uuid(f"vippo-nudge:{v_net}:{slyr}:{vr['id']}:{seg_idx}:{pa[0]:.4f},{pa[1]:.4f}:{pb[0]:.4f},{pb[1]:.4f}")
+            seg_sexpr = _format_segment_sexpr(pa[0], pa[1], pb[0], pb[1], sw, slyr, vr["net_tok"], uid, locked=False)
+            new_seg_lines.append(seg_sexpr)
+            new_ls = LineString([pa, pb])
+            new_sr = {
+                "id": len(seg_records),
+                "span_idx": -1,
+                "s": -1,
+                "e": -1,
+                "raw": seg_sexpr,
+                "x1": pa[0],
+                "y1": pa[1],
+                "x2": pb[0],
+                "y2": pb[1],
+                "width": sw,
+                "layer": slyr,
+                "net": v_net,
+                "net_tok": vr["net_tok"],
+                "locked": False,
+                "line": new_ls,
+                "bounds": new_ls.bounds,
+                "modified": False,
+            }
+            seg_records.append(new_sr)
+            segs_by_layer[slyr].append(new_sr)
+
+        repaired_vias.append(
+            {
+                "old_xy": [round(vx, 4), round(vy, 4)],
+                "new_xy": [nx, ny],
+                "shift_mm": chosen["dist_mm"],
+                "annular_clear": chosen["annular_clear"],
+                "net": v_net,
+                "pads": [sp["pad_key"] for sp in hit_pads[:3]],
+                "necks_added": len(chosen["neck_plan"]),
+                "bridges_added": len(chosen["bridge_plan"]),
+                "segments_reattached": len(chosen["reattach_plan"]),
+            }
+        )
+
+    # Apply surgical span replacements for moved vias and re-attached segments
+    replacements: list[tuple[int, int, str]] = []
+    for vr in via_records:
+        if not vr["moved"]:
+            continue
+        new_raw = re.sub(
+            r"\(at\s+[-+0-9.eE]+\s+[-+0-9.eE]+",
+            f"(at {_fmt_num(vr['vx'])} {_fmt_num(vr['vy'])}",
+            vr["raw"],
+            count=1,
+        )
+        replacements.append((vr["s"], vr["e"], new_raw))
+
+    for sr in seg_records:
+        if not sr["modified"] or sr["s"] < 0:
+            continue
+        new_raw = re.sub(
+            r"\(start\s+[-+0-9.eE]+\s+[-+0-9.eE]+",
+            f"(start {_fmt_num(sr['x1'])} {_fmt_num(sr['y1'])}",
+            sr["raw"],
+            count=1,
+        )
+        new_raw = re.sub(
+            r"\(end\s+[-+0-9.eE]+\s+[-+0-9.eE]+",
+            f"(end {_fmt_num(sr['x2'])} {_fmt_num(sr['y2'])}",
+            new_raw,
+            count=1,
+        )
+        replacements.append((sr["s"], sr["e"], new_raw))
+
+    out_text = pcb_text
+    for s, e, new_raw in sorted(replacements, key=lambda x: x[0], reverse=True):
+        out_text = out_text[:s] + new_raw + out_text[e:]
+    if new_seg_lines:
+        out_text = _insert_primitives_into_pcb(out_text, new_seg_lines)
+
+    # Independent verification of exact remaining VIPPO contacts on repaired PCB text
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".kicad_pcb", encoding="utf-8", delete=True) as tf_ver:
+        tf_ver.write(out_text)
+        tf_ver.flush()
+        ver = extract_vippo_contacts(Path(tf_ver.name))
+    remaining_cnt = int(ver.get("vippo_count", len(unrepaired_vias))) if ver.get("ok") else len(unrepaired_vias)
+
+    return {
+        "ok": bool(ver.get("ok", True)),
+        "pcb_text": out_text,
+        "vippos_detected": len(vippo_vias),
+        "vippos_repaired": len(repaired_vias),
+        "vippos_remaining": remaining_cnt,
+        "repaired_vias": repaired_vias,
+        "unrepaired_vias": unrepaired_vias,
+    }
+
+
+def fanout_unconnected_zone_pads(
+    pcb_text: str,
+    unconnected_pad_coords: list[tuple[str, float, float]],
+    *,
+    clearance_mm: float = 0.20,
+    search_radii_mm: tuple[float, ...] = (0.45, 0.65, 0.85, 1.10, 1.40, 1.80, 2.20),
+    rules: dict[str, float] | None = None,
+    allowed_layers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Drop DRC-clean off-pad plane-stitch vias + necks for unconnected SMD pads on zone nets.
+
+    Used when `--soft-zones` bulk routing cleanly routes all signal nets across outer layers,
+    splitting outer copper pours and leaving SMD pads of a plane/zone net (e.g. GND, PWR)
+    isolated from their inner plane zone. Strictly enforces zero-VIPPO, full foreign clearance,
+    hole-to-hole clearance, keepouts, board outline, and zone containment.
+    """
+    if not unconnected_pad_coords:
+        return {
+            "ok": True,
+            "pcb_text": pcb_text,
+            "pads_targeted": 0,
+            "vias_added": 0,
+            "pads_fanned": 0,
+            "pads_failed": 0,
+        }
+
+    emir = _load_em_geometry_ir()
+    tree = _parse_kicad_sexpr(emir, pcb_text)
+    root = next((n for n in tree if isinstance(n, list) and n and n[0] == "kicad_pcb"), None)
+    if root is None:
+        return {
+            "ok": False,
+            "error": "Missing (kicad_pcb ...) root",
+            "pcb_text": pcb_text,
+            "pads_targeted": 0,
+            "vias_added": 0,
+            "pads_fanned": 0,
+            "pads_failed": 0,
+        }
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".kicad_pcb", encoding="utf-8", delete=True) as tf:
+        tf.write(pcb_text)
+        tf.flush()
+        tmp_path = Path(tf.name)
+        ir = _extract_board_ir_safe(emir, tmp_path)
+        base_rules = dict(rules) if isinstance(rules, dict) else _extract_design_rules(tmp_path)
+
+    eff_clr = max(float(clearance_mm), float(base_rules.get("clearance_mm", 0.15)))
+    edge_clr = float(base_rules.get("edge_clearance_mm", 0.30))
+    hole_to_hole = float(base_rules.get("min_hole_to_hole_mm", 0.25))
+    hole_clr = max(float(base_rules.get("min_hole_clearance_mm", 0.20)), eff_clr)
+    v_size = float(base_rules.get("via_dia_mm", 0.50))
+    v_drill = float(base_rules.get("via_drill_mm", 0.25))
+    v_half_s = 0.5 * v_size
+    v_half_d = 0.5 * v_drill
+    neck_w = max(0.20, min(0.30, float(base_rules.get("track_width_mm", 0.20))))
+
+    board_cu_layers: list[str] = []
+    lyrs_node = _find_child(root, "layers")
+    if lyrs_node:
+        for ch in lyrs_node[1:]:
+            if isinstance(ch, list) and len(ch) >= 2 and str(ch[1]).endswith(".Cu"):
+                board_cu_layers.append(str(ch[1]))
+    if not board_cu_layers:
+        board_cu_layers = ["F.Cu", "B.Cu"]
+
+    id_to_net, net_to_id = _parse_net_table(root)
+    exact_pads = _extract_exact_pads_from_root(root, board_cu_layers, emir)
+    keepouts = _extract_keepouts(root, board_cu_layers)
+    zone_polys_by_nl = _extract_copper_zones_from_root(root, board_cu_layers, id_to_net)
+    board_outline = ir.board_outline if (ir.board_outline is not None and not ir.board_outline.is_empty) else None
+    allowed_set = set(allowed_layers) if allowed_layers else None
+
+    smd_pads: list[dict[str, Any]] = []
+    pads_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    tht_drill_items: list[tuple[Any, tuple[float, float, float, float]]] = []
+    npth_drill_items: list[tuple[Any, tuple[float, float, float, float]]] = []
+
+    for ep in exact_pads:
+        poly = ep.get("polygon")
+        if poly is None or poly.is_empty:
+            continue
+        ep_rec = {
+            "pad_key": ep["pad_key"],
+            "net": ep["net"],
+            "pad_type": ep["pad_type"],
+            "layers": set(ep["layers"]),
+            "x_mm": float(ep["x_mm"]),
+            "y_mm": float(ep["y_mm"]),
+            "polygon": poly,
+            "bounds": poly.bounds,
+        }
+        if ep["pad_type"] == "smd":
+            smd_pads.append(ep_rec)
+        for lyr in ep_rec["layers"]:
+            pads_by_layer[lyr].append(ep_rec)
+
+    for dr in getattr(ir, "drills", []):
+        dg = _drill_geom_exact(dr.x_mm, dr.y_mm, dr.drill_mm, dr.drill_y_mm, dr.rot_deg)
+        if dr.plated:
+            tht_drill_items.append((dg, dg.bounds))
+        else:
+            npth_drill_items.append((dg, dg.bounds))
+
+    arcs_by_layer: dict[str, list[tuple[LineString, tuple[float, float, float, float], float, str]]] = defaultdict(list)
+    for arc in getattr(ir, "arcs", []):
+        pts = getattr(arc, "points", None)
+        if pts and len(pts) >= 2:
+            ls = LineString(pts)
+            arcs_by_layer[arc.layer].append((ls, ls.bounds, max(float(arc.width_mm), 0.10), arc.net))
+
+    ko_vias_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)
+    ko_tracks_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)
+    for ko in keepouts:
+        kb = ko.polygon.bounds
+        for lyr in ko.layers:
+            if ko.no_vias:
+                ko_vias_by_layer[lyr].append((ko.polygon, kb))
+            if ko.no_tracks:
+                ko_tracks_by_layer[lyr].append((ko.polygon, kb))
+
+    via_records: list[dict[str, Any]] = []
+    for via in getattr(ir, "vias", []):
+        via_records.append(
+            {
+                "vx": float(via.x_mm),
+                "vy": float(via.y_mm),
+                "size": float(via.size_mm),
+                "drill": float(via.drill_mm),
+                "layers": set(via.span_layers),
+                "net": str(via.net or ""),
+            }
+        )
+
+    segs_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for seg in getattr(ir, "segments", []):
+        ls = seg.centerline()
+        segs_by_layer[seg.layer].append(
+            {
+                "line": ls,
+                "bounds": ls.bounds,
+                "width": float(seg.width_mm),
+                "net": str(seg.net or ""),
+            }
+        )
+
+    # Match each unconnected (net, x, y) coordinate to its SMD pad
+    matched_pads: list[dict[str, Any]] = []
+    seen_pad_keys: set[str] = set()
+    for unet, ux, uy in unconnected_pad_coords:
+        best_sp: dict[str, Any] | None = None
+        best_d = 1.0
+        for sp in smd_pads:
+            if not _net_matches(sp["net"], unet):
+                continue
+            d = math.hypot(sp["x_mm"] - ux, sp["y_mm"] - uy)
+            if d < best_d:
+                best_d = d
+                best_sp = sp
+        if best_sp is not None and best_sp["pad_key"] not in seen_pad_keys:
+            seen_pad_keys.add(best_sp["pad_key"])
+            matched_pads.append(best_sp)
+
+    if not matched_pads:
+        return {
+            "ok": True,
+            "pcb_text": pcb_text,
+            "pads_targeted": 0,
+            "vias_added": 0,
+            "pads_fanned": 0,
+            "pads_failed": 0,
+        }
+
+    def _neck_clean(line: LineString, lyr: str, net: str) -> bool:
+        if line.length < 1e-6:
+            return True
+        half_w = 0.5 * neck_w
+        if board_outline is not None:
+            ins = board_outline.buffer(-(edge_clr + half_w + 0.005))
+            if not ins.is_empty and not ins.covers(line):
+                return False
+        lx0, ly0, lx1, ly1 = line.bounds
+        for kpoly, (kx0, ky0, kx1, ky1) in ko_tracks_by_layer.get(lyr, []):
+            if lx1 + half_w + 0.02 < kx0 or lx0 - half_w - 0.02 > kx1 or ly1 + half_w + 0.02 < ky0 or ly0 - half_w - 0.02 > ky1:
+                continue
+            if kpoly.distance(line) < half_w + 0.01:
+                return False
+        pm = half_w + eff_clr + 0.05
+        for pd in pads_by_layer.get(lyr, []):
+            if _net_matches(pd["net"], net):
+                continue
+            px0, py0, px1, py1 = pd["bounds"]
+            if lx1 + pm < px0 or lx0 - pm > px1 or ly1 + pm < py0 or ly0 - pm > py1:
+                continue
+            if pd["polygon"].distance(line) < half_w + eff_clr + 0.008:
+                return False
+        for dg, (dx0, dy0, dx1, dy1) in npth_drill_items:
+            m_dr = half_w + hole_clr + 0.05
+            if lx1 + m_dr < dx0 or lx0 - m_dr > dx1 or ly1 + m_dr < dy0 or ly0 - m_dr > dy1:
+                continue
+            if dg.distance(line) < half_w + hole_clr + 0.008:
+                return False
+        for ov in via_records:
+            if lyr not in ov["layers"] or _net_matches(ov["net"], net):
+                continue
+            req = half_w + 0.5 * ov["size"] + eff_clr + 0.008
+            if ov["vx"] < lx0 - req - 0.05 or ov["vx"] > lx1 + req + 0.05 or ov["vy"] < ly0 - req - 0.05 or ov["vy"] > ly1 + req + 0.05:
+                continue
+            if line.distance(Point(ov["vx"], ov["vy"])) < req:
+                return False
+        for sr in segs_by_layer.get(lyr, []):
+            if _net_matches(sr["net"], net):
+                continue
+            req = half_w + 0.5 * sr["width"] + eff_clr + 0.008
+            sx0, sy0, sx1, sy1 = sr["bounds"]
+            if lx1 + req < sx0 or lx0 - req > sx1 or ly1 + req < sy0 or ly0 - req > sy1:
+                continue
+            if line.distance(sr["line"]) < req:
+                return False
+        for als, (ax0, ay0, ax1, ay1), aw, anet in arcs_by_layer.get(lyr, []):
+            if _net_matches(anet, net):
+                continue
+            req = half_w + 0.5 * aw + eff_clr + 0.008
+            if lx1 + req < ax0 or lx0 - req > ax1 or ly1 + req < ay0 or ly0 - req > ay1:
+                continue
+            if line.distance(als) < req:
+                return False
+        return True
+
+    dir_angles_deg = (
+        0.0, 90.0, 180.0, 270.0,
+        45.0, 135.0, 225.0, 315.0,
+        22.5, 67.5, 112.5, 157.5, 202.5, 247.5, 292.5, 337.5,
+    )
+    dir_vecs = [(math.cos(math.radians(a)), math.sin(math.radians(a)), idx < 8) for idx, a in enumerate(dir_angles_deg)]
+    via_inset_board = (
+        board_outline.buffer(-(edge_clr + v_half_s + 0.008))
+        if board_outline is not None
+        else None
+    )
+    via_span = (board_cu_layers[0], board_cu_layers[-1])
+    v_lyrs = set(board_cu_layers)
+
+    emitted_lines: list[str] = []
+    pads_fanned = 0
+    pads_failed = 0
+
+    for sp in matched_pads:
+        pnet = sp["net"]
+        pnet_norm = pnet.strip().lstrip("/")
+        pad_lyrs = sorted(sp["layers"] & {"F.Cu", "B.Cu"})
+        if not pad_lyrs:
+            pads_failed += 1
+            continue
+        plyr = pad_lyrs[0]
+        if allowed_set is not None and plyr not in allowed_set:
+            pads_failed += 1
+            continue
+
+        # Target zone polygons on OTHER layers (prefer inner planes first, then opposite outer layer)
+        target_zones: list[Polygon] = []
+        for lyr in board_cu_layers:
+            if lyr == plyr:
+                continue
+            if lyr not in ("F.Cu", "B.Cu"):
+                target_zones.extend(zone_polys_by_nl.get((pnet_norm, lyr), []))
+        for lyr in ("F.Cu", "B.Cu"):
+            if lyr != plyr:
+                target_zones.extend(zone_polys_by_nl.get((pnet_norm, lyr), []))
+        if not target_zones:
+            pads_failed += 1
+            continue
+
+        px, py = sp["x_mm"], sp["y_mm"]
+        pad_poly = sp["polygon"]
+        best_cand: tuple[tuple[int, int, float], tuple[float, float, list[tuple[tuple[float, float], tuple[float, float]]]]] | None = None
+        seen_cands: set[tuple[int, int]] = set()
+
+        for dx, dy, is_oct in dir_vecs:
+            d_exit = 0.0
+            ray = LineString([(px, py), (px + 15.0 * dx, py + 15.0 * dy)])
+            inter = ray.intersection(pad_poly)
+            if not inter.is_empty:
+                b = inter.bounds
+                corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])]
+                d_exit = max(max(0.0, (cx - px) * dx + (cy - py) * dy) for cx, cy in corners)
+
+            radii_try: list[float] = []
+            min_r = d_exit + v_half_d + 0.055
+            for off in (v_half_s + 0.06, v_half_s + 0.18, *search_radii_mm):
+                cand_r = d_exit + float(off)
+                if cand_r >= min_r:
+                    radii_try.append(cand_r)
+            radii_clean: list[float] = []
+            for r in sorted(radii_try):
+                if not radii_clean or r - radii_clean[-1] >= 0.025:
+                    radii_clean.append(r)
+
+            for r in radii_clean:
+                nx = round(px + r * dx, 4)
+                ny = round(py + r * dy, 4)
+                qkey = (int(round(nx * 200)), int(round(ny * 200)))
+                if qkey in seen_cands:
+                    continue
+                seen_cands.add(qkey)
+                npt = Point(nx, ny)
+
+                if via_inset_board is not None and not via_inset_board.is_empty and not via_inset_board.covers(npt):
+                    continue
+                if not any(zp.contains(npt) for zp in target_zones):
+                    continue
+
+                ko_hit = False
+                for lyr in v_lyrs:
+                    for kpoly, (kx0, ky0, kx1, ky1) in ko_vias_by_layer.get(lyr, []):
+                        if nx + v_half_s + 0.02 < kx0 or nx - v_half_s - 0.02 > kx1 or ny + v_half_s + 0.02 < ky0 or ny - v_half_s - 0.02 > ky1:
+                            continue
+                        if kpoly.distance(npt) < v_half_s + 0.01:
+                            ko_hit = True
+                            break
+                    if ko_hit:
+                        break
+                if ko_hit:
+                    continue
+
+                pad_bad = False
+                annular_clear = True
+                pad_req_f = max(v_half_s + eff_clr + 0.01, v_half_d + hole_clr + 0.01)
+                for lyr in v_lyrs:
+                    for pd in pads_by_layer.get(lyr, []):
+                        px0, py0, px1, py1 = pd["bounds"]
+                        if nx + pad_req_f + 0.05 < px0 or nx - pad_req_f - 0.05 > px1 or ny + pad_req_f + 0.05 < py0 or ny - pad_req_f - 0.05 > py1:
+                            continue
+                        dp = pd["polygon"].distance(npt)
+                        if pd["pad_type"] == "smd":
+                            if _net_matches(pd["net"], pnet):
+                                if dp < v_half_d + 0.045:
+                                    pad_bad = True
+                                    break
+                                if dp < v_half_s + 0.02:
+                                    annular_clear = False
+                            else:
+                                if dp < pad_req_f:
+                                    pad_bad = True
+                                    break
+                        else:
+                            if not _net_matches(pd["net"], pnet) and dp < pad_req_f:
+                                pad_bad = True
+                                break
+                    if pad_bad:
+                        break
+                if pad_bad:
+                    continue
+
+                drill_bad = False
+                req_h2h = v_half_d + hole_to_hole + 0.01
+                for dg, (dx0, dy0, dx1, dy1) in tht_drill_items:
+                    if nx + req_h2h + 0.05 < dx0 or nx - req_h2h - 0.05 > dx1 or ny + req_h2h + 0.05 < dy0 or ny - req_h2h - 0.05 > dy1:
+                        continue
+                    if dg.distance(npt) < req_h2h:
+                        drill_bad = True
+                        break
+                if drill_bad:
+                    continue
+                req_npth = max(req_h2h, v_half_s + hole_clr + 0.01)
+                for dg, (dx0, dy0, dx1, dy1) in npth_drill_items:
+                    if nx + req_npth + 0.05 < dx0 or nx - req_npth - 0.05 > dx1 or ny + req_npth + 0.05 < dy0 or ny - req_npth - 0.05 > dy1:
+                        continue
+                    if dg.distance(npt) < req_npth:
+                        drill_bad = True
+                        break
+                if drill_bad:
+                    continue
+
+                via_bad = False
+                for ov in via_records:
+                    d_cc = math.hypot(nx - ov["vx"], ny - ov["vy"])
+                    if d_cc < v_half_d + 0.5 * ov["drill"] + hole_to_hole + 0.01:
+                        via_bad = True
+                        break
+                    if v_lyrs & ov["layers"]:
+                        if _net_matches(ov["net"], pnet):
+                            if d_cc < v_half_s + 0.5 * ov["size"] + 0.04:
+                                via_bad = True
+                                break
+                        else:
+                            if d_cc < v_half_s + 0.5 * ov["size"] + eff_clr + 0.01:
+                                via_bad = True
+                                break
+                if via_bad:
+                    continue
+
+                seg_bad = False
+                for lyr in v_lyrs:
+                    for sr in segs_by_layer.get(lyr, []):
+                        if _net_matches(sr["net"], pnet):
+                            continue
+                        req = v_half_s + 0.5 * sr["width"] + eff_clr + 0.01
+                        sx0, sy0, sx1, sy1 = sr["bounds"]
+                        if nx + req + 0.05 < sx0 or nx - req - 0.05 > sx1 or ny + req + 0.05 < sy0 or ny - req - 0.05 > sy1:
+                            continue
+                        if sr["line"].distance(npt) < req:
+                            seg_bad = True
+                            break
+                    if seg_bad:
+                        break
+                    for als, (ax0, ay0, ax1, ay1), aw, anet in arcs_by_layer.get(lyr, []):
+                        if _net_matches(anet, pnet):
+                            continue
+                        req = v_half_s + 0.5 * aw + eff_clr + 0.01
+                        if nx + req + 0.05 < ax0 or nx - req - 0.05 > ax1 or ny + req + 0.05 < ay0 or ny - req - 0.05 > ay1:
+                            continue
+                        if als.distance(npt) < req:
+                            seg_bad = True
+                            break
+                    if seg_bad:
+                        break
+                if seg_bad:
+                    continue
+
+                # Straight neck check (with optional 2-segment L-bend fallback)
+                neck_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None
+                if _neck_clean(LineString([(px, py), (nx, ny)]), plyr, pnet):
+                    neck_segs = [((px, py), (nx, ny))]
+                else:
+                    for mid in ((nx, py), (px, ny)):
+                        l1 = LineString([(px, py), mid])
+                        l2 = LineString([mid, (nx, ny)])
+                        if _neck_clean(l1, plyr, pnet) and _neck_clean(l2, plyr, pnet):
+                            neck_segs = [((px, py), mid), (mid, (nx, ny))]
+                            break
+                if not neck_segs:
+                    continue
+
+                score = (0 if annular_clear else 1, 0 if is_oct else 1, round(r, 4))
+                if best_cand is None or score < best_cand[0]:
+                    best_cand = (score, (nx, ny, neck_segs))
+                    if score[0] == 0 and score[1] == 0 and r <= d_exit + 0.85:
+                        break
+            if best_cand is not None and best_cand[0][0] == 0 and best_cand[0][1] == 0 and best_cand[0][2] <= 1.0:
+                break
+
+        if best_cand is None:
+            pads_failed += 1
+            continue
+
+        nx, ny, neck_segs = best_cand[1]
+        net_tok = _net_token_str(pnet, net_to_id)
+        v_uid = _deterministic_uuid(f"zone-pad-fanout:via:{pnet}:{sp['pad_key']}:{nx:.4f},{ny:.4f}")
+        emitted_lines.append(_format_via_sexpr(nx, ny, v_size, v_drill, via_span, net_tok, v_uid))
+        via_records.append(
+            {"vx": nx, "vy": ny, "size": v_size, "drill": v_drill, "layers": v_lyrs, "net": pnet}
+        )
+        for sidx, (pa, pb) in enumerate(neck_segs):
+            if math.hypot(pb[0] - pa[0], pb[1] - pa[1]) < 1e-5:
+                continue
+            s_uid = _deterministic_uuid(f"zone-pad-fanout:seg:{pnet}:{sp['pad_key']}:{sidx}:{pa[0]:.4f},{pa[1]:.4f}:{pb[0]:.4f},{pb[1]:.4f}")
+            emitted_lines.append(_format_segment_sexpr(pa[0], pa[1], pb[0], pb[1], neck_w, plyr, net_tok, s_uid))
+            ls = LineString([pa, pb])
+            segs_by_layer[plyr].append({"line": ls, "bounds": ls.bounds, "width": neck_w, "net": pnet})
+        pads_fanned += 1
+
+    out_text = _insert_primitives_into_pcb(pcb_text, emitted_lines) if emitted_lines else pcb_text
+    return {
+        "ok": True,
+        "pcb_text": out_text,
+        "pads_targeted": len(matched_pads),
+        "vias_added": pads_fanned,
+        "pads_fanned": pads_fanned,
+        "pads_failed": pads_failed,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Comprehensive Self-Test Suite (All 6 Algorithms on Synthetic KiCad 10 PCBs)
 # ---------------------------------------------------------------------------
 
@@ -5650,6 +7105,100 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                         "vippo_tr_clean": vippo_tr_clean,
                         "vippo_tr_caught": vippo_tr_caught,
                     },
+                }
+            )
+
+            # Test 9 (rc2): Algorithm F — Off-Pad VIPPO Nudger (`nudge_vippos_off_pads`) + Inline-pad Diff-Pair Escape
+            p_vippo = td / "vippo_nudge.kicad_pcb"
+            p_vippo_txt = (
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "SIG1") (net 2 "GND") (net 3 "OBS")\n'
+                '  (zone (net 2) (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))\n'
+                '  )\n'
+                '  (footprint "R:0603" (layer "F.Cu") (at 12 12)\n'
+                '    (property "Reference" "R1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.9 0.9) (layers "F.Cu") (net 1 "SIG1"))\n'
+                '    (pad "2" smd rect (at 2.0 0) (size 0.9 0.9) (layers "F.Cu") (net 2 "GND"))\n'
+                '  )\n'
+                '  (footprint "R:0603" (layer "F.Cu") (at 24 12)\n'
+                '    (property "Reference" "R2")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.9 0.9) (layers "F.Cu") (net 1 "SIG1"))\n'
+                '  )\n'
+                '  (segment (start 12 10.6) (end 14 10.6) (width 0.2) (layer "F.Cu") (net 3))\n'
+                '  (via (at 12 12) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net 1))\n'
+                '  (segment (start 12 12) (end 24 12) (width 0.2) (layer "B.Cu") (net 1))\n'
+                '  (via (at 14 12) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net 2))\n'
+                ')\n'
+            )
+            p_vippo.write_text(p_vippo_txt, encoding="utf-8")
+            vippo_before = extract_vippo_contacts(p_vippo)["vippo_count"]
+            nudge_res = nudge_vippos_off_pads(p_vippo_txt, clearance_mm=0.20, allowed_layers=["F.Cu", "B.Cu"])
+            p_vippo_out = td / "vippo_nudge_out.kicad_pcb"
+            p_vippo_out.write_text(nudge_res["pcb_text"], encoding="utf-8")
+            vippo_after = extract_vippo_contacts(p_vippo_out)["vippo_count"]
+            ir_nudged = _extract_board_ir_safe(emir, p_vippo_out)
+            # Verify SIG1 and GND both got F.Cu neck segments and B.Cu remained connected
+            sig1_f_segs = [s for s in ir_nudged.segments if s.net == "SIG1" and s.layer == "F.Cu"]
+            gnd_f_segs = [s for s in ir_nudged.segments if s.net == "GND" and s.layer == "F.Cu"]
+            sig1_b_segs = [s for s in ir_nudged.segments if s.net == "SIG1" and s.layer == "B.Cu"]
+
+            # Inline-pad TVS diff-pair chain (D1 has P & N inline on same Y, consistent polarity J1->D1->U1)
+            p_inline = td / "diff_inline_tvs.kicad_pcb"
+            p_inline.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 45 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "CAN_H") (net 2 "CAN_L")\n'
+                '  (footprint "Conn:J" (layer "F.Cu") (at 6 15) (property "Reference" "J1")\n'
+                '    (pad "1" smd rect (at 0 -0.8) (size 0.5 0.5) (layers "F.Cu") (net 1 "CAN_H"))\n'
+                '    (pad "2" smd rect (at 0 0.8) (size 0.5 0.5) (layers "F.Cu") (net 2 "CAN_L"))\n'
+                '  )\n'
+                '  (footprint "Prot:TVS" (layer "F.Cu") (at 20 15) (property "Reference" "D1")\n'
+                '    (pad "1" smd rect (at -0.9 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "CAN_H"))\n'
+                '    (pad "2" smd rect (at 0.9 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "CAN_L"))\n'
+                '  )\n'
+                '  (footprint "Pkg:U" (layer "F.Cu") (at 34 15) (property "Reference" "U1")\n'
+                '    (pad "1" smd rect (at 0 -0.6) (size 0.5 0.5) (layers "F.Cu") (net 1 "CAN_H"))\n'
+                '    (pad "2" smd rect (at 0 0.6) (size 0.5 0.5) (layers "F.Cu") (net 2 "CAN_L"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            res_inline = route_coupled_diff_chain(
+                p_inline,
+                "CAN_H",
+                "CAN_L",
+                allowed_layers=["F.Cu", "B.Cu"],
+                target_gap_mm=0.20,
+                track_width_mm=0.20,
+                clearance_mm=0.20,
+                lock_on_pass=False,
+                out_pcb=td / "diff_inline_tvs_out.kicad_pcb",
+            )
+            tests.append(
+                {
+                    "name": "rc2_vippo_nudger_and_inline_tvs_diff_escape",
+                    "passed": (
+                        vippo_before == 2
+                        and nudge_res["ok"] is True
+                        and nudge_res["vippos_detected"] == 2
+                        and nudge_res["vippos_repaired"] == 2
+                        and nudge_res["vippos_remaining"] == 0
+                        and vippo_after == 0
+                        and len(sig1_f_segs) >= 1
+                        and len(gnd_f_segs) >= 1
+                        and len(sig1_b_segs) >= 1
+                        and res_inline["ok"] is True
+                        and res_inline["segments_added"] > 0
+                    ),
+                    "vippo_before": vippo_before,
+                    "vippo_after": vippo_after,
+                    "vippo_repaired": nudge_res.get("vippos_repaired"),
+                    "inline_diff_ok": res_inline.get("ok"),
+                    "inline_diff_reason": res_inline.get("reason"),
                 }
             )
 

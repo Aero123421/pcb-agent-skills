@@ -339,7 +339,14 @@ def extract_spec_thresholds(spec_path: str | Path | None) -> tuple[str | None, d
                 lk = sk.lower()
                 path = f"{prefix}.{sk}" if prefix else sk
                 if _is_finite_float(v):
-                    if lk in all_known or lk.startswith("min_") or lk.startswith("max_") or lk in ("h_top", "h_bot", "z_target_ohm", "yield_min_pct", "joint_yield_min_pct"):
+                    in_assertions = "assertions[" in prefix.lower()
+                    if (
+                        lk in all_known
+                        or lk.startswith("min_")
+                        or lk.startswith("max_")
+                        or lk in ("h_top", "h_bot", "z_target_ohm", "yield_min_pct", "joint_yield_min_pct")
+                        or (in_assertions and lk in ("min", "max"))
+                    ):
                         thresholds[path] = float(v)
                 elif isinstance(v, (dict, list)):
                     _walk(v, path)
@@ -364,10 +371,10 @@ def _is_threshold_loosened(prev_t: dict[str, Any], curr_t: dict[str, Any]) -> li
         if float(curr_val) == float(prev_val):
             continue
         lk = key.rsplit(".", 1)[-1].lower()
-        if any(tok in lk for tok in _LOWER_BOUND_KEYS) or lk.startswith("min_") or lk in ("yield_min_pct", "joint_yield_min_pct"):
+        if any(tok in lk for tok in _LOWER_BOUND_KEYS) or lk.startswith("min_") or lk in ("min", "yield_min_pct", "joint_yield_min_pct"):
             if float(curr_val) < float(prev_val):
                 loosened.append({"key": key, "previous": prev_val, "current": curr_val, "direction": "lowered_min"})
-        elif any(tok in lk for tok in _UPPER_BOUND_KEYS) or lk.startswith("max_"):
+        elif any(tok in lk for tok in _UPPER_BOUND_KEYS) or lk.startswith("max_") or lk == "max":
             if float(curr_val) > float(prev_val):
                 loosened.append({"key": key, "previous": prev_val, "current": curr_val, "direction": "raised_max"})
     return loosened
@@ -419,42 +426,35 @@ def check_streak_and_threshold_fit(
             )
 
     # 2. THRESHOLD_FIT_ACROSS_ATTEMPTS detection:
-    # Look at the most recent prior failing attempt for the same verb.
-    # If PCB hash did NOT change since that failure, AND either:
-    #   (a) numeric thresholds were loosened, OR
-    #   (b) intent_hash (e.g., spec hash) changed without any PCB change after a failure,
-    # flag THRESHOLD_FIT_ACROSS_ATTEMPTS.
+    # Fire ONLY when at least one tracked numeric threshold actually weakened/relaxed between
+    # attempts on the same board SHA-256 (never merely because intent_hash changed on an rc=4
+    # syntax/schema fix while keeping numeric limits equal or tighter).
     threshold_fit_witness: dict[str, Any] | None = None
-    last_fail = next((e for e in reversed(verb_entries) if int(e.get("exit", 0)) != 0), None)
-    if last_fail is not None:
-        prev_pcb = (last_fail.get("post") or {}).get("pcb") or (last_fail.get("pre") or {}).get("pcb")
-        pcb_unchanged = bool(current_pcb_sha256 and prev_pcb and current_pcb_sha256 == prev_pcb)
-        if not current_pcb_sha256 and not prev_pcb:
-            # When PCB hash isn't supplied, rely on explicit threshold/intent comparison
-            pcb_unchanged = True
-
-        if pcb_unchanged:
-            prev_t = last_fail.get("thresholds")
-            if isinstance(prev_t, dict) and isinstance(current_thresholds, dict):
+    if isinstance(current_thresholds, dict) and current_thresholds:
+        for prior in reversed(verb_entries):
+            prev_pcb = (prior.get("post") or {}).get("pcb") or (prior.get("pre") or {}).get("pcb")
+            if current_pcb_sha256 and prev_pcb and prev_pcb != current_pcb_sha256:
+                # Board changed since this prior attempt; stop scanning older board revisions
+                break
+            if int(prior.get("exit", 0)) == 0:
+                continue
+            pcb_unchanged = bool(
+                (current_pcb_sha256 and prev_pcb and current_pcb_sha256 == prev_pcb)
+                or (not current_pcb_sha256 and not prev_pcb)
+            )
+            if not pcb_unchanged:
+                continue
+            prev_t = prior.get("thresholds")
+            if isinstance(prev_t, dict) and prev_t:
                 loosened = _is_threshold_loosened(prev_t, current_thresholds)
                 if loosened:
                     threshold_fit_witness = {
                         "verb": verb,
-                        "previous_seq": last_fail.get("seq"),
+                        "previous_seq": prior.get("seq"),
                         "pcb_sha256": current_pcb_sha256,
                         "loosened_thresholds": loosened,
                     }
-            prev_intent = last_fail.get("intent_hash")
-            if threshold_fit_witness is None and intent_hash and prev_intent and intent_hash != prev_intent:
-                if prev_pcb and current_pcb_sha256 and prev_pcb == current_pcb_sha256:
-                    threshold_fit_witness = {
-                        "verb": verb,
-                        "previous_seq": last_fail.get("seq"),
-                        "pcb_sha256": current_pcb_sha256,
-                        "previous_intent_hash": prev_intent,
-                        "current_intent_hash": intent_hash,
-                        "reason": "Spec/intent changed after failure while PCB remained byte-identical.",
-                    }
+                break
 
     if threshold_fit_witness is not None:
         findings.append(
@@ -746,6 +746,26 @@ def self_test() -> dict[str, Any]:
         )
         assert chk_tf["threshold_fit_detected"] is True
         assert any(f["code"] == "THRESHOLD_FIT_ACROSS_ATTEMPTS" for f in chk_tf["findings"])
+
+        # 2b. Changing intent_hash (e.g. rc=4 syntax/schema fix) while keeping numeric thresholds equal or tighter MUST NOT fire!
+        chk_same = check_streak_and_threshold_fit(
+            proj,
+            "check dc-ir",
+            None,
+            intent_hash="spec_v2_syntax_fix",
+            current_pcb_sha256=pcb_a,
+            current_thresholds={"max_drop_mv": 50.0},
+        )
+        assert chk_same["threshold_fit_detected"] is False
+        chk_tighter = check_streak_and_threshold_fit(
+            proj,
+            "check dc-ir",
+            None,
+            intent_hash="spec_v3_tighter",
+            current_pcb_sha256=pcb_a,
+            current_thresholds={"max_drop_mv": 40.0},
+        )
+        assert chk_tighter["threshold_fit_detected"] is False
 
         # Append second failure to reach 3x streak on next check
         append_entry(

@@ -44,7 +44,22 @@ from typing import Any
 
 EXAMPLE_SPEC = r"""{
   "_example_template": true,
-  "name": "resistive_divider",
+  "name": "opamp_filter_example",
+  "derive_from_sch": true,
+  "dut_refs": ["R1", "R2", "C1"],
+  "testbench_refs": ["Rload_ext"],
+  "stimulus": "Vin in 0 DC 1.65 AC 1\nRload_ext out 0 10k",
+  "ic_models": [
+    {
+      "type": "opamp",
+      "ref": "U1",
+      "unit": 1,
+      "pins": {"inp": "in_filt", "inn": "out", "out": "out"},
+      "vcc_v": 3.3,
+      "vee_v": 0.0,
+      "gbw_hz": 10000000
+    }
+  ],
   "netlist": "Vin in 0 DC 3.3\nR1 in out {R_TOP}\nR2 out 0 10k",
   "analysis": {"type": "tran", "step": "1u", "stop": "10u"},
   "monte_carlo": {
@@ -52,9 +67,10 @@ EXAMPLE_SPEC = r"""{
     "params": {"R_TOP": {"nominal": 10000, "tol_pct": 1}}
   },
   "measurements": [
-    {"name": "vout", "spice_meas": "meas tran vout FIND v(out) AT=5u"}
+    {"name": "vout", "spice_meas": "meas tran vout FIND v(out) AT=5u"},
+    {"name": "vdiff", "spice_meas": "meas tran vdiff FIND par('v(in)-v(out)') AT=5u"}
   ],
-  "assertions": [{"metric": "vout", "min": 1.62, "max": 1.68}]
+  "assertions": [{"metric": "vout", "min": 1.62, "max": 1.68, "yield_min_pct": 100.0}]
 }"""
 
 
@@ -302,6 +318,7 @@ def _export_sch_to_xml(sch_path: Path, out_xml: Path) -> tuple[bool, str | None]
     try:
         proc = subprocess.run(
             [kicad_cli, "sch", "export", "netlist", "--format", "kicadxml", "-o", str(out_xml), str(sch_path)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -726,23 +743,65 @@ def _verify_spice_against_schematic(
 
     mismatches: list[dict[str, Any]] = list(parse_violations)
 
+    # Optional explicit off-board testbench passives (e.g. external RTD sensor, cable leads, load resistors).
+    # Anti-cheat: testbench_refs can NEVER hide a real schematic component or authorize non-passive B/E/G/F/H/X elements.
+    tb_refs_raw = spec.get("testbench_refs") or spec.get("external_elements") or []
+    tb_set: set[str] = set()
+    if isinstance(tb_refs_raw, list):
+        for raw_tb in tb_refs_raw:
+            tbu = str(raw_tb).strip().upper()
+            if not tbu:
+                continue
+            if tbu[0] not in ("R", "C", "L"):
+                mismatches.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "non_passive_testbench_ref",
+                    "ref": str(raw_tb).strip(),
+                    "detail": (
+                        f"testbench_refs entry '{raw_tb}' must be a passive R/C/L element "
+                        "(behavioral/active elements cannot be exempted via testbench_refs)."
+                    ),
+                })
+                continue
+            if tbu in sch_comps and not sch_comps[tbu].get("dnp"):
+                mismatches.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "testbench_ref_exists_in_schematic",
+                    "ref": str(raw_tb).strip(),
+                    "detail": (
+                        f"testbench_refs entry '{raw_tb}' exists in the KiCad schematic and cannot be "
+                        "exempted as an off-board testbench element."
+                    ),
+                })
+                continue
+            tb_set.add(tbu)
+
+    tb_passives_present = [p["ref"] for p in spice_passives if p["ref_upper"] in tb_set]
+    dut_spice_passives = [p for p in spice_passives if p["ref_upper"] not in tb_set]
+
     declared_refs = spec.get("dut_refs") or spec.get("schematic_refs")
     if isinstance(declared_refs, list) and declared_refs:
         target_set = {str(r).strip().upper() for r in declared_refs if str(r).strip()}
-        present_in_spice = {p["ref_upper"] for p in spice_passives}
+        present_in_spice = {p["ref_upper"] for p in dut_spice_passives}
         missing_in_spice = sorted(target_set - present_in_spice)
-        extra_passives = [p for p in spice_passives if p["ref_upper"] not in target_set and p["ref_upper"] not in sch_comps]
+        extra_passives = [
+            p for p in dut_spice_passives
+            if p["ref_upper"] not in target_set and p["ref_upper"] not in sch_comps
+        ]
         for ep in extra_passives:
             mismatches.append({
                 "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
                 "reason": "unauthorized_extra_passive",
                 "ref": ep["ref"],
-                "detail": f"Extra passive '{ep['ref']}' is not in schematic or declared dut_refs.",
+                "detail": (
+                    f"Extra passive '{ep['ref']}' is not in schematic, declared dut_refs, or testbench_refs."
+                ),
             })
-        selected = [p for p in spice_passives if p["ref_upper"] in target_set or p["ref_upper"] in sch_comps]
+        selected = [p for p in dut_spice_passives if p["ref_upper"] in target_set or p["ref_upper"] in sch_comps]
     else:
-        # Every passive in the SPICE netlist (outside allowed generated elements) MUST match a real schematic ref
-        selected = list(spice_passives)
+        # Every passive in the SPICE netlist (outside allowed generated elements & verified off-board testbench_refs)
+        # MUST match a real schematic ref
+        selected = list(dut_spice_passives)
         missing_in_spice = []
 
     for ref_u in missing_in_spice:
@@ -907,11 +966,133 @@ def _verify_spice_against_schematic(
                         "detail": f"Source '{src['ref']}' connects to floating/unconnected schematic net '{mapped}'.",
                     })
 
-    return mismatches, {
+    audit_out: dict[str, Any] = {
         "verified_refs": matched_refs,
         "isomorphic": is_iso and not mismatches,
         "node_mapping": node_map,
     }
+    if tb_passives_present:
+        audit_out["testbench_refs"] = sorted(tb_passives_present)
+    return mismatches, audit_out
+
+
+_POWER_RAIL_NET_RE = re.compile(
+    r"^(?:"
+    r"[+-]\d+(?:[._]?\d+)?V\w*"
+    r"|\d+V\d*\w*"
+    r"|(?:POS|NEG)_\d+V\w*"
+    r"|(?:[ADPI]?V(?:CC|DD|SS|EE)|VBUS|VBAT|VSYS|VAUX|VPWR|PWR\w*)"
+    r"|(?:GND|VSS|AGND|DGND|PGND|GNDA|GNDD|COM_ISO|ISO_GND|GND_ISO|GND_PRI|GND_SEC|PRI_GND|SEC_GND|EARTH|CHASSIS)"
+    r")(?:[_\-].*)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_power_rail_net(net_name: str) -> bool:
+    raw = str(net_name or "").strip().lstrip("/")
+    if not raw or _canon_gnd(raw) == "0":
+        return True
+    return bool(_POWER_RAIL_NET_RE.match(raw))
+
+
+def _collect_auto_scope_refs(
+    spec: dict[str, Any],
+    sch_comps: dict[str, dict[str, Any]],
+) -> set[str] | None:
+    """BFS over non-ground, non-power-rail nets starting from ic_models + stimulus + measurement nodes.
+
+    Returns a set of schematic passive refs in the connected signal neighborhood when
+    ic_models or stimulus are specified; returns None to fall back to full schematic otherwise.
+    """
+    has_ic = bool(spec.get("ic_models"))
+    stim_txt = str(spec.get("stimulus") or "").strip()
+    if not has_ic and not stim_txt:
+        return None
+
+    # Map sanitized node -> set of raw schematic net names touching it, and passive adjacency
+    raw_by_san: dict[str, set[str]] = {}
+    node_to_passives: dict[str, set[str]] = {}
+    passive_nodes: dict[str, set[str]] = {}
+
+    for ref_u, sc in sch_comps.items():
+        if sc["kind"] not in ("R", "C", "L") or sc.get("dnp"):
+            continue
+        pins_map = sc.get("pins") or {}
+        if len(pins_map) < 2 or sc.get("value_num") is None:
+            continue
+        pnodes: set[str] = set()
+        for raw_n in pins_map.values():
+            sn = _sanitize_spice_node(raw_n)
+            pnodes.add(sn)
+            raw_by_san.setdefault(sn, set()).add(str(raw_n))
+        passive_nodes[ref_u] = pnodes
+        for sn in pnodes:
+            if sn != "0":
+                node_to_passives.setdefault(sn, set()).add(ref_u)
+
+    def _is_san_power(sn: str) -> bool:
+        if sn == "0":
+            return True
+        raws = raw_by_san.get(sn)
+        if raws:
+            return all(_is_power_rail_net(r) for r in raws)
+        return _is_power_rail_net(sn)
+
+    all_seeds: set[str] = set()
+    for ic in spec.get("ic_models") or []:
+        if not isinstance(ic, dict):
+            continue
+        for pnet in (ic.get("pins") or {}).values():
+            sn = _sanitize_spice_node(str(pnet))
+            if sn and sn != "0":
+                all_seeds.add(sn)
+
+    for ln in stim_txt.splitlines():
+        st = ln.split(";", 1)[0].strip()
+        if not st or st.startswith("*"):
+            continue
+        toks = st.split()
+        if len(toks) >= 3 and toks[0][0].upper() in ("V", "I", "R", "C", "L"):
+            for nd in (toks[1], toks[2]):
+                sn = _sanitize_spice_node(nd)
+                if sn and sn != "0":
+                    all_seeds.add(sn)
+
+    for m in spec.get("measurements") or []:
+        sm = str((m or {}).get("spice_meas") or "")
+        for vm in re.finditer(r"\bv(?:m|db|p|r|i)?\(\s*([^)]+)\)", sm, re.IGNORECASE):
+            for part in vm.group(1).split(","):
+                sn = _sanitize_spice_node(part.strip())
+                if sn and sn != "0":
+                    all_seeds.add(sn)
+
+    for snet in spec.get("stimulus_nets") or []:
+        sn = _sanitize_spice_node(str(snet))
+        if sn and sn != "0":
+            all_seeds.add(sn)
+
+    if not all_seeds:
+        return None
+
+    signal_seeds = {sn for sn in all_seeds if not _is_san_power(sn)}
+    seeds = signal_seeds if signal_seeds else all_seeds
+
+    visited_nets: set[str] = set(seeds)
+    queue: list[str] = sorted(seeds)
+    scoped_refs: set[str] = set()
+
+    q_idx = 0
+    while q_idx < len(queue):
+        cur = queue[q_idx]
+        q_idx += 1
+        for ref_u in sorted(node_to_passives.get(cur, ())):
+            scoped_refs.add(ref_u)
+            for nb in sorted(passive_nodes.get(ref_u, ())):
+                if nb != "0" and nb not in visited_nets and not _is_san_power(nb):
+                    visited_nets.add(nb)
+                    queue.append(nb)
+
+    return scoped_refs if scoped_refs else None
 
 
 def _derive_dut_netlist_from_sch(
@@ -920,13 +1101,18 @@ def _derive_dut_netlist_from_sch(
 ) -> tuple[str, dict[str, dict[str, Any]], set[str], list[str]]:
     """Generate passive DUT SPICE netlist from KiCad XML + clean MIT behavioral IC macromodels.
 
-    Handles 4-terminal Kelvin shunts (force pins 1,4 + 1mOhm Kelvin sense taps 2,3) and fails closed
-    when any declared dut_ref has unparseable value, DNP, or <2 pins.
+    Handles 4-terminal Kelvin shunts (force pins 1,4 + 1mOhm Kelvin sense taps 2,3), multi-unit
+    ICs (unit/id/U10A/U10B), automatic neighborhood scoping when dut_refs is omitted, and fails
+    closed when any declared dut_ref has unparseable value, DNP, or <2 pins.
     Returns (netlist_text, params_cfg, allowed_generated_elements, derive_errors).
     """
     sch_comps = sch_data["components"]
     dut_refs_raw = spec.get("dut_refs") or spec.get("schematic_refs")
     dut_filter = {str(r).strip().upper() for r in dut_refs_raw if str(r).strip()} if isinstance(dut_refs_raw, list) and dut_refs_raw else None
+    auto_scoped_filter: set[str] | None = None
+    if dut_filter is None:
+        auto_scoped_filter = _collect_auto_scope_refs(spec, sch_comps)
+    effective_filter = dut_filter if dut_filter is not None else auto_scoped_filter
 
     mc = spec.get("monte_carlo") or {}
     params_cfg: dict[str, dict[str, Any]] = dict(mc.get("params") or {})
@@ -960,7 +1146,7 @@ def _derive_dut_netlist_from_sch(
     for ref_u, sc in sorted(sch_comps.items()):
         if sc["kind"] not in ("R", "C", "L"):
             continue
-        if dut_filter is not None and ref_u not in dut_filter:
+        if effective_filter is not None and ref_u not in effective_filter:
             continue
         if sc.get("dnp"):
             continue
@@ -1005,24 +1191,50 @@ def _derive_dut_netlist_from_sch(
     if derived_passive_count == 0 and not derive_errors:
         derive_errors.append("No valid passive elements could be derived from KiCad schematic netlist.")
 
+    used_ic_tags: set[str] = set()
     for idx, ic in enumerate(spec.get("ic_models") or [], 1):
         if not isinstance(ic, dict):
             continue
         itype = str(ic.get("type", "opamp")).strip().lower()
         ic_ref_raw = str(ic.get("ref", f"IC{idx}")).strip()
         ic_ref_u = ic_ref_raw.upper()
-        tag = re.sub(r"[^A-Za-z0-9_]", "_", ic_ref_raw)
+
+        # Normalize unit-suffixed refs like U10A / U10B -> parent ref U10 when looking up sch_comps,
+        # while preserving distinct unit/id/idx suffix for SPICE device tag generation!
+        parent_ref_u = ic_ref_u
+        inferred_unit: str | None = None
+        if parent_ref_u not in sch_comps:
+            m_unit = re.match(r"^([A-Za-z]+\d+)([A-Z])$", ic_ref_u)
+            if m_unit and m_unit.group(1) in sch_comps:
+                parent_ref_u = m_unit.group(1)
+                inferred_unit = m_unit.group(2)
+
+        explicit_unit = ic.get("unit") if ic.get("unit") is not None else ic.get("id")
+        base_tag = re.sub(r"[^A-Za-z0-9_]", "_", (parent_ref_u if inferred_unit else ic_ref_raw).lower())
+        if explicit_unit is not None and str(explicit_unit).strip():
+            u_clean = re.sub(r"[^A-Za-z0-9_]", "_", str(explicit_unit).strip()).lower()
+            tag = f"{base_tag}_u{u_clean}"
+        elif inferred_unit is not None:
+            tag = f"{base_tag}_u{inferred_unit.lower()}"
+        else:
+            tag = base_tag
+        if tag in used_ic_tags:
+            tag = f"{base_tag}_u{idx}"
+            while tag in used_ic_tags:
+                tag = f"{tag}_x"
+        used_ic_tags.add(tag)
+
         pins = ic.get("pins") or {}
 
         # If IC exists in schematic, verify declared pin nets exist on that schematic IC
-        ic_sch = sch_comps.get(ic_ref_u)
+        ic_sch = sch_comps.get(parent_ref_u)
         if ic_sch is not None:
             ic_sch_nodes = {_sanitize_spice_node(v) for v in (ic_sch.get("pins") or {}).values()}
             for pname, pnet in pins.items():
                 sn = _sanitize_spice_node(str(pnet))
                 if sn != "0" and ic_sch_nodes and sn not in ic_sch_nodes:
                     derive_errors.append(
-                        f"ic_models '{ic_ref_raw}' pin '{pname}' -> '{pnet}' does not match any net on schematic IC '{ic_ref_raw}'."
+                        f"ic_models '{ic_ref_raw}' pin '{pname}' -> '{pnet}' does not match any net on schematic IC '{parent_ref_u}'."
                     )
 
         if itype == "opamp":
@@ -1289,6 +1501,78 @@ UNSAFE_NETLIST_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 SAFE_MEAS_RE = re.compile(r"^\s*meas\s+(?:tran|ac|dc|op|sp)\s+([A-Za-z_][A-Za-z0-9_]*)\b[^\n\r;`]*$", re.IGNORECASE)
+PAR_CALL_RE = re.compile(r"\bpar\(\s*(['\"])(.+?)\1\s*\)", re.IGNORECASE)
+PARAM_MEAS_RE = re.compile(
+    r"^\s*meas\s+(?:tran|ac|dc|op|sp)\s+([A-Za-z_][A-Za-z0-9_]*)\s+param\s*=\s*(['\"])(.+?)\2\s*$",
+    re.IGNORECASE,
+)
+SAFE_MEAS_EXPR_RE = re.compile(r"^[A-Za-z0-9_+\-*/().,\s^]+$")
+
+
+def _normalize_spice_let_expr(expr: str) -> str:
+    """Normalize SPICE differential shorthand inside ngspice `.control` `let` expressions."""
+    out = expr.strip()
+    out = re.sub(
+        r"\bv\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
+        r"(v(\1)-v(\2))",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\bvm\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
+        r"mag(v(\1)-v(\2))",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\bvdb\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
+        r"db(v(\1)-v(\2))",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
+def _validate_meas_expr(expr: str) -> bool:
+    s = expr.strip()
+    if not s or not SAFE_MEAS_EXPR_RE.fullmatch(s):
+        return False
+    if UNSAFE_NETLIST_RE.search(s):
+        return False
+    return True
+
+
+def _rewrite_meas_for_control(sm: str, expr_counter: list[int]) -> list[str]:
+    """Rewrite `par('...')` and `param='...'` measurements into `.control`-safe `let` + `meas` commands."""
+    m_param = PARAM_MEAS_RE.match(sm)
+    if m_param:
+        mname = m_param.group(1)
+        expr_raw = m_param.group(3).strip()
+        if not _validate_meas_expr(expr_raw):
+            raise ValueError(f"Unsafe expression in param= measurement: {expr_raw!r}")
+        expr_norm = _normalize_spice_let_expr(expr_raw)
+        expr_counter[0] += 1
+        tmp_vec = f"__pcbx_param_{expr_counter[0]}"
+        return [
+            f"let {tmp_vec} = ({expr_norm})",
+            f"let {mname} = {tmp_vec}",
+            f"echo {mname} = $&{tmp_vec}",
+        ]
+
+    pre_lines: list[str] = []
+
+    def _sub_par(match: re.Match[str]) -> str:
+        expr_raw = match.group(2).strip()
+        if not _validate_meas_expr(expr_raw):
+            raise ValueError(f"Unsafe expression in par(...) measurement: {expr_raw!r}")
+        expr_norm = _normalize_spice_let_expr(expr_raw)
+        expr_counter[0] += 1
+        vec_name = f"__pcbx_expr_{expr_counter[0]}"
+        pre_lines.append(f"let {vec_name} = ({expr_norm})")
+        return vec_name
+
+    rewritten = PAR_CALL_RE.sub(_sub_par, sm)
+    return pre_lines + [rewritten]
 
 
 def _clopper_pearson_lower_95(k: int, n: int, alpha: float = 0.05) -> float:
@@ -1355,6 +1639,12 @@ def _validate_spec_safety(spec: dict[str, Any], params_cfg: dict[str, dict[str, 
                 f"UNSAFE_SPICE_DIRECTIVE: measurement name '{mname}' disagrees with "
                 f"control meas target '{mm.group(1)}' in {sm!r}."
             )
+        m_param = PARAM_MEAS_RE.match(sm)
+        if m_param and not _validate_meas_expr(m_param.group(3)):
+            return f"UNSAFE_SPICE_DIRECTIVE: measurement '{m.get('name')}' has unsafe param expression: {sm!r}"
+        for pm in PAR_CALL_RE.finditer(sm):
+            if not _validate_meas_expr(pm.group(2)):
+                return f"UNSAFE_SPICE_DIRECTIVE: measurement '{m.get('name')}' has unsafe par() expression: {sm!r}"
     return None
 
 
@@ -1427,10 +1717,11 @@ def _build_cir(spec: dict[str, Any], param_values: dict[str, float], nonce: str 
         netlist = netlist.replace("{" + key + "}", f"{val:.10g}")
 
     analysis_cmd = _build_analysis_cmd(spec.get("analysis", {"type": "tran"}))
-    meas_lines = []
+    meas_lines: list[str] = []
+    expr_counter = [0]
     for m in spec.get("measurements", []):
         if "spice_meas" in m:
-            meas_lines.append(str(m["spice_meas"]).strip())
+            meas_lines.extend(_rewrite_meas_for_control(str(m["spice_meas"]).strip(), expr_counter))
         else:
             raise ValueError(f"Measurement {m} missing 'spice_meas'")
 
@@ -1694,6 +1985,7 @@ def run_monte_carlo(
         try:
             proc = subprocess.run(
                 [ngspice, "-b", str(cir_path)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,

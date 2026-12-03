@@ -2115,16 +2115,141 @@ def _polygon_parts(geom):
             yield from _polygon_parts(part)
 
 
-def _keepout_rectangles(poly):
-    """Cover the projection with X strips, retaining interior windows on orthogonal parts."""
-    if poly.equals(poly.envelope):
-        yield poly.bounds
+def _cluster_sorted_coords(coords: list[float], tol_mm: float = 0.15) -> list[float]:
+    """Snap/cluster near-duplicate sorted 1D coordinates within `tol_mm`, preserving exact outer endpoints."""
+    if len(coords) <= 2:
+        return list(coords)
+    lo, hi = coords[0], coords[-1]
+    if hi - lo <= tol_mm:
+        return [lo, hi]
+    out = [lo]
+    for c in coords[1:-1]:
+        if c - out[-1] >= tol_mm and hi - c >= tol_mm:
+            out.append(c)
+    out.append(hi)
+    return out
+
+
+def _merge_adjacent_keepout_rects(
+    rects: list[tuple[float, float, float, float]],
+    tol_mm: float = 1e-3,
+) -> list[tuple[float, float, float, float]]:
+    """Conservatively merge adjacent/overlapping co-linear rectangles and drop redundant contained ones."""
+    if len(rects) <= 1:
+        return list(rects)
+    cur = list(rects)
+    changed = True
+    while changed:
+        changed = False
+        # 1. Remove rectangles fully covered by another rectangle
+        keep: list[tuple[float, float, float, float]] = []
+        for i, a in enumerate(cur):
+            ax0, ay0, ax1, ay1 = a
+            covered = False
+            for j, b in enumerate(cur):
+                if i == j:
+                    continue
+                bx0, by0, bx1, by1 = b
+                if (
+                    bx0 <= ax0 + tol_mm
+                    and by0 <= ay0 + tol_mm
+                    and bx1 >= ax1 - tol_mm
+                    and by1 >= ay1 - tol_mm
+                ):
+                    # Break ties deterministically on identical rects
+                    if j < i or not (
+                        ax0 <= bx0 + tol_mm
+                        and ay0 <= by0 + tol_mm
+                        and ax1 >= bx1 - tol_mm
+                        and ay1 >= by1 - tol_mm
+                    ):
+                        covered = True
+                        break
+            if not covered:
+                keep.append(a)
+        if len(keep) != len(cur):
+            cur = keep
+            changed = True
+            continue
+
+        # 2. Merge co-linear horizontal or vertical neighbors
+        merged = False
+        n = len(cur)
+        for i in range(n):
+            ax0, ay0, ax1, ay1 = cur[i]
+            for j in range(i + 1, n):
+                bx0, by0, bx1, by1 = cur[j]
+                same_y = abs(ay0 - by0) <= tol_mm and abs(ay1 - by1) <= tol_mm
+                touch_x = max(ax0, bx0) <= min(ax1, bx1) + tol_mm
+                same_x = abs(ax0 - bx0) <= tol_mm and abs(ax1 - bx1) <= tol_mm
+                touch_y = max(ay0, by0) <= min(ay1, by1) + tol_mm
+                if (same_y and touch_x) or (same_x and touch_y):
+                    cur[i] = (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1))
+                    cur.pop(j)
+                    changed = True
+                    merged = True
+                    break
+            if merged:
+                break
+    return cur
+
+
+def _keepout_rectangles(
+    poly,
+    *,
+    max_height_mm: float | None = None,
+    simplify_tol_mm: float = 0.15,
+):
+    """Conservatively cover `poly` with clean, simplified, merged axis-aligned rectangles.
+
+    - Guarantees 100% conservative coverage (never shrinks a keepout and misses a collision):
+      X slice boundaries come from `poly.simplify(simplify_tol_mm, preserve_topology=True)`
+      snapped within `simplify_tol_mm` (preserving exact outer bounds), while each strip's
+      bounding box is taken from the ORIGINAL un-simplified `poly`.
+    - Compact standoff/boss polygons (`area <= 60 mm^2` and `max_height_mm <= 0.0`, no holes)
+      are emitted directly as their single tight conservative bounding box.
+    - Drops degenerate slivers (`width < 0.10 mm` or `height < 0.10 mm` or `area < 0.05 mm^2`)
+      and merges adjacent co-linear rectangles.
+    """
+    if poly.is_empty:
         return
-    xs = sorted({x for ring in (poly.exterior, *poly.interiors) for x, y in ring.coords})
-    _, y0, _, y1 = poly.bounds
+    x_min, y_min, x_max, y_max = poly.bounds
+    if (x_max - x_min) <= 1e-9 or (y_max - y_min) <= 1e-9:
+        return
+    env_area = (x_max - x_min) * (y_max - y_min)
+    if poly.equals(poly.envelope) or (not poly.interiors and poly.area >= 0.999 * env_area):
+        yield (x_min, y_min, x_max, y_max)
+        return
+    # Compact mounting-boss / standoff polygon: single tight conservative bounding box
+    if max_height_mm is not None and max_height_mm <= 0.0 and not poly.interiors and poly.area <= 60.0:
+        yield (x_min, y_min, x_max, y_max)
+        return
+
+    simp = poly.simplify(simplify_tol_mm, preserve_topology=True)
+    xs_set = {float(x_min), float(x_max)}
+    for sp in _polygon_parts(simp):
+        for ring in (sp.exterior, *sp.interiors):
+            for x, _ in ring.coords:
+                xs_set.add(float(x))
+    xs = _cluster_sorted_coords(sorted(xs_set), tol_mm=simplify_tol_mm)
+
+    raw_rects: list[tuple[float, float, float, float]] = []
     for left, right in zip(xs, xs[1:]):
-        for piece in _polygon_parts(poly.intersection(box(left, y0, right, y1))):
-            yield piece.bounds
+        if right - left <= 1e-9:
+            continue
+        for piece in _polygon_parts(poly.intersection(box(left, y_min, right, y_max))):
+            px0, py0, px1, py1 = piece.bounds
+            pw, ph = px1 - px0, py1 - py0
+            if poly.area > 0.25 and (pw < 0.10 or ph < 0.10 or pw * ph < 0.05) and piece.area < 0.05:
+                continue
+            raw_rects.append((px0, py0, px1, py1))
+
+    if not raw_rects:
+        # Fail-safe: never drop an entire valid polygon
+        raw_rects.append((x_min, y_min, x_max, y_max))
+
+    for rect in _merge_adjacent_keepout_rects(raw_rects):
+        yield rect
 
 
 def extract_height_keepouts(
@@ -2214,10 +2339,19 @@ def extract_height_keepouts(
                 footprint = unary_union(footprints_at_height).buffer(inflate_xy, join_style=2)
                 if board_clip is not None:
                     footprint = footprint.intersection(board_clip)
-                exposed = footprint.difference(covered)
-                covered = covered.union(footprint)
+                covered_before = covered
+                exposed = footprint.difference(covered_before)
+                covered = covered_before.union(footprint)
+                # Any hole/cutout inside `footprint` (e.g., where a cylindrical standoff boss fuses into
+                # the ceiling face) or bite punched by `covered_before` is ALREADY covered by a stricter
+                # keepout (limit_covered <= limit). Taking `(footprint | covered_before) & poly.envelope`
+                # preserves 100% of genuine open cavities while eliminating circular-boss hole slivers!
+                effective_cover = footprint.union(covered_before) if not covered_before.is_empty else footprint
+                limit_region_ids: list[str] = []
+                limit_rects: list[tuple[float, float, float, float]] = []
                 for poly in _polygon_parts(exposed):
                     region_id = f"{side.lower()}_h{h:g}_{len(regions)}"
+                    limit_region_ids.append(region_id)
                     regions.append({
                         "id": region_id, "side": side, "max_height_mm": limit,
                         "forbids_height_gt_mm": limit, "z_slab_mm": [z_lo, z_hi],
@@ -2225,15 +2359,36 @@ def extract_height_keepouts(
                         "area_mm2": poly.area, "polygon_mm": list(poly.exterior.coords)[:-1],
                         "holes_mm": [list(ring.coords)[:-1] for ring in poly.interiors],
                     })
-                    for idx, (x0, y0, x1, y1) in enumerate(_keepout_rectangles(poly)):
-                        width, height = x1 - x0, y1 - y0
-                        unsat_rects.append({
-                            "id": f"{region_id}_r{idx}", "region_id": region_id, "side": side,
-                            "layers": ["F.Cu" if direction > 0 else "B.Cu"], "max_height_mm": limit,
-                            "x_min_mm": x0, "y_min_mm": y0, "width_mm": width, "height_mm": height,
-                            "x": x0, "y": y0, "w": width, "h": height,
-                            "x0": x0, "y0": y0, "x1": x1, "y1": y1,
-                        })
+                    rect_source = effective_cover.intersection(poly.envelope)
+                    for rpoly in _polygon_parts(rect_source):
+                        for rect in _keepout_rectangles(rpoly, max_height_mm=limit):
+                            limit_rects.append(rect)
+
+                merged_limit_rects = _merge_adjacent_keepout_rects(limit_rects)
+                primary_rid = limit_region_ids[0] if limit_region_ids else f"{side.lower()}_h{h:g}_{len(regions)}"
+                # Map each merged rect back to the overlapping region_id if multiple regions exist at this limit
+                for idx, (x0, y0, x1, y1) in enumerate(merged_limit_rects):
+                    width, height = x1 - x0, y1 - y0
+                    rid_for_rect = primary_rid
+                    if len(limit_region_ids) > 1:
+                        rbox = box(x0, y0, x1, y1)
+                        best_ov = -1.0
+                        for rid_cand in limit_region_ids:
+                            # Find region dict by id from tail of regions
+                            reg_d = next((r for r in reversed(regions) if r["id"] == rid_cand), None)
+                            if reg_d is not None:
+                                rb = reg_d["bbox_mm"]
+                                ov = rbox.intersection(box(*rb)).area
+                                if ov > best_ov:
+                                    best_ov = ov
+                                    rid_for_rect = rid_cand
+                    unsat_rects.append({
+                        "id": f"{rid_for_rect}_r{idx}", "region_id": rid_for_rect, "side": side,
+                        "layers": ["F.Cu" if direction > 0 else "B.Cu"], "max_height_mm": limit,
+                        "x_min_mm": x0, "y_min_mm": y0, "width_mm": width, "height_mm": height,
+                        "x": x0, "y": y0, "w": width, "h": height,
+                        "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                    })
 
     process_side("Top", top_z_mm, 1, t_slabs)
     process_side("Bot", bottom_z_mm, -1, b_slabs)

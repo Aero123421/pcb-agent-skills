@@ -217,10 +217,18 @@ REFDES_PAIR_RE = re.compile(r"^[CRLDFQUJ]\d{1,3}$")
 TITLE_PROSE_RE = re.compile(r"^[A-Z][a-z]{2,}$")
 
 UNIT_AFTER_NUM_RE = re.compile(
-    r"^(?:mm|mil|um|µm|μm|cm|in|m?V(?:rms|pk|dc|ac)?|kV(?:rms|pk|dc|ac)?|m?A|uA|µA|nA|"
-    r"m?W|°C|C/W|K/W|Hz|kHz|MHz|GHz|ns|us|µs|ms|s|uF|µF|nF|pF|uH|nH|mH|Ω|kΩ|MΩ|Ohm|dB|ppm|%|of)$",
+    r"^(?:mm|mil|um|µm|μm|cm|in|m?V(?:rms|pk|pp|dc|ac)?|kV(?:rms|pk|pp|dc|ac)?|m?A|uA|µA|μA|nA|"
+    r"m?W|kW|°C|C/W|K/W|Hz|kHz|MHz|GHz|ns|us|µs|μs|ms|s|mF|uF|µF|μF|nF|pF|uH|µH|μH|nH|mH|"
+    r"Ω|Ω|kΩ|MΩ|GΩ|k?Ohm|MOhm|dB|ppm|%|of|bits?|pins?|leads?)$",
     re.IGNORECASE,
 )
+HYPHEN_UNIT_AFTER_NUM_RE = re.compile(
+    r"^\s*[-–—]\s*(?:nF|pF|uF|µF|μF|mF|F|nH|uH|µH|μH|mH|H|kΩ|MΩ|GΩ|Ω|Ω|k?Ohm|MOhm|"
+    r"GHz|MHz|kHz|Hz|kV|mV|V(?:rms|pk|pp|dc|ac)?|mA|uA|µA|μA|nA|A|mm|cm|mil|um|µm|μm|"
+    r"mW|kW|W|ns|us|µs|μs|ms|s|dB|ppm|bits?|pins?|leads?)\b",
+    re.IGNORECASE,
+)
+FIG_TABLE_PREFIX_RE = re.compile(r"(?:Figure|Fig\.?|Table|Section|Equation|Eq\.?)\s+\d+\s*[-–—]\s*$", re.IGNORECASE)
 PKG_PIN_COUNT_RE = re.compile(
     r"(?:"
     r"\b(\d{1,3})\s*[-]?\s*(?:pin|lead|terminal|ball|pad)s?\b"
@@ -234,7 +242,7 @@ PKG_PIN_COUNT_RE = re.compile(
 
 BOM_REFDES_TOKEN_RE = re.compile(r"^(?:[CRLUJDQF]|FB|TP)\d{1,3}$", re.IGNORECASE)
 REG_BIT_TOKEN_RE = re.compile(r"^(?:BIT\d+|REG\d+|RSVD\d*|RESERVED|BOM|QTY|REFDES|ITEM)$", re.IGNORECASE)
-ATTEST_PIN_NAME_RE = re.compile(r"^[A-Za-z0-9_/+\-#~.()\[\]{}]{1,32}$")
+ATTEST_PIN_NAME_RE = re.compile(r"^(?=.{1,32}$)[A-Za-z0-9_/+\-#~.()\[\]{}]+(?: [A-Za-z0-9_/+\-#~.()\[\]{}]+)*$")
 ISOLATION_VOLTAGE_RE = re.compile(
     r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(k)?V\s*_?(rms|ac|dc|pk|peak|iotm|iorm)?(?![A-Za-z0-9])(?!\s*/)",
     re.IGNORECASE,
@@ -341,7 +349,10 @@ THERMAL_ROW_WITH_NA_RE = re.compile(
 )
 THERMAL_HEADING_RE = re.compile(r"\bthermal\s+(?:information|characteristics|resistance|metrics)\b", re.I)
 
-ABS_MAX_HEADING_RE = re.compile(r"\b(?:absolute\s+maximum\s+ratings?|limiting\s+values)\b", re.I)
+ABS_MAX_HEADING_RE = re.compile(
+    r"\b(?:absolute\s+(?:maximum\s+)?ratings?|maximum\s+ratings?|limiting\s+values?)\b",
+    re.I,
+)
 OTHER_RATINGS_HEADING_RE = re.compile(
     r"\b(?:recommended\s+operating|operating\s+conditions|electrical\s+characteristics|"
     r"thermal\s+information|typical\s+characteristics|esd\s+ratings|handling\s+ratings|"
@@ -364,11 +375,12 @@ DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
         "description": "Absolute maximum voltage, current, power, and junction temperature limits",
         "require_quantitative": True,
         "patterns": [
-            r"absolute\s+maximum\s+rating",
+            r"absolute\s+(?:maximum\s+)?rating",
+            r"limiting\s+values?",
             r"abs\.?\s*max",
-            r"(?:supply|input|drain|collector|pin)\s+voltage",
+            r"(?:supply|input|drain|collector|pin|peak\s+pulse)\s+voltage",
             RATING_LABEL_RE.pattern,
-            r"\b(?:Tj|T_J|V_?DD|V_?CC|V_?IN|I_?MAX|I_?OL|I_?OH)\b",
+            r"\b(?:Tj|T_J|Tstg|V_?DD|V_?CC|V_?IN|V_?PP|I_?MAX|I_?OL|I_?OH)\b",
         ],
     },
     "operating_conditions": {
@@ -628,19 +640,40 @@ def _canonical_pin_tokens(raw: str) -> set[str]:
     return out
 
 
+_UNICODE_DASH_TRANS = str.maketrans({
+    "\u2010": "-",
+    "\u2011": "-",
+    "\u2012": "-",
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2015": "-",
+    "\u2212": "-",
+})
+
+
+def _normalize_dashes(text: str) -> str:
+    return text.translate(_UNICODE_DASH_TRANS)
+
+
 def _canonical_strict_tokens(raw: str) -> set[str]:
     """Strict pin token matching for symbol vs attestation (never strips active-low polarity or merges +/-)."""
-    s = raw.strip().upper()
+    s = _normalize_dashes(raw.strip()).upper()
     if not s:
         return set()
     s = re.sub(r"~\{([^}]+)\}", r"~\1", s)
-    parts = [p.strip() for p in re.split(r"[/,;\s]+", s) if p.strip()]
+    # Split on multi-function separators (/, ;, ,) while preserving single internal spaces (e.g. "OUT A", "-IN A")
+    parts = [p.strip() for p in re.split(r"[/,;]+", s) if p.strip()]
     out: set[str] = set()
     for p in ([s] if len(parts) > 1 else []) + parts:
-        cleaned = re.sub(r"[^A-Z0-9_+\-#~]", "", p)
+        p_sp = re.sub(r"\s+", " ", p).strip()
+        cleaned_sp = re.sub(r"[^A-Z0-9_+\-#~ ]", "", p_sp).strip()
+        cleaned_sp = re.sub(r"\s+", " ", cleaned_sp)
+        cleaned = cleaned_sp.replace(" ", "")
         if not cleaned:
             continue
         out.add(cleaned)
+        if " " in cleaned_sp:
+            out.add(cleaned_sp)
         if cleaned.startswith("~") and len(cleaned) > 1:
             base = cleaned[1:]
             out.update({f"{base}_N", f"{base}#"})
@@ -1248,26 +1281,56 @@ def _extract_declared_pin_counts(text: str) -> set[int]:
 
 
 def _find_token_spans(line: str, tok: str) -> list[tuple[int, int]]:
-    """Find boundary-safe character spans of a pin name token in a single line."""
+    """Find boundary-safe character spans of a pin name token in a single line (dash- & space-aware)."""
     if not tok:
         return []
-    if re.search(r"[A-Za-z0-9]", tok):
-        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", re.IGNORECASE)
+    norm_line = _normalize_dashes(line)
+    ntok = _normalize_dashes(tok)
+
+    def _compile_tok(pat_body: str, first_ch: str, last_ch: str) -> re.Pattern[str]:
+        left_b = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", first_ch) else r"(?<![A-Za-z0-9_+\-])"
+        right_b = r"(?![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", last_ch) else r"(?![A-Za-z0-9_+\-])"
+        return re.compile(rf"{left_b}{pat_body}{right_b}", re.IGNORECASE)
+
+    if " " in ntok:
+        parts = [re.escape(p) for p in ntok.split() if p]
+        if not parts:
+            return []
+        pat = _compile_tok(r"\s+".join(parts), ntok[0], ntok[-1])
+        return [(m.start(), m.end()) for m in pat.finditer(norm_line)]
+
+    if re.search(r"[A-Za-z0-9]", ntok):
+        pat = _compile_tok(re.escape(ntok), ntok[0], ntok[-1])
     else:
-        pat = re.compile(rf"(?<!\S){re.escape(tok)}(?!\S)")
-    return [(m.start(), m.end()) for m in pat.finditer(line)]
+        pat = re.compile(rf"(?<!\S){re.escape(ntok)}(?!\S)")
+    hits = [(m.start(), m.end()) for m in pat.finditer(norm_line)]
+    if hits:
+        return hits
+
+    # Fallback: match space-collapsed channel pin names (e.g. "OUTA" -> "OUT A", "-INA" -> "-IN A", "GND1" -> "GND 1")
+    m_ch = re.fullmatch(r"([+\-~]?[A-Z]{2,}[A-Z0-9_]*)([A-Z]|\d)", ntok)
+    if m_ch:
+        pat_sp = _compile_tok(rf"{re.escape(m_ch.group(1))}\s+{re.escape(m_ch.group(2))}", ntok[0], ntok[-1])
+        return [(m.start(), m.end()) for m in pat_sp.finditer(norm_line)]
+    return []
 
 
 def _find_pin_number_spans(
     line: str, valid_pnums: set[str], pin_name_tokens: set[str] | None = None
 ) -> list[tuple[str, int, int]]:
-    """Find standalone pin-number occurrences on a line (ignoring decimals and engineering values like '3 V')."""
+    """Find standalone pin-number occurrences on a line (ignoring decimals, Figure/Table refs, and unit values like '3 V' or '47-nF')."""
     hits: list[tuple[str, int, int]] = []
     known_names = pin_name_tokens or set()
     for pnum in valid_pnums:
         pat = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(pnum)}(?![A-Za-z0-9_.])", re.IGNORECASE)
         for m in pat.finditer(line):
-            after = line[m.end() :].lstrip()
+            before = line[: m.start()]
+            if FIG_TABLE_PREFIX_RE.search(before):
+                continue
+            tail_raw = line[m.end() :]
+            if HYPHEN_UNIT_AFTER_NUM_RE.match(tail_raw):
+                continue
+            after = tail_raw.lstrip()
             first_after = after.split()[0].rstrip(",.;:)") if after else ""
             if (
                 first_after
@@ -1280,44 +1343,29 @@ def _find_pin_number_spans(
     return hits
 
 
-def _analyze_same_line_pin_bindings(
-    clean_lines: list[tuple[int, int, str]],
+PACKAGE_BLOCK_BOUNDARY_RE = re.compile(
+    r"^\s*(?:Figure\s+\d+|Table\s+\d+|Pin\s+Functions\b|Pin\s+Configuration\b|Terminal\s+Functions\b|Package\s+Pinout\b)",
+    re.IGNORECASE,
+)
+
+
+def _scan_same_line_pin_bindings(
+    lines: list[tuple[int, int, str]],
     pin_map: dict[str, str],
+    valid_pnums: set[str],
+    name_tokens_by_pnum: dict[str, list[str]],
+    pnums_by_canonical_name: dict[str, set[str]],
 ) -> tuple[set[str], list[dict[str, Any]], dict[str, tuple[int, int, str]]]:
-    """Check same-line (pin_num, pin_name) bindings and detect swapped-pin contradictions.
-
-    Returns (bound_pin_nums, contradictions, citations_by_pnum).
-    """
-    valid_pnums = {k.strip().upper() for k in pin_map if k.strip()}
-    name_tokens_by_pnum: dict[str, list[str]] = {}
-    for pnum, pname in pin_map.items():
-        up = pnum.strip().upper()
-        nm = pname.strip()
-        if not nm or nm == "~":
-            continue
-        toks = sorted(_canonical_strict_tokens(nm), key=len, reverse=True)
-        if not toks:
-            toks = [nm]
-        name_tokens_by_pnum[up] = toks
-
-    # Map unique pin names -> set of pin numbers sharing that name (handles multiple GND/VDD pins!)
-    pnums_by_canonical_name: dict[str, set[str]] = {}
-    for up, toks in name_tokens_by_pnum.items():
-        for t in toks:
-            pnums_by_canonical_name.setdefault(t, set()).add(up)
-
     bound_pins: set[str] = set()
     citations_by_pnum: dict[str, tuple[int, int, str]] = {}
     contradiction_pairs: dict[tuple[str, str], dict[str, Any]] = {}
 
     all_known_name_toks = set(pnums_by_canonical_name.keys())
-    for p_idx, l_idx, line in clean_lines:
+    for p_idx, l_idx, line in lines:
         num_spans = _find_pin_number_spans(line, valid_pnums, all_known_name_toks)
         if not num_spans:
             continue
 
-        # Locate all candidate pin-name spans on this line
-        # Deduplicate overlapping spans (prefer longest token)
         raw_name_hits: list[tuple[int, int, str]] = []
         seen_toks: set[str] = set()
         for toks in name_tokens_by_pnum.values():
@@ -1331,7 +1379,6 @@ def _analyze_same_line_pin_bindings(
         if not raw_name_hits:
             continue
 
-        # For each attested pin, check if its pin_num and one of its name tokens are nearest-paired on this line
         for up, toks in name_tokens_by_pnum.items():
             my_num_spans = [(s, e) for pn, s, e in num_spans if pn == up]
             if not my_num_spans:
@@ -1340,7 +1387,6 @@ def _analyze_same_line_pin_bindings(
             for ns, ne, tok in raw_name_hits:
                 if tok not in toks:
                     continue
-                # Find nearest pin number on this line to this name token
                 n_mid = 0.5 * (ns + ne)
                 nearest_pn = min(num_spans, key=lambda t: abs(0.5 * (t[1] + t[2]) - n_mid))[0]
                 if nearest_pn == up:
@@ -1350,11 +1396,9 @@ def _analyze_same_line_pin_bindings(
                     break
 
             if not matched_on_line:
-                # Check if `up` is nearest-paired on this line to a DIFFERENT attested pin's name
                 for ns, ne, tok in raw_name_hits:
                     if tok in toks:
                         continue
-                    # Only flag if this token belongs to some OTHER pin and NOT to `up`
                     owners = pnums_by_canonical_name.get(tok, set())
                     if not owners or up in owners:
                         continue
@@ -1373,8 +1417,73 @@ def _analyze_same_line_pin_bindings(
                             }
                         break
 
-    # Remove contradictions for pins that ALSO had a direct exact binding on the page (e.g. prose mention)
     contradictions = [c for (p, _), c in contradiction_pairs.items() if p not in bound_pins]
+    return bound_pins, contradictions, citations_by_pnum
+
+
+def _analyze_same_line_pin_bindings(
+    clean_lines: list[tuple[int, int, str]],
+    pin_map: dict[str, str],
+) -> tuple[set[str], list[dict[str, Any]], dict[str, tuple[int, int, str]]]:
+    """Check same-line (pin_num, pin_name) bindings and detect swapped-pin contradictions.
+
+    When a page contains multiple distinct package pinout blocks (e.g. 5-pin SOT-23 + 8-pin SOIC
+    on the same page), selects a self-consistent package block that cleanly binds >=75% of
+    attested pins with zero internal contradictions rather than falsely rejecting against a sibling package.
+    Returns (bound_pin_nums, contradictions, citations_by_pnum).
+    """
+    valid_pnums = {k.strip().upper() for k in pin_map if k.strip()}
+    name_tokens_by_pnum: dict[str, list[str]] = {}
+    for pnum, pname in pin_map.items():
+        up = pnum.strip().upper()
+        nm = pname.strip()
+        if not nm or nm == "~":
+            continue
+        toks = sorted(_canonical_strict_tokens(nm), key=len, reverse=True)
+        if not toks:
+            toks = [nm]
+        name_tokens_by_pnum[up] = toks
+
+    pnums_by_canonical_name: dict[str, set[str]] = {}
+    for up, toks in name_tokens_by_pnum.items():
+        for t in toks:
+            pnums_by_canonical_name.setdefault(t, set()).add(up)
+
+    bound_pins, contradictions, citations_by_pnum = _scan_same_line_pin_bindings(
+        clean_lines, pin_map, valid_pnums, name_tokens_by_pnum, pnums_by_canonical_name
+    )
+    if not contradictions or not name_tokens_by_pnum:
+        return bound_pins, contradictions, citations_by_pnum
+
+    # Segment lines into logical package/pinout blocks to avoid cross-package false contradictions
+    blocks: list[list[tuple[int, int, str]]] = []
+    cur_block: list[tuple[int, int, str]] = []
+    for item in clean_lines:
+        if cur_block and PACKAGE_BLOCK_BOUNDARY_RE.match(item[2]):
+            blocks.append(cur_block)
+            cur_block = [item]
+        else:
+            cur_block.append(item)
+    if cur_block:
+        blocks.append(cur_block)
+
+    if len(blocks) >= 2:
+        min_consistent_bound = max(2, int(math.ceil(0.75 * len(name_tokens_by_pnum))))
+        candidate_slices: list[list[tuple[int, int, str]]] = list(blocks)
+        for i in range(len(blocks) - 1):
+            candidate_slices.append(blocks[i] + blocks[i + 1])
+
+        best_match: tuple[set[str], dict[str, tuple[int, int, str]]] | None = None
+        for bslice in candidate_slices:
+            b_bound, b_contra, b_cites = _scan_same_line_pin_bindings(
+                bslice, pin_map, valid_pnums, name_tokens_by_pnum, pnums_by_canonical_name
+            )
+            if not b_contra and len(b_bound) >= min_consistent_bound:
+                if best_match is None or len(b_bound) > len(best_match[0]):
+                    best_match = (b_bound, b_cites)
+        if best_match is not None:
+            return best_match[0], [], best_match[1]
+
     return bound_pins, contradictions, citations_by_pnum
 
 
@@ -1564,7 +1673,7 @@ def _select_candidate_pages_for_unresolved(
     kw_map: dict[str, list[str]] = {
         "pin_configuration": ["pinout", "pin configuration", "pin assignment", "pin function", "top view", "terminal", "ball", "lqfp", "qfn", "soic", "package"],
         "thermal_resistance": ["thermal", "theta", "junction-to-ambient", "c/w", "k/w"],
-        "abs_max_ratings": ["absolute maximum", "limiting values", "storage temperature", "junction temperature"],
+        "abs_max_ratings": ["absolute maximum", "absolute ratings", "limiting values", "storage temperature", "junction temperature"],
         "operating_conditions": ["recommended operating", "supply voltage", "operating temperature"],
         "logic_thresholds": ["threshold", "hysteresis", "vih", "vil", "voh", "vol"],
         "timing_slew_limits": ["timing", "propagation", "slew", "rise time", "switching frequency"],
@@ -2389,10 +2498,52 @@ def _rerender_single_page_png_sha256(pdf_path: Path, page: int) -> tuple[str | N
         return _sha256_file(pngs[0]), None
 
 
+def _parse_page_spec(raw_page: Any) -> list[int] | None:
+    """Parse single page (10), comma list ('10,11' or [10, 11]), or range ('10-11') into sorted positive ints."""
+    if raw_page is None or isinstance(raw_page, bool):
+        return None
+    if isinstance(raw_page, int):
+        return [raw_page] if raw_page >= 1 else None
+    if isinstance(raw_page, list):
+        out: list[int] = []
+        for item in raw_page:
+            sub = _parse_page_spec(item)
+            if not sub:
+                return None
+            out.extend(sub)
+        uniq = sorted(set(out))
+        return uniq if (uniq and len(uniq) <= 20) else None
+    if isinstance(raw_page, str):
+        s = raw_page.strip()
+        if not s:
+            return None
+        out = []
+        for part in s.split(","):
+            tok = part.strip()
+            if not tok:
+                return None
+            m_rng = re.fullmatch(r"(\d+)\s*-\s*(\d+)", tok)
+            if m_rng:
+                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                if a < 1 or b < a or (b - a) > 20:
+                    return None
+                out.extend(range(a, b + 1))
+            elif tok.isdecimal():
+                val = int(tok)
+                if val < 1:
+                    return None
+                out.append(val)
+            else:
+                return None
+        uniq = sorted(set(out))
+        return uniq if (uniq and len(uniq) <= 20) else None
+    return None
+
+
 def verify_attestation(
     source_path: Path,
     attest_path: Path,
-    page: int | None = None,
+    page: int | str | list[int] | None = None,
     *,
     part: str | None = None,
     symbol_file: Path | None = None,
@@ -2430,13 +2581,17 @@ def verify_attestation(
             "error": "Attestation JSON must be an object.",
         }
 
-    target_page = page if page is not None else attest_data.get("page")
-    if target_page is None or isinstance(target_page, bool) or not isinstance(target_page, int) or target_page < 1:
+    raw_page_spec = page if page is not None else (
+        attest_data.get("pages") if attest_data.get("pages") is not None else attest_data.get("page")
+    )
+    target_pages = _parse_page_spec(raw_page_spec)
+    if not target_pages:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
             "code": "MISSING_OR_INVALID_PAGE",
-            "error": "Attestation requires --page <N> (integer >= 1) or 'page' in pinmap JSON.",
+            "error": "Attestation requires --page/--pages <N|N,M|N-M> (positive integer(s)) or 'page'/'pages' in pinmap JSON.",
         }
+    target_page = target_pages[0]
 
     is_pdf = source_path.suffix.lower() == ".pdf"
     if is_pdf:
@@ -2444,7 +2599,8 @@ def verify_attestation(
     else:
         raw_txt = unicodedata.normalize("NFKC", source_path.read_text(encoding="utf-8", errors="replace"))
         num_pages = max(1, len(raw_txt.split("\f")))
-    if target_page > num_pages:
+    out_of_range = [p for p in target_pages if p > num_pages]
+    if out_of_range:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
             "code": "PAGE_OUT_OF_RANGE",
@@ -2452,8 +2608,9 @@ def verify_attestation(
             "part": part or source_path.stem,
             "source": str(source_path),
             "page": target_page,
+            "pages": target_pages,
             "num_pages": num_pages,
-            "error": f"Requested attestation page {target_page} is out of range (1..{num_pages}) for {source_path.name}.",
+            "error": f"Requested attestation page(s) {out_of_range} out of range (1..{num_pages}) for {source_path.name}.",
         }
 
     actual_pdf_sha256 = _sha256_file(source_path)
@@ -2508,42 +2665,54 @@ def verify_attestation(
             }
         png_verified = True
         if is_pdf:
-            rerender_sha, _ = _rerender_single_page_png_sha256(source_path, target_page)
-            if rerender_sha is not None:
-                if rerender_sha.lower() != actual_png_sha.lower():
-                    return EXIT_UNSOUND_TAMPER, {
-                        "status": "UNSOUND_TAMPER",
-                        "code": "PNG_PAGE_RENDER_MISMATCH",
-                        "reason": "PNG_PAGE_RENDER_MISMATCH",
-                        "part": part or source_path.stem,
-                        "source": str(source_path),
-                        "page": target_page,
-                        "expected_png_sha256": rerender_sha,
-                        "claimed_png_sha256": actual_png_sha,
-                        "attest_sha256": attest_sha256,
-                        "error": (
-                            f"PNG {png_p.name} does not match re-rendered page {target_page} of {source_path.name}."
-                        ),
-                    }
-                png_page_render_verified = True
-    elif claimed_png_sha is not None and is_pdf:
-        rerender_sha, _ = _rerender_single_page_png_sha256(source_path, target_page)
-        if rerender_sha is not None:
-            if str(claimed_png_sha).strip().lower() != rerender_sha.lower():
+            rerender_shas: list[str] = []
+            for tp in target_pages:
+                rsha, _ = _rerender_single_page_png_sha256(source_path, tp)
+                if rsha is not None:
+                    rerender_shas.append(rsha)
+                    if rsha.lower() == actual_png_sha.lower():
+                        png_page_render_verified = True
+                        break
+            if rerender_shas and not png_page_render_verified:
                 return EXIT_UNSOUND_TAMPER, {
                     "status": "UNSOUND_TAMPER",
-                    "code": "PNG_SHA256_MISMATCH",
-                    "reason": "PNG_SHA256_MISMATCH",
+                    "code": "PNG_PAGE_RENDER_MISMATCH",
+                    "reason": "PNG_PAGE_RENDER_MISMATCH",
                     "part": part or source_path.stem,
                     "source": str(source_path),
                     "page": target_page,
-                    "expected_png_sha256": rerender_sha,
-                    "claimed_png_sha256": str(claimed_png_sha),
+                    "pages": target_pages,
+                    "expected_png_sha256": rerender_shas[0],
+                    "claimed_png_sha256": actual_png_sha,
                     "attest_sha256": attest_sha256,
-                    "error": f"Claimed png_sha256 does not match re-rendered page {target_page} of {source_path.name}.",
+                    "error": (
+                        f"PNG {png_p.name} does not match re-rendered page(s) {target_pages} of {source_path.name}."
+                    ),
                 }
-            png_verified = True
-            png_page_render_verified = True
+    elif claimed_png_sha is not None and is_pdf:
+        rerender_shas = []
+        for tp in target_pages:
+            rsha, _ = _rerender_single_page_png_sha256(source_path, tp)
+            if rsha is not None:
+                rerender_shas.append(rsha)
+                if str(claimed_png_sha).strip().lower() == rsha.lower():
+                    png_verified = True
+                    png_page_render_verified = True
+                    break
+        if rerender_shas and not png_page_render_verified:
+            return EXIT_UNSOUND_TAMPER, {
+                "status": "UNSOUND_TAMPER",
+                "code": "PNG_SHA256_MISMATCH",
+                "reason": "PNG_SHA256_MISMATCH",
+                "part": part or source_path.stem,
+                "source": str(source_path),
+                "page": target_page,
+                "pages": target_pages,
+                "expected_png_sha256": rerender_shas[0],
+                "claimed_png_sha256": str(claimed_png_sha),
+                "attest_sha256": attest_sha256,
+                "error": f"Claimed png_sha256 does not match re-rendered page(s) {target_pages} of {source_path.name}.",
+            }
 
     # Normalize pin map
     raw_pins = attest_data.get("pins")
@@ -2576,11 +2745,11 @@ def verify_attestation(
             "error": f"Attestation must contain at least 2 pins, got {len(pin_map)}.",
         }
 
-    # Pin name sanity (allows valid short names like IN, ON, NO, TEST, +, -, ~, #, /)
+    # Pin name sanity (allows valid short names like IN, ON, NO, TEST, +, -, ~, #, / and single internal spaces like "OUT A", "-IN A")
     bad_names = [
         {"pin": k, "name": v}
         for k, v in pin_map.items()
-        if not v or v.isdigit() or not ATTEST_PIN_NAME_RE.fullmatch(v)
+        if not v or re.sub(r"\s+", "", v).isdigit() or not ATTEST_PIN_NAME_RE.fullmatch(v)
     ]
     if bad_names:
         return EXIT_DESIGN_VIOLATION, {
@@ -2665,28 +2834,32 @@ def verify_attestation(
                 ),
             }
 
-    # Independent Source A: Page text-layer SAME-LINE (pin_num, pin_name) binding & contradiction check
-    p_rc, page_text, _ = _extract_single_pdf_page_text(source_path, target_page)
-    if p_rc == EXIT_TOOL_MISSING:
-        return EXIT_TOOL_MISSING, {"status": "TOOL_MISSING_FAIL_CLOSED", "error": "pdftotext not found in PATH"}
-    if p_rc != EXIT_VERIFIED:
-        return EXIT_INCOMPLETE, {
-            "status": "VALIDATION_INCOMPLETE",
-            "code": "PAGE_EXTRACT_FAILED",
-            "page": target_page,
-            "error": f"Failed to extract page {target_page} from {source_path.name}.",
-        }
+    # Independent Source A: Page text-layer SAME-LINE (pin_num, pin_name) binding & contradiction check across target_pages
+    clean_page_lines: list[tuple[int, int, str]] = []
+    page_non_ws = 0
+    for tp in target_pages:
+        p_rc, page_text, _ = _extract_single_pdf_page_text(source_path, tp)
+        if p_rc == EXIT_TOOL_MISSING:
+            return EXIT_TOOL_MISSING, {"status": "TOOL_MISSING_FAIL_CLOSED", "error": "pdftotext not found in PATH"}
+        if p_rc != EXIT_VERIFIED:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "code": "PAGE_EXTRACT_FAILED",
+                "page": tp,
+                "pages": target_pages,
+                "error": f"Failed to extract page {tp} from {source_path.name}.",
+            }
+        page_non_ws += len(re.sub(r"\s+", "", page_text))
+        indexed_p = _index_pages_with_layout(page_text)
+        clean_page_lines.extend(
+            (tp, ln, lt)
+            for _, ln, lt, pl, pt, bg in indexed_p
+            if not _is_footer_line(lt, page_line_num=pl, page_total_lines=pt, blank_gap_before=bg)
+        )
 
     text_corroborated = False
     text_concordance_ratio: float | None = None
-    page_non_ws = len(re.sub(r"\s+", "", page_text))
     if page_non_ws >= 10:
-        indexed_p = _index_pages_with_layout(page_text)
-        clean_page_lines = [
-            (target_page, ln, lt)
-            for _, ln, lt, pl, pt, bg in indexed_p
-            if not _is_footer_line(lt, page_line_num=pl, page_total_lines=pt, blank_gap_before=bg)
-        ]
         named_att = [(k, v) for k, v in pin_map.items() if v and v != "~"]
         bound_pins, contradictions, _ = _analyze_same_line_pin_bindings(clean_page_lines, pin_map)
         if contradictions:
@@ -2697,9 +2870,10 @@ def verify_attestation(
                 "part": part or source_path.stem,
                 "source": str(source_path),
                 "page": target_page,
+                "pages": target_pages,
                 "mismatches": contradictions[:12],
                 "error": (
-                    f"Attested pin assignments contradict page {target_page} of {source_path.name}: "
+                    f"Attested pin assignments contradict page(s) {target_pages} of {source_path.name}: "
                     f"{contradictions[:4]}"
                 ),
             }
@@ -2757,6 +2931,7 @@ def verify_attestation(
         "attest_file": str(attest_path),
         "attest_sha256": attest_sha256,
         "page": target_page,
+        "pages": target_pages,
         "num_pages": num_pages,
         "png_sha256_verified": png_verified,
         "png_page_render_verified": png_page_render_verified,
@@ -3455,8 +3630,10 @@ def _main_inner() -> int:
     )
     parser.add_argument(
         "--page",
-        type=int,
-        help="1-based PDF page number for --attest verification",
+        "--pages",
+        dest="page",
+        type=str,
+        help="1-based PDF page number or multi-page spec (e.g. 10, 10,11, or 10-11) for --attest verification",
     )
     parser.add_argument(
         "--strict",

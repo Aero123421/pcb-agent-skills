@@ -459,20 +459,52 @@ Standalone per-gate spec files (`specs/` or `sim/`) remain required for CAD-boun
 }
 ```
 
-### `spice_spec.json` (CAD-Bound DUT Isomorphism & Analog Checks)
+### `spice_spec.json` / `*.sim.json` (CAD-Bound DUT Isomorphism, `--derive-from-sch` & Multi-Unit ICs)
+Invoke with `pcbx check spice --input specs/circuit.sim.json --sch Board.kicad_sch --derive-from-sch --strict` (or omit `--derive-from-sch` when providing a schematic-isomorphic `netlist`). When `--derive-from-sch` is run without `dut_refs`, passives are auto-scoped to the connected non-power neighborhood of `ic_models` + `stimulus` + probed measurement nodes.
 ```json
 {
-  "dut_source": "schematic_xml",
-  "netlist_xml_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
-  "verify_topology_isomorphism": true,
-  "top_k_sensitivity_corners": 5,
-  "checks": {
-    "diff_amp_cmrr": {"min_cmrr_db": 60.0},
-    "fullscale_saturation": {"v_min": 0.1, "v_max": 3.2},
-    "logic_threshold_margin": {"vil_max_v": 0.8, "vih_min_v": 2.0, "min_margin_v": 0.3}
-  }
+  "name": "balanced_stage_verification",
+  "derive_from_sch": true,
+  "dut_refs": ["R1", "R2", "R3", "R4", "C1"],
+  "testbench_refs": ["Rload_p", "Rload_n"],
+  "stimulus": "Vin_p in_p 0 DC 0 AC 1\nRload_p out_p 0 10k\nRload_n out_n 0 10k",
+  "ic_models": [
+    {
+      "type": "opamp",
+      "ref": "U10",
+      "unit": 1,
+      "pins": {"inp": "in_p", "inn": "fb_p", "out": "out_p"},
+      "vcc_v": 5.0,
+      "vee_v": -5.0,
+      "gbw_hz": 53000000
+    },
+    {
+      "type": "opamp",
+      "ref": "U10",
+      "unit": 2,
+      "pins": {"inp": "in_n", "inn": "fb_n", "out": "out_n"},
+      "vcc_v": 5.0,
+      "vee_v": -5.0,
+      "gbw_hz": 53000000
+    }
+  ],
+  "default_tol_pct": 1.0,
+  "analysis": {"type": "tran", "step": "2u", "stop": "5m"},
+  "monte_carlo": {
+    "runs": 24,
+    "seed": 42,
+    "include_corners": true,
+    "params": {}
+  },
+  "measurements": [
+    {"name": "v_diff", "spice_meas": "meas tran v_diff FIND par('v(out_p)-v(out_n)') AT=4m"}
+  ],
+  "assertions": [
+    {"metric": "v_diff", "min": 1.9, "max": 2.1, "yield_min_pct": 100.0}
+  ]
 }
 ```
+Built-in standalone templates (`"template": {"type": "diff_amp_cmrr" | "fullscale_saturation" | "logic_threshold_margin", ...}`) are also supported.
 
 ### `mcad_spec.json` (Counterfactual Offset & Derived Mating Datum)
 ```json

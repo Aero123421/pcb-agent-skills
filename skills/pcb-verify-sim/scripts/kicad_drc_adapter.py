@@ -663,6 +663,7 @@ def analyze_drc_report(drc_json: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "possibly_truncated": bool(capped_entries),
+        "blocking_possibly_truncated": bool(blocking_capped),
         "capped_types": sorted({e["type"] for e in capped_entries}),
         "blocking_capped_types": sorted(set(blocking_capped)),
         "capped_entries": capped_entries,
@@ -905,8 +906,20 @@ def compare_drc_reports(
     # Identify any error code whose truncation prevents proving no_new_violations.
     # If candidate is capped on type T, hidden violations #cap+1.. could exist.
     # If baseline is capped on type T AND candidate did not drop below T's cap, it is also unresolved.
-    cand_capped_set = set(cand_trunc["capped_types"])
-    base_capped_set = set(base_trunc["capped_types"])
+    # When errors_only=True (e.g. pre-silkscreen routing acceptance), determine saturation STRICTLY
+    # from blocking error-severity types (`blocking_capped_types`) — never warning-only caps like
+    # `silk_over_copper` or `silk_overlap`! Keep errors_only=False strict across all severities.
+    if errors_only:
+        cand_capped_set = set(cand_trunc["blocking_capped_types"])
+        base_capped_set = set(base_trunc["blocking_capped_types"])
+        base_is_trunc = bool(base_capped_set)
+        cand_is_trunc = bool(cand_capped_set)
+    else:
+        cand_capped_set = set(cand_trunc["capped_types"])
+        base_capped_set = set(base_trunc["capped_types"])
+        base_is_trunc = bool(base_trunc["possibly_truncated"])
+        cand_is_trunc = bool(cand_trunc["possibly_truncated"])
+
     unresolved_truncated: set[str] = set(cand_capped_set)
     for t in base_capped_set:
         # Check whether candidate count for type t dropped strictly below its cap
@@ -914,6 +927,11 @@ def compare_drc_reports(
             e["observed_count"]
             for e in cand_trunc["by_array_type"].values()
             if e["type"] == t
+            and (
+                not errors_only
+                or e["active_error_count"] > 0
+                or e["array"] in ("unconnected_items", "schematic_parity")
+            )
         )
         lim = error_limit_for_type(t)
         if cand_obs >= lim:
@@ -930,7 +948,7 @@ def compare_drc_reports(
     elif not any(cand_trunc["total_raw_counts"].values()):
         # An empty candidate has no new violations even if baseline counts were lower bounds.
         no_new = True
-    elif unresolved_truncated or base_trunc["possibly_truncated"] or cand_trunc["possibly_truncated"]:
+    elif unresolved_truncated or base_is_trunc or cand_is_trunc:
         # Keep the conservative saturation guard for nonempty candidates.
         no_new = "unknown"
     else:
@@ -946,8 +964,8 @@ def compare_drc_reports(
         "added_critical_types": added_critical,
         "regressed_open_nets": regressed_open_nets,
         "unresolved_truncated_types": sorted(unresolved_truncated),
-        "baseline_possibly_truncated": base_trunc["possibly_truncated"],
-        "candidate_possibly_truncated": cand_trunc["possibly_truncated"],
+        "baseline_possibly_truncated": base_is_trunc,
+        "candidate_possibly_truncated": cand_is_trunc,
         "baseline_truncation": base_trunc,
         "candidate_truncation": cand_trunc,
     }
@@ -1106,6 +1124,52 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                 and "clearance" in diff_499["unresolved_truncated_types"]
             ),
             "no_new_violations": diff_499["no_new_violations"],
+        }
+    )
+
+    # 5b. Pre-silkscreen warning-only saturation (199 silk_over_copper + 199 silk_overlap warnings)
+    # MUST allow errors_only=True to prove no_new_violations=True while keeping errors_only=False strict ("unknown")!
+    silk_warns = [
+        {"type": "silk_over_copper", "severity": "warning", "description": "Silkscreen clipped", "items": []}
+        for _ in range(199)
+    ] + [
+        {"type": "silk_overlap", "severity": "warning", "description": "Silkscreen overlap", "items": []}
+        for _ in range(199)
+    ]
+    base_presilk = {
+        "violations": silk_warns + [
+            {"type": "hole_clearance", "severity": "error", "description": "Hole clearance", "items": [{"description": "Pad 1 [GND] of H1", "pos": {"x": 5.0, "y": 5.0}}]}
+        ],
+        "unconnected_items": [
+            {"type": "unconnected_items", "items": [{"description": "Pad 1 [SIG] of U1"}, {"description": "Pad 2 [SIG] of U2"}]},
+            {"type": "unconnected_items", "items": [{"description": "Pad 2 [SIG] of U2"}, {"description": "Pad 3 [SIG] of U3"}]},
+        ],
+        "schematic_parity": [],
+    }
+    cand_presilk = {
+        "violations": list(base_presilk["violations"]),
+        "unconnected_items": [base_presilk["unconnected_items"][0]],
+        "schematic_parity": [],
+    }
+    diff_presilk_err_only = compare_drc_reports(base_presilk, cand_presilk, errors_only=True)
+    diff_presilk_all = compare_drc_reports(base_presilk, cand_presilk, errors_only=False)
+    diff_499_err_only = compare_drc_reports(base_499, cand_499, errors_only=True)
+    tests.append(
+        {
+            "name": "presilk_warning_saturation_ignored_under_errors_only_strict_under_all",
+            "passed": (
+                diff_presilk_err_only["no_new_violations"] is True
+                and diff_presilk_err_only["unresolved_truncated_types"] == []
+                and diff_presilk_err_only["baseline_possibly_truncated"] is False
+                and diff_presilk_err_only["candidate_possibly_truncated"] is False
+                and diff_presilk_all["no_new_violations"] == "unknown"
+                and "silk_over_copper" in diff_presilk_all["unresolved_truncated_types"]
+                and diff_499_err_only["no_new_violations"] == "unknown"
+                and "clearance" in diff_499_err_only["unresolved_truncated_types"]
+            ),
+            "err_only": diff_presilk_err_only["no_new_violations"],
+            "all_sev": diff_presilk_all["no_new_violations"],
+            "err_499": diff_499_err_only["no_new_violations"],
         }
     )
 

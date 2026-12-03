@@ -50,8 +50,138 @@ DEFAULT_MAX_RETRIES_PER_MPN = 3
 
 GENERIC_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+LCSC_CODE_RE = re.compile(r"^C\d{4,10}$", re.IGNORECASE)
+LCSC_URL_CODE_RE = re.compile(r"(?:productCode=|[_/\-])(C\d{4,10})(?:[.\-_/?&#]|$)", re.IGNORECASE)
+LCSC_EMBEDDED_PDF_RE = re.compile(
+    r"https?://(?:datasheet\.lcsc\.com/datasheet/pdf/[A-Za-z0-9._/%-]+?\.pdf(?:\?[^\"'\s<>\\]*)?"
+    r"|wmsc\.lcsc\.com/[^\"'\s<>\\]+?\.pdf(?:\?[^\"'\s<>\\]*)?)",
+    re.IGNORECASE,
+)
+
+
+def _is_lcsc_host(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "lcsc.com" or host.endswith(".lcsc.com") or host == "jlcpcb.com" or host.endswith(".jlcpcb.com")
+
+
+def _extract_lcsc_code_from_url(url: str) -> str | None:
+    if not _is_lcsc_host(url):
+        return None
+    m = LCSC_URL_CODE_RE.search(url)
+    return m.group(1).upper() if m else None
+
+
+def _build_request_headers(url: str, *, accept: str = "application/pdf,application/octet-stream;q=0.9,*/*;q=0.8") -> dict[str, str]:
+    """Build modern browser-compatible headers including appropriate Referer for distributor/vendor CDNs."""
+    headers: dict[str, str] = {
+        "User-Agent": GENERIC_USER_AGENT,
+        "Accept": accept,
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        scheme = (parsed.scheme or "").lower()
+    except Exception:
+        host, scheme = "", ""
+    if host.endswith(".lcsc.com") or host == "lcsc.com":
+        headers["Referer"] = "https://www.lcsc.com/"
+    elif host.endswith(".jlcpcb.com") or host == "jlcpcb.com":
+        headers["Referer"] = "https://jlcpcb.com/"
+    elif scheme in ("http", "https") and host and host not in ("127.0.0.1", "localhost", "::1"):
+        headers["Referer"] = f"{scheme}://{parsed.netloc}/"
+    return headers
+
+
+def _extract_pdf_urls_from_html(body: bytes) -> list[str]:
+    if not body:
+        return []
+    text = body[:131072].decode("utf-8", errors="ignore").replace("\\/", "/").replace("\\u002F", "/")
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in LCSC_EMBEDDED_PDF_RE.finditer(text):
+        cand = m.group(0).strip().rstrip("\\")
+        ok_s, _ = _validate_url_scheme(cand)
+        if ok_s and cand not in seen:
+            seen.add(cand)
+            found.append(cand)
+    # Prefer datasheet.lcsc.com direct PDF CDN first
+    found.sort(key=lambda u: (0 if "datasheet.lcsc.com" in u.lower() else 1, u))
+    return found
+
+
+def _resolve_lcsc_code_to_urls(
+    lcsc_code: str,
+    connect_timeout: float,
+    deadline: float,
+) -> list[str]:
+    """Resolve an LCSC part code (e.g. C165948) via public product detail JSON API to raw PDF URL(s)."""
+    code = lcsc_code.strip().upper()
+    if not LCSC_CODE_RE.fullmatch(code):
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(u: Any) -> None:
+        if not isinstance(u, str):
+            return
+        s = u.strip()
+        if not s:
+            return
+        ok_s, _ = _validate_url_scheme(s)
+        if ok_s and s not in seen:
+            seen.add(s)
+            candidates.append(s)
+
+    # 1. LCSC product detail JSON API (returns direct datasheet.lcsc.com/datasheet/pdf/<hash>.pdf)
+    rem = deadline - time.monotonic()
+    if rem > 0.5:
+        detail_url = f"https://wmsc.lcsc.com/ftps/wm/product/detail?productCode={urllib.parse.quote(code)}"
+        req = urllib.request.Request(
+            detail_url,
+            headers=_build_request_headers(detail_url, accept="application/json,text/plain,*/*"),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.5, min(connect_timeout, rem, 8.0))) as resp:
+                raw = resp.read(262144)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(payload, dict):
+                res = payload.get("result") if isinstance(payload.get("result"), dict) else payload.get("data")
+                if isinstance(res, dict):
+                    _add(res.get("pdfUrl"))
+                    _add(res.get("dataManualUrl"))
+        except Exception:
+            pass
+
+    # 2. JLCPCB component catalog API fallback if no direct datasheet.lcsc.com URL yet
+    has_direct = any("datasheet.lcsc.com" in u.lower() for u in candidates)
+    rem = deadline - time.monotonic()
+    if not has_direct and rem > 0.5:
+        jlc_url = "https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList"
+        body = json.dumps({"currentPage": 1, "pageSize": 5, "keyword": code, "searchType": 2}).encode("utf-8")
+        hdrs = _build_request_headers(jlc_url, accept="application/json,text/plain,*/*")
+        hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(jlc_url, data=body, headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.5, min(connect_timeout, rem, 8.0))) as resp:
+                raw = resp.read(262144)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+            items = (((payload or {}).get("data") or {}).get("componentPageInfo") or {}).get("list") or []
+            for it in items:
+                if isinstance(it, dict) and str(it.get("componentCode") or "").upper() == code:
+                    _add(it.get("dataManualUrl"))
+                    break
+        except Exception:
+            pass
+
+    candidates.sort(key=lambda u: (0 if "datasheet.lcsc.com" in u.lower() else 1, 0 if "wmsc.lcsc.com" in u.lower() else 1))
+    return candidates
 
 HTTP2_ERROR_CODES = {16, 92}  # CURLE_HTTP2, CURLE_HTTP2_STREAM
 HTTP2_ERROR_RE = re.compile(
@@ -220,10 +350,7 @@ def _fetch_via_urllib(
 
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": GENERIC_USER_AGENT,
-            "Accept": "application/pdf,application/octet-stream;q=0.9,*/*;q=0.5",
-        },
+        headers=_build_request_headers(url),
     )
     open_timeout = max(0.2, min(connect_timeout, remaining))
     http_status: int | None = None
@@ -374,6 +501,7 @@ def _fetch_via_urllib(
     data = bytes(buf)
     valid, vcode, vdetail = _validate_pdf_bytes(data, max_bytes, expected_length=expected_length)
     if not valid:
+        embedded_urls = _extract_pdf_urls_from_html(data) if (_is_lcsc_host(final_url) or _is_lcsc_host(url)) else []
         return {
             "ok": False,
             "backend": "urllib",
@@ -384,6 +512,7 @@ def _fetch_via_urllib(
             "detail": vdetail,
             "elapsed_s": round(time.monotonic() - t0, 3),
             "data": b"",
+            **({"embedded_pdf_urls": embedded_urls} if embedded_urls else {}),
         }
     return {
         "ok": True,
@@ -456,6 +585,7 @@ def _fetch_via_curl(
     with tempfile.NamedTemporaryFile(prefix="fetch_ds_", suffix=".hdr", delete=False) as hf:
         hdr_path = Path(hf.name)
     try:
+        req_headers = _build_request_headers(url)
         cmd = [
             curl_bin,
             "--silent",
@@ -474,9 +604,11 @@ def _fetch_via_curl(
             "--max-filesize",
             str(max_bytes),
             "--user-agent",
-            GENERIC_USER_AGENT,
+            req_headers["User-Agent"],
             "--header",
-            "Accept: application/pdf,application/octet-stream;q=0.9,*/*;q=0.5",
+            f"Accept: {req_headers['Accept']}",
+            "--header",
+            f"Accept-Language: {req_headers['Accept-Language']}",
             "--dump-header",
             str(hdr_path),
             "--output",
@@ -484,6 +616,8 @@ def _fetch_via_curl(
             "--write-out",
             "%{http_code}\n%{url_effective}",
         ]
+        if "Referer" in req_headers:
+            cmd.extend(["--header", f"Referer: {req_headers['Referer']}"])
         if force_http11:
             cmd.append("--http1.1")
         cmd.append(url)
@@ -595,6 +729,7 @@ def _fetch_via_curl(
 
         valid, vcode, vdetail = _validate_pdf_bytes(data, max_bytes, expected_length=expected_length)
         if not valid:
+            embedded_urls = _extract_pdf_urls_from_html(data) if (_is_lcsc_host(final_url) or _is_lcsc_host(url)) else []
             return {
                 "ok": False,
                 "backend": "curl_http11" if force_http11 else "curl",
@@ -605,6 +740,7 @@ def _fetch_via_curl(
                 "detail": vdetail,
                 "elapsed_s": round(time.monotonic() - t0, 3),
                 "data": b"",
+                **({"embedded_pdf_urls": embedded_urls} if embedded_urls else {}),
             }
         return {
             "ok": True,
@@ -671,6 +807,7 @@ def fetch_datasheet(
     out_path: Path,
     *,
     mpn: str | None = None,
+    lcsc: str | None = None,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
     timeout: float = DEFAULT_TIMEOUT,
     total_budget: float = DEFAULT_TOTAL_BUDGET,
@@ -679,17 +816,52 @@ def fetch_datasheet(
     max_retries_per_mpn: int = DEFAULT_MAX_RETRIES_PER_MPN,
     no_curl: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Fetch a datasheet PDF from candidate mirror URLs with hard deadlines & retry budget."""
+    """Fetch a datasheet PDF from candidate mirror URLs (or --lcsc code) with hard deadlines & retry budget."""
+    wall_start = time.monotonic()
+    wall_deadline = wall_start + max(0.5, float(total_budget))
+
     clean_urls = [u.strip() for u in urls if u and u.strip()]
+    lcsc_code_clean: str | None = None
+    if lcsc and lcsc.strip():
+        lcsc_code_clean = lcsc.strip().upper()
+        if not LCSC_CODE_RE.fullmatch(lcsc_code_clean):
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "code": "INVALID_LCSC_CODE",
+                "mpn": mpn or lcsc_code_clean,
+                "lcsc": lcsc_code_clean,
+                "blocking_scope": "part",
+                "continue": True,
+                "error": f"Invalid --lcsc code {lcsc!r}; expected format C<digits> (e.g. C165948).",
+                "next_actions": _next_actions_for_failure(mpn or lcsc_code_clean, "INVALID_LCSC_CODE", False),
+            }
+        resolved_lcsc_urls = _resolve_lcsc_code_to_urls(
+            lcsc_code_clean,
+            connect_timeout=connect_timeout,
+            deadline=min(wall_deadline, time.monotonic() + max(1.0, float(timeout))),
+        )
+        for ru in resolved_lcsc_urls:
+            if ru not in clean_urls:
+                clean_urls.append(ru)
+        if not mpn:
+            mpn = lcsc_code_clean
+
     if not clean_urls:
+        err_msg = (
+            f"Could not resolve a datasheet PDF URL for LCSC code {lcsc_code_clean}."
+            if lcsc_code_clean
+            else "At least one --url or --lcsc is required."
+        )
+        code_err = "LCSC_DATASHEET_NOT_FOUND" if lcsc_code_clean else "NO_URLS_PROVIDED"
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
-            "code": "NO_URLS_PROVIDED",
+            "code": code_err,
             "mpn": mpn,
+            **({"lcsc": lcsc_code_clean} if lcsc_code_clean else {}),
             "blocking_scope": "part",
             "continue": True,
-            "error": "At least one --url is required.",
-            "next_actions": _next_actions_for_failure(mpn, "NO_URLS_PROVIDED", False),
+            "error": err_msg,
+            "next_actions": _next_actions_for_failure(mpn, code_err, False),
         }
 
     bad_schemes: list[dict[str, str]] = []
@@ -739,14 +911,19 @@ def fetch_datasheet(
             "attempts": [],
         }
 
-    urls_to_try = untried_urls if (prior_failures >= max_retries_per_mpn and untried_urls) else clean_urls
+    urls_to_try = list(untried_urls if (prior_failures >= max_retries_per_mpn and untried_urls) else clean_urls)
+    seen_queued_urls: set[str] = set(urls_to_try)
+    resolved_codes_done: set[str] = set()
+    if lcsc_code_clean:
+        resolved_codes_done.add(lcsc_code_clean)
 
-    wall_start = time.monotonic()
-    wall_deadline = wall_start + max(0.5, float(total_budget))
     attempts: list[dict[str, Any]] = []
     use_curl_for_https = (not no_curl) and (shutil.which("curl") is not None)
 
-    for url in urls_to_try:
+    url_idx = 0
+    while url_idx < len(urls_to_try):
+        url = urls_to_try[url_idx]
+        url_idx += 1
         rem_total = wall_deadline - time.monotonic()
         if rem_total <= 0:
             attempts.append(
@@ -802,6 +979,26 @@ def fetch_datasheet(
             **({"http11_retry": True} if res.get("http11_retry") else {}),
         }
         attempts.append(attempt_summary)
+
+        if not res["ok"] and (_is_lcsc_host(url) or _is_lcsc_host(str(res.get("final_url") or ""))):
+            # Automatic fallback for LCSC HTML viewer pages or wmsc 403s -> resolve raw datasheet.lcsc.com PDF URL
+            extra_cands: list[str] = list(res.get("embedded_pdf_urls") or [])
+            url_lcsc_code = _extract_lcsc_code_from_url(str(res.get("final_url") or url)) or _extract_lcsc_code_from_url(url)
+            if url_lcsc_code and url_lcsc_code not in resolved_codes_done and (wall_deadline - time.monotonic()) > 1.0:
+                resolved_codes_done.add(url_lcsc_code)
+                extra_cands.extend(
+                    _resolve_lcsc_code_to_urls(
+                        url_lcsc_code,
+                        connect_timeout=connect_timeout,
+                        deadline=min(wall_deadline, time.monotonic() + max(1.0, float(timeout))),
+                    )
+                )
+            for cand in extra_cands:
+                if cand not in seen_queued_urls:
+                    ok_cs, _ = _validate_url_scheme(cand)
+                    if ok_cs:
+                        seen_queued_urls.add(cand)
+                        urls_to_try.insert(url_idx, cand)
 
         if res["ok"]:
             pdf_bytes: bytes = res["data"]
@@ -1177,6 +1374,7 @@ def _parse_args() -> argparse.Namespace:
         description="Fetch datasheet PDFs with hard deadlines, HTTP/1.1 fallback, %PDF- validation, and per-MPN retry budget."
     )
     parser.add_argument("--url", action="append", default=[], help="Candidate datasheet URL (repeatable for fallback mirrors)")
+    parser.add_argument("--lcsc", help="Optional LCSC/JLCPCB part code (e.g. C165948) to resolve directly to its raw datasheet PDF URL")
     parser.add_argument("--mpn", help="Component MPN / identifier for provenance and per-MPN retry tracking")
     parser.add_argument("--out", type=Path, help="Destination path for verified PDF")
     parser.add_argument("--connect-timeout", type=float, default=DEFAULT_CONNECT_TIMEOUT, help="Per-request connect timeout seconds (default: 5)")
@@ -1216,6 +1414,7 @@ def _main_inner(args: argparse.Namespace) -> int:
         urls=args.url,
         out_path=args.out,
         mpn=args.mpn,
+        lcsc=args.lcsc,
         connect_timeout=args.connect_timeout,
         timeout=args.timeout,
         total_budget=args.total_budget,

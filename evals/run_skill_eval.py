@@ -59,6 +59,7 @@ FORBIDDEN_OVERFIT_PATTERN = re.compile(
     r"ChargeCore|FieldBus|BioSense|MicroFOC|"
     r"SolarMPPT|EtherPoE|AudioDAC|DroneESC|PrecisionLCR|"
     r"OptoTIA|IndusIO|BuckPD|StudioPre|StepServo|"
+    r"SolarMPPT_48V|CanFD_Gate4Ch|SensorHub_RTD8|BLDC_FOC_36V|PoE_AudioDAC|"
     r"TPS25763|STM32G431|TPS54302|AP63200|AP63203|NINA-B301|DRV8323|SX1262|"
     r"UCC12050|TPS55289|INA240|AD9288|W25Q16|RP2040|AP2112)\b",
     re.IGNORECASE,
@@ -5455,7 +5456,88 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                 and "EXACT_FIXED_PADS_OUT_OF_BOUNDS" in rotp_codes
             )
 
-        ok = leg_pos_ok and leg_neg_ok and cegar_ok and copper_ko_tht_ok and rot_pad_overhang_ok
+            # Regression 3 (RC2): NPTH MountingHole (H1) under -0.5 mm standoff boss keepout is SAT (exit 0),
+            # while electrical R1 under the same -0.5 mm boss keepout is UNSAT (exit 3)
+            boss_hk = tmp / "boss_keepout.json"
+            boss_hk.write_text(
+                json.dumps({
+                    "schema": "mcad_height_keepouts.v1",
+                    "xy_frame": "kicad_board_mm",
+                    "board_bounds_mm": [0.0, 0.0, 30.0, 30.0],
+                    "keepouts": [
+                        {
+                            "id": "standoff_boss_1",
+                            "layers": ["F.Cu"],
+                            "x_min_mm": 6.0,
+                            "y_min_mm": 6.0,
+                            "width_mm": 8.0,
+                            "height_mm": 8.0,
+                            "max_height_mm": -0.5,
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            sp_mh_boss = tmp / "mh_under_boss.json"
+            sp_mh_boss.write_text(
+                json.dumps({
+                    "board": {"width_mm": 30.0, "height_mm": 30.0},
+                    "components": [
+                        {
+                            "ref": "H1",
+                            "footprint": "MountingHole:MountingHole_3.2mm_M3",
+                            "width_mm": 4.0,
+                            "depth_mm": 4.0,
+                            "mount_height_mm": 0.0,
+                            "shape": "circle",
+                            "diameter_mm": 4.0,
+                            "fixed": True,
+                            "x_mm": 10.0,
+                            "y_mm": 10.0,
+                            "pads": [{"num": "", "type": "np_thru_hole", "x_mm": 0.0, "y_mm": 0.0, "drill_mm": 3.2}],
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_mh_boss, out_mh_boss, err_mh_boss, _ = _run(
+                [py, str(pcbx_bin), "place", "solve", "--input", str(sp_mh_boss), "--height-keepouts", str(boss_hk)],
+                env=pcbx_env,
+            )
+            _, sent_mh_boss = _parse_pcbx_output(out_mh_boss, err_mh_boss)
+
+            sp_r1_boss = tmp / "r1_under_boss.json"
+            sp_r1_boss.write_text(
+                json.dumps({
+                    "board": {"width_mm": 30.0, "height_mm": 30.0},
+                    "components": [
+                        {
+                            "ref": "R1",
+                            "footprint": "Resistor_SMD:R_0603_1608Metric",
+                            "width_mm": 2.0,
+                            "depth_mm": 1.2,
+                            "mount_height_mm": 0.5,
+                            "fixed": True,
+                            "x_mm": 10.0,
+                            "y_mm": 10.0,
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_r1_boss, out_r1_boss, err_r1_boss, _ = _run(
+                [py, str(pcbx_bin), "place", "solve", "--input", str(sp_r1_boss), "--height-keepouts", str(boss_hk)],
+                env=pcbx_env,
+            )
+            _, sent_r1_boss = _parse_pcbx_output(out_r1_boss, err_r1_boss)
+            boss_keepout_ok = (
+                rc_mh_boss == 0
+                and "status=PASS exit=0" in sent_mh_boss
+                and rc_r1_boss == 3
+                and "status=DESIGN_VIOLATION exit=3" in sent_r1_boss
+            )
+
+        ok = leg_pos_ok and leg_neg_ok and cegar_ok and copper_ko_tht_ok and rot_pad_overhang_ok and boss_keepout_ok
         return _case(
             "58_v7b_place_from_pcb_legalize_and_cegar_circular_cuts",
             "PASS" if ok else "FAIL",
@@ -5475,6 +5557,9 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                 "rot_pad_overhang_rc": rc_rotp,
                 "rot_pad_overhang_codes": sorted(c for c in rotp_codes if c),
                 "rot_pad_overhang_ok": rot_pad_overhang_ok,
+                "mh_under_boss_rc": rc_mh_boss,
+                "r1_under_boss_rc": rc_r1_boss,
+                "boss_keepout_ok": boss_keepout_ok,
             },
         )
     run_isolated("58_v7b_place_from_pcb_legalize_and_cegar_circular_cuts", c58)
@@ -6033,7 +6118,60 @@ sys.exit(0)
             ]
             dp_neg_ok = len(conf_findings) >= 1
 
-        ok = ra_st_ok and dp_pos_ok and dp_neg_ok
+            # RC2 regressions:
+            # (a) compare_drc_reports(..., errors_only=True) returns no_new_violations=True when only
+            #     warning-severity silk_over_copper is capped (blocking_capped_types == [])
+            # (b) nudge_vippos_off_pads moves an SMD-pad VIPPO off-pad cleanly (vippos_remaining == 0)
+            rc2_probe = (
+                "import json, sys\n"
+                f"sys.path.insert(0, {str(skills_root / 'pcb-verify-sim' / 'scripts')!r})\n"
+                f"sys.path.insert(0, {str(skills_root / 'pcb-route' / 'scripts')!r})\n"
+                "from kicad_drc_adapter import analyze_drc_report, compare_drc_reports\n"
+                "from route_algorithms import nudge_vippos_off_pads\n"
+                "warns = [{'type': 'silk_over_copper', 'severity': 'warning', 'description': 'Silk over copper', "
+                "'items': [{'description': f'Ref R{i}', 'pos': {'x': float(i), 'y': 1.0}}]} for i in range(199)]\n"
+                "base_r = {'violations': warns, 'unconnected_items': [], 'schematic_parity': []}\n"
+                "cand_r = {'violations': list(warns), 'unconnected_items': [], 'schematic_parity': []}\n"
+                "an = analyze_drc_report(base_r)\n"
+                "cmp_err = compare_drc_reports(base_r, cand_r, errors_only=True)\n"
+                "vippo_pcb = (\n"
+                "  '(kicad_pcb (version 20241229)\\n'\n"
+                "  '  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\\n'\n"
+                "  '  (gr_rect (start 0 0) (end 40 30) (layer \"Edge.Cuts\") (stroke (width 0.1)))\\n'\n"
+                "  '  (net 0 \"\") (net 1 \"SIG\")\\n'\n"
+                "  '  (footprint \"Pkg:Res\" (layer \"F.Cu\") (at 15 15)\\n'\n"
+                "  '    (property \"Reference\" \"R1\")\\n'\n"
+                "  '    (pad \"1\" smd rect (at 0 0) (size 1.0 1.0) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\") (net 1 \"SIG\"))\\n'\n"
+                "  '  )\\n'\n"
+                "  '  (via (at 15 15) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 1))\\n'\n"
+                "  '  (segment (start 15 15) (end 25 15) (width 0.25) (layer \"B.Cu\") (net 1))\\n'\n"
+                "  ')\\n'\n"
+                ")\n"
+                "nudge = nudge_vippos_off_pads(vippo_pcb)\n"
+                "print(json.dumps({\n"
+                "  'blocking_capped_types': an.get('blocking_capped_types'),\n"
+                "  'capped_types': an.get('capped_types'),\n"
+                "  'no_new_violations': cmp_err.get('no_new_violations'),\n"
+                "  'vippo_ok': nudge.get('ok'),\n"
+                "  'vippos_detected': nudge.get('vippos_detected'),\n"
+                "  'vippos_repaired': nudge.get('vippos_repaired'),\n"
+                "  'vippos_remaining': nudge.get('vippos_remaining'),\n"
+                "}))\n"
+            )
+            rc_rc2, out_rc2, _, _ = _run([py, "-c", rc2_probe])
+            j_rc2 = json.loads(out_rc2) if out_rc2.strip().startswith("{") else {}
+            rc2_drc_vippo_ok = (
+                rc_rc2 == 0
+                and j_rc2.get("blocking_capped_types") == []
+                and "silk_over_copper" in (j_rc2.get("capped_types") or [])
+                and j_rc2.get("no_new_violations") is True
+                and j_rc2.get("vippo_ok") is True
+                and j_rc2.get("vippos_detected") == 1
+                and j_rc2.get("vippos_repaired") == 1
+                and j_rc2.get("vippos_remaining") == 0
+            )
+
+        ok = ra_st_ok and dp_pos_ok and dp_neg_ok and rc2_drc_vippo_ok
         return _case(
             "61_v7b_route_diff_chain_coupled_astar_trombone_and_autolock",
             "PASS" if ok else "FAIL",
@@ -6051,6 +6189,8 @@ sys.exit(0)
                 "diff_pos_ok": dp_pos_ok,
                 "esd_conflict_rc": rc_bad,
                 "esd_conflict_detected": dp_neg_ok,
+                "rc2_drc_vippo_probe": j_rc2,
+                "rc2_drc_vippo_ok": rc2_drc_vippo_ok,
             },
         )
     run_isolated("61_v7b_route_diff_chain_coupled_astar_trombone_and_autolock", c61)
@@ -7086,7 +7226,54 @@ sys.exit(0)
             j_k6 = json.loads(out_k6) if out_k6.strip().startswith("{") else {}
             k6_ok = rc_k6 == 0 and j_k6.get("corner_strategy") == "sensitivity_top5_plus_mc"
 
-        ok = mismatch_ok and match_ok and derive_ok and templates_ok and k6_ok
+            # 65f (RC2). Multi-unit IC (U10A/U10B sharing parent ref U10) + par('v(a)-v(b)') in --derive-from-sch
+            xml_mu = tmp / "multi_unit.xml"
+            xml_mu.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<export version="E">\n'
+                '  <components>\n'
+                '    <comp ref="R1"><value>10k</value></comp>\n'
+                '    <comp ref="R2"><value>10k</value></comp>\n'
+                '    <comp ref="R3"><value>30k</value></comp>\n'
+                '    <comp ref="R4"><value>10k</value></comp>\n'
+                '    <comp ref="U10"><value>DualOpAmp</value></comp>\n'
+                '  </components>\n'
+                '  <nets>\n'
+                '    <net code="1" name="VIN"><node ref="R1" pin="1"/><node ref="R3" pin="1"/></net>\n'
+                '    <net code="2" name="INA"><node ref="R1" pin="2"/><node ref="R2" pin="1"/><node ref="U10" pin="3"/></net>\n'
+                '    <net code="3" name="A"><node ref="U10" pin="1"/><node ref="U10" pin="2"/></net>\n'
+                '    <net code="4" name="INB"><node ref="R3" pin="2"/><node ref="R4" pin="1"/><node ref="U10" pin="5"/></net>\n'
+                '    <net code="5" name="B"><node ref="U10" pin="6"/><node ref="U10" pin="7"/></net>\n'
+                '    <net code="6" name="GND"><node ref="R2" pin="2"/><node ref="R4" pin="2"/><node ref="U10" pin="4"/></net>\n'
+                '  </nets>\n'
+                '</export>\n',
+                encoding="utf-8",
+            )
+            xml_mu_sha = _sha256(xml_mu)
+            sp_mu = tmp / "multi_unit.sim.json"
+            sp_mu.write_text(
+                json.dumps({
+                    "name": "multi_unit_par_diff",
+                    "default_tol_pct": 1.0,
+                    "stimulus": "Vin VIN 0 DC 5",
+                    "ic_models": [
+                        {"type": "opamp", "ref": "U10A", "pins": {"inp": "INA", "inn": "A", "out": "A"}, "vcc_v": 5.0, "vee_v": 0.0},
+                        {"type": "opamp", "ref": "U10B", "pins": {"inp": "INB", "inn": "B", "out": "B"}, "vcc_v": 5.0, "vee_v": 0.0},
+                    ],
+                    "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+                    "monte_carlo": {"runs": 5, "seed": 23, "include_corners": True},
+                    "measurements": [{"name": "vdiff", "spice_meas": "meas tran vdiff FIND par('v(a)-v(b)') AT=3u"}],
+                    "assertions": [{"metric": "vdiff", "min": 1.10, "max": 1.40, "yield_min_pct": 100.0}],
+                }),
+                encoding="utf-8",
+            )
+            rc_mu, out_mu, _, _ = _run(
+                [py, str(s_spice), "--input", str(sp_mu), "--netlist-xml", str(xml_mu), "--derive-from-sch"]
+            )
+            j_mu = json.loads(out_mu) if out_mu.strip().startswith("{") else {}
+            mu_par_ok = rc_mu == 0 and j_mu.get("sch_sha256") == xml_mu_sha
+
+        ok = mismatch_ok and match_ok and derive_ok and templates_ok and k6_ok and mu_par_ok
         return _case(
             "65_spice_v7_sch_isomorphism_templates_and_mc",
             "PASS" if ok else "FAIL",
@@ -7103,6 +7290,8 @@ sys.exit(0)
                 "k6_rc": rc_k6,
                 "k6_strategy": j_k6.get("corner_strategy"),
                 "k6_ok": k6_ok,
+                "multi_unit_par_rc": rc_mu,
+                "multi_unit_par_ok": mu_par_ok,
             },
         )
     run_isolated("65_spice_v7_sch_isomorphism_templates_and_mc", c65)
