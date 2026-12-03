@@ -61,6 +61,7 @@ EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
 
 EXAMPLE_SPEC = {
+    "_example_template": True,
     "diff_pairs": [{"p": "DP_P", "n": "DP_N", "max_skew_mm": 0.5, "min_coupling": 0.5}],
     "reference_nets": ["GND"],
 }
@@ -82,6 +83,7 @@ except ImportError as exc:
 
 # Strict schema allowlists to reject typos fail-closed (exit 4)
 ALLOWED_SPEC_TOP_KEYS: set[str] = {
+    "_example_template",
     "esd_nets",
     "esd_components",
     "max_esd_pf",
@@ -300,6 +302,8 @@ class ZoneObj:
 class BoardModel:
     copper_layers: list[str] = field(default_factory=list)
     layer_types: dict[str, str] = field(default_factory=dict)
+    layer_z_mm: dict[str, float] = field(default_factory=dict)
+    board_thickness_mm: float = 1.6
     id_to_net: dict[int, str] = field(default_factory=dict)
     all_nets: set[str] = field(default_factory=set)
     pads: list[PadObj] = field(default_factory=list)
@@ -311,6 +315,44 @@ class BoardModel:
     fp_values: dict[str, str] = field(default_factory=dict)
     footprint_count: int = 0
     board_area_mm2: float = 0.0
+
+    def layer_z_span_mm(self, start_layer: str, end_layer: str) -> float:
+        """Vertical copper center-to-center via barrel span between two copper layers."""
+        if start_layer == end_layer:
+            return 0.0
+        if start_layer in self.layer_z_mm and end_layer in self.layer_z_mm:
+            return abs(self.layer_z_mm[end_layer] - self.layer_z_mm[start_layer])
+        if start_layer in self.copper_layers and end_layer in self.copper_layers and len(self.copper_layers) >= 2:
+            i1 = self.copper_layers.index(start_layer)
+            i2 = self.copper_layers.index(end_layer)
+            return float(self.board_thickness_mm) * abs(i2 - i1) / (len(self.copper_layers) - 1)
+        return float(self.board_thickness_mm)
+
+    def net_via_z_length_mm(self, net_name: str, segs: list[SegmentObj] | None = None) -> float:
+        """Total Z-barrel span contributed by layer-changing vias on `net_name`."""
+        net_segs = segs if segs is not None else [s for s in self.segments if _net_matches(s.net, net_name)]
+        net_pads = [p for p in self.pads if _net_matches(p.net, net_name)]
+        net_vias = [v for v in self.vias if _net_matches(v.net, net_name)]
+        if not net_vias:
+            return 0.0
+        total_z = 0.0
+        for v in net_vias:
+            vpt = Point(v.x, v.y)
+            v_probe = v.geom.buffer(0.05)
+            touched: set[str] = set()
+            v_lyrs = set(v.layers)
+            for s in net_segs:
+                if s.layer in v_lyrs and s.line.distance(vpt) <= max(v.size / 2.0 + s.width / 2.0, 0.25):
+                    touched.add(s.layer)
+            for p in net_pads:
+                if p.geom.intersects(v_probe):
+                    for lyr in p.layers:
+                        if lyr in v_lyrs:
+                            touched.add(lyr)
+            ordered = [lyr for lyr in self.copper_layers if lyr in touched]
+            if len(ordered) >= 2:
+                total_z += self.layer_z_span_mm(ordered[0], ordered[-1])
+        return total_z
 
 
 def _expand_copper_layers(raw_layers: list[str], all_cu: list[str]) -> list[str]:
@@ -373,15 +415,55 @@ def parse_board(pcb_path: Path) -> BoardModel:
                     cu_names.append(l_name)
                     bm.layer_types[l_name] = l_type
 
+    general_n = _find_child(root, "general")
+    if general_n:
+        th_g = _find_child(general_n, "thickness")
+        if th_g and len(th_g) >= 2:
+            try:
+                gt = float(th_g[1])
+                if math.isfinite(gt) and gt > 0:
+                    bm.board_thickness_mm = gt
+            except ValueError:
+                pass
+
     stackup_cu: list[str] = []
     setup_n = _find_child(root, "setup")
     stackup_n = _find_child(setup_n, "stackup") if setup_n else None
     if stackup_n:
+        temp_z = 0.0
+        z_valid = True
+        cu_z_map: dict[str, float] = {}
         for ch in _find_children(stackup_n, "layer"):
-            if len(ch) >= 2:
-                lname = _unquote(ch[1])
-                if lname.endswith(".Cu") and lname not in stackup_cu:
+            if len(ch) < 2:
+                continue
+            lname = _unquote(ch[1])
+            tn = _find_child(ch, "type")
+            ltype = _unquote(tn[1]) if tn and len(tn) >= 2 else ""
+            th_n = _find_child(ch, "thickness")
+            thick: float | None = None
+            if th_n and len(th_n) >= 2:
+                try:
+                    tval = float(th_n[1])
+                    if math.isfinite(tval) and tval > 0:
+                        thick = tval
+                except ValueError:
+                    thick = None
+            if lname.endswith(".Cu") or ltype == "copper":
+                if lname not in stackup_cu:
                     stackup_cu.append(lname)
+                if thick is not None and z_valid:
+                    cu_z_map[lname] = round(temp_z + thick / 2.0, 6)
+                    temp_z += thick
+                else:
+                    z_valid = False
+            elif ltype in ("core", "prepreg", "dielectric") or lname.startswith("dielectric"):
+                if thick is not None and z_valid:
+                    temp_z += thick
+                else:
+                    z_valid = False
+        if stackup_cu and z_valid and temp_z > 0:
+            bm.layer_z_mm = cu_z_map
+            bm.board_thickness_mm = round(temp_z, 6)
 
     def _cu_stack_key(name: str) -> tuple[int, int, str]:
         if name == "F.Cu":
@@ -681,15 +763,55 @@ def parse_board(pcb_path: Path) -> BoardModel:
     return bm
 
 
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
 def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> list[str]:
-    """Fail-closed validation of emc_spec.json keys, types, and declared net/ref existence."""
+    """Fail-closed validation of emc_spec.json keys, types, thresholds, and declared net/ref existence."""
     errors: list[str] = []
     if not isinstance(spec, dict):
         return [f"EMC spec root must be a JSON object (dict), got {type(spec).__name__}"]
 
+    if "_example_template" in spec:
+        if spec["_example_template"] is True:
+            return [
+                "EXAMPLE_SPEC_UNMODIFIED: spec contains '_example_template': true; "
+                "customize for your board and remove '_example_template'."
+            ]
+        if not isinstance(spec["_example_template"], bool):
+            errors.append("Spec key '_example_template' must be a boolean (or omitted)")
+
     unknown_top = sorted(set(spec.keys()) - ALLOWED_SPEC_TOP_KEYS)
     if unknown_top:
         errors.append(f"Unknown top-level key(s) in emc_spec.json: {unknown_top}")
+
+    # Validate top-level numeric thresholds
+    if "min_diff_coupling" in spec and spec["min_diff_coupling"] is not None:
+        v = spec["min_diff_coupling"]
+        if not _is_finite_number(v) or not (0.0 <= float(v) <= 1.0):
+            errors.append(f"Spec key 'min_diff_coupling' must be in [0.0, 1.0], got {v!r}")
+    for nonneg_key in (
+        "max_sw_len_mm",
+        "max_stitch_mm",
+        "max_broadside_mm2",
+        "max_return_detour_mm",
+        "min_clock_spacing_mm",
+        "clock_spacing_mult",
+        "max_esd_pf",
+    ):
+        if nonneg_key in spec and spec[nonneg_key] is not None:
+            v = spec[nonneg_key]
+            if not _is_finite_number(v) or float(v) < 0.0:
+                errors.append(f"Spec key '{nonneg_key}' must be a finite number >= 0.0, got {v!r}")
+    if "edge_rate_ns" in spec and spec["edge_rate_ns"] is not None:
+        v = spec["edge_rate_ns"]
+        if not _is_finite_number(v) or float(v) <= 0.0:
+            errors.append(f"Spec key 'edge_rate_ns' must be > 0.0, got {v!r}")
+    if "er_eff" in spec and spec["er_eff"] is not None:
+        v = spec["er_eff"]
+        if not _is_finite_number(v) or float(v) < 1.0:
+            errors.append(f"Spec key 'er_eff' must be >= 1.0, got {v!r}")
 
     # Validate nested list schemas
     def _check_list_of_dicts(key: str, allowed_keys: set[str]) -> None:
@@ -711,6 +833,46 @@ def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> li
     _check_list_of_dicts("diff_pairs", ALLOWED_DIFF_PAIR_KEYS)
     _check_list_of_dicts("esd_components", ALLOWED_ESD_COMP_KEYS)
 
+    # Validate diff_pairs definitions & threshold bounds fail-closed
+    if isinstance(spec.get("diff_pairs"), list):
+        for idx, dp in enumerate(spec["diff_pairs"]):
+            if not isinstance(dp, dict):
+                continue
+            p_raw = dp.get("p")
+            n_raw = dp.get("n")
+            if not isinstance(p_raw, str) or not p_raw.strip():
+                errors.append(f"diff_pairs[{idx}] missing valid non-empty 'p' net")
+            if not isinstance(n_raw, str) or not n_raw.strip():
+                errors.append(f"diff_pairs[{idx}] missing valid non-empty 'n' net")
+            if isinstance(p_raw, str) and isinstance(n_raw, str) and p_raw.strip() and n_raw.strip():
+                p_s, n_s = p_raw.strip(), n_raw.strip()
+                if p_s == n_s or _net_matches(p_s, n_s):
+                    errors.append(f"diff_pairs[{idx}] has identical P and N nets ({p_s!r} == {n_s!r})")
+            if "min_coupling" in dp and dp["min_coupling"] is not None:
+                mc = dp["min_coupling"]
+                if not _is_finite_number(mc) or not (0.0 <= float(mc) <= 1.0):
+                    errors.append(
+                        f"diff_pairs[{idx}].min_coupling must be in [0.0, 1.0], got {mc!r}"
+                    )
+            if "max_skew_mm" in dp and dp["max_skew_mm"] is not None:
+                ms = dp["max_skew_mm"]
+                if not _is_finite_number(ms) or float(ms) < 0.0:
+                    errors.append(
+                        f"diff_pairs[{idx}].max_skew_mm must be >= 0.0, got {ms!r}"
+                    )
+            if "target_gap_mm" in dp and dp["target_gap_mm"] is not None:
+                tg = dp["target_gap_mm"]
+                if not _is_finite_number(tg) or float(tg) <= 0.0:
+                    errors.append(
+                        f"diff_pairs[{idx}].target_gap_mm must be > 0.0, got {tg!r}"
+                    )
+            if "edge_rate_ns" in dp and dp["edge_rate_ns"] is not None:
+                er = dp["edge_rate_ns"]
+                if not _is_finite_number(er) or float(er) <= 0.0:
+                    errors.append(
+                        f"diff_pairs[{idx}].edge_rate_ns must be > 0.0, got {er!r}"
+                    )
+
     if "switching_nets" in spec:
         swv = spec["switching_nets"]
         if not isinstance(swv, list):
@@ -721,6 +883,10 @@ def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> li
                     unk = sorted(set(item.keys()) - ALLOWED_SW_NET_KEYS)
                     if unk:
                         errors.append(f"Unknown key(s) in 'switching_nets[{idx}]': {unk}")
+                    for nk in ("max_len_mm", "max_area_mm2"):
+                        if nk in item and item[nk] is not None:
+                            if not _is_finite_number(item[nk]) or float(item[nk]) < 0.0:
+                                errors.append(f"switching_nets[{idx}].{nk} must be >= 0.0, got {item[nk]!r}")
                 elif not isinstance(item, str):
                     errors.append(f"Spec 'switching_nets[{idx}]' must be str or object")
 
@@ -1214,8 +1380,8 @@ def check_diff_pairs(
         segs_n = [s for s in bm.segments if _net_matches(s.net, n_net)]
         lyrs_p = sorted({s.layer for s in segs_p})
         lyrs_n = sorted({s.layer for s in segs_n})
-        len_p = sum(s.length for s in segs_p)
-        len_n = sum(s.length for s in segs_n)
+        len_p = sum(s.length for s in segs_p) + bm.net_via_z_length_mm(p_net, segs_p)
+        len_n = sum(s.length for s in segs_n) + bm.net_via_z_length_mm(n_net, segs_n)
         skew = abs(len_p - len_n)
         coupling = _calc_diff_coupling_ratio_symmetric(segs_p, segs_n, target_gap)
 
@@ -1249,7 +1415,7 @@ def check_diff_pairs(
                 }
             )
 
-        if coupling < min_cpl:
+        if coupling + 1e-9 < min_cpl:
             violations.append(
                 {
                     "code": "DIFF_PAIR_LOW_COUPLING",
@@ -1966,21 +2132,36 @@ def evaluate_board(
     max_stitch_mm: float = 2.0,
     min_diff_coupling: float = 0.50,
     max_broadside_mm2: float = 0.05,
+    allow_empty_spec: bool = False,
+    spec_sha256: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if not pcb_path.exists():
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "error": f"PCB file not found: {pcb_path}",
+            "spec_sha256": spec_sha256,
         }
     try:
+        pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
         bm = parse_board(pcb_path)
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "error": f"Failed to parse .kicad_pcb: {exc}",
+            "spec_sha256": spec_sha256,
         }
+
+    input_hashes: dict[str, str | None] = {"pcb_sha256": pcb_sha256}
+    computed_spec_sha: str | None = spec_sha256
+    if spec is not None and computed_spec_sha is None:
+        try:
+            computed_spec_sha = hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()
+        except Exception:
+            computed_spec_sha = None
+    if computed_spec_sha is not None:
+        input_hashes["spec_sha256"] = computed_spec_sha
 
     # Fail closed on empty or unrouted boards (ZERO vacuous PASS!)
     if bm.footprint_count == 0:
@@ -1988,6 +2169,8 @@ def evaluate_board(
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "pcb": str(pcb_path),
+            "spec_sha256": computed_spec_sha,
+            "input_hashes": input_hashes,
             "error": "Empty PCB (0 footprints); refusing vacuous EMC/SI PASS.",
         }
     if len(bm.segments) == 0:
@@ -1995,19 +2178,96 @@ def evaluate_board(
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "pcb": str(pcb_path),
+            "spec_sha256": computed_spec_sha,
+            "input_hashes": input_hashes,
             "error": "Unrouted PCB (0 copper segments); refusing vacuous EMC/SI PASS.",
         }
 
+    # Validate CLI numeric thresholds fail-closed
+    cli_errs: list[str] = []
+    if not _is_finite_number(min_diff_coupling) or not (0.0 <= float(min_diff_coupling) <= 1.0):
+        cli_errs.append(f"--min-diff-coupling must be in [0.0, 1.0], got {min_diff_coupling!r}")
+    for flag_name, flag_val in (
+        ("--max-sw-len-mm", max_sw_len_mm),
+        ("--max-stitch-mm", max_stitch_mm),
+        ("--max-broadside-mm2", max_broadside_mm2),
+    ):
+        if not _is_finite_number(flag_val) or float(flag_val) < 0.0:
+            cli_errs.append(f"{flag_name} must be >= 0.0, got {flag_val!r}")
+    if cli_errs:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "pcb": str(pcb_path),
+            "spec_sha256": computed_spec_sha,
+            "input_hashes": input_hashes,
+            "error": "; ".join(cli_errs),
+            "validation_errors": cli_errs,
+            "findings": [{"code": "VALIDATION_INCOMPLETE", "severity": "error", "detail": e} for e in cli_errs],
+        }
+
     cfg: dict[str, Any] = {}
-    if spec is not None:
+    if spec is None:
+        if not allow_empty_spec:
+            msg = (
+                "MISSING_EMC_SPEC: --spec emc_spec.json is required to prevent vacuous PASS "
+                "(pass --allow-empty-spec only to explicitly opt out)."
+            )
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "pcb": str(pcb_path),
+                "spec_sha256": None,
+                "input_hashes": input_hashes,
+                "error": msg,
+                "validation_errors": [msg],
+                "findings": [{"code": "MISSING_EMC_SPEC", "severity": "error", "detail": msg}],
+                "summary": {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                    "violation_count": 0,
+                    "finding_count": 1,
+                },
+            }
+    else:
+        if isinstance(spec, dict) and spec.get("_example_template") is True:
+            msg = (
+                "EXAMPLE_SPEC_UNMODIFIED: spec contains '_example_template': true; "
+                "customize for your board and remove '_example_template'."
+            )
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "pcb": str(pcb_path),
+                "spec_sha256": computed_spec_sha,
+                "input_hashes": input_hashes,
+                "error": msg,
+                "validation_errors": [msg],
+                "findings": [{"code": "EXAMPLE_SPEC_UNMODIFIED", "severity": "error", "detail": msg}],
+                "summary": {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                    "violation_count": 0,
+                    "finding_count": 1,
+                },
+            }
         schema_errs = validate_spec_schema_and_targets(bm, spec)
         if schema_errs:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_VALIDATION_INCOMPLETE,
                 "pcb": str(pcb_path),
+                "spec_sha256": computed_spec_sha,
+                "input_hashes": input_hashes,
                 "error": "; ".join(schema_errs),
                 "validation_errors": schema_errs,
+                "findings": [{"code": "VALIDATION_INCOMPLETE", "severity": "error", "detail": e} for e in schema_errs],
+                "summary": {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                    "violation_count": 0,
+                    "finding_count": len(schema_errs),
+                },
             }
         cfg = spec
 
@@ -2026,14 +2286,27 @@ def evaluate_board(
 
     all_v = v1 + v2 + v3 + v4 + v5 + v6 + v7
     rc = EXIT_DESIGN_VIOLATION if all_v else EXIT_PASS
+    status_str = "DESIGN_VIOLATION" if all_v else "PASS"
     return rc, {
-        "status": "DESIGN_VIOLATION" if all_v else "PASS",
+        "status": status_str,
         "exit_code": rc,
         "pcb": str(pcb_path),
+        "spec_sha256": computed_spec_sha,
+        "input_hashes": input_hashes,
         "copper_layers": bm.copper_layers,
         "violation_count": len(all_v),
         "violations": all_v,
         "findings": all_v,
+        "summary": {
+            "status": status_str,
+            "exit_code": rc,
+            "violation_count": len(all_v),
+            "finding_count": len(all_v),
+            "checked_esd_nets": s1["checked_esd_nets"],
+            "checked_diff_pairs": s3["checked_diff_pairs"],
+            "switching_nets_checked": s4["switching_nets_checked"],
+            "return_path_nets_checked": s7["nets_checked"],
+        },
         "checks": {
             "esd_pass_through": s1,
             "broadside_and_kelvin_sw": s2,
@@ -2227,9 +2500,25 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
             })
 
             example = subprocess.check_output([sys.executable, __file__, "--example-spec"], text=True)
+            example_parsed = json.loads(example)
             example_board = td / "example.kicad_pcb"
             example_board.write_text(_build_synthetic_pcb())
-            errors = validate_spec_schema_and_targets(parse_board(example_board), json.loads(example))
+            rc_ex, rep_ex = evaluate_board(example_board, spec=example_parsed)
+            ex_codes = {f.get("code") for f in rep_ex.get("findings", [])}
+            results.append({
+                "name": "unmodified_example_spec_rejected_exit4",
+                "passed": (
+                    example_parsed.get("_example_template") is True
+                    and rc_ex == EXIT_VALIDATION_INCOMPLETE
+                    and "EXAMPLE_SPEC_UNMODIFIED" in ex_codes
+                    and isinstance(rep_ex.get("spec_sha256"), str)
+                    and len(rep_ex["spec_sha256"]) == 64
+                    and isinstance(rep_ex.get("summary"), dict)
+                ),
+                "rc": rc_ex,
+            })
+            custom_example = {k: v for k, v in example_parsed.items() if k != "_example_template"}
+            errors = validate_spec_schema_and_targets(parse_board(example_board), custom_example)
             results.append({"name": "example_spec_passes_strict_validator", "passed": not errors})
 
             # Standard defect injection cases
@@ -2471,6 +2760,68 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                 "got_codes": sorted(codes_nr),
             })
 
+            # Adversarial Test L: Invalid diff_pairs thresholds (min_coupling < 0 / > 1, max_skew_mm < 0) -> exit 4
+            neg_cpl_spec = {"diff_pairs": [{"p": "DP_P", "n": "DP_N", "min_coupling": -0.2}], "reference_nets": ["GND"]}
+            hi_cpl_spec = {"diff_pairs": [{"p": "DP_P", "n": "DP_N", "min_coupling": 1.2}], "reference_nets": ["GND"]}
+            neg_skew_spec = {"diff_pairs": [{"p": "DP_P", "n": "DP_N", "max_skew_mm": -0.1}], "reference_nets": ["GND"]}
+            rc_nc, _ = evaluate_board(p_clean, spec=neg_cpl_spec)
+            rc_hc, _ = evaluate_board(p_clean, spec=hi_cpl_spec)
+            rc_ns, _ = evaluate_board(p_clean, spec=neg_skew_spec)
+            results.append({
+                "name": "invalid_diff_pair_thresholds_rejected_exit4",
+                "passed": (
+                    rc_nc == EXIT_VALIDATION_INCOMPLETE
+                    and rc_hc == EXIT_VALIDATION_INCOMPLETE
+                    and rc_ns == EXIT_VALIDATION_INCOMPLETE
+                ),
+                "rc_neg_coupling": rc_nc,
+                "rc_gt1_coupling": rc_hc,
+                "rc_neg_skew": rc_ns,
+            })
+
+            # Adversarial Test M: Identical P and N nets in diff_pairs (exact or normalized) -> exit 4
+            same_pn_spec = {"diff_pairs": [{"p": "DP_P", "n": "DP_P"}], "reference_nets": ["GND"]}
+            same_pn_norm_spec = {"diff_pairs": [{"p": "/DP_P", "n": "DP_P"}], "reference_nets": ["GND"]}
+            rc_spn, _ = evaluate_board(p_clean, spec=same_pn_spec)
+            rc_spnn, _ = evaluate_board(p_clean, spec=same_pn_norm_spec)
+            results.append({
+                "name": "diff_pair_same_p_and_n_rejected_exit4",
+                "passed": (rc_spn == EXIT_VALIDATION_INCOMPLETE and rc_spnn == EXIT_VALIDATION_INCOMPLETE),
+                "rc_exact": rc_spn,
+                "rc_norm": rc_spnn,
+            })
+
+            # Adversarial Test N: Missing --spec defaults to exit 4 (MISSING_EMC_SPEC); --allow-empty-spec opts out
+            rc_nospec, rep_nospec = evaluate_board(p_clean, spec=None)
+            nospec_codes = {f.get("code") for f in rep_nospec.get("findings", [])}
+            rc_allow_empty, rep_allow_empty = evaluate_board(p_clean, spec=None, allow_empty_spec=True)
+            results.append({
+                "name": "missing_spec_fail_closed_and_allow_empty_opt_out",
+                "passed": (
+                    rc_nospec == EXIT_VALIDATION_INCOMPLETE
+                    and "MISSING_EMC_SPEC" in nospec_codes
+                    and rc_allow_empty == EXIT_PASS
+                    and isinstance(rep_allow_empty.get("summary"), dict)
+                ),
+                "rc_no_spec": rc_nospec,
+                "rc_allow_empty": rc_allow_empty,
+            })
+
+            # Adversarial Test O: spec_sha256 & summary emitted on valid evaluation
+            rc_ok_meta, rep_ok_meta = evaluate_board(p_clean, spec=base_spec, parts_lock=clean_lock)
+            results.append({
+                "name": "spec_sha256_and_summary_emitted",
+                "passed": (
+                    rc_ok_meta == EXIT_PASS
+                    and isinstance(rep_ok_meta.get("spec_sha256"), str)
+                    and len(rep_ok_meta["spec_sha256"]) == 64
+                    and rep_ok_meta.get("input_hashes", {}).get("spec_sha256") == rep_ok_meta["spec_sha256"]
+                    and isinstance(rep_ok_meta.get("summary"), dict)
+                    and rep_ok_meta["summary"].get("status") == "PASS"
+                    and rep_ok_meta["summary"].get("checked_diff_pairs") == 1
+                ),
+            })
+
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -2481,11 +2832,19 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
         }
 
     all_passed = all(r["passed"] for r in results)
-    return (EXIT_PASS if all_passed else EXIT_DESIGN_VIOLATION), {
+    rc_st = EXIT_PASS if all_passed else EXIT_DESIGN_VIOLATION
+    passed_cnt = sum(1 for r in results if r["passed"])
+    return rc_st, {
         "status": "PASS" if all_passed else "FAIL",
         "self_test": True,
-        "tests_passed": sum(1 for r in results if r["passed"]),
+        "tests_passed": passed_cnt,
         "tests_total": len(results),
+        "summary": {
+            "status": "PASS" if all_passed else "FAIL",
+            "exit_code": rc_st,
+            "tests_passed": passed_cnt,
+            "tests_total": len(results),
+        },
         "tests": results,
     }
 
@@ -2495,7 +2854,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Mechanical EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb boards (v6.1.0)."
     )
     p.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
-    p.add_argument("--spec", type=Path, help="Optional path to emc_spec.json")
+    p.add_argument("--spec", type=Path, help="Path to emc_spec.json (required unless --allow-empty-spec)")
+    p.add_argument(
+        "--allow-empty-spec",
+        action="store_true",
+        help="Explicitly allow running without --spec (default without --spec exits 4 MISSING_EMC_SPEC)",
+    )
     p.add_argument("--parts-lock", type=Path, help="Optional path to parts.lock.json")
     p.add_argument("--max-sw-len-mm", type=float, default=15.0, help="Max switching-node routed length mm (default: 15.0)")
     p.add_argument("--max-stitch-mm", type=float, default=2.0, help="Max high-speed via to GND stitch via distance mm (default: 2.0)")
@@ -2522,12 +2886,19 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not args.pcb:
                 raise ValueError("--pcb is required")
-            spec = json.loads(args.spec.read_bytes()) if args.spec else None
+            spec_sha: str | None = None
+            if args.spec:
+                spec_raw = args.spec.read_bytes()
+                spec_sha = hashlib.sha256(spec_raw).hexdigest()
+                spec = json.loads(spec_raw.decode("utf-8"))
+            else:
+                spec = None
             lock = json.loads(args.parts_lock.read_bytes()) if args.parts_lock else None
             rc, report = evaluate_board(
                 args.pcb, spec=spec, parts_lock=lock,
                 max_sw_len_mm=args.max_sw_len_mm, max_stitch_mm=args.max_stitch_mm,
                 min_diff_coupling=args.min_diff_coupling, max_broadside_mm2=args.max_broadside_mm2,
+                allow_empty_spec=args.allow_empty_spec, spec_sha256=spec_sha,
             )
     except Exception as exc:
         rc = EXIT_VALIDATION_INCOMPLETE
@@ -2537,6 +2908,14 @@ def main(argv: list[str] | None = None) -> int:
     report.setdefault("findings", [t for t in report.get("tests", []) if not t["passed"]])
     if rc and not report["findings"]:
         report["findings"].append({"code": report["status"], "detail": report.get("error", report["status"])})
+    report.setdefault(
+        "summary",
+        {
+            "status": report.get("status"),
+            "exit_code": rc,
+            "finding_count": len(report["findings"]),
+        },
+    )
     output = json.dumps(report, indent=2)
     if args.out:
         try:

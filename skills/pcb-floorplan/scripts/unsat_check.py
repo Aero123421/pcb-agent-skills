@@ -107,6 +107,263 @@ def _footprint_depth(component: dict[str, Any]) -> Any:
     return component.get("depth_mm", component.get("height_mm"))
 
 
+class _AmbiguousLegacyHeightError(ValueError):
+    """Raised when legacy height_mm (without depth_mm) is passed alongside --height-keepouts."""
+
+
+def _resolve_mount_height(component: dict[str, Any], *, ref: str, require_unambiguous: bool) -> float | None:
+    """Resolve unambiguous vertical Z mounted height above PCB.
+
+    - Explicit `mount_height_mm` is always preferred.
+    - When `depth_mm` is also present, `height_mm` is accepted as mounted Z height for compatibility.
+    - Under `--height-keepouts`, legacy `height_mm` WITHOUT `depth_mm` fails closed
+      (`AMBIGUOUS_LEGACY_HEIGHT_MM`) so Y footprint dimensions are never silently conflated with Z height.
+    - Returning None means mounted height was omitted (tracked in `height_unchecked_refs`).
+    """
+    if "mount_height_mm" in component:
+        return _finite_float(component["mount_height_mm"], name=f"{ref}.mount_height_mm", lo=0.0)
+    if "height_mm" in component:
+        h_val = _finite_float(component["height_mm"], name=f"{ref}.height_mm", lo=0.0)
+        if "depth_mm" in component:
+            return h_val
+        if require_unambiguous:
+            raise _AmbiguousLegacyHeightError(
+                f"Component '{ref}' specifies legacy 'height_mm' without 'depth_mm' while --height-keepouts "
+                "is active (ambiguous Y footprint vs Z mounted height). Specify explicit 'mount_height_mm' "
+                "(or both 'depth_mm' and 'mount_height_mm')."
+            )
+    return None
+
+
+def _check_fixed_components_exact(
+    spec: dict[str, Any],
+    comps: list[dict[str, Any]],
+    mount_heights: dict[str, float | None],
+    height_keepouts: list[dict[str, Any]],
+    *,
+    ox_mm: float,
+    oy_mm: float,
+    bw_mm: float,
+    bh_mm: float,
+    default_clr_mm: float,
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """Exact unrounded floating-point feasibility check for fixed:true components.
+
+    Catches sub-grid overlaps (e.g. 0.04 mm rib overlap on a 0.1 mm grid) BEFORE CP-SAT
+    so grid rounding can NEVER mask a real geometric violation on fixed components.
+    """
+    eps = 1e-9
+    fixed_boxes: dict[str, dict[str, Any]] = {}
+    for c in comps:
+        if not c.get("fixed"):
+            continue
+        ref = str(c["ref"])
+        fx = float(c["x_mm"])
+        fy = float(c["y_mm"])
+        rot_deg = float(c.get("rotation_deg", 0.0))
+        eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(_footprint_depth(c)), rot_deg)
+        fixed_boxes[ref] = {
+            "comp": c,
+            "ref": ref,
+            "fx": fx,
+            "fy": fy,
+            "x0": fx - eff_w / 2.0,
+            "y0": fy - eff_h / 2.0,
+            "x1": fx + eff_w / 2.0,
+            "y1": fy + eff_h / 2.0,
+            "layer": str(c.get("layer", "F.Cu")),
+            "tht": bool(c.get("through_hole", False)),
+            "mount_h": mount_heights.get(ref),
+        }
+
+    if not fixed_boxes:
+        return [], []
+
+    core_map: dict[str, str] = {}
+    violations: list[dict[str, Any]] = []
+
+    def add_core(cid: str, reason: str) -> None:
+        core_map.setdefault(cid, reason)
+
+    bx0, by0, bx1, by1 = ox_mm, oy_mm, ox_mm + bw_mm, oy_mm + bh_mm
+
+    # 1. Board bounds & edge constraints
+    for ref, fb in fixed_boxes.items():
+        c = fb["comp"]
+        if fb["x0"] < bx0 - eps or fb["x1"] > bx1 + eps or fb["y0"] < by0 - eps or fb["y1"] > by1 + eps:
+            add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+            add_core(f"bounds:{ref}", f"{ref} ({c['width_mm']}x{_footprint_depth(c)}mm) must lie inside board outline")
+            violations.append({
+                "code": "EXACT_FIXED_OUT_OF_BOUNDS",
+                "ref": ref,
+                "detail": f"Fixed {ref} exact rect [{fb['x0']:.4f}, {fb['y0']:.4f}, {fb['x1']:.4f}, {fb['y1']:.4f}] exceeds board [{bx0:.4f}, {by0:.4f}, {bx1:.4f}, {by1:.4f}].",
+            })
+        edge = c.get("edge")
+        if edge:
+            em = float(c.get("edge_margin_mm", 0.0))
+            edge_ok = (
+                (edge == "left" and abs(fb["x0"] - (bx0 + em)) <= 1e-6)
+                or (edge == "right" and abs(fb["x1"] - (bx1 - em)) <= 1e-6)
+                or (edge == "bottom" and abs(fb["y0"] - (by0 + em)) <= 1e-6)
+                or (edge == "top" and abs(fb["y1"] - (by1 - em)) <= 1e-6)
+            )
+            if not edge_ok:
+                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"edge:{ref}:{edge}", f"{ref} must sit on {edge} edge")
+                violations.append({
+                    "code": "EXACT_FIXED_EDGE_MISMATCH",
+                    "ref": ref,
+                    "detail": f"Fixed {ref} does not sit on requested '{edge}' edge (margin {em} mm).",
+                })
+
+    # 2. Ordinary keepouts
+    for ko in spec.get("keepouts", []):
+        kid = str(ko["id"])
+        kx0 = float(ko["x_min_mm"])
+        ky0 = float(ko["y_min_mm"])
+        kx1 = kx0 + float(ko["width_mm"])
+        ky1 = ky0 + float(ko["height_mm"])
+        if kx1 <= kx0 or ky1 <= ky0:
+            continue
+        ko_layers = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
+        ko_all = bool(ko.get("all_layers", False))
+        for ref, fb in fixed_boxes.items():
+            if not (ko_all or fb["tht"] or _layer_matches_keepout(fb["layer"], ko_layers)):
+                continue
+            if fb["x1"] > kx0 + eps and fb["x0"] < kx1 - eps and fb["y1"] > ky0 + eps and fb["y0"] < ky1 - eps:
+                ox_ov = min(fb["x1"], kx1) - max(fb["x0"], kx0)
+                oy_ov = min(fb["y1"], ky1) - max(fb["y0"], ky0)
+                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"keepout:{ref}:{kid}", f"{ref} ({fb['layer']}) must not enter keepout {kid}")
+                violations.append({
+                    "code": "EXACT_FIXED_KEEPOUT_OVERLAP",
+                    "ref": ref,
+                    "keepout_id": kid,
+                    "overlap_mm": [round(ox_ov, 6), round(oy_ov, 6)],
+                    "detail": f"Fixed {ref} overlaps keepout '{kid}' by ({ox_ov:.4f}, {oy_ov:.4f}) mm.",
+                })
+
+    # 3. Height keepouts
+    for ko in height_keepouts:
+        kid = str(ko["id"])
+        kx0 = float(ko["x_min_mm"])
+        ky0 = float(ko["y_min_mm"])
+        kx1 = kx0 + float(ko["width_mm"])
+        ky1 = ky0 + float(ko["height_mm"])
+        max_h = float(ko["max_height_mm"])
+        for ref, fb in fixed_boxes.items():
+            mh = fb["mount_h"]
+            if fb["layer"] not in ko["layers"] or mh is None or mh <= max_h + eps:
+                continue
+            if fb["x1"] > kx0 + eps and fb["x0"] < kx1 - eps and fb["y1"] > ky0 + eps and fb["y0"] < ky1 - eps:
+                ox_ov = min(fb["x1"], kx1) - max(fb["x0"], kx0)
+                oy_ov = min(fb["y1"], ky1) - max(fb["y0"], ky0)
+                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"height_keepout:{ref}:{kid}", f"{ref} ({mh:g} mm) exceeds {kid}'s {max_h:g} mm limit")
+                violations.append({
+                    "code": "EXACT_FIXED_HEIGHT_KEEPOUT_OVERLAP",
+                    "ref": ref,
+                    "keepout_id": kid,
+                    "mount_height_mm": mh,
+                    "max_height_mm": max_h,
+                    "overlap_mm": [round(ox_ov, 6), round(oy_ov, 6)],
+                    "detail": f"Fixed {ref} (height {mh:g} mm > {max_h:g} mm) overlaps height keepout '{kid}' by ({ox_ov:.4f}, {oy_ov:.4f}) mm.",
+                })
+
+    # 4. Fixed-vs-fixed pairwise overlap
+    intra_block_clr: dict[tuple[str, str], float] = {}
+    for blk in spec.get("rigid_blocks", []):
+        int_clr = max(0.0, float(blk.get("internal_clearance_mm", 0.0)))
+        block_refs = [str(blk["anchor"])] + [str(m["ref"]) for m in blk.get("members", [])]
+        for i in range(len(block_refs)):
+            for j in range(i + 1, len(block_refs)):
+                a, b = sorted((block_refs[i], block_refs[j]))
+                intra_block_clr[(a, b)] = int_clr
+
+    fixed_list = list(fixed_boxes.values())
+    for i in range(len(fixed_list)):
+        fa = fixed_list[i]
+        for j in range(i + 1, len(fixed_list)):
+            fb = fixed_list[j]
+            if fa["layer"] != fb["layer"] and not (fa["tht"] or fb["tht"]):
+                continue
+            r1, r2 = fa["ref"], fb["ref"]
+            pair_key = (r1, r2) if r1 < r2 else (r2, r1)
+            if pair_key in intra_block_clr:
+                clr_mm = intra_block_clr[pair_key]
+            else:
+                clr_mm = max(
+                    float(fa["comp"].get("clearance_mm", default_clr_mm)),
+                    float(fb["comp"].get("clearance_mm", default_clr_mm)),
+                )
+            if (
+                fa["x1"] + clr_mm > fb["x0"] + eps
+                and fb["x1"] + clr_mm > fa["x0"] + eps
+                and fa["y1"] + clr_mm > fb["y0"] + eps
+                and fb["y1"] + clr_mm > fa["y0"] + eps
+            ):
+                add_core(f"fixed:{r1}", f"{r1} locked at ({fa['fx']}, {fa['fy']}) mm")
+                add_core(f"fixed:{r2}", f"{r2} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"overlap:{r1}:{r2}", f"{r1} and {r2} on {fa['layer']} must not physically overlap (clearance {clr_mm} mm)")
+                violations.append({
+                    "code": "EXACT_FIXED_COMPONENT_OVERLAP",
+                    "refs": [r1, r2],
+                    "clearance_mm": clr_mm,
+                    "detail": f"Fixed {r1} and {r2} violate exact non-overlap (clearance {clr_mm} mm).",
+                })
+
+    # 5. Fixed-vs-fixed group L1 & rigid-block offsets
+    for grp in spec.get("groups", []):
+        gid = str(grp["id"])
+        members = [str(m) for m in grp.get("members", [])]
+        max_d_mm = float(grp.get("max_l1_dist_mm", grp.get("max_center_dist_mm", 10.0)))
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                r1, r2 = members[i], members[j]
+                if r1 in fixed_boxes and r2 in fixed_boxes:
+                    fa, fb = fixed_boxes[r1], fixed_boxes[r2]
+                    l1 = abs(fa["fx"] - fb["fx"]) + abs(fa["fy"] - fb["fy"])
+                    if l1 > max_d_mm + 1e-6:
+                        add_core(f"fixed:{r1}", f"{r1} locked at ({fa['fx']}, {fa['fy']}) mm")
+                        add_core(f"fixed:{r2}", f"{r2} locked at ({fb['fx']}, {fb['fy']}) mm")
+                        add_core(f"group_max_l1:{gid}:{r1}:{r2}", f"Group {gid}: Manhattan center distance({r1}, {r2}) <= {max_d_mm} mm")
+                        violations.append({
+                            "code": "EXACT_FIXED_GROUP_DIST_EXCEEDED",
+                            "group_id": gid,
+                            "refs": [r1, r2],
+                            "l1_dist_mm": round(l1, 6),
+                            "max_l1_dist_mm": max_d_mm,
+                            "detail": f"Fixed {r1} and {r2} have Manhattan distance {l1:.4f} mm > {max_d_mm} mm.",
+                        })
+
+    for blk in spec.get("rigid_blocks", []):
+        bid = str(blk["id"])
+        anchor = str(blk["anchor"])
+        if anchor not in fixed_boxes:
+            continue
+        fa = fixed_boxes[anchor]
+        for m in blk.get("members", []):
+            ref = str(m["ref"])
+            if ref not in fixed_boxes:
+                continue
+            fb = fixed_boxes[ref]
+            dx_mm = float(m["dx_mm"])
+            dy_mm = float(m["dy_mm"])
+            if abs((fb["fx"] - fa["fx"]) - dx_mm) > 1e-6 or abs((fb["fy"] - fa["fy"]) - dy_mm) > 1e-6:
+                add_core(f"fixed:{anchor}", f"{anchor} locked at ({fa['fx']}, {fa['fy']}) mm")
+                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"rigid_offset:{bid}:{anchor}:{ref}", f"Rigid block {bid}: {ref} locked at ({dx_mm}, {dy_mm}) mm from {anchor}")
+                violations.append({
+                    "code": "EXACT_FIXED_RIGID_OFFSET_MISMATCH",
+                    "block_id": bid,
+                    "refs": [anchor, ref],
+                    "detail": f"Fixed {ref} offset from {anchor} does not match rigid block ({dx_mm}, {dy_mm}) mm.",
+                })
+
+    core = [{"id": cid, "reason": reason} for cid, reason in core_map.items()]
+    return core, violations
+
+
 def _rotated_bbox_wh(w: float, h: float, rot_deg: float) -> tuple[float, float]:
     """Axis-aligned bounding box (width, height) of a w x h rectangle rotated by rot_deg."""
     r = rot_deg % 360.0
@@ -804,6 +1061,7 @@ def solve_feasibility(
     min_grid_mm: float | None = None,
     auto_refine_grid: bool | None = None,
     height_keepouts: list[dict[str, Any]] | None = None,
+    height_keepouts_meta: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     try:
         initial = _finite_float(0.1 if grid_mm is None else grid_mm, name="grid_mm", lo=0, strict_lo=True)
@@ -811,47 +1069,65 @@ def solve_feasibility(
         if min_grid_mm is not None and minimum > initial:
             raise ValueError("min_grid_mm exceeds the initial grid.")
     except ValueError as exc:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
     if auto_refine_grid is None:
         auto_refine_grid = grid_mm is None or min_grid_mm is not None
     grids = [initial]
     if auto_refine_grid:
         grids.extend(sorted({g for g in (0.05, 0.02, minimum) if minimum <= g < initial}, reverse=True))
+    hk_list = height_keepouts or []
     attempts = []
     for grid in grids:
-        rc, result = _solve_on_grid(spec, grid, timeout_s, height_keepouts or [])
+        rc, result = _solve_on_grid(spec, grid, timeout_s, hk_list, height_keepouts_meta=height_keepouts_meta)
         attempts.append({"grid_mm": grid, "status": result["status"]})
-        if result["status"] != "UNSAT":
+        if result["status"] != "UNSAT" or result.get("solver") == "exact_fixed_precheck":
             break
-    result["grid_mm_used"] = grid
+    result["grid_mm_used"] = 0.0 if result.get("solver") == "exact_fixed_precheck" else grid
     result["grid_refinement_attempts"] = attempts
+    result["exit_code"] = rc
     return rc, result
 
 
 def _solve_on_grid(
-    spec: dict[str, Any], grid_mm: float, timeout_s: float, height_keepouts: list[dict[str, Any]]
+    spec: dict[str, Any],
+    grid_mm: float,
+    timeout_s: float,
+    height_keepouts: list[dict[str, Any]],
+    *,
+    height_keepouts_meta: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if not isinstance(spec, dict):
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Input spec must be a JSON object."}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Input spec must be a JSON object."}
+    if spec.get("_example_template"):
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
+            "code": "EXAMPLE_SPEC_UNMODIFIED",
+            "error": (
+                "Refused to run with unmodified --example-spec template (_example_template: true). "
+                "Edit the intent for your project and remove '_example_template'."
+            ),
+        }
     bad_nf = _find_nonfinite_path(spec)
     if bad_nf is not None:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Non-finite number (NaN/Inf) rejected at {bad_nf}."}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Non-finite number (NaN/Inf) rejected at {bad_nf}."}
     try:
         timeout_s = _finite_float(timeout_s, name="timeout_s", lo=0.0, strict_lo=True)
     except ValueError as exc:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
 
     cp_model = _load_ortools()
     if cp_model is None:
         return EXIT_TOOL_MISSING, {
             "status": "TOOL_MISSING_FAIL_CLOSED",
+            "exit_code": EXIT_TOOL_MISSING,
             "solver": "ortools_cpsat",
             "error": "ortools is not installed in the active Python environment. Use `pcb-python`.",
         }
 
     board = spec.get("board")
     if not isinstance(board, dict):
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Valid positive board width_mm/height_mm required."}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Valid positive board width_mm/height_mm required."}
     try:
         bw_mm = _finite_float(board.get("width_mm"), name="board.width_mm", lo=0.0, strict_lo=True)
         bh_mm = _finite_float(board.get("height_mm"), name="board.height_mm", lo=0.0, strict_lo=True)
@@ -859,43 +1135,65 @@ def _solve_on_grid(
         oy_mm = _finite_float(board.get("origin_y_mm", 0.0), name="board.origin_y_mm")
         edge_ko_mm = _finite_float(board.get("edge_keepout_mm", 0.0), name="board.edge_keepout_mm", lo=0.0)
     except ValueError as exc:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
+
+    # Verify height keepouts board_bounds_mm compatibility with intent board dimensions
+    hk_meta = height_keepouts_meta or {}
+    hk_bounds = hk_meta.get("board_bounds_mm")
+    if height_keepouts and hk_bounds is not None:
+        intent_bounds = [ox_mm, oy_mm, ox_mm + bw_mm, oy_mm + bh_mm]
+        if any(abs(float(hk_bounds[i]) - intent_bounds[i]) > 0.01 for i in range(4)):
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "code": "HEIGHT_KEEPOUTS_BOUNDS_MISMATCH",
+                "error": (
+                    f"Height keepouts board_bounds_mm={hk_bounds} does not match intent board bounds "
+                    f"{intent_bounds} (origin=({ox_mm}, {oy_mm}), size=({bw_mm}, {bh_mm})). "
+                    "Verify KiCad origin and Y-sign frame."
+                ),
+            }
 
     comps = spec.get("components", [])
     if not isinstance(comps, list) or not comps:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "components list is empty."}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "components list is empty."}
 
     comps = list(comps)
     spec = {**spec, "components": comps}
     side_layers = {"top": "F.Cu", "bottom": "B.Cu", "F.Cu": "F.Cu", "B.Cu": "B.Cu"}
     seen_refs: set[str] = set()
+    mount_heights: dict[str, float | None] = {}
+    height_unchecked_refs: list[str] = []
     try:
         default_clr_val = _finite_float(spec.get("default_clearance_mm", 0.0), name="default_clearance_mm", lo=0.0)
     except ValueError as exc:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
 
+    has_hk = bool(height_keepouts)
     for idx, c in enumerate(comps):
         if not isinstance(c, dict):
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"components[{idx}] must be an object."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"components[{idx}] must be an object."}
         if "side" in c:
             layer = side_layers.get(str(c["side"]))
             if layer is None or c.get("layer", layer) != layer:
-                return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE",
+                return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE,
                                          "error": f"Invalid or conflicting mounting side for {c.get('ref')}."}
             c = {**c, "layer": layer}
             comps[idx] = c
         ref = str(c.get("ref") or "").strip()
         if not ref:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Component entry missing 'ref'."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Component entry missing 'ref'."}
         if ref in seen_refs:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Duplicate component ref '{ref}'."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Duplicate component ref '{ref}'."}
         seen_refs.add(ref)
         try:
             _finite_float(c.get("width_mm"), name=f"{ref}.width_mm", lo=0.0, strict_lo=True)
             _finite_float(_footprint_depth(c), name=f"{ref}.footprint depth", lo=0.0, strict_lo=True)
-            if "height_mm" in c:
-                _finite_float(c["height_mm"], name=f"{ref}.height_mm", lo=0.0)
-            if height_keepouts and c.get("layer", "F.Cu") not in ("F.Cu", "B.Cu"):
+            mh = _resolve_mount_height(c, ref=ref, require_unambiguous=has_hk)
+            mount_heights[ref] = mh
+            if has_hk and mh is None:
+                height_unchecked_refs.append(ref)
+            if has_hk and c.get("layer", "F.Cu") not in ("F.Cu", "B.Cu"):
                 raise ValueError(f"{ref}.layer must be F.Cu or B.Cu for enclosure height checks.")
             _finite_float(c.get("clearance_mm", default_clr_val), name=f"{ref}.clearance_mm", lo=0.0)
             _finite_float(c.get("rotation_deg", 0.0), name=f"{ref}.rotation_deg")
@@ -904,16 +1202,23 @@ def _solve_on_grid(
                 _finite_float(c.get("y_mm"), name=f"{ref}.y_mm")
             if c.get("edge_margin_mm") is not None:
                 _finite_float(c.get("edge_margin_mm"), name=f"{ref}.edge_margin_mm", lo=0.0)
+        except _AmbiguousLegacyHeightError as exc:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "code": "AMBIGUOUS_LEGACY_HEIGHT_MM",
+                "error": str(exc),
+            }
         except ValueError as exc:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
         edge_v = c.get("edge")
         if edge_v is not None and edge_v not in ("left", "right", "top", "bottom"):
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Unknown edge '{edge_v}' on {ref}."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Unknown edge '{edge_v}' on {ref}."}
 
     comp_refs = seen_refs
     for idx, ko in enumerate(spec.get("keepouts", [])):
         if not isinstance(ko, dict) or not str(ko.get("id") or "").strip():
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"keepouts[{idx}] missing 'id'."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"keepouts[{idx}] missing 'id'."}
         try:
             _finite_float(ko.get("x_min_mm"), name=f"keepouts[{idx}].x_min_mm")
             _finite_float(ko.get("y_min_mm"), name=f"keepouts[{idx}].y_min_mm")
@@ -921,46 +1226,77 @@ def _solve_on_grid(
             _finite_float(ko.get("height_mm"), name=f"keepouts[{idx}].height_mm", lo=0.0)
             _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
         except ValueError as exc:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
     for idx, grp in enumerate(spec.get("groups", [])):
         if not isinstance(grp, dict) or not str(grp.get("id") or "").strip():
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"groups[{idx}] missing 'id'."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"groups[{idx}] missing 'id'."}
         for m in grp.get("members", []):
             if str(m) not in comp_refs:
                 return EXIT_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
+                    "exit_code": EXIT_INCOMPLETE,
                     "error": f"Group '{grp.get('id')}' references unknown component '{m}'.",
                 }
     for idx, blk in enumerate(spec.get("rigid_blocks", [])):
         if not isinstance(blk, dict) or not str(blk.get("id") or "").strip():
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"rigid_blocks[{idx}] missing 'id'."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"rigid_blocks[{idx}] missing 'id'."}
         if str(blk.get("anchor")) not in comp_refs:
             return EXIT_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
                 "error": f"Rigid block '{blk.get('id')}' references unknown anchor '{blk.get('anchor')}'.",
             }
         for midx, m in enumerate(blk.get("members", [])):
             if not isinstance(m, dict) or str(m.get("ref")) not in comp_refs:
                 return EXIT_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
+                    "exit_code": EXIT_INCOMPLETE,
                     "error": f"Rigid block '{blk.get('id')}' references unknown member '{m.get('ref') if isinstance(m, dict) else m}'.",
                 }
             try:
                 _finite_float(m.get("dx_mm"), name=f"rigid_blocks[{idx}].members[{midx}].dx_mm")
                 _finite_float(m.get("dy_mm"), name=f"rigid_blocks[{idx}].members[{midx}].dy_mm")
             except ValueError as exc:
-                return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+                return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
 
     # Courtyard density pre-gate
     try:
         density_ok, density_info = check_courtyard_utilization(spec)
     except ValueError as exc:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
     if not density_ok and not spec.get("allow_high_density_override", False):
         return EXIT_UNSAT, {
             "status": "SINGLE_SIDE_AREA_OVERFLOW",
+            "exit_code": EXIT_UNSAT,
             "solver": "courtyard_pregate",
             "density": density_info,
+            "height_unchecked_refs": sorted(height_unchecked_refs),
+        }
+
+    # Exact unrounded floating-point pre-check on fixed:true components BEFORE CP-SAT
+    exact_core, exact_viols = _check_fixed_components_exact(
+        spec,
+        comps,
+        mount_heights,
+        height_keepouts,
+        ox_mm=ox_mm,
+        oy_mm=oy_mm,
+        bw_mm=bw_mm,
+        bh_mm=bh_mm,
+        default_clr_mm=default_clr_val,
+    )
+    if exact_viols:
+        return EXIT_UNSAT, {
+            "status": "UNSAT",
+            "exit_code": EXIT_UNSAT,
+            "solver": "exact_fixed_precheck",
+            "grid_mm": 0.0,
+            "wall_time_s": 0.0,
+            "density": density_info,
+            "height_unchecked_refs": sorted(height_unchecked_refs),
+            "exact_fixed_violations": exact_viols,
+            "sufficient_conflict_core": exact_core,
+            "conflict_core": exact_core,
         }
 
     scale = 1.0 / grid_mm
@@ -988,8 +1324,10 @@ def _solve_on_grid(
 
     x_vars: dict[str, Any] = {}
     y_vars: dict[str, Any] = {}
-    half_w: dict[str, int] = {}
-    half_h: dict[str, int] = {}
+    left_w: dict[str, int] = {}
+    right_w: dict[str, int] = {}
+    bot_h: dict[str, int] = {}
+    top_h: dict[str, int] = {}
 
     for c in comps:
         ref = str(c["ref"])
@@ -997,40 +1335,54 @@ def _solve_on_grid(
         eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(_footprint_depth(c)), rot_deg)
         hw = _mm_to_units_ceil(eff_w / 2.0, scale)
         hh = _mm_to_units_ceil(eff_h / 2.0, scale)
-        half_w[ref] = hw
-        half_h[ref] = hh
         x_vars[ref] = model.NewIntVar(min_x, max_x, f"x_{ref}")
         y_vars[ref] = model.NewIntVar(min_y, max_y, f"y_{ref}")
+
+        if c.get("fixed"):
+            fx_mm = float(c["x_mm"])
+            fy_mm = float(c["y_mm"])
+            fx = _mm_to_units_round(fx_mm, scale)
+            fy = _mm_to_units_round(fy_mm, scale)
+            # Conservatively expand fixed component quantized bounds outward (floor/ceil)
+            fx0_u = _mm_to_units_floor(fx_mm - eff_w / 2.0, scale)
+            fx1_u = _mm_to_units_ceil(fx_mm + eff_w / 2.0, scale)
+            fy0_u = _mm_to_units_floor(fy_mm - eff_h / 2.0, scale)
+            fy1_u = _mm_to_units_ceil(fy_mm + eff_h / 2.0, scale)
+            left_w[ref] = max(0, fx - fx0_u)
+            right_w[ref] = max(0, fx1_u - fx)
+            bot_h[ref] = max(0, fy - fy0_u)
+            top_h[ref] = max(0, fy1_u - fy)
+            a_fix = new_assumption(f"fixed:{ref}", f"{ref} locked at ({c['x_mm']}, {c['y_mm']}) mm")
+            model.Add(x_vars[ref] == fx).OnlyEnforceIf(a_fix)
+            model.Add(y_vars[ref] == fy).OnlyEnforceIf(a_fix)
+        else:
+            left_w[ref] = hw
+            right_w[ref] = hw
+            bot_h[ref] = hh
+            top_h[ref] = hh
 
         a_bounds = new_assumption(
             f"bounds:{ref}",
             f"{ref} ({c['width_mm']}x{_footprint_depth(c)}mm) must lie inside board outline",
         )
         eff_ko = 0 if (c.get("edge") or c.get("fixed")) else edge_ko
-        model.Add(x_vars[ref] - hw >= ox + eff_ko).OnlyEnforceIf(a_bounds)
-        model.Add(x_vars[ref] + hw <= ox + bw - eff_ko).OnlyEnforceIf(a_bounds)
-        model.Add(y_vars[ref] - hh >= oy + eff_ko).OnlyEnforceIf(a_bounds)
-        model.Add(y_vars[ref] + hh <= oy + bh - eff_ko).OnlyEnforceIf(a_bounds)
-
-        if c.get("fixed"):
-            fx = _mm_to_units_round(float(c["x_mm"]), scale)
-            fy = _mm_to_units_round(float(c["y_mm"]), scale)
-            a_fix = new_assumption(f"fixed:{ref}", f"{ref} locked at ({c['x_mm']}, {c['y_mm']}) mm")
-            model.Add(x_vars[ref] == fx).OnlyEnforceIf(a_fix)
-            model.Add(y_vars[ref] == fy).OnlyEnforceIf(a_fix)
+        model.Add(x_vars[ref] - left_w[ref] >= ox + eff_ko).OnlyEnforceIf(a_bounds)
+        model.Add(x_vars[ref] + right_w[ref] <= ox + bw - eff_ko).OnlyEnforceIf(a_bounds)
+        model.Add(y_vars[ref] - bot_h[ref] >= oy + eff_ko).OnlyEnforceIf(a_bounds)
+        model.Add(y_vars[ref] + top_h[ref] <= oy + bh - eff_ko).OnlyEnforceIf(a_bounds)
 
         edge = c.get("edge")
         if edge:
             em = _mm_to_units_ceil(float(c.get("edge_margin_mm", 0.0)), scale)
             a_edge = new_assumption(f"edge:{ref}:{edge}", f"{ref} must sit on {edge} edge")
             if edge == "left":
-                model.Add(x_vars[ref] - hw == ox + em).OnlyEnforceIf(a_edge)
+                model.Add(x_vars[ref] - left_w[ref] == ox + em).OnlyEnforceIf(a_edge)
             elif edge == "right":
-                model.Add(x_vars[ref] + hw == ox + bw - em).OnlyEnforceIf(a_edge)
+                model.Add(x_vars[ref] + right_w[ref] == ox + bw - em).OnlyEnforceIf(a_edge)
             elif edge == "bottom":
-                model.Add(y_vars[ref] - hh == oy + em).OnlyEnforceIf(a_edge)
+                model.Add(y_vars[ref] - bot_h[ref] == oy + em).OnlyEnforceIf(a_edge)
             elif edge == "top":
-                model.Add(y_vars[ref] + hh == oy + bh - em).OnlyEnforceIf(a_edge)
+                model.Add(y_vars[ref] + top_h[ref] == oy + bh - em).OnlyEnforceIf(a_edge)
 
     # Keepout constraints
     for ko in spec.get("keepouts", []):
@@ -1052,10 +1404,10 @@ def _solve_on_grid(
             right = model.NewBoolVar(f"ko_r_{ref}_{kid}")
             below = model.NewBoolVar(f"ko_b_{ref}_{kid}")
             above = model.NewBoolVar(f"ko_a_{ref}_{kid}")
-            model.Add(x_vars[ref] + half_w[ref] <= kx0).OnlyEnforceIf(left)
-            model.Add(x_vars[ref] - half_w[ref] >= kx1).OnlyEnforceIf(right)
-            model.Add(y_vars[ref] + half_h[ref] <= ky0).OnlyEnforceIf(below)
-            model.Add(y_vars[ref] - half_h[ref] >= ky1).OnlyEnforceIf(above)
+            model.Add(x_vars[ref] + right_w[ref] <= kx0).OnlyEnforceIf(left)
+            model.Add(x_vars[ref] - left_w[ref] >= kx1).OnlyEnforceIf(right)
+            model.Add(y_vars[ref] + top_h[ref] <= ky0).OnlyEnforceIf(below)
+            model.Add(y_vars[ref] - bot_h[ref] >= ky1).OnlyEnforceIf(above)
             model.AddBoolOr([left, right, below, above]).OnlyEnforceIf(a_ko)
 
     # Rectangles may overlap each other and low parts may occupy the entire region.
@@ -1069,16 +1421,17 @@ def _solve_on_grid(
         rib_x = model.new_fixed_size_interval_var(kx, kw, f"rib_x_{kid}")
         rib_y = model.new_fixed_size_interval_var(ky, kh, f"rib_y_{kid}")
         for c in comps:
-            if c.get("layer", "F.Cu") not in ko["layers"] or "height_mm" not in c:
-                continue
-            if float(c["height_mm"]) <= ko["max_height_mm"]:
-                continue
             ref = str(c["ref"])
-            active = new_assumption(f"height_keepout:{ref}:{kid}", f"{ref} exceeds {kid}'s {ko['max_height_mm']:g} mm limit")
+            mh = mount_heights.get(ref)
+            if c.get("layer", "F.Cu") not in ko["layers"] or mh is None:
+                continue
+            if mh <= ko["max_height_mm"]:
+                continue
+            active = new_assumption(f"height_keepout:{ref}:{kid}", f"{ref} ({mh:g} mm) exceeds {kid}'s {ko['max_height_mm']:g} mm limit")
             part_x = model.new_optional_fixed_size_interval_var(
-                x_vars[ref] - half_w[ref], 2 * half_w[ref], active, f"height_x_{ref}_{kid}")
+                x_vars[ref] - left_w[ref], left_w[ref] + right_w[ref], active, f"height_x_{ref}_{kid}")
             part_y = model.new_optional_fixed_size_interval_var(
-                y_vars[ref] - half_h[ref], 2 * half_h[ref], active, f"height_y_{ref}_{kid}")
+                y_vars[ref] - bot_h[ref], bot_h[ref] + top_h[ref], active, f"height_y_{ref}_{kid}")
             model.AddNoOverlap2D([part_x, rib_x], [part_y, rib_y])
 
     intra_block_clr: dict[tuple[str, str], float] = {}
@@ -1118,10 +1471,10 @@ def _solve_on_grid(
             right = model.NewBoolVar(f"ov_r_{r1}_{r2}")
             below = model.NewBoolVar(f"ov_b_{r1}_{r2}")
             above = model.NewBoolVar(f"ov_a_{r1}_{r2}")
-            model.Add(x_vars[r1] + half_w[r1] + clr <= x_vars[r2] - half_w[r2]).OnlyEnforceIf(left)
-            model.Add(x_vars[r2] + half_w[r2] + clr <= x_vars[r1] - half_w[r1]).OnlyEnforceIf(right)
-            model.Add(y_vars[r1] + half_h[r1] + clr <= y_vars[r2] - half_h[r2]).OnlyEnforceIf(below)
-            model.Add(y_vars[r2] + half_h[r2] + clr <= y_vars[r1] - half_h[r1]).OnlyEnforceIf(above)
+            model.Add(x_vars[r1] + right_w[r1] + clr <= x_vars[r2] - left_w[r2]).OnlyEnforceIf(left)
+            model.Add(x_vars[r2] + right_w[r2] + clr <= x_vars[r1] - left_w[r1]).OnlyEnforceIf(right)
+            model.Add(y_vars[r1] + top_h[r1] + clr <= y_vars[r2] - bot_h[r2]).OnlyEnforceIf(below)
+            model.Add(y_vars[r2] + top_h[r2] + clr <= y_vars[r1] - bot_h[r1]).OnlyEnforceIf(above)
             model.AddBoolOr([left, right, below, above]).OnlyEnforceIf(a_ov)
 
     group_dist_terms: list[Any] = []
@@ -1175,10 +1528,12 @@ def _solve_on_grid(
         ]
         return EXIT_UNSAT, {
             "status": "UNSAT",
+            "exit_code": EXIT_UNSAT,
             "solver": "ortools_cpsat",
             "grid_mm": grid_mm,
             "wall_time_s": round(wall_s, 4),
             "density": density_info,
+            "height_unchecked_refs": sorted(height_unchecked_refs),
             "sufficient_conflict_core": core,
             "conflict_core": core,
         }
@@ -1186,8 +1541,10 @@ def _solve_on_grid(
     if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
             "solver": "ortools_cpsat",
             "solver_status": solver.StatusName(status),
+            "height_unchecked_refs": sorted(height_unchecked_refs),
         }
 
     # Capture Stage-1 guaranteed feasible solution
@@ -1238,8 +1595,10 @@ def _solve_on_grid(
         layer = str(c.get("layer", "F.Cu"))
         side = "bottom" if layer.startswith("B.") else "top"
         rot_deg = float(c.get("rotation_deg", 0.0))
-        xm = _units_to_mm(solved_xy[ref][0], scale)
-        ym = _units_to_mm(solved_xy[ref][1], scale)
+        is_fixed = bool(c.get("fixed", False))
+        # Preserve exact unrounded coordinates for fixed components!
+        xm = float(c["x_mm"]) if is_fixed else _units_to_mm(solved_xy[ref][0], scale)
+        ym = float(c["y_mm"]) if is_fixed else _units_to_mm(solved_xy[ref][1], scale)
         placements.append(
             {
                 "ref": ref,
@@ -1248,6 +1607,7 @@ def _solve_on_grid(
                 "x_mm": xm,
                 "y_mm": ym,
                 "rotation_deg": rot_deg,
+                "fixed": is_fixed,
             }
         )
         poses[ref] = {
@@ -1255,6 +1615,7 @@ def _solve_on_grid(
             "y_mm": ym,
             "rotation_deg": rot_deg,
             "side": side,
+            "fixed": is_fixed,
         }
 
     # Pre-routing Cutline Routing Channel Capacity Gate (when routing_budget is provided)
@@ -1262,18 +1623,23 @@ def _solve_on_grid(
     if cut_rc == EXIT_INCOMPLETE:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
             "solver": "cutline_capacity_gate",
+            "height_unchecked_refs": sorted(height_unchecked_refs),
             "error": (cut_report or {}).get("error", "Invalid routing_budget"),
         }
 
     if cut_rc == EXIT_UNSAT:
         return EXIT_UNSAT, {
             "status": "CONGESTION_CUTLINE_OVERFLOW",
+            "exit_code": EXIT_UNSAT,
             "solver": "ortools_cpsat+cutline_capacity",
             "grid_mm": grid_mm,
             "wall_time_s": round(wall_s, 4),
             "density": density_info,
+            "height_unchecked_refs": sorted(height_unchecked_refs),
             "cutline_capacity": cut_report,
+            "escape_ring_capacity": {"status": "NOT_RUN", "checked_count": 0, "reason": "stopped_after_cutline_overflow"},
             "placements": placements,
             "poses": poses,
         }
@@ -1283,16 +1649,28 @@ def _solve_on_grid(
     if esc_rc == EXIT_INCOMPLETE:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
             "solver": "escape_ring_gate",
+            "height_unchecked_refs": sorted(height_unchecked_refs),
             "error": (esc_report or {}).get("error", "Invalid escape-ring metadata"),
+        }
+    if esc_report is None:
+        esc_report = {
+            "status": "NOT_RUN",
+            "checked_count": 0,
+            "overflow_count": 0,
+            "warning_count": 0,
+            "reason": "no_fine_pitch_or_pin_count_components_declared",
         }
     if esc_rc == EXIT_UNSAT:
         res_esc: dict[str, Any] = {
             "status": "ESCAPE_RING_OVERFLOW",
+            "exit_code": EXIT_UNSAT,
             "solver": "ortools_cpsat+escape_ring",
             "grid_mm": grid_mm,
             "wall_time_s": round(wall_s, 4),
             "density": density_info,
+            "height_unchecked_refs": sorted(height_unchecked_refs),
             "escape_ring_capacity": esc_report,
             "placements": placements,
             "poses": poses,
@@ -1303,17 +1681,18 @@ def _solve_on_grid(
 
     res: dict[str, Any] = {
         "status": "SAT",
+        "exit_code": EXIT_SAT,
         "solver": "ortools_cpsat",
         "grid_mm": grid_mm,
         "wall_time_s": round(wall_s, 4),
         "density": density_info,
+        "height_unchecked_refs": sorted(height_unchecked_refs),
+        "escape_ring_capacity": esc_report,
         "placements": placements,
         "poses": poses,
     }
     if cut_report is not None:
         res["cutline_capacity"] = cut_report
-    if esc_report is not None:
-        res["escape_ring_capacity"] = esc_report
     return EXIT_SAT, res
 
 
@@ -1520,8 +1899,12 @@ def apply_poses_to_pcb(
     verify_reload: bool = True,
     allow_side_mismatch: bool = False,
     allow_missing_refs: bool = False,
+    fixed_refs: set[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Atomically rewrite target footprint (at x y rot) coordinates AND child absolute angles in pcb_path."""
+    """Atomically rewrite movable target footprint (at x y rot) coordinates AND child absolute angles in pcb_path.
+
+    Components marked `fixed: true` (in `poses[ref]` or `fixed_refs`) are NEVER moved during `--apply-pcb`.
+    """
     if not pcb_path.is_file():
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB file not found: {pcb_path}"}
 
@@ -1547,8 +1930,10 @@ def apply_poses_to_pcb(
             "error": f"Unbalanced S-expression parentheses or unterminated string in PCB file: {pcb_path}",
         }
 
+    fixed_set = set(fixed_refs or ()) | {r for r, p in poses.items() if isinstance(p, dict) and p.get("fixed")}
     replacements: list[tuple[int, int, str]] = []
     applied_refs: list[str] = []
+    skipped_fixed_refs: list[str] = []
     side_mismatches: list[str] = []
     child_angles_updated = 0
 
@@ -1556,6 +1941,9 @@ def apply_poses_to_pcb(
         fp_chunk = text[fp_s:fp_e]
         ref, rel_at, cur_layer, old_rot, child_at_spans = _parse_footprint_header_fields(fp_chunk)
         if not ref or ref not in poses or rel_at is None:
+            continue
+        if ref in fixed_set:
+            skipped_fixed_refs.append(ref)
             continue
         p = poses[ref]
         px = _finite_float(p.get("x_mm"), name=f"poses.{ref}.x_mm")
@@ -1586,7 +1974,7 @@ def apply_poses_to_pcb(
 
         applied_refs.append(ref)
 
-    missing_in_pcb = sorted(set(poses.keys()) - set(applied_refs))
+    missing_in_pcb = sorted(set(poses.keys()) - set(applied_refs) - set(skipped_fixed_refs))
 
     # Fail closed on side mismatch or missing footprint refs BEFORE touching pcb_path
     if side_mismatches and not allow_side_mismatch:
@@ -1675,6 +2063,7 @@ def apply_poses_to_pcb(
         "rolled_back": False,
         "applied_count": len(applied_refs),
         "applied_refs": sorted(applied_refs),
+        "skipped_fixed_refs": sorted(skipped_fixed_refs),
         "child_angles_updated": child_angles_updated,
         "missing_refs_in_pcb": missing_in_pcb,
         "side_warnings": side_mismatches,
@@ -1683,12 +2072,26 @@ def apply_poses_to_pcb(
     }
 
 
-def _read_height_keepouts(path: Path) -> list[dict[str, Any]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+def _read_height_keepouts(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    raw_bytes = path.read_bytes()
+    keepouts_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    data = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("keepouts"), list):
         raise ValueError("Expected a height-keepout object containing a keepouts array.")
     if data.get("xy_frame", "kicad_board_mm") != "kicad_board_mm":
         raise ValueError("Height keepouts require KiCad board coordinates in mm.")
+    if len(data["keepouts"]) == 0:
+        raise ValueError("Height keepouts array is empty (EMPTY_HEIGHT_KEEPOUTS); refusing fail-open height check.")
+
+    board_bounds: list[float] | None = None
+    if data.get("board_bounds_mm") is not None:
+        raw_b = data["board_bounds_mm"]
+        if not isinstance(raw_b, list) or len(raw_b) != 4:
+            raise ValueError("height_keepouts.board_bounds_mm must be [xmin, ymin, xmax, ymax].")
+        board_bounds = [_finite_float(v, name=f"board_bounds_mm[{i}]") for i, v in enumerate(raw_b)]
+        if board_bounds[2] <= board_bounds[0] or board_bounds[3] <= board_bounds[1]:
+            raise ValueError("height_keepouts.board_bounds_mm must have positive width and height.")
+
     rects = []
     for i, rect in enumerate(data["keepouts"]):
         if not isinstance(rect, dict) or not isinstance(rect.get("id"), str) or not rect["id"].strip():
@@ -1701,11 +2104,88 @@ def _read_height_keepouts(path: Path) -> list[dict[str, Any]]:
             size = key in ("width_mm", "height_mm")
             clean[key] = _finite_float(rect.get(key), name=f"keepouts[{i}].{key}", lo=0 if size else None, strict_lo=size)
         rects.append(clean)
-    return rects
+    meta = {
+        "keepouts_sha256": keepouts_sha256,
+        "board_bounds_mm": board_bounds,
+        "xy_inflation_mm": data.get("xy_inflation_mm"),
+        "enclosure_sha256": data.get("enclosure_sha256"),
+    }
+    return rects, meta
 
 
-def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+def _emit_report(
+    report: dict[str, Any],
+    out: Path | None,
+    *,
+    exit_code: int | None = None,
+    spec_sha256: str | None = None,
+    keepouts_sha256: str | None = None,
+) -> None:
     report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if exit_code is not None:
+        report["exit_code"] = exit_code
+    elif "exit_code" not in report:
+        report["exit_code"] = EXIT_SAT
+    if "spec_sha256" not in report:
+        report["spec_sha256"] = spec_sha256
+    if "keepouts_sha256" not in report:
+        report["keepouts_sha256"] = keepouts_sha256
+    if "height_unchecked_refs" not in report:
+        report["height_unchecked_refs"] = []
+    if "escape_ring_capacity" not in report:
+        report["escape_ring_capacity"] = {
+            "status": "NOT_RUN",
+            "checked_count": 0,
+            "overflow_count": 0,
+            "warning_count": 0,
+        }
+    if "findings" not in report:
+        findings: list[dict[str, Any]] = []
+        for w in (report.get("density") or {}).get("warnings", []):
+            sev = "error" if report.get("status") == "SINGLE_SIDE_AREA_OVERFLOW" else "warning"
+            findings.append({"code": "COURTYARD_UTILIZATION", "severity": sev, "message": w})
+        for ref in report.get("height_unchecked_refs") or []:
+            findings.append({
+                "code": "HEIGHT_UNCHECKED_COMPONENT",
+                "severity": "warning",
+                "ref": ref,
+                "message": f"Component '{ref}' omitted mount_height_mm and was not checked against height keepouts.",
+            })
+        for w in (report.get("cutline_capacity") or {}).get("warnings", []):
+            findings.append({"code": "CUTLINE_CAPACITY_WARNING", "severity": "warning", "message": w})
+        if (report.get("cutline_capacity") or {}).get("status") == "CONGESTION_CUTLINE_OVERFLOW":
+            findings.append({
+                "code": "CONGESTION_CUTLINE_OVERFLOW",
+                "severity": "error",
+                "message": "Cutline routing channel capacity exceeded (>100% utilization).",
+            })
+        if (report.get("escape_ring_capacity") or {}).get("status") == "ESCAPE_RING_OVERFLOW":
+            findings.append({
+                "code": "ESCAPE_RING_OVERFLOW",
+                "severity": "error",
+                "message": "Fine-pitch component escape-ring routing capacity exceeded.",
+            })
+        for ev in report.get("exact_fixed_violations") or []:
+            findings.append({
+                "code": ev.get("code", "EXACT_FIXED_VIOLATION"),
+                "severity": "error",
+                "ref": ev.get("ref"),
+                "message": ev.get("detail") or str(ev),
+            })
+        if report.get("status") == "UNSAT" and not report.get("exact_fixed_violations"):
+            core_ids = [c.get("id", "") for c in (report.get("sufficient_conflict_core") or [])]
+            findings.append({
+                "code": "PLACEMENT_UNSAT",
+                "severity": "error",
+                "message": f"Placement constraints are unsatisfiable (core: {', '.join(core_ids[:10])}).",
+            })
+        if report.get("error"):
+            findings.append({
+                "code": report.get("code") or report.get("status", "ERROR"),
+                "severity": "error",
+                "message": str(report["error"]),
+            })
+        report["findings"] = findings
     data = json.dumps(report, indent=2)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1881,7 +2361,17 @@ def run_self_test(out: Path | None = None) -> int:
             and '(pad "1" smd rect (at 1 2 120)' in updated_txt
             and '(pad "2" smd rect (at -1 0 90)' in updated_txt
         )
-        apply_ok = rc_ap == EXIT_SAT and ap_res.get("applied_count") == 3 and expected_u1_at in updated_txt and child_rot_ok
+        fixed_untouched_ok = (
+            '(footprint "Conn:J1" (layer "F.Cu") (at 1 1 0)' in updated_txt
+            and ap_res.get("skipped_fixed_refs") == ["J1"]
+        )
+        apply_ok = (
+            rc_ap == EXIT_SAT
+            and ap_res.get("applied_count") == 2
+            and expected_u1_at in updated_txt
+            and child_rot_ok
+            and fixed_untouched_ok
+        )
 
         # Missing ref MUST fail closed (exit 4)
         bad_missing = {**out_sat["poses"], "MISSING_99": {"x_mm": 10.0, "y_mm": 10.0, "rotation_deg": 0.0, "side": "top"}}
@@ -1899,15 +2389,94 @@ def run_self_test(out: Path | None = None) -> int:
         sha_after_rb = hashlib.sha256(mini_pcb.read_bytes()).hexdigest()
         rollback_ok = rc_rb == EXIT_INCOMPLETE and rb_res.get("rolled_back") is True and sha_before_rb == sha_after_rb
 
+        # 10. Sub-grid exact fixed overlap checks, legacy height fail-closed, bounds mismatch, & example-spec poison guard
+        rib_hk = [{"id": "rib_left", "layers": ["F.Cu"], "x_min_mm": 0.0, "y_min_mm": 0.0, "width_mm": 20.0, "height_mm": 40.0, "max_height_mm": 3.9}]
+        fixed_subgrid_spec = {
+            "board": {"width_mm": 40.0, "height_mm": 40.0},
+            "components": [{"ref": "U1", "width_mm": 2.0, "depth_mm": 2.0, "mount_height_mm": 10.0, "fixed": True, "x_mm": 20.96, "y_mm": 20.0}],
+        }
+        rc_subgrid, out_subgrid = solve_feasibility(fixed_subgrid_spec, height_keepouts=rib_hk)
+
+        rib_right_hk = [{"id": "rib_right", "layers": ["F.Cu"], "x_min_mm": 22.0, "y_min_mm": 12.0, "width_mm": 26.0, "height_mm": 22.0, "max_height_mm": 5.0}]
+        fixed_subgrid_r_spec = {
+            "board": {"width_mm": 70.0, "height_mm": 50.0},
+            "components": [{"ref": "U1", "width_mm": 4.0, "depth_mm": 2.0, "mount_height_mm": 8.0, "fixed": True, "x_mm": 20.04, "y_mm": 20.0}],
+        }
+        rc_subgrid_r, _ = solve_feasibility(fixed_subgrid_r_spec, height_keepouts=rib_right_hk)
+
+        inflated_rib_hk = [{"id": "rib_inf", "layers": ["F.Cu"], "x_min_mm": 17.45, "y_min_mm": 4.45, "width_mm": 7.1, "height_mm": 31.1, "max_height_mm": 3.9}]
+        rib_contact_spec = {
+            "board": {"width_mm": 40.0, "height_mm": 40.0},
+            "components": [{"ref": "U1", "width_mm": 2.0, "depth_mm": 2.0, "mount_height_mm": 7.5, "fixed": True, "x_mm": 17.0, "y_mm": 20.0}],
+        }
+        rc_rib_contact, _ = solve_feasibility(rib_contact_spec, height_keepouts=inflated_rib_hk)
+
+        legacy_h_spec = {
+            "board": {"width_mm": 40.0, "height_mm": 40.0},
+            "components": [{"ref": "U_LEG", "width_mm": 10.0, "height_mm": 4.6}],
+        }
+        rc_legacy_h, out_legacy_h = solve_feasibility(legacy_h_spec, height_keepouts=rib_hk)
+
+        unchecked_h_spec = {
+            "board": {"width_mm": 40.0, "height_mm": 40.0},
+            "components": [{"ref": "U_NO_H", "width_mm": 4.0, "depth_mm": 2.0, "fixed": True, "x_mm": 10.0, "y_mm": 20.0}],
+        }
+        rc_unchecked_h, out_unchecked_h = solve_feasibility(unchecked_h_spec, height_keepouts=rib_hk)
+
+        rc_bounds_mis, out_bounds_mis = solve_feasibility(
+            unchecked_h_spec,
+            height_keepouts=rib_hk,
+            height_keepouts_meta={"board_bounds_mm": [0.0, -40.0, 40.0, 0.0]},
+        )
+
+        # CLI check for --example-spec rejection and empty keepouts rejection
+        ex_proc = subprocess.run([sys.executable, __file__, "--example-spec"], capture_output=True, text=True, check=True)
+        ex_path = tmp / "example_intent.json"
+        ex_path.write_text(ex_proc.stdout, encoding="utf-8")
+        ex_run = subprocess.run([sys.executable, __file__, "--input", str(ex_path)], capture_output=True, text=True)
+        ex_json = json.loads(ex_run.stdout) if ex_run.stdout.strip().startswith("{") else {}
+
+        empty_hk_path = tmp / "empty_hk.json"
+        empty_hk_path.write_text(json.dumps({"schema": "mcad_height_keepouts.v1", "xy_frame": "kicad_board_mm", "keepouts": []}), encoding="utf-8")
+        valid_intent_path = tmp / "valid_intent.json"
+        valid_intent_path.write_text(json.dumps(unchecked_h_spec), encoding="utf-8")
+        empty_hk_run = subprocess.run(
+            [sys.executable, __file__, "--input", str(valid_intent_path), "--height-keepouts", str(empty_hk_path)],
+            capture_output=True, text=True,
+        )
+
+        hardening_ok = (
+            rc_subgrid == EXIT_UNSAT
+            and any("height_keepout:U1:rib_left" in c["id"] for c in out_subgrid.get("sufficient_conflict_core", []))
+            and rc_subgrid_r == EXIT_UNSAT
+            and rc_rib_contact == EXIT_UNSAT
+            and rc_legacy_h == EXIT_INCOMPLETE
+            and out_legacy_h.get("code") == "AMBIGUOUS_LEGACY_HEIGHT_MM"
+            and rc_unchecked_h == EXIT_SAT
+            and out_unchecked_h.get("height_unchecked_refs") == ["U_NO_H"]
+            and out_unchecked_h.get("escape_ring_capacity", {}).get("status") == "NOT_RUN"
+            and rc_bounds_mis == EXIT_INCOMPLETE
+            and out_bounds_mis.get("code") == "HEIGHT_KEEPOUTS_BOUNDS_MISMATCH"
+            and ex_run.returncode == EXIT_INCOMPLETE
+            and ex_json.get("code") == "EXAMPLE_SPEC_UNMODIFIED"
+            and empty_hk_run.returncode == EXIT_INCOMPLETE
+        )
+
     fine_spec = {"board": {"width_mm": 1.04, "height_mm": 10},
                  "components": [{"ref": "R1", "width_mm": 1.04, "height_mm": 1}]}
     rc_fine, fine = solve_feasibility(fine_spec)
     rc_locked, locked = solve_feasibility(fine_spec, grid_mm=0.1)
+    movable_unsat_spec = {
+        "board": {"width_mm": 10.0, "height_mm": 10.0},
+        "components": [{"ref": "A1", "width_mm": 6.0, "height_mm": 6.0}, {"ref": "A2", "width_mm": 6.0, "height_mm": 6.0}],
+    }
+    rc_mov_unsat, out_mov_unsat = solve_feasibility(movable_unsat_spec)
     ok = (
         rc_fine == EXIT_SAT and fine["grid_mm_used"] == 0.02
         and [a["status"] for a in fine["grid_refinement_attempts"]] == ["UNSAT", "UNSAT", "SAT"]
         and rc_locked == EXIT_UNSAT and len(locked["grid_refinement_attempts"]) == 1
-        and [a["grid_mm"] for a in out_bad_blk["grid_refinement_attempts"]] == [0.1, 0.05, 0.02]
+        and rc_mov_unsat == EXIT_UNSAT
+        and [a["grid_mm"] for a in out_mov_unsat["grid_refinement_attempts"]] == [0.1, 0.05, 0.02]
         and rc_sat == EXIT_SAT
         and rc_bad_blk == EXIT_UNSAT
         and any("overlap:U1:U2" in c["id"] for c in out_bad_blk.get("sufficient_conflict_core", []))
@@ -1928,6 +2497,7 @@ def run_self_test(out: Path | None = None) -> int:
         and missing_fail_ok
         and side_fail_ok
         and rollback_ok
+        and hardening_ok
     )
     _emit_report(
         {
@@ -1948,8 +2518,14 @@ def run_self_test(out: Path | None = None) -> int:
             "apply_missing_ref_fail_closed_ok": missing_fail_ok,
             "apply_side_mismatch_fail_closed_ok": side_fail_ok,
             "apply_pcb_rollback_ok": rollback_ok,
+            "fixed_subgrid_20_96_rc": rc_subgrid,
+            "legacy_height_rejected_rc": rc_legacy_h,
+            "rib_contact_rc": rc_rib_contact,
+            "example_spec_rejected_rc": ex_run.returncode,
+            "hardening_ok": hardening_ok,
         },
         out,
+        exit_code=EXIT_SAT if ok else EXIT_INCOMPLETE,
     )
     return 0 if ok else EXIT_INCOMPLETE
 
@@ -1979,8 +2555,13 @@ def _parse_args() -> argparse.Namespace:
 
 def _main_inner(args: argparse.Namespace) -> int:
     if args.example_spec:
-        print(json.dumps({"board": {"width_mm": 65, "height_mm": 45}, "components": [
-            {"ref": "U1", "width_mm": 4, "depth_mm": 3, "height_mm": 1.2, "layer": "F.Cu"}]}))
+        print(json.dumps({
+            "_example_template": True,
+            "board": {"width_mm": 65.0, "height_mm": 45.0, "origin_x_mm": 0.0, "origin_y_mm": 0.0},
+            "components": [
+                {"ref": "U1", "width_mm": 4.0, "depth_mm": 3.0, "mount_height_mm": 1.2, "layer": "F.Cu"}
+            ],
+        }))
         return EXIT_SAT
     if _load_ortools() is None and not os.environ.get("_UNSAT_PCB_REEXEC"):
         fallback = shutil.which("pcb-python")
@@ -1991,15 +2572,37 @@ def _main_inner(args: argparse.Namespace) -> int:
         return run_self_test(args.out)
     if not args.input:
         raise ValueError("--input is required")
+    spec_sha256: str | None = None
+    keepouts_sha256: str | None = None
+    hk_meta: dict[str, Any] = {}
     try:
-        spec = json.loads(args.input.read_text(encoding="utf-8"))
-        rects = _read_height_keepouts(args.height_keepouts) if args.height_keepouts else []
+        spec_bytes = args.input.read_bytes()
+        spec_sha256 = hashlib.sha256(spec_bytes).hexdigest()
+        spec = json.loads(spec_bytes.decode("utf-8"))
+        if args.height_keepouts:
+            rects, hk_meta = _read_height_keepouts(args.height_keepouts)
+            keepouts_sha256 = hk_meta.get("keepouts_sha256")
+        else:
+            rects = []
     except (ValueError, OSError) as exc:
-        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": str(exc)}, args.out)
+        _emit_report(
+            {"status": "VALIDATION_INCOMPLETE", "error": str(exc)},
+            args.out,
+            exit_code=EXIT_INCOMPLETE,
+            spec_sha256=spec_sha256,
+            keepouts_sha256=keepouts_sha256,
+        )
         return EXIT_INCOMPLETE
 
-    rc, result = solve_feasibility(spec, grid_mm=args.grid_mm, timeout_s=args.timeout,
-                                   min_grid_mm=args.min_grid_mm, auto_refine_grid=args.auto_refine_grid, height_keepouts=rects)
+    rc, result = solve_feasibility(
+        spec,
+        grid_mm=args.grid_mm,
+        timeout_s=args.timeout,
+        min_grid_mm=args.min_grid_mm,
+        auto_refine_grid=args.auto_refine_grid,
+        height_keepouts=rects,
+        height_keepouts_meta=hk_meta,
+    )
 
     if rc == EXIT_SAT and "poses" in result:
         if args.export_poses:
@@ -2007,9 +2610,19 @@ def _main_inner(args: argparse.Namespace) -> int:
                 export_poses_file(args.export_poses, spec, result)
                 result["exported_poses_path"] = str(args.export_poses)
             except Exception as exc:
-                _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to export poses: {exc}"}, args.out)
+                _emit_report(
+                    {"status": "VALIDATION_INCOMPLETE", "error": f"Failed to export poses: {exc}"},
+                    args.out,
+                    exit_code=EXIT_INCOMPLETE,
+                    spec_sha256=spec_sha256,
+                    keepouts_sha256=keepouts_sha256,
+                )
                 return EXIT_INCOMPLETE
         if args.apply_pcb:
+            fixed_refs = {
+                str(c["ref"]) for c in spec.get("components", [])
+                if isinstance(c, dict) and c.get("fixed") and c.get("ref")
+            }
             ap_rc, ap_res = apply_poses_to_pcb(
                 args.apply_pcb,
                 result["poses"],
@@ -2017,14 +2630,27 @@ def _main_inner(args: argparse.Namespace) -> int:
                 verify_reload=not args.skip_kicad_reload,
                 allow_side_mismatch=args.allow_side_mismatch,
                 allow_missing_refs=args.allow_missing_refs,
+                fixed_refs=fixed_refs,
             )
             result["pcb_apply"] = ap_res
             if ap_rc != EXIT_SAT:
                 result["status"] = ap_res.get("status", "VALIDATION_INCOMPLETE")
-                _emit_report(result, args.out)
+                _emit_report(
+                    result,
+                    args.out,
+                    exit_code=ap_rc,
+                    spec_sha256=spec_sha256,
+                    keepouts_sha256=keepouts_sha256,
+                )
                 return ap_rc
 
-    _emit_report(result, args.out)
+    _emit_report(
+        result,
+        args.out,
+        exit_code=rc,
+        spec_sha256=spec_sha256,
+        keepouts_sha256=keepouts_sha256,
+    )
     return rc
 
 

@@ -33,6 +33,7 @@ from typing import Any
 
 
 EXAMPLE_SPEC = r"""{
+  "_example_template": true,
   "parts": [{
     "ref": "C1",
     "mpn": "MLCC-100N-16V",
@@ -43,6 +44,16 @@ EXAMPLE_SPEC = r"""{
     "dielectric": "X7R"
   }]
 }"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
 
 
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
@@ -385,6 +396,13 @@ def validate_parts_lock(
     use_catalog: bool = True,
     strict_tier: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    if _has_example_template_flag(lock_data):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "EXAMPLE_SPEC_UNMODIFIED",
+            "code": "EXAMPLE_SPEC_UNMODIFIED",
+            "error": "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'.",
+        }
     if not isinstance(lock_data, dict) or not isinstance(lock_data.get("parts"), list):
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -956,6 +974,9 @@ def run_self_test(out: Path | None = None) -> int:
         empty_entry_lock = {"assembly_tier": "economic", "parts": [{"ref": "U9", "mpn": "MYSTERY-IC"}]}
         rc_unverif, _ = validate_parts_lock(empty_entry_lock, project_dir=root, use_catalog=False)
 
+        # Case 7: Unmodified --example-spec template -> MUST exit 4 (EXAMPLE_SPEC_UNMODIFIED)!
+        rc_example, out_example = validate_parts_lock(json.loads(EXAMPLE_SPEC), project_dir=root, use_catalog=False)
+
         cap_codes = {v["code"] for v in out_cap["violations"]}
         ok = (
             rc_clean == EXIT_PASS
@@ -967,6 +988,8 @@ def run_self_test(out: Path | None = None) -> int:
             and rc_colshift == EXIT_DESIGN_VIOLATION
             and any(v["code"] == "SYMBOL_PIN_FUNCTION_MISMATCH" for v in out_colshift["violations"])
             and rc_unverif == EXIT_VALIDATION_INCOMPLETE
+            and rc_example == EXIT_VALIDATION_INCOMPLETE
+            and out_example.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
         )
         _emit_report(
             {
@@ -978,6 +1001,7 @@ def run_self_test(out: Path | None = None) -> int:
                 "missing_file_rc": rc_missing,
                 "pin_function_colshift_rc": rc_colshift,
                 "unverifiable_entry_rc": rc_unverif,
+                "example_spec_rejected_rc": rc_example,
             },
             out,
             0 if ok else 1,
@@ -1024,7 +1048,9 @@ def _main_inner(args: argparse.Namespace) -> int:
         return EXIT_VALIDATION_INCOMPLETE
 
     try:
-        lock_data = json.loads(args.lock.read_text(encoding="utf-8"))
+        lock_raw = args.lock.read_bytes()
+        spec_sha256 = hashlib.sha256(lock_raw).hexdigest()
+        lock_data = json.loads(lock_raw.decode("utf-8"))
     except Exception as exc:
         _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read lock JSON: {exc}"}, args.out, EXIT_VALIDATION_INCOMPLETE)
         return EXIT_VALIDATION_INCOMPLETE
@@ -1036,6 +1062,7 @@ def _main_inner(args: argparse.Namespace) -> int:
         use_catalog=not args.no_catalog,
         strict_tier=args.strict_tier,
     )
+    result["spec_sha256"] = spec_sha256
     if pack_out is not None:
         result["symbol_pack"] = pack_out
     _emit_report(result, args.out, rc)

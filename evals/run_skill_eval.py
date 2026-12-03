@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Automated PCB Agent Skills v6.1.0 Evaluation & Anti-Reward-Hacking Regression Suite.
+"""Automated PCB Agent Skills v6.1.1 Evaluation & Anti-Reward-Hacking Regression Suite.
 
 100% self-contained with generic synthetic fixtures (zero coupling to any specific project
 repository). Emits strict per-case verdicts (`PASS` / `FAIL` / `NOT_RUN` / `ERROR`) with
 per-case exception isolation and NEVER counts skipped/missing checks as `PASS`.
 
 Covers all OSS release blockers, real-copper physics gates, OCCT 3D MCAD, stencil CAM,
-and v6.1.0 agent-UX / Minute-1 workflow regressions (positive & negative tests).
+and v6.1.1 agent-UX / negative fail-closed regressions (positive & negative tests).
 Exits 0 iff 100% of cases are `PASS` (0 FAIL, 0 NOT_RUN, 0 ERROR).
 """
 
@@ -965,17 +965,20 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                 encoding="utf-8",
             )
 
+            emc_ok = tmp / "emc_ok.json"
+            emc_ok.write_text(json.dumps({"switching_nets": [{"net": "VDD", "max_len_mm": 50.0}]}), encoding="utf-8")
+
             env_ok = {"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_ok)}
-            # 14a. Full --tier release with ALL mandatory stages -> exit 0 & release_ready=True!
+            # 14a. Full --tier release with ALL mandatory stages (incl. --emc-spec) -> exit 0 & release_ready=True!
             rc_rel_pass, out_rel_pass, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
                 env=env_ok,
             )
             rpj = json.loads(out_rel_pass) if out_rel_pass.strip().startswith("{") else {}
 
             # 14b. --tier release OMITTING --fab-gerber -> MUST exit 4 & release_ready=False!
             rc_rel_miss, out_rel_miss, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok)],
                 env=env_ok,
             )
             rmj = json.loads(out_rel_miss) if out_rel_miss.strip().startswith("{") else {}
@@ -989,18 +992,18 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
             # 14d. Unfilled zone Gerber -> exit 3; 4L VIPPO -> exit 6
             rc_unfilled, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok), "--fab-gerber", str(unfilled_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(unfilled_zip)],
                 env=env_ok,
             )
             rc_ext, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_vippo), "--fab-gerber", str(clean_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_vippo), "--fab-gerber", str(clean_zip)],
                 env=env_ok,
             )
 
             # 14e. check_weird native rc=1 without the 4 legacy summary keys -> MUST preserve as exit 3 (DESIGN_VIOLATION)!
             env_bad_cw = {"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_bad)}
             rc_cw1, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
                 env=env_bad_cw,
             )
 
@@ -1715,10 +1718,10 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             j_tall_free = json.loads(out_tall_free) if out_tall_free.strip().startswith("{") else {}
             p_mov = (j_tall_free.get("poses") or {}).get("C_MOV") or {}
             mx, my = p_mov.get("x_mm"), p_mov.get("y_mm")
-            # Clear of rib X=[18,24], Y=[-35,-5] accounting for 2 mm half-width/depth
+            # Clear of inflated rib X=[17.45,24.55], Y=[-35.55,-4.45] accounting for 2 mm half-width/depth
             mov_clear_of_rib = (
                 mx is not None and my is not None
-                and ((mx + 2.0) <= 18.0 + 1e-6 or (mx - 2.0) >= 24.0 - 1e-6 or (my + 2.0) <= -35.0 + 1e-6 or (my - 2.0) >= -5.0 - 1e-6)
+                and ((mx + 2.0) <= 17.45 + 1e-6 or (mx - 2.0) >= 24.55 - 1e-6 or (my + 2.0) <= -35.55 + 1e-6 or (my - 2.0) >= -4.45 - 1e-6)
             )
 
             # Step 3: Auto-grid refinement (0.10 -> 0.05 -> 0.02 mm)
@@ -1735,6 +1738,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
             ok = (
                 rc_exp == 0
+                and j_exp.get("status") == "EXPORTED_NOT_A_FIT_CHECK"
                 and j_exp.get("mode") == "enclosure_height_keepouts_only"
                 and j_exp.get("tool_sha256") == _sha256(s_mcad)
                 and hk_path.is_file()
@@ -1894,11 +1898,298 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         )
     run_isolated("36_v61_staged_route_diagnostics_ir_accessors_and_datasheet_recovery", c36)
 
+    # 37. v6.1.1 Negative Guards Part 1: unmodified --example-spec rejection (all 13 JSON-spec scripts), universal --out flag (20 py + verify.sh), mcad enclosure-only guards + XY inflation, unsat_check sub-grid overlap + legacy height_mm ambiguity
+    def c37():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v611_c37_") as td:
+            tmp = Path(td)
+            dummy_pcb = tmp / "dummy.kicad_pcb"
+            dummy_pcb.write_text(
+                '(kicad_pcb (version 20260101)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (net 0 "") (net 1 "GND") (net 2 "DP") (net 3 "DN")\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 5 5)\n'
+                '    (property "Reference" "R1" (at 0 -1 0))\n'
+                '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "DP"))\n'
+                '  )\n'
+                '  (segment (start 5 5) (end 15 5) (width 0.25) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 5 6) (end 15 6) (width 0.25) (layer "F.Cu") (net 3))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            dummy_gbr = tmp / "dummy.gbr"
+            dummy_gbr.write_text("%FSLAX46Y46*%\n%MOMM*%\nM02*\n", encoding="utf-8")
+            dummy_step = tmp / "dummy.step"
+            dummy_step.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+
+            # 37a. All 13 JSON-spec scripts MUST reject their own unmodified --example-spec with exit 4 & EXAMPLE_SPEC_UNMODIFIED
+            tpl_tests = [
+                (s_dcir, lambda sp: ["--pcb", str(dummy_pcb), "--spec", str(sp)]),
+                (s_pdn, lambda sp: ["--spec", str(sp)]),
+                (s_t3d, lambda sp: ["--spec", str(sp)]),
+                (s_eye, lambda sp: ["--spec", str(sp)]),
+                (s_sten, lambda sp: ["--paste", str(dummy_gbr), "--spec", str(sp)]),
+                (s_jlc, lambda sp: ["--input", str(sp)]),
+                (s_spice, lambda sp: ["--input", str(sp)]),
+                (s_lock, lambda sp: ["--lock", str(sp)]),
+                (s_mcad, lambda sp: ["--board-step", str(dummy_step), "--enclosure-step", str(dummy_step), "--spec", str(sp)]),
+                (s_unsat, lambda sp: ["--input", str(sp)]),
+                (s_therm, lambda sp: ["--input", str(sp)]),
+                (s_emc, lambda sp: ["--pcb", str(dummy_pcb), "--spec", str(sp)]),
+                (s_ret, lambda sp: ["--pcb", str(dummy_pcb), "--spec", str(sp)]),
+            ]
+            tpl_bad: list[str] = []
+            for sc, mk_args in tpl_tests:
+                rc_ex, out_ex, _, _ = _run([py, str(sc), "--example-spec"])
+                sp_path = tmp / f"ex_{sc.stem}.json"
+                sp_path.write_text(out_ex, encoding="utf-8")
+                rc_rj, out_rj, _, _ = _run([py, str(sc), *mk_args(sp_path)])
+                if rc_ex != 0 or rc_rj != 4 or "EXAMPLE_SPEC_UNMODIFIED" not in out_rj:
+                    tpl_bad.append(f"{sc.name}:ex_rc={rc_ex},rj_rc={rc_rj},marker={'EXAMPLE_SPEC_UNMODIFIED' in out_rj}")
+
+            # 37b. All 20 gate Python scripts + verify.sh MUST accept --out (and --report-out on silk_placer.py) without rc=2
+            all_20_gates = [
+                s_ds, s_lock, s_unsat, s_therm, s_pdfm, s_mcad, s_silk,
+                s_route, s_ret, s_emc, s_sent, s_emir, s_dcir, s_spice,
+                s_pdn, s_t3d, s_eye, s_quar, s_jlc, s_fab, s_sten,
+            ]
+            out_flag_bad: list[str] = []
+            for sc in all_20_gates:
+                rc_h, out_h, _, _ = _run([py, str(sc), "--help"])
+                if rc_h != 0 or "--out" not in out_h:
+                    out_flag_bad.append(f"{sc.name}:help_rc={rc_h},has_out={'--out' in out_h}")
+                if sc == s_silk and "--report-out" not in out_h:
+                    out_flag_bad.append("silk_placer.py:missing_report_out")
+            rc_vh, out_vh, _, _ = _run(["bash", str(s_verify), "--help"])
+            if rc_vh != 0 or "--out" not in out_vh:
+                out_flag_bad.append(f"verify.sh:help_rc={rc_vh},has_out={'--out' in out_vh}")
+
+            # 37c. mcad_fit_gate.py enclosure-only guards (status=EXPORTED_NOT_A_FIT_CHECK, reject --pcb / expected_critical_refs / 0-overlap bounds with exit 4, XY inflation causes rib-touching UNSAT exit 3)
+            mcad_py = next(
+                (
+                    c for c in (
+                        os.environ.get("MCAD_PYTHON"),
+                        shutil.which("mcad-python"),
+                        str(Path.home() / ".local" / "bin" / "mcad-python"),
+                        str(Path.home() / ".local" / "share" / "pcb-tools" / "venvs" / "mcad-py" / "bin" / "python"),
+                    )
+                    if c and Path(c).is_file()
+                ),
+                None,
+            )
+            if not mcad_py:
+                return _case("37_v611_example_spec_reject_out_flag_and_mcad_unsat_guards", "NOT_RUN", time.monotonic() - t0, {"reason": "mcad-python not found"})
+            enc_step = tmp / "enc37.step"
+            gen_code = (
+                "from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\n"
+                "from OCP.gp import gp_Pnt\n"
+                "from OCP.TopoDS import TopoDS_Compound\n"
+                "from OCP.BRep import BRep_Builder\n"
+                "from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs\n"
+                "import sys\n"
+                "b = BRep_Builder(); comp = TopoDS_Compound(); b.MakeCompound(comp)\n"
+                "lid = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 12.0), gp_Pnt(40.0, 40.0, 14.0)).Shape()\n"
+                "rib = BRepPrimAPI_MakeBox(gp_Pnt(18.0, 5.0, 6.0), gp_Pnt(24.0, 35.0, 12.0)).Shape()\n"
+                "b.Add(comp, lid); b.Add(comp, rib)\n"
+                "w = STEPControl_Writer(); w.Transfer(comp, STEPControl_AsIs); w.Write(sys.argv[1])\n"
+            )
+            rc_gen, _, _, _ = _run([mcad_py, "-c", gen_code, str(enc_step)])
+            hk37 = tmp / "hk37.json"
+            exp37_out = tmp / "exp37_out.json"
+            rc_enc_ok, out_enc_ok, _, _ = _run([
+                py, str(s_mcad), "--enclosure-step", str(enc_step),
+                "--export-height-keepouts", str(hk37), "--board-bounds-mm", "0,-40,40,0", "--out", str(exp37_out),
+            ])
+            j_enc_ok = json.loads(out_enc_ok) if out_enc_ok.strip().startswith("{") else {}
+
+            rc_enc_pcb, _, _, _ = _run([
+                py, str(s_mcad), "--enclosure-step", str(enc_step),
+                "--export-height-keepouts", str(tmp / "h_pcb.json"),
+                "--board-bounds-mm", "0,-40,40,0", "--pcb", str(dummy_pcb),
+            ])
+            fit_spec = tmp / "fit_only.json"
+            fit_spec.write_text(json.dumps({"expected_critical_refs": ["J1"]}), encoding="utf-8")
+            rc_enc_spec, _, _, _ = _run([
+                py, str(s_mcad), "--enclosure-step", str(enc_step),
+                "--export-height-keepouts", str(tmp / "h_spec.json"),
+                "--board-bounds-mm", "0,-40,40,0", "--spec", str(fit_spec),
+            ])
+            rc_enc_zero, _, _, _ = _run([
+                py, str(s_mcad), "--enclosure-step", str(enc_step),
+                "--export-height-keepouts", str(tmp / "h_zero.json"),
+                "--board-bounds-mm", "100,100,140,140",
+            ])
+
+            # Rib-touching placement (center x=17.0, width=2.0 -> right edge 18.0 touches raw rib edge 18.0 -> UNSAT exit 3 due to 0.55mm XY inflation)
+            i_touch = tmp / "rib_touch.json"
+            i_touch.write_text(json.dumps({
+                "board": {"origin_y_mm": -40, "width_mm": 40, "height_mm": 40},
+                "components": [{"ref": "U_TOUCH", "side": "F.Cu", "width_mm": 2.0, "depth_mm": 2.0, "mount_height_mm": 4.0, "fixed": True, "x_mm": 17.0, "y_mm": -20.0}],
+            }), encoding="utf-8")
+            rc_touch, out_touch, _, _ = _run([py, str(s_unsat), "--input", str(i_touch), "--height-keepouts", str(hk37)])
+            j_touch = json.loads(out_touch) if out_touch.strip().startswith("{") else {}
+
+            # 37d. unsat_check.py sub-grid fixed overlap (x=20.96 vs x=19.0 with width 2.0 -> 0.04mm overlap on default 0.1mm grid -> UNSAT exit 3)
+            i_sub = tmp / "subgrid.json"
+            i_sub.write_text(json.dumps({
+                "board": {"width_mm": 40, "height_mm": 40},
+                "components": [
+                    {"ref": "U1", "width_mm": 2.0, "height_mm": 2.0, "fixed": True, "x_mm": 19.0, "y_mm": 20.0},
+                    {"ref": "U2", "width_mm": 2.0, "height_mm": 2.0, "fixed": True, "x_mm": 20.96, "y_mm": 20.0},
+                ],
+            }), encoding="utf-8")
+            rc_sub, out_sub, _, _ = _run([py, str(s_unsat), "--input", str(i_sub)])
+            j_sub = json.loads(out_sub) if out_sub.strip().startswith("{") else {}
+
+            # Legacy height_mm without depth_mm under --height-keepouts -> exit 4 (AMBIGUOUS_LEGACY_HEIGHT_MM)
+            i_leg = tmp / "legacy_h.json"
+            i_leg.write_text(json.dumps({
+                "board": {"origin_y_mm": -40, "width_mm": 40, "height_mm": 40},
+                "components": [{"ref": "U_LEG", "side": "F.Cu", "width_mm": 2.0, "height_mm": 5.0}],
+            }), encoding="utf-8")
+            rc_leg, out_leg, _, _ = _run([py, str(s_unsat), "--input", str(i_leg), "--height-keepouts", str(hk37)])
+            j_leg = json.loads(out_leg) if out_leg.strip().startswith("{") else {}
+
+            ok = (
+                not tpl_bad
+                and not out_flag_bad
+                and rc_gen == 0
+                and rc_enc_ok == 0
+                and j_enc_ok.get("status") == "EXPORTED_NOT_A_FIT_CHECK"
+                and exp37_out.is_file()
+                and rc_enc_pcb == 4
+                and rc_enc_spec == 4
+                and rc_enc_zero == 4
+                and rc_touch == 3 and j_touch.get("status") == "UNSAT"
+                and rc_sub == 3 and j_sub.get("status") == "UNSAT"
+                and rc_leg == 4 and "AMBIGUOUS_LEGACY_HEIGHT_MM" in out_leg
+            )
+            return _case(
+                "37_v611_example_spec_reject_out_flag_and_mcad_unsat_guards",
+                "PASS" if ok else "FAIL",
+                time.monotonic() - t0,
+                {
+                    "tpl_scripts_checked": len(tpl_tests),
+                    "tpl_bad": tpl_bad,
+                    "out_flag_bad": out_flag_bad,
+                    "enc_status": j_enc_ok.get("status"),
+                    "enc_pcb_rc": rc_enc_pcb,
+                    "enc_spec_rc": rc_enc_spec,
+                    "enc_zero_overlap_rc": rc_enc_zero,
+                    "rib_touching_rc": rc_touch,
+                    "subgrid_overlap_rc": rc_sub,
+                    "legacy_height_rc": rc_leg,
+                    "legacy_height_code": j_leg.get("code") or j_leg.get("reason"),
+                },
+            )
+    run_isolated("37_v611_example_spec_reject_out_flag_and_mcad_unsat_guards", c37)
+
+    # 38. v6.1.1 Negative Guards Part 2: extract_datasheet_facts noise rejects, emc_si_gate invalid specs & verify.sh --tier release without --emc-spec, jlc_order_gate exit 6 -> quarantine_review preserves exit 6
+    def c38():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v611_c38_") as td:
+            tmp = Path(td)
+            # 38a. extract_datasheet_facts.py negative rejections (all MUST exit 4)
+            ds_specs = [
+                ("ch12_offset", "Pin Table\nChannel 1/2 input offset 0.5 mV\n", "pin_configuration"),
+                ("bank01_io", "Pin Table\nBank 0/1 I/O supply 3.3 V\n", "pin_configuration"),
+                ("rec_op_tj", "Operating Conditions\nRecommended operating junction temperature 125 °C\n", "abs_max_ratings"),
+                ("footer_joined", "Pin number   Signal name\n1 ORDER   2 STATUS   Page 4 of 12\n", "pin_configuration"),
+            ]
+            ds_rcs: dict[str, int] = {}
+            for lbl, body, req in ds_specs:
+                f = tmp / f"{lbl}.txt"
+                f.write_text(body, encoding="utf-8")
+                rc_d, _, _, _ = _run([py, str(s_ds), "--input", str(f), "--require", req, "--strict"])
+                ds_rcs[lbl] = rc_d
+
+            # 38b. emc_si_gate.py rejects min_coupling=-0.2, p==n, missing --spec with exit 4
+            pcb = tmp / "emc38.kicad_pcb"
+            pcb.write_text(
+                '(kicad_pcb (version 20260101)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (net 0 "") (net 1 "GND") (net 2 "DP") (net 3 "DN")\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 5 5)\n'
+                '    (property "Reference" "R1" (at 0 -1 0))\n'
+                '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 2 "DP"))\n'
+                '  )\n'
+                '  (segment (start 5 5) (end 15 5) (width 0.25) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 5 6) (end 15 6) (width 0.25) (layer "F.Cu") (net 3))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            sp_mc = tmp / "bad_mc.json"
+            sp_mc.write_text(json.dumps({"diff_pairs": [{"p": "DP", "n": "DN", "min_coupling": -0.2}]}), encoding="utf-8")
+            rc_mc, _, _, _ = _run([py, str(s_emc), "--pcb", str(pcb), "--spec", str(sp_mc)])
+            sp_pn = tmp / "bad_pn.json"
+            sp_pn.write_text(json.dumps({"diff_pairs": [{"p": "DP", "n": "DP"}]}), encoding="utf-8")
+            rc_pn, _, _, _ = _run([py, str(s_emc), "--pcb", str(pcb), "--spec", str(sp_pn)])
+            rc_nospec, _, _, _ = _run([py, str(s_emc), "--pcb", str(pcb)])
+
+            # verify.sh --tier release without --emc-spec MUST exit 4 (MISSING_EMC_SPEC_FOR_RELEASE) and write --out
+            proj = tmp / "rel_no_emc"
+            _write_minimal_project(proj)
+            mock_ok = tmp / "mock_kicad"
+            _write_mock_kicad_cli(mock_ok, "ok")
+            ver_out_path = tmp / "verify_rel_no_emc.json"
+            rc_ver_rel, out_ver_rel, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "release", "--out", str(ver_out_path)],
+                env={"PCB_KICAD_CLI": str(mock_ok)},
+            )
+
+            # 38c. jlc_order_gate.py (exit 6) -> quarantine_review.py preserves exit 6
+            jlc_sp = tmp / "jlc_vippo.json"
+            jlc_sp.write_text(json.dumps({
+                "layers": 4, "thickness_mm": 1.6, "copper_oz": 1.0,
+                "solder_mask_color": "green", "surface_finish": "ENIG",
+                "board_width_mm": 50.0, "board_height_mm": 40.0, "qty": 5,
+                "via_in_pad": True, "assembly_sides": 1, "unique_basic_skus": 1,
+                "bom_refs": ["R1"], "cpl_refs": ["R1"],
+            }), encoding="utf-8")
+            jlc_rep = tmp / "jlc_vippo_rep.json"
+            rc_jlc6, _, _, _ = _run([py, str(s_jlc), "--input", str(jlc_sp), "--out", str(jlc_rep)])
+            quar_out = tmp / "quar_out.json"
+            rc_quar6, out_quar6, _, _ = _run([py, str(s_quar), "--input", str(jlc_rep), "--out", str(quar_out)])
+            j_quar6 = json.loads(out_quar6) if out_quar6.strip().startswith("{") else {}
+
+            ok = (
+                all(rc == 4 for rc in ds_rcs.values())
+                and rc_mc == 4
+                and rc_pn == 4
+                and rc_nospec == 4
+                and rc_ver_rel == 4
+                and "MISSING_EMC_SPEC_FOR_RELEASE" in out_ver_rel
+                and ver_out_path.is_file()
+                and rc_jlc6 == 6
+                and rc_quar6 == 6
+                and j_quar6.get("status") == "EXTERNAL_CONFIRMATION"
+                and quar_out.is_file()
+            )
+            return _case(
+                "38_v611_datasheet_emc_verify_release_and_jlc_quarantine_guards",
+                "PASS" if ok else "FAIL",
+                time.monotonic() - t0,
+                {
+                    "datasheet_reject_rcs": ds_rcs,
+                    "emc_neg_min_coupling_rc": rc_mc,
+                    "emc_same_pn_rc": rc_pn,
+                    "emc_missing_spec_rc": rc_nospec,
+                    "verify_release_no_emc_rc": rc_ver_rel,
+                    "verify_out_written": ver_out_path.is_file(),
+                    "jlc_exit6_rc": rc_jlc6,
+                    "quarantine_preserved_rc": rc_quar6,
+                    "quarantine_status": j_quar6.get("status"),
+                },
+            )
+    run_isolated("38_v611_datasheet_emc_verify_release_and_jlc_quarantine_guards", c38)
+
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v6.1-eval",
+        "suite": "pcb-agent-skills-v6.1.1-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,
@@ -1911,7 +2202,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v6.1 self-contained evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v6.1.1 self-contained evaluation suite.")
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--output", type=Path, help="Optional JSON output report path")
     args = parser.parse_args()

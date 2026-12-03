@@ -41,6 +41,7 @@ from typing import Any
 
 
 EXAMPLE_SPEC = r"""{
+  "_example_template": true,
   "name": "resistive_divider",
   "netlist": "Vin in 0 DC 3.3\nR1 in out {R_TOP}\nR2 out 0 10k",
   "analysis": {"type": "tran", "step": "1u", "stop": "10u"},
@@ -53,6 +54,24 @@ EXAMPLE_SPEC = r"""{
   ],
   "assertions": [{"metric": "vout", "min": 1.62, "max": 1.68}]
 }"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
+
+
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
 
 
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
@@ -121,7 +140,9 @@ SAFE_MEAS_RE = re.compile(r"^\s*meas\s+(?:tran|ac|dc|op|sp)\s+[A-Za-z_][A-Za-z0-
 
 
 def _validate_spec_safety(spec: dict[str, Any], params_cfg: dict[str, dict[str, Any]]) -> str | None:
-    """Reject unsafe ngspice directives, shell escapes, invalid parameter identifiers, or non-finite bounds."""
+    """Reject unmodified example templates, unsafe ngspice directives, shell escapes, invalid parameter identifiers, or non-finite bounds."""
+    if _has_example_template_flag(spec):
+        return "EXAMPLE_SPEC_UNMODIFIED: Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'."
     netlist = str(spec.get("netlist") or "")
     if not netlist.strip():
         return "Spec 'netlist' is empty."
@@ -255,6 +276,13 @@ def run_monte_carlo(
     timeout_s: int = 30,
     strict: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    if _has_example_template_flag(spec):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "EXAMPLE_SPEC_UNMODIFIED",
+            "code": "EXAMPLE_SPEC_UNMODIFIED",
+            "error": "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'.",
+        }
     ngspice = ngspice_bin or shutil.which("ngspice")
     if not ngspice:
         return EXIT_TOOL_MISSING, {
@@ -623,14 +651,15 @@ Rbot vout 0 {R_BOT}
     }
 
 
-def run_self_test() -> int:
+def run_self_test(out: Path | None = None) -> int:
     if not shutil.which("ngspice"):
-        print(_report_json({"self_test": "FAIL", "error": "ngspice not found in PATH"}, EXIT_TOOL_MISSING))
+        _emit_report({"self_test": "FAIL", "error": "ngspice not found in PATH"}, EXIT_TOOL_MISSING, out)
         return EXIT_TOOL_MISSING
 
     rc_base, out_base = run_monte_carlo(_generic_startup_race_spec("rc_startup_baseline", r_delay=47e3, c_delay=100e-9))
     rc_fix, out_fix = run_monte_carlo(_generic_startup_race_spec("rc_startup_fixed", r_delay=100e3, c_delay=470e-9))
     rc_opp, out_opp = run_monte_carlo(_opposite_corner_divider_spec())
+    rc_example, out_example = run_monte_carlo(json.loads(EXAMPLE_SPEC))
 
     ok = (
         rc_base == EXIT_DESIGN_VIOLATION
@@ -641,42 +670,48 @@ def run_self_test() -> int:
         and rc_opp == EXIT_DESIGN_VIOLATION
         and out_opp["metrics"]["vout_dc"]["min"] < 4.80
         and out_opp["metrics"]["vout_dc"]["max"] > 5.20
+        and rc_example == EXIT_VALIDATION_INCOMPLETE
+        and out_example.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
     )
-    print(
-        _report_json(
-            {
-                "self_test": "PASS" if ok else "FAIL",
-                "baseline_case": {
-                    "exit_code": rc_base,
-                    "joint_yield_pct": out_base["joint_yield"]["yield_pct"],
-                },
-                "fixed_case": {
-                    "exit_code": rc_fix,
-                    "total_runs": out_fix["total_runs"],
-                    "joint_yield_pct": out_fix["joint_yield"]["yield_pct"],
-                },
-                "opposite_corner_divider_case": {
-                    "exit_code": rc_opp,
-                    "vout_range_v": [
-                        out_opp["metrics"]["vout_dc"]["min"],
-                        out_opp["metrics"]["vout_dc"]["max"],
-                    ],
-                },
+    _emit_report(
+        {
+            "self_test": "PASS" if ok else "FAIL",
+            "baseline_case": {
+                "exit_code": rc_base,
+                "joint_yield_pct": out_base["joint_yield"]["yield_pct"],
             },
-            0 if ok else 1,
-        )
+            "fixed_case": {
+                "exit_code": rc_fix,
+                "total_runs": out_fix["total_runs"],
+                "joint_yield_pct": out_fix["joint_yield"]["yield_pct"],
+            },
+            "opposite_corner_divider_case": {
+                "exit_code": rc_opp,
+                "vout_range_v": [
+                    out_opp["metrics"]["vout_dc"]["min"],
+                    out_opp["metrics"]["vout_dc"]["max"],
+                ],
+            },
+            "example_spec_rejected_case": {
+                "exit_code": rc_example,
+                "reason": out_example.get("reason"),
+            },
+        },
+        0 if ok else 1,
+        out,
     )
     return 0 if ok else 1
 
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Seeded ngspice Monte Carlo & opposite-corner verification gate for .sim.json specs (v5.1)."
+        description="Seeded ngspice Monte Carlo & opposite-corner verification gate for .sim.json specs (v6.1)."
     )
     parser.add_argument("--input", type=Path, help="Path to .sim.json specification")
     parser.add_argument("--ngspice", help="Optional explicit ngspice binary path")
     parser.add_argument("--timeout", type=int, default=30, help="Per-run ngspice timeout in seconds (default: 30)")
     parser.add_argument("--strict", action="store_true", help="Fail closed (exit 4) if k>5 prevents full 2^k vertex enumeration or corners disabled")
+    parser.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
     parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
     parser.add_argument("--self-test", action="store_true", help="Run generic ngspice startup + opposite-corner self-tests")
     args = parser.parse_args()
@@ -686,19 +721,22 @@ def _main_inner() -> int:
         return 0
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.input:
         parser.error("--input is required unless --self-test is specified")
 
     try:
-        spec = json.loads(args.input.read_text(encoding="utf-8"))
+        spec_raw = args.input.read_bytes()
+        spec_sha256 = hashlib.sha256(spec_raw).hexdigest()
+        spec = json.loads(spec_raw.decode("utf-8"))
     except Exception as exc:
-        print(_report_json({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read spec JSON: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read spec JSON: {exc}"}, EXIT_VALIDATION_INCOMPLETE, args.out)
         return EXIT_VALIDATION_INCOMPLETE
 
     rc, result = run_monte_carlo(spec, ngspice_bin=args.ngspice, timeout_s=args.timeout, strict=args.strict)
-    print(_report_json(result, rc))
+    result["spec_sha256"] = spec_sha256
+    _emit_report(result, rc, args.out)
     return rc
 
 

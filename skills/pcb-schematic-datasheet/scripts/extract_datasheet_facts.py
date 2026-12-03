@@ -55,6 +55,25 @@ EXIT_VERIFIED = 0
 EXIT_TOOL_MISSING = 1
 EXIT_INCOMPLETE = 4
 
+EXAMPLE_SPEC = r"""{
+  "_example_template": true,
+  "settling_time": {
+    "description": "Output settling time",
+    "patterns": ["settling\\s+time"],
+    "require_quantitative": true
+  }
+}"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
+
 # A quantitative engineering value + unit, ratio, or explicit numeric limit
 QUANTITATIVE_VALUE_RE = re.compile(
     r"(?:"
@@ -78,7 +97,8 @@ QUANTITATIVE_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Page footer / header noise detector (blocks e.g. "GENERIC-IC ... 1 of 18 ... June 2017" from matching pin tables!)
+# Page footer / header noise detector (blocks e.g. "GENERIC-IC ... 1 of 18 ... June 2017" and
+# layout-joined footer columns like "1 ORDER   2 STATUS" / "3 ISSUE   4 DATE" from matching pin tables!)
 PAGE_FOOTER_NOISE_RE = re.compile(
     r"(?:"
     r"\b\d{1,3}\s+of\s+\d{1,3}\b"
@@ -88,61 +108,160 @@ PAGE_FOOTER_NOISE_RE = re.compile(
     r"|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:19|20)\d\d\b"
     r"|\brev(?:ision)?\.?\s+(?:[0-9][a-z0-9.\-]*|[a-z])\b"
     r"|\bwww\.[a-z0-9.\-]+"
+    r"|\bsubmit\s+document\s+feedback\b"
+    r"|\bproduct\s+folder\s+links\b"
+    r"|\ball\s+rights\s+reserved\b"
+    r"|\bdocument\s+number\b"
     r")",
+    re.IGNORECASE,
+)
+
+FOOTER_METADATA_WORD_RE = re.compile(
+    r"\b(?:ORDER|STATUS|ISSUE|DATE|COPYRIGHT|CONFIDENTIAL|PRELIMINARY|PROPRIETARY|"
+    r"DISCLAIMER|SHEET|DRAWN|APPROVED|CHECKED|DOCUMENT|LITERATURE|PAGE|WWW)\b",
     re.IGNORECASE,
 )
 
 NON_PIN_NAME_STOPWORDS = {
     "OF", "PAGE", "REV", "TO", "IN", "ON", "AT", "BY", "FOR", "THE", "AND", "OR",
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    "JUNE", "JULY", "MARCH", "APRIL", "TABLE", "FIGURE", "SECTION", "NOTE", "NOTES",
-    "TYP", "MIN", "MAX", "NOM", "PIN", "PINS", "NAME", "TYPE", "DESCRIPTION", "FUNCTION",
+    "JUNE", "JULY", "MARCH", "APRIL", "TABLE", "FIGURE", "SECTION", "CHAPTER", "APPENDIX",
+    "NOTE", "NOTES", "TYP", "MIN", "MAX", "NOM", "PIN", "PINS", "NAME", "NAMES", "TYPE",
+    "DESCRIPTION", "DESCRIPTIONS", "FUNCTION", "FUNCTIONS", "TERMINAL", "TERMINALS",
+    "SIGNAL", "SIGNALS", "NUMBER", "NO",
+    # Footer / title-block / EC-table metadata words that must never certify pin tables
+    "ORDER", "ORDERING", "STATUS", "ISSUE", "DATE", "SHEET", "DOC", "DOCUMENT",
+    "DRAWN", "CHECKED", "APPROVED", "RELEASE", "VERSION", "REVISION", "TITLE",
+    "FEEDBACK", "SUBMIT", "PRODUCT", "FOLDER", "LINKS", "CONFIDENTIAL", "PRELIMINARY",
+    "COPYRIGHT", "NOTICE", "DISCLAIMER", "MARKING", "PACKAGE", "PACKAGING",
+    "CHANNEL", "CHANNELS", "BANK", "BANKS", "STAGE", "STEP", "LEVEL", "GRADE",
+    "CLASS", "GROUP", "OPTION", "VARIANT", "CASE", "ITEM", "ITEMS", "ROW", "COL",
+    "COLUMN", "UNIT", "UNITS", "SYMBOL", "PARAMETER", "CONDITION", "CONDITIONS",
+    "LIMIT", "LIMITS", "TEST", "SPEC", "VALUE", "VALUES", "RATING", "RATINGS",
+    "DEVICE", "DEVICES", "SERIES", "FAMILY", "FEATURE", "FEATURES", "APPLICATION",
+    "OVERVIEW", "SUMMARY", "GENERAL", "ELECTRICAL", "THERMAL", "MECHANICAL",
+    "ABSOLUTE", "MAXIMUM", "RECOMMENDED", "OPERATING", "TYPICAL", "CHARACTERISTICS",
+    "DIAGRAM", "SCHEMATIC", "LAYOUT", "CIRCUIT", "REFERENCE", "DESIGN", "BOARD",
 }
+
+# Pin section & non-pin section heading detectors (exclude TOC dot leaders)
+TOC_DOT_LEADER_RE = re.compile(r"(?:\.{3,}|(?:\.\s){3,})")
+PIN_SECTION_HEADING_RE = re.compile(
+    r"\b(?:pin\s+(?:configuration|functions?|descriptions?|assignments?|list|definitions?|out|table)|"
+    r"pinout|terminal\s+(?:functions?|configuration|assignments?|descriptions?)|"
+    r"ball\s+assignments?|signal\s+descriptions?)\b",
+    re.IGNORECASE,
+)
+NON_PIN_SECTION_HEADING_RE = re.compile(
+    r"\b(?:absolute\s+maximum|recommended\s+operating|electrical\s+characteristics|"
+    r"thermal\s+information|typical\s+characteristics|esd\s+ratings|handling\s+ratings|"
+    r"typical\s+application|application\s+and\s+implementation|application\s+information|"
+    r"detailed\s+description|feature\s+description|layout\s+guidelines|layout\s+example|"
+    r"mechanical,\s+packaging|ordering\s+information|package\s+information|"
+    r"device\s+and\s+documentation\s+support|revision\s+history)\b",
+    re.IGNORECASE,
+)
 
 # Structured pin-table row: single-column OR multi-column pdftotext -layout pin tables
 PIN_NUMBER = r"(\d{1,3}|[A-Z]\d{1,2})"
 PIN_NAME = r"((?=[A-Z0-9_/+\-#~]*[A-Z])[A-Z0-9_/+\-#~]{1,20})"
-PIN_TYPE = r"(?:I/O|INPUT/OUTPUT|INPUT|OUTPUT|ANALOG|DIGITAL|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b"
-PIN_TABLE_SINGLE_RE = re.compile(rf"^\s*(?:Pin\s*)?{PIN_NUMBER}\s+{PIN_NAME}\s+{PIN_TYPE}", re.I)
-PIN_TABLE_NAME_FIRST_RE = re.compile(rf"^\s*{PIN_NAME}\s+{PIN_NUMBER}\s+{PIN_TYPE}", re.I)
-PIN_TABLE_COLON_RE = re.compile(rf"^\s*Pin\s+{PIN_NUMBER}\s*[:\-]\s*{PIN_NAME}(?=\s|$)", re.I)
+# Strictly reject lowercase prose words ("in", "out", "input") as pin-type tokens
+PIN_TYPE_STRICT = (
+    r"(?:I/O|INPUT/OUTPUT|INPUT|Input|OUTPUT|Output|ANALOG|Analog|DIGITAL|Digital|"
+    r"IO|IN|OUT|I|O|P|S|PWR|POWER|Power|GND|GROUND|Ground|AI|AO|BI|NC|OD|PP|DI|DO)(?=\s|$)"
+)
+PIN_TYPE_TABLE = (
+    r"(?:I/O|INPUT/OUTPUT|INPUT|Input|OUTPUT|Output|ANALOG|Analog|DIGITAL|Digital|"
+    r"IO|IN|OUT|I|O|P|S|PWR|POWER|Power|GND|GROUND|Ground|AI|AO|BI|NC|OD|PP|DI|DO|[–—\-])(?=\s|$)"
+)
+PIN_TABLE_SINGLE_RE = re.compile(rf"^\s*(?:Pin\s*)?{PIN_NUMBER}\s+{PIN_NAME}\s+{PIN_TYPE_STRICT}")
+PIN_TABLE_SINGLE_IN_TABLE_RE = re.compile(rf"^\s*(?:Pin\s*)?{PIN_NUMBER}\s+{PIN_NAME}\s+{PIN_TYPE_TABLE}")
+PIN_TABLE_NAME_FIRST_RE = re.compile(rf"^\s*{PIN_NAME}\s+{PIN_NUMBER}\s+{PIN_TYPE_TABLE}")
+PIN_TABLE_COLON_RE = re.compile(rf"^\s*Pin\s+{PIN_NUMBER}\s*[:\-]\s*{PIN_NAME}(?=\s|$)")
 PIN_TABLE_MULTI_RE = re.compile(
-    r"^\s*(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})\s+(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})(?=\s|$)", re.I,
+    r"^\s*(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})\s+(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})(?=\s|$)",
 )
 
 PIN_NUMBER_HEADING = r"(?:PIN|TERMINAL)(?:\s+(?:NO\.?|NUMBER)|\s*#)?"
 PIN_NAME_HEADING = r"(?:(?:PIN|TERMINAL|SIGNAL)\s+)?NAME"
-PIN_HEADER_RE = re.compile(rf"^\s*{PIN_NUMBER_HEADING}\s+{PIN_NAME_HEADING}\s*$", re.I)
+PIN_HEADER_RE = re.compile(
+    rf"^\s*(?:{PIN_NUMBER_HEADING}\s+{PIN_NAME_HEADING}|{PIN_NAME_HEADING}\s+{PIN_NUMBER_HEADING})"
+    r"(?:\s+(?:TYPE|I/O|DESCRIPTION|FUNCTION).*)?\s*$",
+    re.I,
+)
 PIN_PAIR_RE = re.compile(rf"^\s*{PIN_NUMBER}\s+{PIN_NAME}\s*$")
+REFDES_PAIR_RE = re.compile(r"^[CRLDFQUJ]\d{1,3}$")
+TITLE_PROSE_RE = re.compile(r"^[A-Z][a-z]{2,}$")
 
 
-def _extract_pin_numbers_from_row(line: str) -> list[str]:
-    """Return extracted pin numbers from a validated pin-table row, or [] if line is footer/prose noise."""
+def _is_valid_pin_name(raw_name: str, *, in_pin_section: bool) -> bool:
+    up = raw_name.upper()
+    if up in NON_PIN_NAME_STOPWORDS or re.fullmatch(r"\d+", up):
+        return False
+    if TITLE_PROSE_RE.fullmatch(raw_name):
+        return False
+    if len(up) == 1 and not in_pin_section:
+        return False
+    return True
+
+
+def _is_valid_pin_number(raw_num: str, *, in_pin_section: bool) -> bool:
+    up = raw_num.upper()
+    if up.isdecimal():
+        return True
+    # Alphanumeric BGA ball IDs (e.g. A1, C4) only accepted inside an explicit pin table
+    return in_pin_section
+
+
+def _is_footer_line(line: str, *, page_line_num: int = 0, page_total_lines: int = 0, blank_gap_before: int = 0) -> bool:
     if PAGE_FOOTER_NOISE_RE.search(line):
+        return True
+    meta_hits = {w.upper() for w in FOOTER_METADATA_WORD_RE.findall(line)}
+    if len(meta_hits) >= 2 and len(line.strip()) <= 80:
+        return True
+    if page_total_lines >= 20 and page_line_num >= int(0.85 * page_total_lines):
+        if meta_hits or blank_gap_before >= 12:
+            return True
+    return False
+
+
+def _extract_pin_numbers_from_row(line: str, *, in_pin_section: bool = False) -> list[str]:
+    """Return extracted pin numbers from a validated pin-table row, or [] if line is footer/prose noise."""
+    if _is_footer_line(line):
         return []
-    m = PIN_TABLE_SINGLE_RE.search(line)
+    single_rx = PIN_TABLE_SINGLE_IN_TABLE_RE if in_pin_section else PIN_TABLE_SINGLE_RE
+    m = single_rx.search(line)
     if m:
-        pnum, pname = m.group(1).upper(), m.group(2).upper()
-        if pname not in NON_PIN_NAME_STOPWORDS and not re.fullmatch(r"\d+", pname):
-            return [pnum]
-    m = PIN_TABLE_NAME_FIRST_RE.match(line)
-    if m and m[1].upper() not in NON_PIN_NAME_STOPWORDS:
-        return [m[2].upper()]
+        pnum, pname = m.group(1).upper(), m.group(2)
+        # Reject schematic refdes sequences like "C1 C2 GND SW VOUT"
+        if not (REFDES_PAIR_RE.fullmatch(pnum) and REFDES_PAIR_RE.fullmatch(pname.upper())):
+            if _is_valid_pin_number(pnum, in_pin_section=in_pin_section) and _is_valid_pin_name(pname, in_pin_section=in_pin_section):
+                return [pnum]
+    # Name-first rows (NAME PIN TYPE) strictly require pin-table section context!
+    if in_pin_section:
+        m = PIN_TABLE_NAME_FIRST_RE.match(line)
+        if m:
+            pname, pnum = m.group(1), m.group(2).upper()
+            if not (REFDES_PAIR_RE.fullmatch(pnum) and REFDES_PAIR_RE.fullmatch(pname.upper())):
+                if _is_valid_pin_number(pnum, in_pin_section=True) and _is_valid_pin_name(pname, in_pin_section=True):
+                    return [pnum]
     m = PIN_TABLE_COLON_RE.search(line)
     if m:
-        pnum, pname = m.group(1).upper(), m.group(2).upper()
-        if pname not in NON_PIN_NAME_STOPWORDS and not re.fullmatch(r"\d+", pname):
+        pnum, pname = m.group(1).upper(), m.group(2)
+        if _is_valid_pin_number(pnum, in_pin_section=in_pin_section) and _is_valid_pin_name(pname, in_pin_section=in_pin_section):
             return [pnum]
-    m = PIN_TABLE_MULTI_RE.search(line)
-    if m:
-        p1, n1, p2, n2 = m.group(1).upper(), m.group(2).upper(), m.group(3).upper(), m.group(4).upper()
-        if (
-            n1 not in NON_PIN_NAME_STOPWORDS
-            and n2 not in NON_PIN_NAME_STOPWORDS
-            and not re.fullmatch(r"\d+", n1)
-            and not re.fullmatch(r"\d+", n2)
-        ):
-            return [p1, p2]
+    # Multi-column pin rows (1 VIN   2 GND) strictly require pin-table section context!
+    if in_pin_section:
+        m = PIN_TABLE_MULTI_RE.search(line)
+        if m:
+            p1, n1, p2, n2 = m.group(1).upper(), m.group(2), m.group(3).upper(), m.group(4)
+            if (
+                _is_valid_pin_name(n1, in_pin_section=True)
+                and _is_valid_pin_name(n2, in_pin_section=True)
+                and len(n1) >= 2
+                and len(n2) >= 2
+            ):
+                return [p1, p2]
     return []
 
 # Bare heading detector (section titles without quantitative data)
@@ -153,17 +272,25 @@ BARE_HEADING_RE = re.compile(
 )
 
 THERMAL_PARAM_RE = re.compile(
-    r"(?:\bR[_\s]?(?:θ|theta)?J[ABC]\b|(?:θ|theta)[_\s]?J[ABC]\b|"
+    r"(?:\bR[_\s]?(?:θ|theta)?J[ABC](?:\([a-z]+\))?\b|(?:θ|theta)[_\s]?J[ABC](?:\([a-z]+\))?\b|"
     r"(?:Ψ|Psi)[_\s]?J[TB]\b|junction[- ]to[- ](?:ambient|case|board)\b)", re.I,
 )
 THERMAL_UNIT_RE = re.compile(r"(?:°\s*C|C|K)\s*/\s*W\b", re.I)
 THERMAL_VALUE_RE = re.compile(r"(?<![\w.-])\d+(?:\.\d+)?\s*" + THERMAL_UNIT_RE.pattern, re.I)
 THERMAL_TABLE_NUMBER_RE = re.compile(r"(?:^|\s)\d+(?:\.\d+)?\s*$")
+THERMAL_ROW_WITH_NA_RE = re.compile(r"(?<![\w.-])\d+(?:\.\d+)?\s+(?:N/A|NA|-|–|—)\s+" + THERMAL_UNIT_RE.pattern, re.I)
+THERMAL_HEADING_RE = re.compile(r"\bthermal\s+(?:information|characteristics|resistance|metrics)\b", re.I)
 
-ABS_MAX_HEADING_RE = re.compile(r"\babsolute\s+maximum\s+ratings?\b", re.I)
+ABS_MAX_HEADING_RE = re.compile(r"\b(?:absolute\s+maximum\s+ratings?|limiting\s+values)\b", re.I)
 OTHER_RATINGS_HEADING_RE = re.compile(
-    r"\b(?:recommended operating|electrical characteristics|thermal information|typical characteristics)\b", re.I
+    r"\b(?:recommended\s+operating|operating\s+conditions|electrical\s+characteristics|"
+    r"thermal\s+information|typical\s+characteristics|esd\s+ratings|handling\s+ratings|"
+    r"pin\s+configuration|pin\s+functions|typical\s+application|application\s+information|"
+    r"ordering\s+information|package\s+information|revision\s+history)\b",
+    re.I,
 )
+ABS_MAX_INLINE_RE = re.compile(r"\babs(?:olute)?\.?\s*max(?:imum)?\b", re.I)
+ABS_MAX_REJECT_RE = re.compile(r"\b(?:typ(?:ical(?:ly)?)?|for\s+example|recommended)\b", re.I)
 RATING_LABEL_RE = re.compile(
     r"(?:supply voltage|(?:drain|gate)[- ]to[- ]source voltage|storage temperature|"
     r"(?:operating|maximum) junction|junction temperature)", re.I,
@@ -296,15 +423,26 @@ def extract_text_from_source(path: Path, *, layout: bool = True) -> tuple[int, s
 
 def index_pages_and_lines(text: str) -> list[tuple[int, int, str]]:
     """Split text on form-feed page breaks into [(page_num_1based, global_line_1based, line_str)]."""
+    return [(p, gl, ln) for p, gl, ln, _, _, _ in _index_pages_with_layout(text)]
+
+
+def _index_pages_with_layout(text: str) -> list[tuple[int, int, str, int, int, int]]:
+    """Split text on form-feed breaks into (page_num, global_line, line, page_line, page_total, blank_gap_before)."""
     pages = text.split("\f")
-    indexed: list[tuple[int, int, str]] = []
+    indexed: list[tuple[int, int, str, int, int, int]] = []
     global_line = 0
     for page_idx, page_body in enumerate(pages, start=1):
-        for raw_line in page_body.splitlines():
+        raw_lines = page_body.splitlines()
+        page_total = len(raw_lines)
+        blanks = 0
+        for page_line_num, raw_line in enumerate(raw_lines, start=1):
             global_line += 1
             cleaned = raw_line.rstrip()
             if cleaned.strip():
-                indexed.append((page_idx, global_line, cleaned))
+                indexed.append((page_idx, global_line, cleaned, page_line_num, page_total, blanks))
+                blanks = 0
+            else:
+                blanks += 1
     return indexed
 
 
@@ -396,11 +534,13 @@ def _scan_facts(
     source_path: Path, part: str | None, fact_defs: dict[str, dict[str, Any]], req_list: list[str],
     max_matches_per_fact: int, strict: bool, text: str, src_info: str,
 ) -> tuple[int, dict[str, Any]]:
-    indexed = index_pages_and_lines(text)
-    total_pages = max((p for p, _, _ in indexed), default=1)
+    indexed_layout = _index_pages_with_layout(text)
+    total_pages = max((p for p, _, _, _, _, _ in indexed_layout), default=1)
     facts_out: dict[str, Any] = {}
 
     for key, fdef in fact_defs.items():
+        if key == "_example_template":
+            continue
         try:
             compiled = [re.compile(pat, re.IGNORECASE) for pat in fdef.get("patterns", [])]
         except re.error as exc:
@@ -415,44 +555,113 @@ def _scan_facts(
         rejected_headings: list[dict[str, Any]] = []
         seen_lines: set[int] = set()
 
-        pin_table_page = None
-        abs_max_page = None
+        pin_table_page: int | None = None
+        in_pin_section = False
+        pin_section_last_page = -1
+        in_abs_max_section = False
+        in_other_ratings_section = False
+        abs_max_page: int | None = None
+        in_thermal_section = False
         has_table_match = False
-        for idx, (page_num, line_num, line_text) in enumerate(indexed):
-            if PAGE_FOOTER_NOISE_RE.search(line_text):
+        for idx, (page_num, line_num, line_text, page_line_num, page_total_lines, blank_gap) in enumerate(indexed_layout):
+            stripped = line_text.strip()
+            is_toc = TOC_DOT_LEADER_RE.search(stripped) is not None
+            is_heading_like = (not is_toc) and len(stripped) <= 100 and not stripped.startswith("(")
+            if _is_footer_line(
+                line_text,
+                page_line_num=page_line_num,
+                page_total_lines=page_total_lines,
+                blank_gap_before=blank_gap,
+            ):
+                # Allow text-cache synthetic page-prefixed section headers ("Page 1: Absolute Maximum Ratings")
+                # to update section state without ever accepting the line itself as evidence.
+                if is_heading_like and re.match(r"^page\s+\d{1,3}\s*:", stripped, re.I):
+                    if key == "abs_max_ratings" and ABS_MAX_HEADING_RE.search(stripped) and not ABS_MAX_REJECT_RE.search(stripped):
+                        in_abs_max_section = True
+                        in_other_ratings_section = False
+                        abs_max_page = page_num
+                    if allow_pin and PIN_SECTION_HEADING_RE.search(stripped):
+                        in_pin_section = True
+                        pin_section_last_page = page_num
                 pin_table_page = None
                 continue
             if line_num in seen_lines:
                 continue
-            if key == "abs_max_ratings":
-                if ABS_MAX_HEADING_RE.search(line_text) and "..." not in line_text:
+
+            if key == "abs_max_ratings" and is_heading_like:
+                if ABS_MAX_HEADING_RE.search(stripped) and not ABS_MAX_REJECT_RE.search(stripped):
+                    in_abs_max_section = True
+                    in_other_ratings_section = False
                     abs_max_page = page_num
-                elif OTHER_RATINGS_HEADING_RE.search(line_text):
+                elif OTHER_RATINGS_HEADING_RE.search(stripped):
+                    in_abs_max_section = False
+                    in_other_ratings_section = True
                     abs_max_page = None
-            row_pins = []
+
+            if key == "thermal_resistance" and is_heading_like:
+                if THERMAL_HEADING_RE.search(stripped):
+                    in_thermal_section = True
+                elif OTHER_RATINGS_HEADING_RE.search(stripped) and not THERMAL_HEADING_RE.search(stripped):
+                    in_thermal_section = False
+
+            row_pins: list[str] = []
             if allow_pin:
-                if PIN_HEADER_RE.fullmatch(line_text):
+                if in_pin_section and (page_num - pin_section_last_page > 6):
+                    in_pin_section = False
+                if is_heading_like and PIN_SECTION_HEADING_RE.search(stripped):
+                    in_pin_section = True
+                    pin_section_last_page = page_num
+                    pin_table_page = None
+                    continue
+                if PIN_HEADER_RE.match(line_text):
+                    in_pin_section = True
+                    pin_section_last_page = page_num
                     pin_table_page = page_num
                     continue
+                if is_heading_like and NON_PIN_SECTION_HEADING_RE.search(stripped):
+                    in_pin_section = False
+                    pin_table_page = None
+                    continue
+                # Large vertical gap (>= 15 blank lines) on the same page before a non-table footer breaks bare-pair mode
+                if blank_gap >= 15:
+                    pin_table_page = None
                 pair = PIN_PAIR_RE.fullmatch(line_text) if page_num == pin_table_page else None
-                if pair and pair[2] not in NON_PIN_NAME_STOPWORDS:
-                    row_pins = [pair[1]]
+                if pair and _is_valid_pin_name(pair[2], in_pin_section=True):
+                    row_pins = [pair[1].upper()]
+                    pin_section_last_page = page_num
                 else:
                     pin_table_page = None
-                    row_pins = _extract_pin_numbers_from_row(line_text)
+                    row_pins = _extract_pin_numbers_from_row(line_text, in_pin_section=in_pin_section)
+                    if row_pins:
+                        pin_section_last_page = page_num
+
             if (key == "pin_configuration" and row_pins) or any(rx.search(line_text) for rx in compiled):
                 seen_lines.add(line_num)
                 if key == "thermal_resistance":
-                    grounded = THERMAL_VALUE_RE.search(line_text) is not None
-                elif key == "abs_max_ratings" and re.search(r"(?:storage\s+temperature|operating\s+junction)\b", line_text, re.I):
-                    grounded = re.search(r"\d\s*(?:°\s*C|K)\b(?!\s*/)", line_text, re.I) is not None
-                elif key == "abs_max_ratings":
-                    # A nominal test condition alone cannot establish an absolute rating.
-                    labeled_limit = RATING_ROW_RE.match(line_text) or re.search(r"\b(?:abs|max|maximum)\b", line_text, re.I)
+                    has_param = THERMAL_PARAM_RE.search(line_text) is not None
                     grounded = bool(
-                        (abs_max_page == page_num or labeled_limit)
-                        and not re.search(r"\b(?:typ(?:ical(?:ly)?)?|for example|recommended)\b", line_text, re.I)
-                        and QUANTITATIVE_VALUE_RE.search(line_text)
+                        (THERMAL_VALUE_RE.search(line_text) is not None and (has_param or in_thermal_section))
+                        or (has_param and THERMAL_ROW_WITH_NA_RE.search(line_text) is not None)
+                    )
+                elif key == "abs_max_ratings":
+                    # Strictly require Absolute Maximum section context (or explicit inline "abs max" outside
+                    # Recommended Operating / EC sections) and reject Recommended / typical rows!
+                    explicit_inline = (
+                        ABS_MAX_INLINE_RE.search(line_text) is not None
+                        and not in_other_ratings_section
+                        and not BARE_HEADING_RE.match(line_text)
+                    )
+                    is_roc_or_typ = ABS_MAX_REJECT_RE.search(line_text) is not None
+                    has_quant = QUANTITATIVE_VALUE_RE.search(line_text) is not None
+                    is_thermal_res_only = (
+                        THERMAL_UNIT_RE.search(line_text) is not None
+                        and re.search(r"[+-]?\d+(?:\.\d+)?\s*(?:kV|mV|V|mA|A|mW|W|°\s*C|K)\b(?!\s*/)", line_text, re.I) is None
+                    )
+                    grounded = bool(
+                        (in_abs_max_section or explicit_inline)
+                        and not is_roc_or_typ
+                        and has_quant
+                        and not is_thermal_res_only
                     )
                 else:
                     grounded = bool(row_pins) or _is_grounded_evidence_line(line_text, req_quant, allow_pin)
@@ -461,7 +670,7 @@ def _scan_facts(
                     if pins and pins <= distinct_pins:
                         continue
                     distinct_pins.update(pins)
-                    has_table_match |= key == "abs_max_ratings" and abs_max_page == page_num
+                    has_table_match |= key == "abs_max_ratings" and (in_abs_max_section or abs_max_page == page_num)
                     matches.append(
                         {
                             "page": page_num,
@@ -478,9 +687,9 @@ def _scan_facts(
                     joined_quote = None
                     if THERMAL_PARAM_RE.search(line_text):
                         for off in (1, 2):
-                            if idx + off < len(indexed):
-                                p2, l2, t2 = indexed[idx + off]
-                                if p2 == page_num and not PAGE_FOOTER_NOISE_RE.search(t2):
+                            if idx + off < len(indexed_layout):
+                                p2, l2, t2, pl2, pt2, bg2 = indexed_layout[idx + off]
+                                if p2 == page_num and not _is_footer_line(t2, page_line_num=pl2, page_total_lines=pt2, blank_gap_before=bg2):
                                     combined = f"{line_text.strip()} | {t2.strip()}"
                                     if THERMAL_VALUE_RE.match(t2.strip()):
                                         joined_quote = combined
@@ -489,8 +698,8 @@ def _scan_facts(
                         if joined_quote is None and THERMAL_TABLE_NUMBER_RE.search(line_text):
                             for off in (1, 2, 3):
                                 if idx - off >= 0:
-                                    p0, _, t0 = indexed[idx - off]
-                                    if p0 == page_num and not PAGE_FOOTER_NOISE_RE.search(t0) and THERMAL_UNIT_RE.search(t0):
+                                    p0, _, t0, pl0, pt0, bg0 = indexed_layout[idx - off]
+                                    if p0 == page_num and not _is_footer_line(t0, page_line_num=pl0, page_total_lines=pt0, blank_gap_before=bg0) and THERMAL_UNIT_RE.search(t0):
                                         joined_quote = f"{t0.strip()} | {line_text.strip()}"
                                         break
                     if joined_quote is not None:
@@ -678,15 +887,90 @@ def run_self_test() -> int:
         rc_repeat, repeated = extract_facts(pin_table, required_keys=["pin_configuration"], strict=True)
         thermal_table = root / "thermal_table.txt"
         thermal_table.write_text(
-            "Thermal Information\nSymbol   Unit K/W\nθJC     12.5\nStorage Temperature 125 °C\n",
+            "Thermal Information\nSymbol   Unit K/W\nθJC     12.5\n"
+            "RθJC(top)  Junction-to-case thermal resistance   23.8   N/A   °C/W\n"
+            "Absolute Maximum Ratings\nStorage Temperature -65 °C to 150 °C\n",
             encoding="utf-8",
         )
-        rc_units, _ = extract_facts(thermal_table, required_keys=["thermal_resistance", "abs_max_ratings"], strict=True)
+        rc_units, out_units = extract_facts(thermal_table, required_keys=["thermal_resistance", "abs_max_ratings"], strict=True)
         thermal_table.write_text(
             "Thermal Information 5 V\n1. Operating Junction\nθJA\f56 K/W  Page 3 of 5\n",
             encoding="utf-8",
         )
         rc_noise, noise = extract_facts(thermal_table, required_keys=["thermal_resistance", "abs_max_ratings"], strict=True)
+
+        # Adversarial P0/P1 regression cases:
+        # 1. Footer-joined "1 ORDER   2 STATUS" / "3 ISSUE   4 DATE" even under "Pin configuration" heading -> exit 4!
+        footer_joined = root / "footer_joined.txt"
+        footer_joined.write_text(
+            "Pin configuration\n" + ("\n" * 30) + "1 ORDER     2 STATUS\n3 ISSUE     4 DATE\n",
+            encoding="utf-8",
+        )
+        rc_footer_join, _ = extract_facts(footer_joined, required_keys=["pin_configuration"], strict=True)
+
+        # 2. EC table / FPGA / prose rows ("Channel 1/2 input offset", "Bank 0/1 I/O supply", "Mode 1/2 in ...", "C1 C2 GND") -> exit 4!
+        ec_prose = root / "ec_prose.txt"
+        ec_prose.write_text(
+            "Electrical Characteristics\n"
+            "Channel 1 input offset voltage 0.5 mV\n"
+            "Channel 2 input offset voltage 0.5 mV\n",
+            encoding="utf-8",
+        )
+        rc_channel, _ = extract_facts(ec_prose, required_keys=["pin_configuration"], strict=True)
+
+        bank_prose = root / "bank_prose.txt"
+        bank_prose.write_text(
+            "Recommended Operating Conditions\n"
+            "Bank 0 I/O supply voltage 1.8 V to 3.3 V\n"
+            "Bank 1 I/O supply voltage 1.8 V to 3.3 V\n",
+            encoding="utf-8",
+        )
+        rc_bank, _ = extract_facts(bank_prose, required_keys=["pin_configuration"], strict=True)
+
+        mode_prose = root / "mode_prose.txt"
+        mode_prose.write_text(
+            "Detailed Description\n"
+            "Mode 1 in active regulation draws 2 mA\n"
+            "Mode 2 in sleep state draws 10 uA\n"
+            "C1 C2 GND SW VOUT\n",
+            encoding="utf-8",
+        )
+        rc_mode_refdes, _ = extract_facts(mode_prose, required_keys=["pin_configuration"], strict=True)
+
+        # 3. Recommended Operating Conditions row MUST NEVER certify abs_max_ratings -> exit 4!
+        roc_only = root / "roc_only.txt"
+        roc_only.write_text(
+            "Recommended Operating Conditions\n"
+            "VCC Supply voltage 1.65 5.5 V\n"
+            "Recommended operating junction temperature -40 °C to 125 °C\n",
+            encoding="utf-8",
+        )
+        rc_roc_absmax, _ = extract_facts(roc_only, required_keys=["abs_max_ratings"], strict=True)
+
+        # 4. Real multi-column pin table & name-first pin table with dash power types MUST PASS!
+        multi_col_pins = root / "multi_col_pins.txt"
+        multi_col_pins.write_text(
+            "4 Pin Configuration and Functions\n"
+            "1   VIN      2   GND\n"
+            "3   EN       4   FB\n",
+            encoding="utf-8",
+        )
+        rc_multicol, out_multicol = extract_facts(multi_col_pins, required_keys=["pin_configuration"], strict=True)
+
+        name_first_pins = root / "name_first_pins.txt"
+        name_first_pins.write_text(
+            "Table 4-1. Pin Functions\n"
+            "NAME   NO.   TYPE   DESCRIPTION\n"
+            "GND    1     –      Ground pin\n"
+            "SW     2     O      Switch node\n"
+            "VIN    3     –      Input supply\n"
+            "FB     4     I      Feedback input\n",
+            encoding="utf-8",
+        )
+        rc_namefirst, out_namefirst = extract_facts(name_first_pins, required_keys=["pin_configuration"], strict=True)
+
+        # 5. Unmodified example spec poison guard check
+        example_poisoned = _has_example_template_flag(json.loads(EXAMPLE_SPEC))
 
         p3_quotes = out_full["facts"]["power_sequencing_reset"]["matches"]
         ok = (
@@ -695,8 +979,19 @@ def run_self_test() -> int:
             and rc_repeat == EXIT_INCOMPLETE
             and repeated["facts"]["pin_configuration"]["status"] == "PARTIAL"
             and rc_units == EXIT_VERIFIED
+            and out_units["facts"]["thermal_resistance"]["match_count"] >= 2
             and rc_noise == EXIT_INCOMPLETE
             and len(noise["missing_required_facts"]) == 2
+            and rc_footer_join == EXIT_INCOMPLETE
+            and rc_channel == EXIT_INCOMPLETE
+            and rc_bank == EXIT_INCOMPLETE
+            and rc_mode_refdes == EXIT_INCOMPLETE
+            and rc_roc_absmax == EXIT_INCOMPLETE
+            and rc_multicol == EXIT_VERIFIED
+            and out_multicol["facts"]["pin_configuration"]["distinct_pins_found"] == ["1", "2", "3", "4"]
+            and rc_namefirst == EXIT_VERIFIED
+            and out_namefirst["facts"]["pin_configuration"]["distinct_pins_found"] == ["1", "2", "3", "4"]
+            and example_poisoned
             and rc_full == EXIT_VERIFIED
             and out_full["status"] == "VERIFIED"
             and len(p3_quotes) >= 1
@@ -719,6 +1014,14 @@ def run_self_test() -> int:
                     "repeated_pin_and_footer_rc": rc_repeat,
                     "thermal_and_storage_synonyms_rc": rc_units,
                     "unit_and_heading_noise_rc": rc_noise,
+                    "footer_joined_order_status_rc": rc_footer_join,
+                    "ec_channel_offset_rc": rc_channel,
+                    "fpga_bank_io_rc": rc_bank,
+                    "prose_mode_and_refdes_rc": rc_mode_refdes,
+                    "roc_abs_max_rejected_rc": rc_roc_absmax,
+                    "real_multicol_pin_table_rc": rc_multicol,
+                    "real_name_first_pin_table_rc": rc_namefirst,
+                    "example_spec_poisoned": example_poisoned,
                     "complete_case": {
                         "exit_code": rc_full,
                         "status": out_full["status"],
@@ -771,8 +1074,13 @@ def _main_inner() -> int:
         help="Exit 4 (VALIDATION_INCOMPLETE) if any required fact is CANNOT_VERIFY",
     )
     parser.add_argument("--out", type=Path, help="Optional output file path for datasheet_facts.json")
+    parser.add_argument("--example-spec", action="store_true", help="Print a template custom --spec JSON and exit")
     parser.add_argument("--self-test", action="store_true", help="Run built-in grounding & heading-rejection self-tests")
     args = parser.parse_args()
+
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
 
     if args.self_test:
         return run_self_test()
@@ -781,11 +1089,34 @@ def _main_inner() -> int:
         parser.error("--input is required unless --self-test is specified")
 
     custom_spec = None
+    spec_sha256: str | None = None
     if args.spec:
         try:
-            custom_spec = json.loads(args.spec.read_text(encoding="utf-8"))
+            spec_raw = args.spec.read_bytes()
+            spec_sha256 = hashlib.sha256(spec_raw).hexdigest()
+            custom_spec = json.loads(spec_raw.decode("utf-8"))
         except Exception as exc:
-            print(_report_json({"status": "VALIDATION_INCOMPLETE", "error": f"Invalid --spec JSON: {exc}"}, EXIT_INCOMPLETE))
+            payload = _report_json({"status": "VALIDATION_INCOMPLETE", "error": f"Invalid --spec JSON: {exc}"}, EXIT_INCOMPLETE)
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(payload + "\n", encoding="utf-8")
+            print(payload)
+            return EXIT_INCOMPLETE
+        if _has_example_template_flag(custom_spec):
+            payload = _report_json(
+                {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "reason": "EXAMPLE_SPEC_UNMODIFIED",
+                    "code": "EXAMPLE_SPEC_UNMODIFIED",
+                    "spec_sha256": spec_sha256,
+                    "error": "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'.",
+                },
+                EXIT_INCOMPLETE,
+            )
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(payload + "\n", encoding="utf-8")
+            print(payload)
             return EXIT_INCOMPLETE
 
     req_keys = [k.strip() for k in args.require.split(",") if k.strip()] if args.require else None
@@ -796,6 +1127,8 @@ def _main_inner() -> int:
         custom_spec=custom_spec,
         strict=args.strict,
     )
+    if spec_sha256 is not None:
+        result["spec_sha256"] = spec_sha256
     payload = _report_json(result, rc)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

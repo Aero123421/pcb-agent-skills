@@ -33,6 +33,7 @@ from typing import Any
 
 
 EXAMPLE_SPEC = r"""{
+  "_example_template": true,
   "board": {
     "width_mm": 40,
     "height_mm": 30,
@@ -46,6 +47,24 @@ EXAMPLE_SPEC = r"""{
     "width_mm": 3.2, "height_mm": 1.6
   }]
 }"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
+
+
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
 
 
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
@@ -208,6 +227,8 @@ def _boxes_overlap(a: dict[str, Any], b: dict[str, Any], margin: float = 1e-4) -
 
 def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dict[str, Any] | None, str | None, list[str]]:
     warnings: list[str] = []
+    if _has_example_template_flag(spec):
+        return None, "EXAMPLE_SPEC_UNMODIFIED: Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'.", warnings
     if not isinstance(spec, dict) or not isinstance(spec.get("board"), dict):
         return None, "Spec must be a JSON object with a 'board' object.", warnings
 
@@ -1091,12 +1112,16 @@ def run_thermal_3d(
     # Validate spec BEFORE checking tools so malformed specs always fail with exit 4
     cfg, err, warnings = validate_and_normalize(spec, strict_cooling=strict_cooling)
     if err or cfg is None:
-        return EXIT_INCOMPLETE, {
+        rep: dict[str, Any] = {
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_INCOMPLETE,
             "error": err,
             "warnings": warnings,
         }
+        if err and "EXAMPLE_SPEC_UNMODIFIED" in err:
+            rep["reason"] = "EXAMPLE_SPEC_UNMODIFIED"
+            rep["code"] = "EXAMPLE_SPEC_UNMODIFIED"
+        return EXIT_INCOMPLETE, rep
 
     bins, missing = find_fem_tools()
     if missing:
@@ -1210,11 +1235,11 @@ def run_thermal_3d(
         )
 
 
-def run_self_test() -> int:
+def run_self_test(out: Path | None = None) -> int:
     try:
         _, missing = find_fem_tools()
         if missing:
-            print(_report_json({"self_test": "TOOL_MISSING", "missing_tools": missing, "exit_code": EXIT_TOOL_MISSING}, EXIT_TOOL_MISSING))
+            _emit_report({"self_test": "TOOL_MISSING", "missing_tools": missing, "exit_code": EXIT_TOOL_MISSING}, EXIT_TOOL_MISSING, out)
             return EXIT_TOOL_MISSING
 
         # Case 1 (P0 regression): Dead-center thermal via at (W/2, H/2) must NOT hijack board volume + exact energy balance <1%
@@ -1287,6 +1312,7 @@ def run_self_test() -> int:
         rc4, _ = run_thermal_3d(nan_spec, timeout_s=60)
         rc5, _ = run_thermal_3d(empty_spec, timeout_s=60)
         rc6, _ = run_thermal_3d(oob_via_spec, timeout_s=60)
+        rc7, r7 = run_thermal_3d(json.loads(EXAMPLE_SPEC), timeout_s=60)
 
         vc1 = (r1.get("mesh") or {}).get("volume_check") or {}
         eb1 = (r1.get("summary") or {}).get("energy_balance_est_err_pct", 999.0)
@@ -1301,8 +1327,10 @@ def run_self_test() -> int:
             and rc4 == EXIT_INCOMPLETE
             and rc5 == EXIT_INCOMPLETE
             and rc6 == EXIT_INCOMPLETE
+            and rc7 == EXIT_INCOMPLETE
+            and r7.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
         )
-        out = {
+        out_rep = {
             "self_test": "PASS" if ok else "FAIL",
             "cases": {
                 "normal_3d_fem_centered_via": {
@@ -1324,18 +1352,19 @@ def run_self_test() -> int:
                 "nan_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc4},
                 "empty_sources_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc5},
                 "out_of_board_via_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc6},
+                "example_spec_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc7, "reason": r7.get("reason")},
             },
         }
-        print(_report_json(out, EXIT_PASS if ok else EXIT_INCOMPLETE))
+        _emit_report(out_rep, EXIT_PASS if ok else EXIT_INCOMPLETE, out)
         return EXIT_PASS if ok else EXIT_INCOMPLETE
     except Exception as exc:
-        print(_report_json({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))
+        _emit_report({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE, out)
         return EXIT_INCOMPLETE
 
 
 def main() -> int:
     try:
-        ap = argparse.ArgumentParser(description="3D orthotropic PCB thermal FEM runner (Gmsh + ElmerSolver, v5.1).")
+        ap = argparse.ArgumentParser(description="3D orthotropic PCB thermal FEM runner (Gmsh + ElmerSolver, v6.1).")
         ap.add_argument("--spec", type=Path, help="Path to thermal_spec.json (compatible with thermal_green2d.py)")
         ap.add_argument("--plot", type=Path, default=None, help="Optional PNG output path for top/bottom thermal slices")
         ap.add_argument("--timeout", type=int, default=300, help="Per-step solver timeout in seconds (default: 300)")
@@ -1346,6 +1375,7 @@ def main() -> int:
             default=DEFAULT_MAX_ENERGY_ERR_PCT,
             help="Max allowed steady-state energy balance error %% before exit 4 (default: 5.0)",
         )
+        ap.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
         ap.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
         ap.add_argument("--self-test", action="store_true", help="Run live coarse-mesh Gmsh + ElmerSolver self-tests")
         args = ap.parse_args()
@@ -1355,21 +1385,23 @@ def main() -> int:
             return 0
 
         if args.self_test:
-            return run_self_test()
+            return run_self_test(args.out)
 
         if not args.spec or not args.spec.is_file():
-            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}, EXIT_INCOMPLETE))
+            _emit_report({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}, EXIT_INCOMPLETE, args.out)
             return EXIT_INCOMPLETE
 
         try:
-            spec = json.loads(args.spec.read_text(encoding="utf-8"))
+            spec_raw = args.spec.read_bytes()
+            spec_sha256 = hashlib.sha256(spec_raw).hexdigest()
+            spec = json.loads(spec_raw.decode("utf-8"))
         except Exception as exc:
-            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}, EXIT_INCOMPLETE))
+            _emit_report({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}, EXIT_INCOMPLETE, args.out)
             return EXIT_INCOMPLETE
 
         max_eb = _finite_pos(args.max_energy_error_pct)
         if max_eb is None:
-            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "--max-energy-error-pct must be finite positive."}, EXIT_INCOMPLETE))
+            _emit_report({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "spec_sha256": spec_sha256, "error": "--max-energy-error-pct must be finite positive."}, EXIT_INCOMPLETE, args.out)
             return EXIT_INCOMPLETE
 
         rc, report = run_thermal_3d(
@@ -1379,7 +1411,8 @@ def main() -> int:
             strict_cooling=args.strict_cooling,
             max_energy_err_pct=max_eb,
         )
-        print(_report_json(report, rc))
+        report["spec_sha256"] = spec_sha256
+        _emit_report(report, rc, args.out)
         return rc
     except Exception as exc:
         print(_report_json({"status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))

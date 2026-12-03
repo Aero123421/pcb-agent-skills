@@ -1,8 +1,10 @@
-# Hooks & CI Integration Recipes (Project-Level Only — v4)
+# Hooks & CI Integration Recipes (Project-Level Only — v6.1)
 
 > **Safety Rule**: Never overwrite global `~/.claude/settings.json` or `~/.codex/config.toml`. Add these hooks inside your PCB **project** (`.claude/settings.json`, `.git/hooks/pre-commit`, or CI workflow) after reviewing them.
 
-## 1. Out-of-Workspace Read-Only Oracle Setup (For `modify` / `new-sealed` Modes)
+## 1. Out-of-Workspace Read-Only Oracle Setup (Human / CI Only — For `modify` / `new-sealed` Modes)
+
+> **Agents must NEVER run `--generate-oracle`.** Seal the baseline oracle externally from a human shell or CI job before launching an autonomous agent with `PCB_AGENT_MODE=1`.
 
 ```bash
 ORACLE_DIR="$HOME/.local/state/pcb-oracles/$(basename "$PWD")"
@@ -20,7 +22,9 @@ chmod 555 "$ORACLE_DIR"
 
 ## 2. Claude Code Project `.claude/settings.json` (`Stop` & `PostToolUse` Hooks)
 
-Uses supported **`Stop`** and **`PostToolUse`** hooks only. Automatically selects `modify` when `PCB_ORACLE_DIR` exists and `new-audit` for 0→1 projects without an oracle:
+Uses supported **`Stop`** and **`PostToolUse`** hooks only. The `Stop` hook:
+1. Reads the hook JSON payload from stdin and exits `0` immediately if `stop_hook_active` is `true` (preventing infinite Stop loops).
+2. Runs `--mode new-audit --tier milestone` for 0→1 projects (or `--mode modify --tier milestone` when `PCB_ORACLE_DIR` is set), matching the 0→1 completion contract (`exit 0`, `release_ready=false` until external oracle + release signoff).
 
 ```json
 {
@@ -43,7 +47,7 @@ Uses supported **`Stop`** and **`PostToolUse`** hooks only. Automatically select
         "hooks": [
           {
             "type": "command",
-            "command": "if ls \"$PWD\"/*.kicad_pcb >/dev/null 2>&1; then \"$HOME/.agents/skills/pcb-verify-sim/scripts/verify.sh\" --project-dir \"$PWD\" --tier release --claude-hook; fi",
+            "command": "HOOK_JSON=\"$(cat)\"; if printf '%s' \"$HOOK_JSON\" | grep -q '\"stop_hook_active\"[[:space:]]*:[[:space:]]*true'; then exit 0; fi; if ls \"$PWD\"/*.kicad_pcb >/dev/null 2>&1; then MODE=\"new-audit\"; [[ -n \"${PCB_ORACLE_DIR:-}\" ]] && MODE=\"modify\"; \"$HOME/.agents/skills/pcb-verify-sim/scripts/verify.sh\" --project-dir \"$PWD\" --mode \"$MODE\" --tier milestone --claude-hook; fi",
             "timeout": 120
           }
         ]
@@ -98,5 +102,9 @@ PCB_ORACLE_DIR="$HOME/.local/state/pcb-oracles/$(basename "$PWD")" \
   --project-dir "$WORKTREE" \
   --mode modify \
   --tier release \
-  --base-ref main
+  --emc-spec verify/emc_spec.json \
+  --jlc-order fab/jlc_order_spec.json \
+  --fab-gerber fab/board-jlcpcb-gerbers.zip \
+  --base-ref main \
+  --out verify/ci_release_report.json
 ```

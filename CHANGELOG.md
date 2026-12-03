@@ -2,6 +2,17 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [6.1.1] — 2026-12-03 (Fail-Closed Negative Hardening & Universal `--out` Contract)
+
+### Fixed (P0 Audit Hardening Across All 4 Skills)
+- **Unmodified `--example-spec` Rejection (`exit 4 EXAMPLE_SPEC_UNMODIFIED`)**: All 13 JSON-spec gates now tag `--example-spec` output with `"_example_template": true` and refuse to run if an agent feeds the unmodified template back into the gate.
+- **Universal `--out` Report Export**: Standardized `--out <path>` support across all 20 gate Python scripts (retaining `--report-out` on `silk_placer.py`) and `verify.sh` (including early-exit paths).
+- **MCAD Enclosure-Only & XY Keepout Safety (`mcad_fit_gate.py`)**: Enclosure-only keepout export now emits `status: "EXPORTED_NOT_A_FIT_CHECK"` (never `PASS`), rejects fit-only arguments (`--pcb`, `expected_critical_refs`, `access_envelopes`) and missing or zero-overlap `--board-bounds-mm` with `exit 4`, and inflates exported XY height-keepouts (`xy_inflation_mm`) so rib-touching placements fail closed (`UNSAT exit 3`).
+- **Floorplan Precision & Schema Guards (`unsat_check.py`)**: Detects sub-grid fixed-component overlaps on the default `0.1 mm` grid (`UNSAT exit 3`) and fails closed (`exit 4 AMBIGUOUS_LEGACY_HEIGHT_MM`) when legacy `height_mm` is supplied without `depth_mm` under `--height-keepouts`.
+- **Datasheet Extraction False-Positive Rejection (`extract_datasheet_facts.py`)**: Rejects prose/table noise (`Channel 1/2 ...`, `Bank 0/1 ...`, `Recommended operating junction temperature`, and footer-joined lines) as `exit 4 (CANNOT_VERIFY)` under `--strict`.
+- **EMC/SI & Release-Tier Fail-Closed (`emc_si_gate.py`, `verify.sh`, `quarantine_review.py`)**: `emc_si_gate.py` rejects negative `min_coupling`, `p == n` differential pairs, and missing `--spec` with `exit 4`; `verify.sh --tier release` requires `--emc-spec` (or explicit `--allow-no-emc-spec`, else `exit 4 MISSING_EMC_SPEC_FOR_RELEASE`); `jlc_order_gate.py (exit 6)` → `quarantine_review.py` preserves `exit 6 (EXTERNAL_CONFIRMATION)`.
+- **Eval Suite & Docs**: Expanded `evals/run_skill_eval.py` to **38 cases** (Cases 37–38 covering all negative P0 regressions) and synced `SKILL.md`, `COMMANDS.md`, `SCHEMAS.md`, and `HOOKS_AND_CI.md`.
+
 ## [6.1.0] — 2026-12-03 (Agent UX, Shift-Left Minute-1 Workflow & Deterministic Schema Contracts)
 
 ### Added (Agent UX, Self-Describing Schemas & Shift-Left Floorplanning)

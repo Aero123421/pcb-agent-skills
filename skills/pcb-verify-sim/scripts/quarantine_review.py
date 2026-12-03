@@ -27,12 +27,70 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+
+EXAMPLE_SPEC = r"""{
+  "_example_template": true,
+  "findings": [
+    {
+      "rule_id": "HEUR-DEC-001",
+      "severity": "warning",
+      "ref": "C10",
+      "net": "VIN_SENSE_ADC",
+      "message": "Capacitor is far from supply pin"
+    }
+  ]
+}"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report with tool_sha256, exit_code, status, findings, and summary."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    if "findings" not in report:
+        default_findings = (
+            list(report.get("tamper_findings", []))
+            + list(report.get("incomplete", []))
+            + list(report.get("confirmed", []))
+            + list(report.get("quarantined", []))
+        )
+        report["findings"] = default_findings
+    findings = report["findings"]
+    if not findings and (exit_code not in (0, EXIT_EXTERNAL_CONFIRMATION) or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
+
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
 
 
 EXIT_PASS = 0
@@ -508,6 +566,13 @@ def triage_findings(
     datasheet_facts: dict[str, Any] | None = None,
     allow_quarantined: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    if _has_example_template_flag(raw_report) or _has_example_template_flag(waivers):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "EXAMPLE_SPEC_UNMODIFIED",
+            "code": "EXAMPLE_SPEC_UNMODIFIED",
+            "error": "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'.",
+        }
     waiver_list = [] if waivers is None else waivers
     tamper = _validate_waivers(waiver_list)
     if tamper:
@@ -687,7 +752,7 @@ def triage_findings(
     }
 
 
-def run_self_test() -> int:
+def run_self_test(out: Path | None = None) -> int:
     # 1. Mixed findings with valid targeted waiver -> confirmed defects (exit 3) and TS-001 quarantined (NOT auto-dismissed!)
     sample_report = {
         "findings": [
@@ -840,6 +905,10 @@ def run_self_test() -> int:
     }
     rc_sentinel, _ = triage_findings(sentinel)
     rc_bad_summary, _ = triage_findings({**sentinel, "summary": {**sentinel["summary"], "errors": False}})
+    rc_example, out_example = triage_findings(json.loads(EXAMPLE_SPEC))
+    rc_jlc_conf_clean, _ = triage_findings(
+        {"status": "EXTERNAL_CONFIRMATION", "exit_code": 6, "findings": [], "violations": [], "confirmations_required": [{"code": "CPL_ROTATION_SIGNOFF_PENDING", "detail": "Verify 3D preview"}]}
+    )
 
     fp_refs = {x["target"] for x in out_triage["false_positive"]}
     conf_refs = {x["target"] for x in out_triage["confirmed"]}
@@ -862,48 +931,52 @@ def run_self_test() -> int:
         and rc_tamper_waive_custom == EXIT_UNSOUND_TAMPER
         and rc_tamper_caret == EXIT_UNSOUND_TAMPER
         and rc_up_conf == EXIT_EXTERNAL_CONFIRMATION
+        and rc_jlc_conf_clean == EXIT_EXTERNAL_CONFIRMATION
         and rc_up_inc == EXIT_VALIDATION_INCOMPLETE
         and rc_unlisted == EXIT_UNSOUND_TAMPER
         and rc_exact == EXIT_PASS
         and rc_description == EXIT_VALIDATION_INCOMPLETE
         and rc_sentinel == EXIT_DESIGN_VIOLATION
         and rc_bad_summary == EXIT_VALIDATION_INCOMPLETE
+        and rc_example == EXIT_VALIDATION_INCOMPLETE
+        and out_example.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
     )
-    print(
-        json.dumps(
-            {
-                "self_test": "PASS" if ok else "FAIL",
-                "triage_exit_code": rc_triage,
-                "confirmed_refs": sorted(conf_refs),
-                "false_positive_refs": sorted(fp_refs),
-                "quarantined_refs": sorted(quar_refs),
-                "quarantine_only_rc": rc_q_only,
-                "clean_rc": rc_clean,
-                "typo_schema_rc": rc_typo,
-                "null_schema_rc": rc_null,
-                "tamper_hard_rule_rc": rc_tamper_hard,
-                "tamper_wildcard_rc": rc_tamper_wild,
-                "tamper_missing_pattern_rc": rc_tamper_nopat,
-                "tamper_kind_over_rule_rc": rc_tamper_kind,
-                "tamper_allowlist_reject_rc": rc_tamper_waive_custom,
-                "tamper_caret_regex_rc": rc_tamper_caret,
-                "upstream_confirmation_rc": rc_up_conf,
-                "upstream_incomplete_rc": rc_up_inc,
-                "unlisted_heuristic_waiver_rc": rc_unlisted,
-                "normalized_exact_waiver_rc": rc_exact,
-                "description_only_match_rc": rc_description,
-                "sentinel_summary_rc": rc_sentinel,
-                "malformed_sentinel_summary_rc": rc_bad_summary,
-            },
-            indent=2,
-        )
+    _emit_report(
+        {
+            "self_test": "PASS" if ok else "FAIL",
+            "triage_exit_code": rc_triage,
+            "confirmed_refs": sorted(conf_refs),
+            "false_positive_refs": sorted(fp_refs),
+            "quarantined_refs": sorted(quar_refs),
+            "quarantine_only_rc": rc_q_only,
+            "clean_rc": rc_clean,
+            "typo_schema_rc": rc_typo,
+            "null_schema_rc": rc_null,
+            "tamper_hard_rule_rc": rc_tamper_hard,
+            "tamper_wildcard_rc": rc_tamper_wild,
+            "tamper_missing_pattern_rc": rc_tamper_nopat,
+            "tamper_kind_over_rule_rc": rc_tamper_kind,
+            "tamper_allowlist_reject_rc": rc_tamper_waive_custom,
+            "tamper_caret_regex_rc": rc_tamper_caret,
+            "upstream_confirmation_rc": rc_up_conf,
+            "jlc_confirmation_preserved_rc": rc_jlc_conf_clean,
+            "upstream_incomplete_rc": rc_up_inc,
+            "unlisted_heuristic_waiver_rc": rc_unlisted,
+            "normalized_exact_waiver_rc": rc_exact,
+            "description_only_match_rc": rc_description,
+            "sentinel_summary_rc": rc_sentinel,
+            "malformed_sentinel_summary_rc": rc_bad_summary,
+            "example_spec_rejected_rc": rc_example,
+        },
+        0 if ok else EXIT_VALIDATION_INCOMPLETE,
+        out,
     )
     return 0 if ok else EXIT_VALIDATION_INCOMPLETE
 
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="False-positive triage and quarantine gate for PCB analyzer / LLM review JSON (v5.1)."
+        description="False-positive triage and quarantine gate for PCB analyzer / LLM review JSON (v6.1)."
     )
     parser.add_argument("--input", type=Path, help="Path to analyzer findings JSON")
     parser.add_argument("--waivers", type=Path, help="Optional evidenced waivers JSON array")
@@ -914,21 +987,46 @@ def _main_inner() -> int:
         action="store_true",
         help="Allow non-empty quarantined findings to exit 0 (default: fail closed with exit 4)",
     )
+    parser.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
+    parser.add_argument("--example-spec", action="store_true", help="Print a template analyzer input JSON and exit")
     parser.add_argument("--self-test", action="store_true", help="Run built-in triage, schema & tamper self-tests")
     args = parser.parse_args()
 
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
+
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.input:
         parser.error("--input is required unless --self-test is specified")
 
     try:
-        raw = json.loads(args.input.read_text(encoding="utf-8"))
+        raw_bytes = args.input.read_bytes()
+        spec_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        raw = json.loads(raw_bytes.decode("utf-8"))
         waivers: Any = []
+        waivers_sha256: str | None = None
         if args.waivers:
-            w_raw = json.loads(args.waivers.read_text(encoding="utf-8"))
+            w_bytes = args.waivers.read_bytes()
+            waivers_sha256 = hashlib.sha256(w_bytes).hexdigest()
+            w_raw = json.loads(w_bytes.decode("utf-8"))
             if isinstance(w_raw, dict):
+                if _has_example_template_flag(w_raw):
+                    _emit_report(
+                        {
+                            "status": "VALIDATION_INCOMPLETE",
+                            "reason": "EXAMPLE_SPEC_UNMODIFIED",
+                            "code": "EXAMPLE_SPEC_UNMODIFIED",
+                            "spec_sha256": spec_sha256,
+                            "waivers_sha256": waivers_sha256,
+                            "error": "Unmodified --example-spec template detected in --waivers ('_example_template': true).",
+                        },
+                        EXIT_VALIDATION_INCOMPLETE,
+                        args.out,
+                    )
+                    return EXIT_VALIDATION_INCOMPLETE
                 if "waivers" not in w_raw:
                     raise ValueError("Waivers JSON object must contain a 'waivers' array")
                 waivers = w_raw["waivers"]
@@ -937,7 +1035,7 @@ def _main_inner() -> int:
         ref_nets = _load_netlist_map(args.netlist)
         ds_facts = json.loads(args.datasheet_facts.read_text(encoding="utf-8")) if args.datasheet_facts else {}
     except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to load input: {exc}"}))
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to load input: {exc}"}, EXIT_VALIDATION_INCOMPLETE, args.out)
         return EXIT_VALIDATION_INCOMPLETE
 
     rc, result = triage_findings(
@@ -947,7 +1045,10 @@ def _main_inner() -> int:
         datasheet_facts=ds_facts,
         allow_quarantined=args.allow_quarantined,
     )
-    print(json.dumps(result, indent=2))
+    result["spec_sha256"] = spec_sha256
+    if waivers_sha256 is not None:
+        result["waivers_sha256"] = waivers_sha256
+    _emit_report(result, rc, args.out)
     return rc
 
 
@@ -957,7 +1058,7 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        print(_report_json({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
 

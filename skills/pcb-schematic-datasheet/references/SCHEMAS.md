@@ -1,19 +1,23 @@
 # Schematic and datasheet CLI schemas · v6.1.0
 
-Run these commands from the repository root. Both scripts accept `--help` and `--self-test`.
+Run these commands from the repository root (or replace `S` with `$HOME/.agents/skills/pcb-schematic-datasheet/scripts`). Both scripts accept `--help`, `--example-spec`, `--out REPORT`, and `--self-test`.
+
+> **Template poison guard:** `--example-spec` emits a template containing `"_example_template": true`. Do **not** run an unmodified template directly — replace placeholder values with your real design data and delete `"_example_template"`, otherwise the gate fails closed with `exit 4` (`EXAMPLE_SPEC_UNMODIFIED`).
 
 ## Parts lock
 
 ```sh
 S=skills/pcb-schematic-datasheet/scripts
-pcb-python "$S/parts_lock.py" --example-spec > parts.lock.json
+pcb-python "$S/parts_lock.py" --example-spec > parts.lock.template.json
+# Replace placeholders with your actual BOM/library entries and remove "_example_template" -> parts.lock.json
 pcb-python "$S/parts_lock.py" --lock parts.lock.json --out parts-report.json
 ```
 
-`--example-spec` prints a minimal input document and exits 0. The example checks a populated capacitor’s dielectric, package, and voltage derating.
+`--example-spec` prints a minimal template document and exits 0. After removing `"_example_template"` and populating real design entries, the schema checks dielectric, package, symbol/footprint pin match, and capacitor voltage derating:
 
 ```json
 {
+  "_example_template": true,
   "parts": [{
     "ref": "C1",
     "mpn": "MLCC-100N-16V",
@@ -38,10 +42,11 @@ pcb-python "$S/extract_datasheet_facts.py" --input datasheet.pdf \
   --require pin_configuration,abs_max_ratings,thermal_resistance --strict --out facts.json
 ```
 
-`--input PDF_OR_TXT [--part ID] [--require KEY,KEY] [--spec JSON] [--strict] [--out REPORT]` accepts PDFs and cached text with form-feed page breaks. The optional custom spec maps a fact key to extraction patterns. For example, save this as `facts-spec.json` and pass `--spec facts-spec.json --require settling_time`.
+`--input PDF_OR_TXT [--part ID] [--require KEY,KEY] [--spec JSON] [--strict] [--out REPORT]` accepts PDFs and cached text with form-feed page breaks. Run `--example-spec` to print a custom `--spec` template (remove `"_example_template"` before passing `--spec`):
 
 ```json
 {
+  "_example_template": true,
   "settling_time": {
     "description": "Output settling time",
     "patterns": ["settling\\s+time"],
@@ -50,17 +55,17 @@ pcb-python "$S/extract_datasheet_facts.py" --input datasheet.pdf \
 }
 ```
 
-Built-in keys are `abs_max_ratings`, `operating_conditions`, `logic_thresholds`, `timing_slew_limits`, `power_sequencing_reset`, `pin_configuration`, and `thermal_resistance`. The default requires every built-in and custom fact.
+Built-in keys are `abs_max_ratings`, `operating_conditions`, `logic_thresholds`, `timing_slew_limits`, `power_sequencing_reset`, `pin_configuration`, and `thermal_resistance`. Omitting `--require` requires every built-in and custom fact; scope `--require` by part class (for example `pin_configuration,abs_max_ratings,thermal_resistance` for regulators/ICs, or `abs_max_ratings` for passives/connectors).
 
-For PDFs the extractor tries plain Poppler text, then retries with `pdftotext -layout` when facts are missing or partial. A fact’s `source_type` identifies the extraction used for its citations. Line numbers are global within that extraction, and page numbers start at 1. Pin verification requires structured evidence on at least two matching lines and at least two distinct pin numbers. Footer lines and bare headings cannot establish a built-in fact.
+For PDFs the extractor tries plain Poppler text, then retries with `pdftotext -layout` when facts are missing or partial. A fact’s `source_type` identifies the extraction used for its citations. Line numbers are global within that extraction, and page numbers start at 1. Pin verification requires structured evidence on at least two matching lines and at least two distinct pin numbers; name-first rows, multi-column rows, and single-character pin names require a pin-table section heading (`Pin Configuration`, `Pin Functions`, `Pin Description`, `Pinout`) and reject footer/prose metadata. `abs_max_ratings` requires `Absolute Maximum` section context and rejects `Recommended Operating Conditions` or `typ` rows. Footer lines and bare headings cannot establish a built-in fact.
 
 ## Reading report JSON
 
-Both CLI reports include `status` (string), `exit_code` (integer), `tool_sha256` (full 64-character lowercase SHA-256 hex digest of the script bytes), `findings` (list), and `summary` (object). The fallback summary contains `finding_count`. `--out` writes the same report as stdout.
+Both CLI reports include `status` (string), `exit_code` (integer), `tool_sha256` (full 64-character lowercase SHA-256 hex digest of the script bytes), `spec_sha256` (when a JSON lock/spec file is provided), `findings` (list), and `summary` (object). The fallback summary contains `finding_count`. `--out` writes the same report as stdout.
 
 | Script | Additional result keys | Result interpretation |
 | --- | --- | --- |
-| Parts lock | `parts_checked`, `parts`, `violations`, `incomplete`, `warnings`, `violation_count`, `incomplete_count`, `warning_count` | `findings` includes violations and incomplete checks. Exit 0 passes, 3 flags a violation, and 4 indicates incomplete validation. Symbol packing can also exit 1 for missing tooling. |
-| Datasheet facts | `part`, `source`, `source_sha256`, `source_type`, `pages_indexed`, `required_facts`, `missing_required_facts`, `facts` | Each fact is `VERIFIED`, `PARTIAL`, or `CANNOT_VERIFY`. Each accepted match contains `page`, `line`, and `quote`. With `--strict`, any unresolved required fact exits 4. Read `status` even on exit 0 in advisory mode. Missing Poppler exits 1 for a PDF. |
+| Parts lock | `parts_checked`, `parts`, `violations`, `incomplete`, `warnings`, `violation_count`, `incomplete_count`, `warning_count`, `spec_sha256` | `findings` includes violations and incomplete checks. Exit 0 passes, 3 flags a violation, and 4 indicates incomplete validation (including `EXAMPLE_SPEC_UNMODIFIED`). Symbol packing can also exit 1 for missing tooling. |
+| Datasheet facts | `part`, `source`, `source_sha256`, `source_type`, `pages_indexed`, `required_facts`, `missing_required_facts`, `facts`, `spec_sha256` (when `--spec` used) | Each fact is `VERIFIED`, `PARTIAL`, or `CANNOT_VERIFY`. Each accepted match contains `page`, `line`, and `quote`. With `--strict`, any unresolved required fact exits 4. Read `status` even on exit 0 in advisory mode. Missing Poppler exits 1 for a PDF. |
 
 Early failures may include `error` or `reason` before analysis-specific keys are available.

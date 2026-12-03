@@ -30,6 +30,7 @@ from typing import Any
 
 
 EXAMPLE_SPEC = r"""{
+  "_example_template": true,
   "rail_name": "VDD",
   "v_nom_v": 3.3,
   "f_max_hz": 1000000,
@@ -42,6 +43,24 @@ EXAMPLE_SPEC = r"""{
     "max_droop_v": 0.1
   }
 }"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
+
+
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
 
 
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
@@ -166,6 +185,8 @@ def _check_band_coverage(bands: list[dict[str, float]], f_min: float, f_max: flo
 def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(spec, dict):
         return None, "PDN spec must be a JSON object."
+    if _has_example_template_flag(spec):
+        return None, "EXAMPLE_SPEC_UNMODIFIED: Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'."
 
     err_k = _check_unknown_keys(spec, ALLOWED_TOP_KEYS, "spec")
     if err_k:
@@ -505,11 +526,15 @@ def run_pdn_gate(
     # Validate spec BEFORE tool check so invalid inputs always return EXIT_INCOMPLETE (4)
     cfg, err = validate_spec(spec)
     if err or cfg is None:
-        return EXIT_INCOMPLETE, {
+        rep: dict[str, Any] = {
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_INCOMPLETE,
             "error": err,
         }
+        if err and "EXAMPLE_SPEC_UNMODIFIED" in err:
+            rep["reason"] = "EXAMPLE_SPEC_UNMODIFIED"
+            rep["code"] = "EXAMPLE_SPEC_UNMODIFIED"
+        return EXIT_INCOMPLETE, rep
 
     ng = find_ngspice(ngspice_bin)
     if not ng:
@@ -806,11 +831,11 @@ def run_pdn_gate(
         return exit_code, report
 
 
-def run_self_test(ngspice_bin: str | None = None) -> int:
+def run_self_test(ngspice_bin: str | None = None, out: Path | None = None) -> int:
     try:
         ng = find_ngspice(ngspice_bin)
         if not ng:
-            print(_report_json({"self_test": "TOOL_MISSING", "exit_code": EXIT_TOOL_MISSING}, EXIT_TOOL_MISSING))
+            _emit_report({"self_test": "TOOL_MISSING", "exit_code": EXIT_TOOL_MISSING}, EXIT_TOOL_MISSING, out)
             return EXIT_TOOL_MISSING
 
         # Case 1: Well-decoupled 3.3V PDN -> PASS (0)
@@ -915,6 +940,7 @@ def run_self_test(ngspice_bin: str | None = None) -> int:
         rc5, _ = run_pdn_gate(neg_over_spec, ngspice_bin=ng)
         rc6, _ = run_pdn_gate(gap_band_spec, ngspice_bin=ng)
         rc7, r7 = run_pdn_gate(sharp_peak_spec, ngspice_bin=ng)
+        rc8, r8 = run_pdn_gate(json.loads(EXAMPLE_SPEC), ngspice_bin=ng)
 
         sharp_z = (r7.get("ac_impedance") or {}).get("z_max_ohm") or 0.0
         ok = (
@@ -926,8 +952,10 @@ def run_self_test(ngspice_bin: str | None = None) -> int:
             and rc6 == EXIT_INCOMPLETE
             and rc7 == EXIT_VIOLATION
             and sharp_z > 0.28
+            and rc8 == EXIT_INCOMPLETE
+            and r8.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
         )
-        out = {
+        out_rep = {
             "self_test": "PASS" if ok else "FAIL",
             "cases": {
                 "healthy_pdn": {"expected_rc": EXIT_PASS, "actual_rc": rc1, "z_max_ohm": r1.get("ac_impedance", {}).get("z_max_ohm"), "droop_mv": r1.get("transient_load_step", {}).get("max_droop_mv")},
@@ -937,22 +965,24 @@ def run_self_test(ngspice_bin: str | None = None) -> int:
                 "negative_overshoot_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc5},
                 "band_gap_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc6},
                 "sharp_antiresonance_captured": {"expected_rc": EXIT_VIOLATION, "actual_rc": rc7, "z_max_ohm": sharp_z, "f_at_z_max_hz": r7.get("ac_impedance", {}).get("f_at_z_max_hz")},
+                "example_spec_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc8, "reason": r8.get("reason")},
             },
         }
-        print(_report_json(out, EXIT_PASS if ok else EXIT_INCOMPLETE))
+        _emit_report(out_rep, EXIT_PASS if ok else EXIT_INCOMPLETE, out)
         return EXIT_PASS if ok else EXIT_INCOMPLETE
     except Exception as exc:
-        print(_report_json({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))
+        _emit_report({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE, out)
         return EXIT_INCOMPLETE
 
 
 def main() -> int:
     try:
-        ap = argparse.ArgumentParser(description="ngspice PDN AC impedance & load-step transient gate (v5.1).")
+        ap = argparse.ArgumentParser(description="ngspice PDN AC impedance & load-step transient gate (v6.1).")
         ap.add_argument("--spec", type=Path, help="Path to pdn_spec.json")
         ap.add_argument("--plot", type=Path, default=None, help="Optional PNG output path for AC + transient plot")
         ap.add_argument("--ngspice", default=None, help="Explicit ngspice binary path")
         ap.add_argument("--timeout", type=int, default=120, help="Per-run ngspice timeout in seconds")
+        ap.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
         ap.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
         ap.add_argument("--self-test", action="store_true", help="Run live ngspice self-tests (PASS/VIOLATION/INCOMPLETE)")
         args = ap.parse_args()
@@ -962,20 +992,23 @@ def main() -> int:
             return 0
 
         if args.self_test:
-            return run_self_test(args.ngspice)
+            return run_self_test(args.ngspice, args.out)
 
         if not args.spec or not args.spec.is_file():
-            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}, EXIT_INCOMPLETE))
+            _emit_report({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}, EXIT_INCOMPLETE, args.out)
             return EXIT_INCOMPLETE
 
         try:
-            spec = json.loads(args.spec.read_text(encoding="utf-8"))
+            spec_raw = args.spec.read_bytes()
+            spec_sha256 = hashlib.sha256(spec_raw).hexdigest()
+            spec = json.loads(spec_raw.decode("utf-8"))
         except Exception as exc:
-            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}, EXIT_INCOMPLETE))
+            _emit_report({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}, EXIT_INCOMPLETE, args.out)
             return EXIT_INCOMPLETE
 
         rc, report = run_pdn_gate(spec, ngspice_bin=args.ngspice, plot_path=args.plot, timeout_s=args.timeout)
-        print(_report_json(report, rc))
+        report["spec_sha256"] = spec_sha256
+        _emit_report(report, rc, args.out)
         return rc
     except Exception as exc:
         print(_report_json({"status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))

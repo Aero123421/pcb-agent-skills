@@ -2,62 +2,208 @@
 
 ## Minute-1 pre-placement workflow
 
-Run from the repository root with an enclosure registered to the board datum and an intent in the same KiCad XY frame. Coordinates and lengths are in millimetres.
+Run with an enclosure registered to the board datum and an intent in the same KiCad XY frame. Coordinates and lengths are in millimetres.
 
 ```sh
-mcad-python skills/pcb-floorplan/scripts/mcad_fit_gate.py --enclosure-step enc.step --board-bounds-mm 0,0,65,45 --export-height-keepouts keepouts.json --out mcad-report.json
-pcb-python skills/pcb-floorplan/scripts/unsat_check.py --input intent.json --height-keepouts keepouts.json --out placement-report.json
+mcad-python skills/pcb-floorplan/scripts/mcad_fit_gate.py \
+  --enclosure-step enc.step --board-bounds-mm 0,0,65,45 \
+  --export-height-keepouts keepouts.json --out mcad-report.json
+pcb-python skills/pcb-floorplan/scripts/unsat_check.py \
+  --input intent.json --height-keepouts keepouts.json --out placement-report.json
 ```
 
-Each CLI prints one JSON report with `tool_sha256` (the SHA-256 of the script bytes). The three spec readers also accept `--example-spec` to print an input document. Exit 0 means the requested check passed, 3 means a design constraint failed, and 4 means validation was incomplete. Missing OCCT or OR-Tools returns 1.
+Each CLI prints one JSON report with `tool_sha256` (the SHA-256 of the script bytes), `exit_code`, `findings` (array of `{code, severity, message}` objects, empty `[]` on clean pass), and `spec_sha256` (when a JSON spec is supplied).
+
+The three spec-reading gates (`mcad_fit_gate.py`, `unsat_check.py`, `thermal_green2d.py`) support `--example-spec` to print a starter template marked `"_example_template": true`. **Never pipe `--example-spec` directly into `--spec` or `--input`:** all gates fail closed with exit 4 (`EXAMPLE_SPEC_UNMODIFIED`) until you customize the file for your board and remove `"_example_template"`.
+
+Exit `0` means the requested operation succeeded (or fit passed), `3` means a design constraint failed, and `4` means validation was incomplete. Missing OCCT or OR-Tools returns `1`.
 
 ## mcad_fit_gate.py
 
-`--spec mcad_spec.json` is optional. The empty object uses the same defaults as this example.
+`--spec mcad_spec.json` is optional. All supported keys are shown below (edit values for your project and omit unused optional blocks):
 
 ```json
-{"board_thickness_mm":1.6,"min_clearance_mm":0.5}
+{
+  "board_thickness_mm": 1.6,
+  "top_z_mm": 1.6,
+  "bottom_z_mm": 0.0,
+  "min_clearance_mm": 0.5,
+  "board_bounds_mm": [0.0, 0.0, 65.0, 45.0],
+  "tolerances": {
+    "dim_tol_mm": 0.1,
+    "place_tol_mm": 0.05,
+    "reg_tol_mm": 0.05
+  },
+  "registration": {
+    "translation_mm": [0.0, 0.0, 0.0],
+    "rotation_deg": [0.0, 0.0, 0.0],
+    "direction": "enclosure_to_board"
+  },
+  "height_keepout_slabs_mm": [2.0, 4.0, 6.0, 8.0, 10.0, 15.0],
+  "bottom_height_keepout_slabs_mm": [2.0, 5.0],
+  "expected_critical_refs": ["J1", "U1"],
+  "expected_refs": ["C1"],
+  "allowed_contact_refs": [],
+  "exclude_pcb_substrate_from_clearance": false,
+  "ref_clearance_overrides_mm": {
+    "J1": 0.2
+  },
+  "access_envelopes": [
+    {
+      "name": "usb_plug_corridor",
+      "shape": "box",
+      "origin_mm": [0.0, -25.0, 1.6],
+      "size_mm": [8.0, 10.0, 4.0],
+      "sweep_vec_mm": [-12.0, 0.0, 0.0],
+      "exclude_refs": ["J1"],
+      "min_clearance_mm": 0.2,
+      "check_enclosure": true
+    },
+    {
+      "name": "screw_driver_access",
+      "shape": "cylinder",
+      "origin_mm": [5.0, -5.0, 1.6],
+      "axis": [0.0, 0.0, 1.0],
+      "radius_mm": 2.5,
+      "length_mm": 10.0,
+      "sweep_vec_mm": [0.0, 0.0, 20.0],
+      "exclude_refs": [],
+      "min_clearance_mm": 0.2,
+      "check_enclosure": true
+    }
+  ]
+}
 ```
 
-The enclosure-only report contains `status`, `exit_code`, `mode` (`enclosure_height_keepouts_only`), `enclosure_step`, `enclosure_parts_count`, `height_keepouts` and `tool_sha256`. The summary under `height_keepouts` contains `exported_path`, `regions_count` and `unsat_rects_count`.
+### Coordinate frame & registration
 
-The separate export uses `schema: mcad_height_keepouts.v1` and `xy_frame: kicad_board_mm`. Its keys include `top_z_mm`, `bottom_z_mm`, `clearance_mm`, `total_tolerance_mm`, `xy_inflation_mm`, `height_keepout_regions`, `keepouts` and `unsat_keepout_rects` (the same rectangles). Enclosure-only export also records `board_bounds_mm` (null or [xmin, ymin, xmax, ymax]) and `curve_deflection_mm`. Each region has `id`, `side` (`Top` or `Bot`), `max_height_mm`, `forbids_height_gt_mm`, `z_slab_mm`, `xy_inflation_mm`, `bbox_mm`, `area_mm2`, `polygon_mm` (open exterior ring) and `holes_mm` (open interior rings). Each point is [X, Y].
+KiCad PCB coordinates have `+Y` pointing downward, whereas STEP 3D models exported by KiCad use `Y_step = -Y_kicad` (`+Z` upward, top copper at `top_z_mm = board_thickness_mm`, bottom copper at `bottom_z_mm = 0.0`).
+- `--board-bounds-mm xmin,ymin,xmax,ymax` and `board_bounds_mm` are in **KiCad XY (`kicad_board_mm`)**. For example, an enclosure whose STEP cavity spans `X=[0, 40], Y_step=[0, 40]` maps to KiCad `X=[0, 40], Y_kicad=[-40, 0]`, so pass `--board-bounds-mm 0,-40,40,0` (or shift the enclosure with `registration.translation_mm` in STEP coordinates).
+- `registration` maps the enclosure STEP into the board STEP frame (`direction: "enclosure_to_board"`, default) or inverts a board-to-enclosure transform (`direction: "board_to_enclosure"`). Rotation can be specified via `rotation_deg: [rx, ry, rz]` (intrinsic ZYX Euler degrees), `axis_angle: {"axis": [ax, ay, az], "angle_deg": deg}`, or an explicit orthonormal `matrix_4x4` with `det(R) = +1` (mirror/scale matrices fail with exit 4).
+- `access_envelopes[]` coordinates (`origin_mm` or `center_mm`, `axis`, `sweep_vec_mm`) are in the **board STEP 3D frame**.
+- `tolerances` (`dim_tol_mm`, `place_tol_mm`, `reg_tol_mm`) sum to `total_tolerance_mm`, which reduces available Z headroom and increases XY inflation.
 
-Top headroom is the lowest obstacle Z minus the top datum. Bottom headroom is the bottom datum minus the highest obstacle Z. Both subtract clearance and the tolerance stack. Straight-edged planar footprints retain their boundaries, including holes. Curves use a 0.05 mm deflection guard. A slope uses its closest Z in each slab. Axis-aligned rectangles exactly cover orthogonal regions and conservatively cover oblique boundaries.
+### Enclosure-only height keepout mode (no `--board-step`)
 
-Full fit takes `--board-step` and `--enclosure-step`. Its report includes `status`, `exit_code`, `tool_sha256`, `board_step`, `enclosure_step`, `min_clearance_mm`, `tolerances_mm`, `registration_det_r`, `board_occurrences_count`, `board_unique_refs_count`, `board_refs`, `enclosure_parts_count`, `model_coverage`, `pairs_tested_exact`, `envelopes_audited`, `min_distance_mm`, `min_margin_mm`, `closest_pair`, `height_keepouts`, `incomplete_reasons_count`, `incomplete_reasons`, `violation_count` and `violations`. An incomplete audit may include `code` or `error`.
+- Returns `status: "EXPORTED_NOT_A_FIT_CHECK"` with exit `0` — **never `"PASS"`** — to prevent mistaking a keepout export for a 3D fit check.
+- **Requires** `--board-bounds-mm` (or `board_bounds_mm` in `--spec`); missing bounds fail closed with exit `4` (`MCAD_BOARD_BOUNDS_REQUIRED`).
+- Fails closed with exit `4` (`MCAD_ENCLOSURE_ONLY_UNSUPPORTED_ARGS`) if `--pcb` or fit-only spec keys (`expected_critical_refs`, `expected_refs`, `access_envelopes`) are passed without `--board-step`.
+- Fails closed with exit `4` if the enclosure XY footprint has 0 overlap with `board_bounds_mm` (`MCAD_ENCLOSURE_BOARD_BOUNDS_DISJOINT`) or if `regions_count == 0` (`MCAD_EMPTY_HEIGHT_KEEPOUTS`).
+- Report keys: `status`, `exit_code`, `mode` (`enclosure_height_keepouts_only`), `enclosure_step`, `enclosure_sha256`, `spec_sha256`, `enclosure_parts_count`, `board_bounds_mm`, `height_keepouts` (`exported_path`, `regions_count`, `unsat_rects_count`, `xy_inflation_mm`, `board_bounds_mm`, `enclosure_xy_overlap_ratio`, `enclosure_sha256`), `findings`, and `tool_sha256`.
+
+### Exported `keepouts.json` (`mcad_height_keepouts.v1`)
+
+Both enclosure-only and full modes conservatively inflate XY keepout polygons outward by `xy_inflation_mm = clearance_mm + total_tolerance_mm + curve_deflection_mm` using mitre joins (`join_style=2`) to preserve crisp orthogonal edges while guaranteeing clearance to enclosure ribs, walls, and bosses.
+
+Keys in `keepouts.json`: `schema` (`mcad_height_keepouts.v1`), `xy_frame` (`kicad_board_mm`), `enclosure_sha256`, `tool_sha256`, `spec_sha256`, `board_bounds_mm`, `enclosure_xy_overlap_area_mm2`, `enclosure_xy_overlap_ratio`, `top_z_mm`, `bottom_z_mm`, `clearance_mm`, `total_tolerance_mm`, `curve_deflection_mm`, `xy_inflation_mm`, `height_keepout_regions`, `keepouts`, and `unsat_keepout_rects`. Each region has `id`, `side` (`Top` or `Bot`), `max_height_mm`, `forbids_height_gt_mm`, `z_slab_mm`, `xy_inflation_mm`, `bbox_mm`, `area_mm2`, `polygon_mm`, and `holes_mm`.
+
+### Full 3D fit mode (`--board-step` + `--enclosure-step`)
+
+Report keys: `status`, `exit_code`, `tool_sha256`, `spec_sha256`, `enclosure_sha256`, `board_step`, `enclosure_step`, `min_clearance_mm`, `tolerances_mm`, `registration_det_r`, `board_occurrences_count`, `board_unique_refs_count`, `board_refs`, `enclosure_parts_count`, `model_coverage`, `pairs_tested_exact`, `envelopes_audited`, `min_distance_mm`, `min_margin_mm`, `closest_pair`, `height_keepouts`, `incomplete_reasons_count`, `incomplete_reasons`, `violation_count`, `violations`, and `findings`.
 
 ## unsat_check.py
 
-`--input intent.json` takes a board and at least one component.
+`--input intent.json` requires a board and at least one component:
 
 ```json
-{"board":{"width_mm":65,"height_mm":45},"components":[{"ref":"U1","width_mm":4,"depth_mm":3,"height_mm":1.2,"layer":"F.Cu"}]}
+{
+  "board": {
+    "width_mm": 65.0,
+    "height_mm": 45.0,
+    "origin_x_mm": 0.0,
+    "origin_y_mm": 0.0,
+    "edge_keepout_mm": 0.5
+  },
+  "default_clearance_mm": 0.5,
+  "components": [
+    {
+      "ref": "U1",
+      "width_mm": 6.0,
+      "depth_mm": 6.0,
+      "mount_height_mm": 1.2,
+      "layer": "F.Cu",
+      "pin_count": 48,
+      "signal_pin_count": 36,
+      "pitch_mm": 0.4
+    }
+  ]
+}
 ```
 
-`width_mm` and `depth_mm` describe the footprint in its unrotated XY frame. Legacy components without `depth_mm` use `height_mm` as footprint Y. With `--height-keepouts`, a supplied `height_mm` also gives mounted Z height. Supply `depth_mm` when Y and Z differ. Omitting mounted height skips that component's height check. `layer` defaults to `F.Cu`. The `side` alias accepts `F.Cu`, `B.Cu`, `top` or `bottom`. Fixed centres use `fixed: true`, `x_mm` and `y_mm`. A board with a translated origin uses `origin_x_mm` and `origin_y_mm`.
+### Component geometry & mounted Z height (`mount_height_mm`)
 
-A top-side rib needs the following rectangle fields.
+- `width_mm` and `depth_mm` define the unrotated XY footprint rectangle in mm.
+- `mount_height_mm` defines the vertical Z height above the PCB mounting surface in mm.
+- When `--height-keepouts` is provided:
+  - `mount_height_mm` is used whenever present.
+  - If a component provides legacy `height_mm` **without** `depth_mm`, the gate fails closed with exit `4` (`AMBIGUOUS_LEGACY_HEIGHT_MM`) so footprint Y dimensions are never confused with Z height. Specify explicit `mount_height_mm` (or both `depth_mm` and `mount_height_mm`).
+  - If a component specifies `depth_mm` and omits `mount_height_mm` (and `height_mm`), its ref is listed in `height_unchecked_refs` with a `HEIGHT_UNCHECKED_COMPONENT` warning finding.
+  - `keepouts.json` must contain a non-empty `keepouts` array (`exit 4` on empty) and, if `board_bounds_mm` is present, it must match `intent.json`'s `[origin_x_mm, origin_y_mm, origin_x_mm + width_mm, origin_y_mm + height_mm]` within `0.01 mm` (`exit 4 HEIGHT_KEEPOUTS_BOUNDS_MISMATCH`).
+- `layer` defaults to `F.Cu` (`side` alias accepts `F.Cu`, `B.Cu`, `top`, `bottom`).
+- Fixed parts (`fixed: true`, `x_mm`, `y_mm`) are checked in **exact unrounded floating point** before CP-SAT (sub-grid overlaps fail `UNSAT` even on a `0.1 mm` grid), conservatively expanded outward (`floor`/`ceil`) inside CP-SAT, preserved at exact unrounded coordinates in output poses, and **never moved** during `--apply-pcb`.
+- Optional fine-pitch metadata (`pin_count`, `signal_pin_count`, `pitch_mm`, `escape_ring_mm`) enables the escape-ring routing capacity gate; when no components declare pin counts, `escape_ring_capacity.status` reports `"NOT_RUN"`.
+
+A standalone top-side height keepout rectangle has these fields:
 
 ```json
-{"keepouts":[{"id":"rib","layers":["F.Cu"],"x_min_mm":10,"y_min_mm":5,"width_mm":4,"height_mm":20,"max_height_mm":2.5}]}
+{
+  "schema": "mcad_height_keepouts.v1",
+  "xy_frame": "kicad_board_mm",
+  "keepouts": [
+    {
+      "id": "rib",
+      "layers": ["F.Cu"],
+      "x_min_mm": 10.0,
+      "y_min_mm": 5.0,
+      "width_mm": 4.0,
+      "height_mm": 20.0,
+      "max_height_mm": 2.5
+    }
+  ]
+}
 ```
 
-The export also supplies `region_id`, `side`, `x`, `y`, `w`, `h`, `x0`, `y0`, `x1` and `y1`. Only a component strictly taller than the limit on its mounting side must clear the rectangle. Ordinary intent `keepouts` remain unconditional.
-
-Solver reports include `status`, `solver`, `tool_sha256`, `grid_mm_used` and `grid_refinement_attempts` (ordered objects containing `grid_mm` and `status`). Solved models include `grid_mm`, `wall_time_s` and `density`. SAT supplies `placements` and `poses`. Geometric UNSAT supplies `sufficient_conflict_core` and `conflict_core`. Optional gates add `cutline_capacity` or `escape_ring_capacity`. Pose export and PCB apply add `exported_poses_path` and `pcb_apply`. Input failures can return just a status, error and hash.
-
-Geometric UNSAT retries at 0.05 and 0.02 mm after the default 0.1 mm grid. An explicit `--grid-mm` locks the grid unless `--auto-refine-grid` or `--min-grid-mm` enables retries. `--no-auto-refine-grid` disables retries. `--timeout` is the feasibility time budget per attempt.
+Solver reports include `status`, `exit_code`, `solver`, `tool_sha256`, `spec_sha256`, `keepouts_sha256`, `findings`, `height_unchecked_refs`, `escape_ring_capacity`, `grid_mm_used`, and `grid_refinement_attempts`. Solved models add `grid_mm`, `wall_time_s`, `density`, and on SAT `placements` and `poses` (or on UNSAT `sufficient_conflict_core` and `conflict_core`). Geometric UNSAT on movable parts retries at `0.05` and `0.02 mm` after the default `0.1 mm` grid unless `--grid-mm` locks the grid or `--no-auto-refine-grid` is passed.
 
 ## thermal_green2d.py
 
-`--input thermal_spec.json` requires positive board dimensions and at least one source. Total source power must be positive.
+`--input thermal_spec.json` requires positive board dimensions and at least one source with positive total power. Set `board.origin_x_mm` and `board.origin_y_mm` (default `0.0`) when passing KiCad absolute board coordinates (for example `(100, 100)`):
 
 ```json
-{"board":{"width_mm":65,"height_mm":45},"sources":[{"x_mm":10,"y_mm":10,"power_w":0.1}]}
+{
+  "board": {
+    "width_mm": 65.0,
+    "height_mm": 45.0,
+    "origin_x_mm": 100.0,
+    "origin_y_mm": 100.0,
+    "thickness_mm": 1.6,
+    "layers": 4,
+    "h_top_W_m2K": 10.0,
+    "h_bot_W_m2K": 8.0,
+    "t_ambient_c": 25.0,
+    "max_board_temp_c": 85.0,
+    "cooling": {
+      "mode": "natural",
+      "justification": "sealed enclosure natural convection"
+    }
+  },
+  "sources": [
+    {
+      "ref": "U1",
+      "x_mm": 115.0,
+      "y_mm": 120.0,
+      "width_mm": 4.0,
+      "height_mm": 4.0,
+      "power_w": 0.5,
+      "max_temp_c": 85.0
+    }
+  ]
+}
 ```
 
-The result contains `status`, `tool_sha256`, `findings`, `model_scope`, `k0_backend`, `warnings`, `board_model`, `peak_temp_c`, `components` and `top_hotspots`. `--out report.json` mirrors stdout. Findings in thermal, DFM and silk reports are objects with `code`, `severity` (`error` or `warning`) and `message`. Validation errors also carry `error`.
+Optional board stackup overrides: `board.copper_layers` (`[{"thickness_um": 35.0, "coverage": 0.85}, ...]`) or `board.k_eff_W_mK`. `--strict-cooling` rejects `h_top_W_m2K > 25` or `h_bot_W_m2K > 25` with exit `4` unless `board.cooling` declares `mode` in `forced_air | heatsink | conduction_chassis` with a non-empty `justification`.
+
+The report estimates **2D board-surface temperatures** (`model_scope: "2d_board_surface_estimate_not_tj"`, NOT semiconductor junction temperature $T_j$). Output keys: `status`, `exit_code`, `tool_sha256`, `spec_sha256`, `findings`, `model_scope`, `k0_backend`, `warnings`, `board_model` (including `origin_x_mm`, `origin_y_mm`), `peak_temp_c`, `components`, and `top_hotspots`.
 
 ## placement_dfm_gate.py
 

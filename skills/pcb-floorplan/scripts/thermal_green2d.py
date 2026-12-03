@@ -71,9 +71,21 @@ def _get_k0() -> tuple[Callable[[float], float], str]:
 
 
 def _finite_pos(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
     try:
         f = float(val)
         return f if (math.isfinite(f) and f > 0.0) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _finite_any(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
 
@@ -162,20 +174,34 @@ def evaluate_thermal(
     strict_cooling: bool = False,
     layers_override: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    if not isinstance(spec, dict) or not isinstance(spec.get("board"), dict):
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Spec must be a JSON object with 'board'."}
+    if not isinstance(spec, dict):
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Spec must be a JSON object with 'board'."}
+    if spec.get("_example_template"):
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
+            "code": "EXAMPLE_SPEC_UNMODIFIED",
+            "error": (
+                "Refused to run with unmodified --example-spec template (_example_template: true). "
+                "Edit the thermal spec for your project and remove '_example_template'."
+            ),
+        }
+    if not isinstance(spec.get("board"), dict):
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Spec must be a JSON object with 'board'."}
 
     sources_raw = spec.get("sources")
     if not isinstance(sources_raw, list) or len(sources_raw) == 0:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
             "error": "sources list is empty; refusing ambient-only fake PASS.",
         }
 
     image_order = spec.get("image_order", 3)
-    if not isinstance(image_order, int) or image_order < 0 or image_order > 12:
+    if isinstance(image_order, bool) or not isinstance(image_order, int) or image_order < 0 or image_order > 12:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
             "error": f"image_order must be an integer in [0, 12], got {image_order!r}.",
         }
 
@@ -183,13 +209,22 @@ def evaluate_thermal(
     board = spec["board"]
     lx_mm = _finite_pos(board.get("width_mm"))
     ly_mm = _finite_pos(board.get("height_mm"))
+    ox_mm = _finite_any(board.get("origin_x_mm", 0.0))
+    oy_mm = _finite_any(board.get("origin_y_mm", 0.0))
     t_mm = _finite_pos(board.get("thickness_mm", 1.6))
     h_top = _finite_pos(board.get("h_top_W_m2K", 10.0))
     h_bot = _finite_pos(board.get("h_bot_W_m2K", 8.0))
     if None in (lx_mm, ly_mm, t_mm, h_top, h_bot):
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
             "error": "Board dimensions, thickness, h_top_W_m2K, and h_bot_W_m2K must be finite positive numbers.",
+        }
+    if ox_mm is None or oy_mm is None:
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
+            "error": "board.origin_x_mm and board.origin_y_mm must be finite numbers.",
         }
     assert lx_mm and ly_mm and t_mm and h_top and h_bot
 
@@ -197,12 +232,12 @@ def evaluate_thermal(
     try:
         k_eff, stackup_meta = compute_k_eff_with_meta(board, layers_override=layers_override)
     except Exception as exc:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid copper stackup: {exc}"}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid copper stackup: {exc}"}
     h_total = h_top + h_bot
     t_amb = float(board.get("t_ambient_c", 25.0))
     max_board_temp = float(board.get("max_board_temp_c", 85.0))
     if not (math.isfinite(k_eff) and k_eff > 0 and math.isfinite(t_amb) and math.isfinite(max_board_temp)):
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Non-finite k_eff or temperature limits."}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Non-finite k_eff or temperature limits."}
 
     warnings: list[str] = []
     cooling = board.get("cooling") or {}
@@ -217,7 +252,7 @@ def evaluate_thermal(
         )
         warnings.append(msg)
         if strict_cooling:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": msg, "warnings": warnings}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": msg, "warnings": warnings}
 
     m = math.sqrt(h_total / (k_eff * t_m))
     prefactor_base = 1.0 / (2.0 * math.pi * k_eff * t_m)
@@ -226,7 +261,7 @@ def evaluate_thermal(
     total_power = 0.0
     for idx, s in enumerate(sources_raw):
         if not isinstance(s, dict):
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Source at index {idx} is not an object."}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Source at index {idx} is not an object."}
         try:
             p_w = float(s.get("power_w", -1.0))
             x_mm_v = float(s["x_mm"])
@@ -244,20 +279,30 @@ def evaluate_thermal(
                     raise ValueError(f"Invalid source width/height=({w_mm_v}, {h_mm_v})")
                 r0_m = max(math.sqrt(max((w_mm_v * 1e-3) * (h_mm_v * 1e-3), 1e-8) / math.pi), 0.25e-3)
         except Exception as exc:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid source {s.get('ref', idx)}: {exc}"}
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid source {s.get('ref', idx)}: {exc}"}
         if not (math.isfinite(p_w) and p_w >= 0.0 and math.isfinite(x_mm_v) and math.isfinite(y_mm_v) and math.isfinite(max_t_v)):
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Non-finite parameter on source {s.get('ref', idx)}"}
-        if x_mm_v < 0.0 or x_mm_v > lx_mm or y_mm_v < 0.0 or y_mm_v > ly_mm:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Non-finite parameter on source {s.get('ref', idx)}"}
+        x_local_mm = x_mm_v - ox_mm
+        y_local_mm = y_mm_v - oy_mm
+        if x_local_mm < -1e-9 or x_local_mm > lx_mm + 1e-9 or y_local_mm < -1e-9 or y_local_mm > ly_mm + 1e-9:
             return EXIT_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
-                "error": f"Source {s.get('ref', idx)} at ({x_mm_v}, {y_mm_v}) is outside board bounds [0..{lx_mm}] x [0..{ly_mm}].",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": (
+                    f"Source {s.get('ref', idx)} at ({x_mm_v}, {y_mm_v}) is outside board bounds "
+                    f"[{ox_mm}..{ox_mm + lx_mm}] x [{oy_mm}..{oy_mm + ly_mm}]."
+                ),
             }
+        x_local_mm = min(max(x_local_mm, 0.0), lx_mm)
+        y_local_mm = min(max(y_local_mm, 0.0), ly_mm)
         total_power += p_w
-        x_m = x_mm_v * 1e-3
-        y_m = y_mm_v * 1e-3
+        x_m = x_local_mm * 1e-3
+        y_m = y_local_mm * 1e-3
         sources.append(
             {
                 "ref": str(s.get("ref", f"SRC_{idx}")),
+                "x_mm_orig": x_mm_v,
+                "y_mm_orig": y_mm_v,
                 "x_m": x_m,
                 "y_m": y_m,
                 "r0_m": r0_m,
@@ -271,6 +316,7 @@ def evaluate_thermal(
     if total_power <= 0.0:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
             "error": "Total dissipated power across all sources is 0 W; refusing zero-power fake PASS.",
         }
 
@@ -303,8 +349,8 @@ def evaluate_thermal(
         comp_results.append(
             {
                 "ref": src["ref"],
-                "x_mm": round(src["x_m"] * 1e3, 3),
-                "y_mm": round(src["y_m"] * 1e3, 3),
+                "x_mm": round(src["x_mm_orig"], 3),
+                "y_mm": round(src["y_mm_orig"], 3),
                 "power_w": src["power_w"],
                 "self_delta_t_c": round(self_dt, 3),
                 "coupling_delta_t_c": round(coupling_dt, 3),
@@ -325,7 +371,7 @@ def evaluate_thermal(
         for iy in range(ny):
             gy = ly * iy / (ny - 1)
             dt = sum(delta_t_from_source(s, gx, gy) for s in sources)
-            grid_samples.append((t_amb + dt, dt, gx * 1e3, gy * 1e3))
+            grid_samples.append((t_amb + dt, dt, ox_mm + gx * 1e3, oy_mm + gy * 1e3))
 
     grid_samples.sort(key=lambda item: item[0], reverse=True)
     top_hotspots = [
@@ -341,12 +387,15 @@ def evaluate_thermal(
     rc = EXIT_VIOLATION if any_violation else EXIT_PASS
     return rc, {
         "status": "THERMAL_LIMIT_EXCEEDED" if any_violation else "PASS",
+        "exit_code": rc,
         "model_scope": "2d_board_surface_estimate_not_tj",
         "k0_backend": k0_backend,
         "warnings": warnings,
         "board_model": {
             "width_mm": round(lx_mm, 2),
             "height_mm": round(ly_mm, 2),
+            "origin_x_mm": round(ox_mm, 3),
+            "origin_y_mm": round(oy_mm, 3),
             "thickness_mm": round(t_mm, 3),
             "layers": stackup_meta.get("layers"),
             "stackup_source": stackup_meta.get("stackup_source"),
@@ -364,8 +413,20 @@ def evaluate_thermal(
     }
 
 
-def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+def _emit_report(
+    report: dict[str, Any],
+    out: Path | None,
+    *,
+    exit_code: int | None = None,
+    spec_sha256: str | None = None,
+) -> None:
     report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if exit_code is not None:
+        report["exit_code"] = exit_code
+    elif "exit_code" not in report:
+        report["exit_code"] = EXIT_PASS
+    if "spec_sha256" not in report:
+        report["spec_sha256"] = spec_sha256
     findings = [{"code": "UNBACKED_COOLING", "severity": "warning", "message": warning}
                 for warning in report.get("warnings", [])]
     for c in report.get("components", []):
@@ -376,7 +437,7 @@ def _emit_report(report: dict[str, Any], out: Path | None) -> None:
         findings.append({"code": "BOARD_TEMP_EXCEEDED", "severity": "error",
                          "message": f"Peak board temperature is {report['peak_temp_c']:g} °C."})
     if "error" in report:
-        findings.append({"code": report["status"], "severity": "error", "message": report["error"]})
+        findings.append({"code": report.get("code") or report["status"], "severity": "error", "message": report["error"]})
     report["findings"] = findings
     data = json.dumps(report, indent=2)
     if out is not None:
@@ -404,6 +465,30 @@ def run_self_test(out: Path | None = None) -> int:
     rc_crn, res_crn = evaluate_thermal(
         {"board": base_board, "sources": [{"ref": "U1", "x_mm": 3.0, "y_mm": 3.0, "width_mm": 4.0, "height_mm": 4.0, "power_w": 1.0}], "grid_nx": 9, "grid_ny": 7}
     )
+    # Translated KiCad board origin (100, 100) must produce identical physics to (0, 0)!
+    shifted_board = {**base_board, "origin_x_mm": 100.0, "origin_y_mm": 100.0}
+    rc_shift, res_shift = evaluate_thermal(
+        {"board": shifted_board, "sources": [{"ref": "U1", "x_mm": 130.0, "y_mm": 120.0, "width_mm": 4.0, "height_mm": 4.0, "power_w": 1.0}], "grid_nx": 9, "grid_ny": 7}
+    )
+    rc_shift_oob, _ = evaluate_thermal(
+        {"board": shifted_board, "sources": [{"ref": "U1", "x_mm": 30.0, "y_mm": 20.0, "power_w": 1.0}]}
+    )
+    # Unmodified --example-spec poison guard
+    rc_ex, out_ex = evaluate_thermal({
+        "_example_template": True,
+        "board": base_board,
+        "sources": [{"ref": "U1", "x_mm": 10.0, "y_mm": 10.0, "power_w": 0.1}],
+    })
+    origin_shift_ok = (
+        rc_shift == EXIT_PASS
+        and abs(res_shift["components"][0]["delta_t_c"] - res_ctr["components"][0]["delta_t_c"]) < 1e-6
+        and res_shift["components"][0]["x_mm"] == 130.0
+        and res_shift["components"][0]["y_mm"] == 120.0
+        and res_shift["board_model"]["origin_x_mm"] == 100.0
+        and res_shift["board_model"]["origin_y_mm"] == 100.0
+        and rc_shift_oob == EXIT_INCOMPLETE
+    )
+    example_guard_ok = rc_ex == EXIT_INCOMPLETE and out_ex.get("code") == "EXAMPLE_SPEC_UNMODIFIED"
     ok = (
         rc_empty == EXIT_INCOMPLETE
         and rc_neg_img == EXIT_INCOMPLETE
@@ -411,6 +496,8 @@ def run_self_test(out: Path | None = None) -> int:
         and len(out_high_h.get("warnings", [])) >= 1
         and rc_ctr == EXIT_PASS
         and res_crn["components"][0]["delta_t_c"] > res_ctr["components"][0]["delta_t_c"] * 1.15
+        and origin_shift_ok
+        and example_guard_ok
     )
     _emit_report(
         {
@@ -421,8 +508,11 @@ def run_self_test(out: Path | None = None) -> int:
             "corner_hotter_ratio": round(
                 res_crn["components"][0]["delta_t_c"] / res_ctr["components"][0]["delta_t_c"], 3
             ),
+            "origin_shift_invariance_ok": origin_shift_ok,
+            "example_spec_guard_ok": example_guard_ok,
         },
         out,
+        exit_code=EXIT_PASS if ok else EXIT_INCOMPLETE,
     )
     return 0 if ok else 1
 
@@ -440,22 +530,42 @@ def _parse_args() -> argparse.Namespace:
 
 def _main_inner(args: argparse.Namespace) -> int:
     if args.example_spec:
-        print(json.dumps({"board": {"width_mm": 65, "height_mm": 45},
-                          "sources": [{"ref": "U1", "x_mm": 10, "y_mm": 10, "power_w": 0.1}]}))
+        print(json.dumps({
+            "_example_template": True,
+            "board": {
+                "width_mm": 65.0,
+                "height_mm": 45.0,
+                "origin_x_mm": 0.0,
+                "origin_y_mm": 0.0,
+                "thickness_mm": 1.6,
+                "layers": 4,
+                "t_ambient_c": 25.0,
+                "max_board_temp_c": 85.0,
+            },
+            "sources": [{"ref": "U1", "x_mm": 10.0, "y_mm": 10.0, "width_mm": 4.0, "height_mm": 4.0, "power_w": 0.1}],
+        }))
         return EXIT_PASS
 
     if args.self_test:
         return run_self_test(args.out)
     if not args.input:
         raise ValueError("--input is required")
+    spec_sha256: str | None = None
     try:
-        spec = json.loads(args.input.read_text(encoding="utf-8"))
+        spec_bytes = args.input.read_bytes()
+        spec_sha256 = hashlib.sha256(spec_bytes).hexdigest()
+        spec = json.loads(spec_bytes.decode("utf-8"))
     except Exception as exc:
-        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read input JSON: {exc}"}, args.out)
+        _emit_report(
+            {"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read input JSON: {exc}"},
+            args.out,
+            exit_code=EXIT_INCOMPLETE,
+            spec_sha256=spec_sha256,
+        )
         return EXIT_INCOMPLETE
 
     rc, result = evaluate_thermal(spec, strict_cooling=args.strict_cooling, layers_override=args.layers)
-    _emit_report(result, args.out)
+    _emit_report(result, args.out, exit_code=rc, spec_sha256=spec_sha256)
     return rc
 
 

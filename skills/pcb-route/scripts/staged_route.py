@@ -235,9 +235,40 @@ def extract_board_signature(pcb_path: Path) -> dict[str, Any]:
         return {"ok": False, "error": "Missing (kicad_pcb ...) root"}
 
     nets: set[str] = set()
+    id_to_net: dict[int, str] = {}
     for nn in _children(root, "net"):
         if len(nn) >= 3:
-            nets.add(_unq(nn[2]))
+            nname = _unq(nn[2])
+            nets.add(nname)
+            try:
+                id_to_net[int(str(nn[1]))] = nname
+            except ValueError:
+                pass
+        elif len(nn) == 2:
+            raw = str(nn[1])
+            if raw.startswith('"'):
+                nets.add(_unq(raw))
+
+    def _record_net_node(nnode: list[Any] | None) -> None:
+        if not nnode or len(nnode) < 2:
+            return
+        if len(nnode) >= 3:
+            nm = _unq(nnode[2])
+            if nm:
+                nets.add(nm)
+            return
+        raw = str(nnode[1])
+        if raw.startswith('"'):
+            nm = _unq(raw)
+            if nm:
+                nets.add(nm)
+        else:
+            try:
+                nm = id_to_net.get(int(raw), "")
+                if nm:
+                    nets.add(nm)
+            except ValueError:
+                pass
 
     footprints = _children(root, "footprint")
     fp_refs: list[str] = []
@@ -265,6 +296,7 @@ def extract_board_signature(pcb_path: Path) -> dict[str, Any]:
 
         for pad in _children(fp, "pad"):
             total_pads += 1
+            _record_net_node(_child(pad, "net"))
             if len(pad) < 4:
                 continue
             ptype = _unq(pad[2])
@@ -290,9 +322,15 @@ def extract_board_signature(pcb_path: Path) -> dict[str, Any]:
             hy = 0.5 * (abs(sx * math.sin(pr)) + abs(sy * math.cos(pr)))
             smd_pads.append((wx, wy, hx, hy, side))
 
+    for seg in _children(root, "segment"):
+        _record_net_node(_child(seg, "net"))
+    for arc in _children(root, "arc"):
+        _record_net_node(_child(arc, "net"))
+
     # Count standalone board vias encroaching on exposed SMD pads (real drill disk + 0.02 mm tol)
     vippo_hits = 0
     for via in _children(root, "via"):
+        _record_net_node(_child(via, "net"))
         at_n = _child(via, "at")
         if not (at_n and len(at_n) >= 3):
             continue
@@ -354,6 +392,10 @@ def extract_board_signature(pcb_path: Path) -> dict[str, Any]:
         copper_zones += 1
         nn = _child(zn, "net_name")
         z_net = _unq(nn[1]) if nn and len(nn) >= 2 else ""
+        if z_net:
+            nets.add(z_net)
+        else:
+            _record_net_node(_child(zn, "net"))
         filled_layers: set[str] = set()
         nonempty_fills = 0
         for fp_node in _children(zn, "filled_polygon"):
@@ -394,6 +436,7 @@ def extract_board_signature(pcb_path: Path) -> dict[str, Any]:
         "footprint_refs_sorted": sorted(fp_refs),
         "pad_count": total_pads,
         "net_count": len(nets),
+        "net_names": sorted(n for n in nets if n),
         "copper_zone_count": copper_zones,
         "filled_copper_zone_count": filled_copper_zones,
         "unfilled_copper_zones": unfilled_copper_zones,
@@ -494,17 +537,42 @@ def validate_net_token(name: str, label: str) -> tuple[bool, str]:
 # Strict KiCad DRC & Unconnected Terminal-Pair Extraction
 # ---------------------------------------------------------------------------
 
+def _extract_bracketed_net(desc: str) -> str | None:
+    """Extract net name from KiCad DRC '[NET]' tokens, preserving nested bus brackets like 'BUS[0]'."""
+    start = desc.find("[")
+    if start != -1:
+        depth = 0
+        for idx in range(start, len(desc)):
+            ch = desc[idx]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    inner = desc[start + 1 : idx].strip()
+                    if inner:
+                        return inner
+                    break
+    m = re.search(r"\[(.+)\]\s+(?:on|of)\b", desc)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    m = re.search(r"\[(.+)\]", desc)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return None
+
+
 def _extract_unconnected_net_name(item: dict[str, Any]) -> str:
     for sub in item.get("items", []):
         if isinstance(sub, dict):
             desc = str(sub.get("description", ""))
-            m = re.search(r"\[([^\]]+)\]", desc)
-            if m:
-                return m.group(1).strip()
+            extracted = _extract_bracketed_net(desc)
+            if extracted:
+                return extracted
     desc_top = str(item.get("description", ""))
-    m = re.search(r"\[([^\]]+)\]", desc_top)
-    if m:
-        return m.group(1).strip()
+    extracted_top = _extract_bracketed_net(desc_top)
+    if extracted_top:
+        return extracted_top
     return f"UNSPECIFIED_OPEN_{item.get('type', 'unknown')}"
 
 
@@ -526,28 +594,58 @@ def _extract_terminal_pair_key(item: dict[str, Any]) -> str:
     return f"{net}::{'|'.join(endpoints)}" if endpoints else f"{net}::{item.get('description', '')}"
 
 
-def _diff_pair_diagnostics(board: Any, locked_before: dict[str, int],
-                           pairs: list[tuple[str, str]]) -> list[dict[str, Any]]:
-    from emc_si_gate import _calc_diff_coupling_ratio_symmetric
+_DIFF_PAIR_WARNING_CODES: set[str] = {
+    "DIFF_PAIR_PRELOCKED_LOW_COUPLING",
+    "DIFF_PAIR_LOCKED_POST_STAGE1_LOW_COUPLING",
+    "DIFF_PAIR_LOW_COUPLING_POST_STAGE1",
+    "DIFF_PAIR_LOW_COUPLING",
+}
 
-    by_net = defaultdict(list)
-    for segment in board.segments:
-        by_net[segment.net].append(segment)
+
+def _diff_pair_diagnostics(
+    board: Any,
+    locked_before: dict[str, int],
+    pairs: list[tuple[str, str]],
+    *,
+    deferred: bool = False,
+    stage: str = "stage1",
+) -> list[dict[str, Any]]:
+    from emc_si_gate import _calc_diff_coupling_ratio_symmetric, _net_matches
+
+    def _sum_counts(counts: dict[str, int], target: str) -> int:
+        return sum(cnt for nm, cnt in counts.items() if _net_matches(nm, target))
 
     rows = []
     for p_net, n_net in pairs:
-        p, n = by_net[p_net], by_net[n_net]
+        p = [s for s in board.segments if _net_matches(s.net, p_net)]
+        n = [s for s in board.segments if _net_matches(s.net, n_net)]
         ratio = _calc_diff_coupling_ratio_symmetric(p, n, None)
-        locked = max(sum(counts.get(net, 0) for net in (p_net, n_net))
-                     for counts in (locked_before, board.locked_track_counts))
+        locked_pre = _sum_counts(locked_before, p_net) + _sum_counts(locked_before, n_net)
+        locked_post = _sum_counts(board.locked_track_counts, p_net) + _sum_counts(board.locked_track_counts, n_net)
+        locked = max(locked_pre, locked_post)
+        via_z_p = board.net_via_z_length_mm(p_net, p) if hasattr(board, "net_via_z_length_mm") else 0.0
+        via_z_n = board.net_via_z_length_mm(n_net, n) if hasattr(board, "net_via_z_length_mm") else 0.0
+        len_p = sum(s.length for s in p) + via_z_p
+        len_n = sum(s.length for s in n) + via_z_n
         status = "OK"
-        if ratio < 0.50:
-            status = "DIFF_PAIR_PRELOCKED_LOW_COUPLING" if locked else "DIFF_PAIR_LOW_COUPLING_POST_STAGE1"
+        if ratio + 1e-9 < 0.50:
+            if locked_pre > 0:
+                status = "DIFF_PAIR_PRELOCKED_LOW_COUPLING"
+            elif deferred:
+                status = "DEFERRED"
+            elif locked_post > 0:
+                status = "DIFF_PAIR_LOCKED_POST_STAGE1_LOW_COUPLING"
+            else:
+                status = "DIFF_PAIR_LOW_COUPLING_POST_STAGE1" if stage == "stage1" else "DIFF_PAIR_LOW_COUPLING"
         rows.append({
             "pair": f"{p_net}:{n_net}", "p_net": p_net, "n_net": n_net,
-            "p_segments": board.track_counts.get(p_net, 0), "n_segments": board.track_counts.get(n_net, 0),
-            "locked_segments": locked, "coupled_ratio": ratio,
-            "skew_mm": round(abs(sum(s.length for s in p) - sum(s.length for s in n)), 4),
+            "p_segments": _sum_counts(board.track_counts, p_net),
+            "n_segments": _sum_counts(board.track_counts, n_net),
+            "locked_segments": locked,
+            "locked_before_stage1": locked_pre,
+            "locked_after": locked_post,
+            "coupled_ratio": ratio,
+            "skew_mm": round(abs(len_p - len_n), 4),
             "status": status,
         })
     return rows
@@ -1514,7 +1612,67 @@ def _run_bulk_freerouting(
 # Main Orchestrator
 # ---------------------------------------------------------------------------
 
+def _build_summary(report: dict[str, Any], rc: int) -> dict[str, Any]:
+    if report.get("self_test"):
+        return {
+            "status": report.get("status"),
+            "exit_code": rc,
+            "tests_passed": report.get("tests_passed", 0),
+            "tests_total": report.get("tests_total", 0),
+            "finding_count": len(report.get("findings") or []),
+        }
+    final_drc = ((report.get("stages") or {}).get("stage4_audit") or {}).get("drc") or {}
+    base_drc = report.get("baseline_drc") or {}
+    return {
+        "status": report.get("status"),
+        "exit_code": rc,
+        "baseline_drc_errors": base_drc.get("drc_errors"),
+        "baseline_unconnected": base_drc.get("unconnected_count"),
+        "final_drc_errors": final_drc.get("drc_errors"),
+        "final_unconnected": final_drc.get("unconnected_count"),
+        "diff_pairs_checked": len(report.get("diff_pair_diagnostics") or []),
+        "unrouted_blocker_count": len(report.get("unrouted_blockers") or []),
+        "finding_count": len(report.get("findings") or []),
+        "rolled_back": bool(report.get("rolled_back", False)),
+        "two_strike_triggered": bool(report.get("two_strike_triggered", False)),
+        "budget_starved": bool(report.get("budget_starved", False)),
+    }
+
+
+def _net_exists_in_board(target: str, board_nets: list[str]) -> bool:
+    t_norm = target.strip().lstrip("/")
+    return any(actual == target or actual.strip().lstrip("/") == t_norm for actual in board_nets)
+
+
 def run_staged_route(
+    pcb_path: Path,
+    *,
+    critical_nets: list[str],
+    diff_pairs: list[tuple[str, str]],
+    router: str = "auto",
+    max_passes: int = 2,
+    timeout: int = 300,
+    keep_vias_off_pads: bool = True,
+    allow_vippo: bool = False,
+    router_args: list[str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    rc, report = _run_staged_route_impl(
+        pcb_path,
+        critical_nets=critical_nets,
+        diff_pairs=diff_pairs,
+        router=router,
+        max_passes=max_passes,
+        timeout=timeout,
+        keep_vias_off_pads=keep_vias_off_pads,
+        allow_vippo=allow_vippo,
+        router_args=router_args,
+    )
+    report["exit_code"] = rc
+    report["summary"] = _build_summary(report, rc)
+    return rc, report
+
+
+def _run_staged_route_impl(
     pcb_path: Path,
     *,
     critical_nets: list[str],
@@ -1535,7 +1693,7 @@ def run_staged_route(
             "error": f"PCB file not found: {pcb_path}",
         }
 
-    # Validate net names against option injection
+    # Validate net names against option injection & identical P/N diff pairs
     for n in critical_nets:
         ok_n, err_n = validate_net_token(n, "critical-net")
         if not ok_n:
@@ -1553,6 +1711,12 @@ def run_staged_route(
                     "exit_code": EXIT_VALIDATION_INCOMPLETE,
                     "error": err_n,
                 }
+        if p_n == n_n or p_n.strip().lstrip("/") == n_n.strip().lstrip("/"):
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "error": f"Invalid --diff-pairs entry {p_n}:{n_n}: P and N nets must be distinct",
+            }
     extra_r_args = list(router_args or [])
     for idx, tok in enumerate(extra_r_args):
         if tok == "--escalation" and idx + 1 < len(extra_r_args) and extra_r_args[idx + 1] != "off":
@@ -1673,6 +1837,28 @@ def run_staged_route(
                 "vippo_count": base_sig["vippo_count"],
             }
 
+            # Validate declared --critical-nets and --diff-pairs exist in the PCB (fail closed exit 4)
+            board_nets: list[str] = list(base_sig.get("net_names") or [])
+            missing_declared: list[str] = []
+            for cn in critical_nets:
+                if not _net_exists_in_board(cn, board_nets):
+                    missing_declared.append(f"critical_nets:{cn}")
+            for p_net, n_net in diff_pairs:
+                for nm in (p_net, n_net):
+                    if not _net_exists_in_board(nm, board_nets):
+                        missing_declared.append(f"diff_pairs:{nm}")
+            if missing_declared:
+                missing_sorted = sorted(set(missing_declared))
+                err_msg = f"Declared net(s) do not exist in PCB: {missing_sorted}"
+                report["error"] = err_msg
+                report["findings"].append({
+                    "code": "DECLARED_NET_NOT_FOUND",
+                    "severity": "error",
+                    "detail": err_msg,
+                    "missing_nets": missing_sorted,
+                })
+                return EXIT_VALIDATION_INCOMPLETE, report
+
             base_drc = run_kicad_drc(
                 kicad_cli,
                 iso_pcb,
@@ -1696,6 +1882,7 @@ def run_staged_route(
             shutil.copy2(iso_pcb, best_pcb_snap)
 
             # Stage 1: Critical Nets & Coupled Diff-Pairs
+            locked_before: dict[str, int] = {}
             if critical_nets or diff_pairs:
                 s1_dir = work_dir / "stage1_proj"
                 s1_pcb, s1_pro, s1_dru = _mirror_project_dir(iso_pcb, s1_dir)
@@ -1755,10 +1942,22 @@ def run_staged_route(
                         s1["reject_reasons"] = rej
 
                 if diff_pairs:
-                    rows = _diff_pair_diagnostics(parse_board(iso_pcb), locked_before, diff_pairs)
+                    s1_diff_deferred = any(
+                        st.get("substage") == "diff_pairs"
+                        and st.get("mode") == "deferred_to_stage2_coupled_diff_pairs"
+                        for st in s1.get("substeps", [])
+                    )
+                    rows = _diff_pair_diagnostics(
+                        parse_board(iso_pcb),
+                        locked_before,
+                        diff_pairs,
+                        deferred=s1_diff_deferred,
+                        stage="stage1",
+                    )
+                    s1["diff_pair_diagnostics"] = rows
                     report["diff_pair_diagnostics"] = rows
                     for row in rows:
-                        if row["status"] != "OK":
+                        if row["status"] not in ("OK", "DEFERRED"):
                             report["findings"].append({
                                 "code": row["status"], "severity": "warning", "pair": row["pair"],
                             })
@@ -1969,6 +2168,27 @@ def run_staged_route(
                 return EXIT_VALIDATION_INCOMPLETE, report
 
             report["unrouted_blockers"] = _unrouted_blockers(iso_pcb, final_drc)
+
+            # Recompute diff_pair_diagnostics on the final routed/refilled board before live promotion
+            if diff_pairs:
+                from emc_si_gate import parse_board
+                final_dp_rows = _diff_pair_diagnostics(
+                    parse_board(iso_pcb),
+                    locked_before,
+                    diff_pairs,
+                    deferred=False,
+                    stage="final",
+                )
+                report["stages"]["stage4_audit"]["diff_pair_diagnostics"] = final_dp_rows
+                report["diff_pair_diagnostics"] = final_dp_rows
+                report["findings"] = [
+                    f for f in report["findings"] if f.get("code") not in _DIFF_PAIR_WARNING_CODES
+                ]
+                for row in final_dp_rows:
+                    if row["status"] != "OK":
+                        report["findings"].append({
+                            "code": row["status"], "severity": "warning", "pair": row["pair"],
+                        })
 
             # Guard against corruption / regression / budget starvation before touching live board
             if any_pass_corrupt and not any(p.get("accepted") for p in pass_history) and final_drc["unconnected_count"] > 0:
@@ -2413,9 +2633,13 @@ sys.exit(0)
             diagnostic, = pair_report["diff_pair_diagnostics"]
             tests.append({"name": "DIFF_PAIR_PRELOCKED_LOW_COUPLING", "passed": rc == EXIT_PASS and
                           diagnostic == {"pair": "DP_P:DP_N", "p_net": "DP_P", "n_net": "DP_N",
-                                         "p_segments": 1, "n_segments": 1, "locked_segments": 1, "skew_mm": 2.0,
-                                         "coupled_ratio": 0.0, "status": "DIFF_PAIR_PRELOCKED_LOW_COUPLING"}
-                          and pair_report["findings"][0]["code"] == diagnostic["status"]})
+                                         "p_segments": 1, "n_segments": 1, "locked_segments": 1,
+                                         "locked_before_stage1": 1, "locked_after": 1,
+                                         "skew_mm": 2.0, "coupled_ratio": 0.0,
+                                         "status": "DIFF_PAIR_PRELOCKED_LOW_COUPLING"}
+                          and pair_report["findings"][0]["code"] == diagnostic["status"]
+                          and isinstance(pair_report.get("summary"), dict)
+                          and pair_report["summary"].get("diff_pairs_checked") == 1})
 
             pair_board.write_text(pair_text.replace("(locked yes)", ""))
             unlocked = parse_board(pair_board)
@@ -2428,6 +2652,204 @@ sys.exit(0)
                           unlocked_status == "DIFF_PAIR_LOW_COUPLING_POST_STAGE1" and
                           before_only == "DIFF_PAIR_PRELOCKED_LOW_COUPLING" and
                           coupled["status"] == "OK" and coupled["coupled_ratio"] > 0.99})
+
+            # Self-test: PRELOCKED (before Stage 1) vs LOCKED_POST_STAGE1 (only after Stage 1)
+            pair_board.write_text(
+                _mini_pcb().rstrip()[:-1]
+                + '(segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net 3) (locked yes))'
+                + '(segment (start 0 5) (end 8 5) (width 0.2) (layer "F.Cu") (net 4) (locked yes)))'
+            )
+            post_only_diag = _diff_pair_diagnostics(parse_board(pair_board), {}, pairs)[0]
+            pre_lock_diag = _diff_pair_diagnostics(parse_board(pair_board), {"DP_P": 1}, pairs)[0]
+            tests.append({
+                "name": "diff_pair_prelocked_vs_post_stage1_lock",
+                "passed": (
+                    post_only_diag["status"] == "DIFF_PAIR_LOCKED_POST_STAGE1_LOW_COUPLING"
+                    and post_only_diag["locked_before_stage1"] == 0
+                    and post_only_diag["locked_after"] == 2
+                    and pre_lock_diag["status"] == "DIFF_PAIR_PRELOCKED_LOW_COUPLING"
+                    and pre_lock_diag["locked_before_stage1"] == 1
+                ),
+            })
+
+            # Self-test: Exact 0.50 coupling boundary (5 mm parallel / 10 mm total -> 0.49999999999999983) must be OK
+            half_board = td / "half_coupling.kicad_pcb"
+            half_board.write_text(
+                _mini_pcb().rstrip()[:-1]
+                + '(segment (start 0 4) (end 10 4) (width 0.2) (layer "F.Cu") (net "DP_P"))'
+                + '(segment (start 0 4.4) (end 5 4.4) (width 0.2) (layer "F.Cu") (net "DP_N"))'
+                + '(segment (start 5 8.0) (end 10 8.0) (width 0.2) (layer "F.Cu") (net "DP_N")))'
+            )
+            half_diag = _diff_pair_diagnostics(parse_board(half_board), {}, pairs)[0]
+            tests.append({
+                "name": "diff_pair_exact_half_coupling_tolerance",
+                "passed": half_diag["status"] == "OK" and abs(half_diag["coupled_ratio"] - 0.5) < 1e-6,
+                "coupled_ratio": half_diag["coupled_ratio"],
+                "status": half_diag["status"],
+            })
+
+            # Self-test: Multi-layer diff-pair skew includes via Z-barrel span (stackup & default 1.6 mm)
+            z_board_stack = td / "z_stack.kicad_pcb"
+            z_board_stack.write_text(
+                '(kicad_pcb (version 20241229) (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" power) (31 "B.Cu" signal))\n'
+                '  (setup (stackup\n'
+                '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+                '    (layer "dielectric 1" (type "prepreg") (thickness 0.2))\n'
+                '    (layer "In1.Cu" (type "copper") (thickness 0.035))\n'
+                '    (layer "dielectric 2" (type "core") (thickness 1.06))\n'
+                '    (layer "In2.Cu" (type "copper") (thickness 0.035))\n'
+                '    (layer "dielectric 3" (type "prepreg") (thickness 0.2))\n'
+                '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+                '  ))\n'
+                '  (net 0 "") (net 1 "DP_P") (net 2 "DP_N")\n'
+                '  (segment (start 0 4) (end 10 4) (width 0.2) (layer "F.Cu") (net "DP_P"))\n'
+                '  (segment (start 0 4.4) (end 3 4.4) (width 0.2) (layer "F.Cu") (net "DP_N"))\n'
+                '  (segment (start 3 4.4) (end 7 4.4) (width 0.2) (layer "B.Cu") (net "DP_N"))\n'
+                '  (segment (start 7 4.4) (end 10 4.4) (width 0.2) (layer "F.Cu") (net "DP_N"))\n'
+                '  (via (at 3 4.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "DP_N"))\n'
+                '  (via (at 7 4.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "DP_N"))\n'
+                ')\n'
+            )
+            z_diag_stack = _diff_pair_diagnostics(parse_board(z_board_stack), {}, pairs)[0]
+            z_board_def = td / "z_default.kicad_pcb"
+            z_board_def.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (net 0 "") (net 1 "DP_P") (net 2 "DP_N")\n'
+                '  (segment (start 0 4) (end 10 4) (width 0.2) (layer "F.Cu") (net "DP_P"))\n'
+                '  (segment (start 0 4.4) (end 3 4.4) (width 0.2) (layer "F.Cu") (net "DP_N"))\n'
+                '  (segment (start 3 4.4) (end 7 4.4) (width 0.2) (layer "B.Cu") (net "DP_N"))\n'
+                '  (segment (start 7 4.4) (end 10 4.4) (width 0.2) (layer "F.Cu") (net "DP_N"))\n'
+                '  (via (at 3 4.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "DP_N"))\n'
+                '  (via (at 7 4.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "DP_N"))\n'
+                ')\n'
+            )
+            z_diag_def = _diff_pair_diagnostics(parse_board(z_board_def), {}, pairs)[0]
+            tests.append({
+                "name": "diff_pair_multilayer_via_z_span_skew",
+                "passed": (
+                    math.isclose(z_diag_stack["skew_mm"], 3.13, abs_tol=1e-3)
+                    and math.isclose(z_diag_def["skew_mm"], 3.2, abs_tol=1e-3)
+                ),
+                "stackup_skew_mm": z_diag_stack["skew_mm"],
+                "default_skew_mm": z_diag_def["skew_mm"],
+            })
+
+            # Self-test: BUS[0] bracketed net-name parsing does not truncate or self-list in nearest_foreign_nets
+            bus_board = td / "bus_bracket.kicad_pcb"
+            bus_board.write_text(
+                _mini_pcb().rstrip()[:-1]
+                + '(segment (start 0 1) (end 3 1) (width 0.2) (layer "F.Cu") (net "BUS[0]"))'
+                + '(segment (start 4 1) (end 7 1) (width 0.2) (layer "F.Cu") (net "BUS[0]"))'
+                + '(segment (start 3.5 3) (end 4.5 3) (width 0.2) (layer "F.Cu") (net "SIG_A")))'
+            )
+            bus_items = [{"description": "Track [BUS[0]] on F.Cu", "pos": {"x": x, "y": 1.0}} for x in (3.0, 4.0)]
+            bus_blockers = _unrouted_blockers(bus_board, {"_raw_drc": {"unconnected_items": [{"items": bus_items}]}})
+            tests.append({
+                "name": "unrouted_blockers_bus_bracket_net_name",
+                "passed": (
+                    len(bus_blockers) == 2
+                    and all(b["net"] == "BUS[0]" for b in bus_blockers)
+                    and all("BUS[0]" not in b["nearest_foreign_nets"] for b in bus_blockers)
+                    and all("SIG_A" in b["nearest_foreign_nets"] for b in bus_blockers)
+                ),
+                "blockers": bus_blockers,
+            })
+
+            # Self-test: Stage 1 defers diff pairs -> Stage 1 status DEFERRED, final board recomputed OK after Stage 2!
+            mock_krt_no_diff = bin_dir / "mock_krt_no_diff"
+            _write_exec(
+                mock_krt_no_diff,
+                f"""#!{sys.executable}
+import shutil, sys
+args = sys.argv[1:]
+if "--help" in args:
+    print("usage: route.py [--output OUT] [--escalation {{off,board,fab}}] [--nets ...]")
+    sys.exit(0)
+shutil.copy2(args[0], args[args.index("--output") + 1])
+sys.exit(0)
+""",
+            )
+            mock_tm_couple = bin_dir / "mock_tm_couple"
+            _write_exec(
+                mock_tm_couple,
+                f"""#!{sys.executable}
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if args and args[0] == "return-paths":
+    print("DP_P detour 0.00 mm")
+    sys.exit(0)
+in_pcb = Path(args[1])
+out_pcb = Path(args[args.index("--output") + 1])
+txt = in_pcb.read_text(encoding="utf-8")
+add = (
+    '  (segment (start 10 10) (end 20 10) (width 0.25) (layer "F.Cu") (net 1))\\n'
+    '  (segment (start 2 4) (end 14 4) (width 0.2) (layer "F.Cu") (net "DP_P"))\\n'
+    '  (segment (start 2 4.4) (end 14 4.4) (width 0.2) (layer "F.Cu") (net "DP_N"))\\n'
+)
+txt = txt.replace('  (zone ', add + '  (zone ')
+out_pcb.write_text(txt, encoding="utf-8")
+print("900 expansions")
+sys.exit(0)
+""",
+            )
+            t_def = td / "t_deferred"
+            t_def.mkdir()
+            pcb_def = t_def / "board.kicad_pcb"
+            pcb_def.write_text(_mini_pcb(routed=False, filled=False), encoding="utf-8")
+            (t_def / "board.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            os.environ["PCB_KRT_CMD"] = str(mock_krt_no_diff)
+            os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_couple)
+            rc_def, rep_def = run_staged_route(
+                pcb_def, critical_nets=[], diff_pairs=[("DP_P", "DP_N")], router="tracemaker", max_passes=1, timeout=60
+            )
+            s1_def_diag = rep_def.get("stages", {}).get("stage1_critical", {}).get("diff_pair_diagnostics", [])
+            final_def_diag = rep_def.get("diff_pair_diagnostics", [])
+            tests.append({
+                "name": "diff_pair_deferred_stage1_and_final_recomputation",
+                "passed": (
+                    rc_def == EXIT_PASS
+                    and len(s1_def_diag) == 1
+                    and s1_def_diag[0]["status"] == "DEFERRED"
+                    and len(final_def_diag) == 1
+                    and final_def_diag[0]["status"] == "OK"
+                    and final_def_diag[0]["coupled_ratio"] > 0.99
+                    and not any(f.get("code") in _DIFF_PAIR_WARNING_CODES for f in rep_def.get("findings", []))
+                    and isinstance(rep_def.get("summary"), dict)
+                    and rep_def["summary"].get("status") == "PASS"
+                ),
+                "rc": rc_def,
+                "s1_status": s1_def_diag[0]["status"] if s1_def_diag else None,
+                "final_status": final_def_diag[0]["status"] if final_def_diag else None,
+            })
+
+            # Self-test: Nonexistent declared --diff-pairs / --critical-nets & identical P==N rejected with exit 4
+            os.environ["PCB_KRT_CMD"] = str(mock_krt_ok)
+            os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_ok)
+            rc_ghost_dp, rep_ghost_dp = run_staged_route(
+                pcb1, critical_nets=[], diff_pairs=[("GHOST_P", "GHOST_N")], router="tracemaker", max_passes=1, timeout=60
+            )
+            rc_ghost_crit, rep_ghost_crit = run_staged_route(
+                pcb1, critical_nets=["GHOST_CLK"], diff_pairs=[], router="tracemaker", max_passes=1, timeout=60
+            )
+            rc_same_dp, _ = run_staged_route(
+                pcb1, critical_nets=[], diff_pairs=[("DP_P", "DP_P")], router="tracemaker", max_passes=1, timeout=60
+            )
+            tests.append({
+                "name": "nonexistent_declared_net_and_same_pn_rejected_exit4",
+                "passed": (
+                    rc_ghost_dp == EXIT_VALIDATION_INCOMPLETE
+                    and any(f.get("code") == "DECLARED_NET_NOT_FOUND" for f in rep_ghost_dp.get("findings", []))
+                    and rc_ghost_crit == EXIT_VALIDATION_INCOMPLETE
+                    and any(f.get("code") == "DECLARED_NET_NOT_FOUND" for f in rep_ghost_crit.get("findings", []))
+                    and rc_same_dp == EXIT_VALIDATION_INCOMPLETE
+                ),
+                "rc_ghost_dp": rc_ghost_dp,
+                "rc_ghost_crit": rc_ghost_crit,
+                "rc_same_dp": rc_same_dp,
+            })
 
             # Test 2: .kicad_pro tamper -> exit 5 & live board untouched
             t2 = td / "t2"
@@ -2782,11 +3204,19 @@ sys.exit(0)
         os.environ.update(orig_env)
 
     all_passed = all(t["passed"] for t in tests)
-    return (EXIT_PASS if all_passed else EXIT_DESIGN_VIOLATION), {
+    rc_st = EXIT_PASS if all_passed else EXIT_DESIGN_VIOLATION
+    passed_cnt = sum(1 for t in tests if t["passed"])
+    return rc_st, {
         "status": "PASS" if all_passed else "FAIL",
         "self_test": True,
-        "tests_passed": sum(1 for t in tests if t["passed"]),
+        "tests_passed": passed_cnt,
         "tests_total": len(tests),
+        "summary": {
+            "status": "PASS" if all_passed else "FAIL",
+            "exit_code": rc_st,
+            "tests_passed": passed_cnt,
+            "tests_total": len(tests),
+        },
         "tests": tests,
     }
 
@@ -2870,6 +3300,7 @@ def main(argv: list[str] | None = None) -> int:
     report.setdefault("findings", [t for t in report.get("tests", []) if not t["passed"]])
     if rc and not report["findings"]:
         report["findings"].append({"code": report["status"], "detail": report.get("error", report["status"])})
+    report.setdefault("summary", _build_summary(report, rc))
     out_txt = json.dumps(report, indent=2)
     if args is not None and getattr(args, "output_json", None):
         try:

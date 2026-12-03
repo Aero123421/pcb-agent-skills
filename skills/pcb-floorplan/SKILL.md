@@ -5,18 +5,18 @@ description: "Plan and verify KiCad PCB placement with enclosure STEP height kee
 
 # PCB floorplan and placement · v6.1.0
 
-**Minute 1, before placing components.** When an enclosure STEP is supplied, extract lid and rib height limits in board coordinates. Supply the enclosure registration in `--spec` if its origin differs from the board. Feed the exported keepouts and component heights into the first placement solve.
+**Minute 1, before placing components.** When an enclosure STEP is supplied, extract conservatively inflated lid and rib height limits in KiCad board coordinates (`--board-bounds-mm` is required; returns `EXPORTED_NOT_A_FIT_CHECK`, never a full 3D fit `PASS`). Supply enclosure `registration` in `--spec` if its origin differs from the board. Feed the exported keepouts and each component's `depth_mm` + `mount_height_mm` into the first placement solve.
 
 ```sh
-pcb-python scripts/mcad_fit_gate.py --enclosure-step enc.step --export-height-keepouts keepouts.json
+mcad-python scripts/mcad_fit_gate.py --enclosure-step enc.step --board-bounds-mm 0,0,65,45 --export-height-keepouts keepouts.json
 pcb-python scripts/unsat_check.py --input intent.json --height-keepouts keepouts.json --export-poses poses.json --apply-pcb board.kicad_pcb
 ```
 
-For JSON inputs, run the script with `--example-spec` or use [SCHEMAS.md](references/SCHEMAS.md). Never read Python source to guess keys. Check [TOOLCHAIN_GOTCHAS.md](references/TOOLCHAIN_GOTCHAS.md) for KiCad 10, OCCT 8 and `kce` pitfalls.
+For JSON inputs, inspect [SCHEMAS.md](references/SCHEMAS.md) or generate a starter template with `--example-spec` (then customize for your board and remove `"_example_template": true`, which gates reject with exit 4). Never read Python source to guess keys. Check [TOOLCHAIN_GOTCHAS.md](references/TOOLCHAIN_GOTCHAS.md) for KiCad 10, OCCT 8 and `kce` pitfalls.
 
-1. **Check fit and routing capacity.** Describe fixed connectors, rigid blocks, courtyards, cutlines and fine-pitch escapes in the intent. On exit 3 inspect `sufficient_conflict_core`, `CONGESTION_CUTLINE_OVERFLOW` or `ESCAPE_RING_OVERFLOW` and change the conflicting constraint. Pose application rotates child pad and text angles and reloads the PCB.
+1. **Check fit and routing capacity.** Describe fixed connectors, rigid blocks, courtyards, cutlines and fine-pitch escapes (`pin_count`/`pitch_mm`) in the intent. On exit 3 inspect `sufficient_conflict_core`, `CONGESTION_CUTLINE_OVERFLOW` or `ESCAPE_RING_OVERFLOW` and change the conflicting constraint. Pose application leaves `fixed: true` components untouched, rotates child pad and text angles, and reloads the PCB.
 2. **Place and legalize.** Bound displacement with `kce pcb legalize --max-dist 5 --strict`. Recheck enclosure clearance and connector insertion after moving footprints. Export assembly STEP with `kicad-cli pcb export step --subst-models --user-origin 0x0mm --no-extra-pad-thickness`. Avoid `--fuse-shapes` so XCAF retains reference designators.
-3. **Run the mandatory thermal check before bulk routing.** Use the placed coordinates, actual stackup, source power and applicable cooling conditions. Run `pcb-python scripts/thermal_green2d.py --input thermal_spec.json --strict-cooling`. Check the board hotspot and junction estimates. Move or spread hot components and rerun if the limit is exceeded.
+3. **Run the mandatory thermal check before bulk routing.** Use the placed coordinates (set `board.origin_x_mm` and `board.origin_y_mm` when using KiCad absolute coordinates), actual stackup, source power and applicable cooling conditions. Run `pcb-python scripts/thermal_green2d.py --input thermal_spec.json --strict-cooling`. Check the 2D board-surface hotspot estimate (not semiconductor $T_j$). Move or spread hot components and rerun if the limit is exceeded.
 4. **Audit the placed board.** Run `placement_dfm_gate.py --pcb board.kicad_pcb --sides single --parts-lock parts.lock.json` for single-sided assembly. Check package spacing, MLCC edge stress, tombstoning, slotted PTH annular rings and vias on pads. Run `mcad_fit_gate.py --board-step board.step --enclosure-step enc.step --pcb board.kicad_pcb` for model coverage, collision, containment, clearance and access.
 5. **Finish silkscreen after electrical routing checks.** Run `silk_placer.py --pcb board.kicad_pcb --apply` and inspect the post-apply audit for text, pads, housings, keepouts and edge clearances.
 

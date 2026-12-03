@@ -1,29 +1,39 @@
-# Verification, Multi-Physics Simulation, Orderability & Fab Signoff Reference (v5)
+# Verification, Multi-Physics Simulation, Orderability & Fab Signoff Reference (v6.1)
 
-## 1. Anti-Reward-Hacking Unified 13-Stage Gate (`scripts/verify.sh`)
+## 1. Anti-Reward-Hacking Unified 17-Stage Gate (`scripts/verify.sh`)
 
-### 0→1 New Design (`new-audit` Mode — No Pre-Existing Oracle Needed)
-Under `--tier release`, ALL mandatory release gates (`sentinel_drc`, `schematic_erc`, `check_weird`, `placement_dfm`, `emc_si`, `--jlc-order`, `--fab-gerber`) MUST execute — omitting any mandatory release gate escalates to `exit 4 (VALIDATION_INCOMPLETE)`.
+### 0→1 New Design (`new-audit` + `--tier milestone` — 0→1 Completion Contract)
+A 0→1 design without a pre-existing external oracle completes at `--mode new-audit --tier milestone` (`exit 0`, `local_checks_passed=true`, `release_ready=false` until a human or CI seals an external read-only oracle). Autonomous agents must **never** call `--generate-oracle` (`PCB_AGENT_MODE=1` blocks it with `exit 5`).
 
 ```bash
 ~/.agents/skills/pcb-verify-sim/scripts/verify.sh \
   --project-dir . \
   --mode new-audit \
-  --tier release \
+  --tier milestone \
   --sides single \
   --copper-oz 1.0 \
   --mask-color green \
   --parts-lock parts.lock.json \
+  --placement-dfm \
+  --emc-spec verify/emc_spec.json \
+  --dc-ir-spec verify/dc_ir_spec.json \
+  --return-path-spec verify/return_path_spec.json \
   --jlc-order fab/jlc_order_spec.json \
   --fab-gerber fab/board-jlcpcb-gerbers.zip \
+  --stencil-thickness-mm 0.12 \
+  --mcad-enclosure mcad/enclosure.step \
   --sim-spec sim/startup_timing.sim.json \
   --pdn-spec sim/pdn_spec.json \
   --eye-spec sim/eye_spec.json \
-  --thermal-3d-spec sim/thermal_spec.json
+  --thermal-3d-spec sim/thermal_spec.json \
+  --out verify/verify_report.json
 ```
 
-### Existing Board / ECO (`modify` Mode with Read-Only External Oracle)
+### Existing Board / Human-CI Release Signoff (`modify` / `new-sealed` + `--tier release`)
+Under `--tier release`, ALL mandatory release gates (`sentinel_drc`, `schematic_erc`, `check_weird`, `placement_dfm`, `emc_si` with `--emc-spec` unless `--allow-no-emc-spec`, `--jlc-order`, `--fab-gerber`) AND a verified external read-only oracle MUST pass — omitting `--emc-spec` (without `--allow-no-emc-spec`) or any mandatory release gate escalates to `exit 4 (VALIDATION_INCOMPLETE)` and `release_ready=false`.
+
 ```bash
+# HUMAN / CI ONLY (never run --generate-oracle from an autonomous agent!):
 ORACLE_DIR="$HOME/.local/state/my-board-oracle"
 mkdir -p "$ORACLE_DIR"
 PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
@@ -37,22 +47,31 @@ PCB_ORACLE_DIR="$ORACLE_DIR" \
   --project-dir . \
   --mode modify \
   --tier release \
+  --emc-spec verify/emc_spec.json \
+  --dc-ir-spec verify/dc_ir_spec.json \
+  --return-path-spec verify/return_path_spec.json \
   --jlc-order fab/jlc_order_spec.json \
   --fab-gerber fab/board-jlcpcb-gerbers.zip \
-  --base-ref main
+  --stencil-thickness-mm 0.12 \
+  --mcad-enclosure mcad/enclosure.step \
+  --base-ref main \
+  --out verify/release_report.json
 ```
 
-### Run Standalone v5 Gate Self-Tests
+### Run Standalone v6.1 Gate Self-Tests
 ```bash
 PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/sentinel_drc.py --self-test
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/dc_ir_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/spice_mc_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/pdn_sim_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/thermal_3d_fem.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/em_eye_gate.py --self-test
+"$PY" ~/.agents/skills/pcb-verify-sim/scripts/stencil_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/quarantine_review.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/jlc_order_gate.py --self-test
 "$PY" ~/.agents/skills/pcb-verify-sim/scripts/fab_geometry_gate.py --self-test
+bash ~/.agents/skills/pcb-verify-sim/scripts/verify.sh --self-test
 ```
 
 ## 2. Multi-Physics Simulation Gates (PDN, 3D Thermal FEM, High-Speed EM + Eye)

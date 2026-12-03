@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Cross-Harness PCB Verification Gate v5.0.0 (fail-closed, anti-reward-hacking).
+# Unified Cross-Harness 17-Stage PCB Verification Gate v6.1.0 (fail-closed, anti-reward-hacking).
 #
 # Unified Semantic Exit Code Precedence:
 #   5 (UNSOUND_TAMPER) > 1 (TOOL_MISSING) > 4 (VALIDATION_INCOMPLETE) > 3 (DESIGN_VIOLATION) > 6 (EXTERNAL_CONFIRMATION) > 0 (PASS)
@@ -7,11 +7,11 @@
 #   - Any unknown non-zero child exit code (2, 124, 127, 137, etc.) ALWAYS maps to 4 (VALIDATION_INCOMPLETE), NEVER 0.
 #   - Any missing or unrecognized stage JSON `status` ALWAYS maps to 4 (VALIDATION_INCOMPLETE), NEVER 0.
 #   - Under `--tier release`, missing/SKIPPED mandatory gates (--fab-gerber, --jlc-order, --placement-dfm, --check-weird,
-#     --run-emc, schematic_erc unless --board-only) ALWAYS escalate to exit 4 (VALIDATION_INCOMPLETE) and NEVER emit release_ready=true.
+#     --run-emc with --emc-spec unless --allow-no-emc-spec, schematic_erc unless --board-only) ALWAYS escalate to
+#     exit 4 (VALIDATION_INCOMPLETE) and NEVER emit release_ready=true.
 #   - `release_ready=true` requires `--tier release`, `final_rc == 0`, `oracle_verified == true`, and 0 missing release stages.
 #   - Supports 3 explicit modes (--mode auto|modify|new-sealed|new-audit) and 3 tiers (--tier fast|milestone|release).
-#   - Integrates v5 full-stack gates: emc_si_gate.py (--run-emc / --emc-spec), pdn_sim_gate.py (--pdn-spec),
-#     em_eye_gate.py (--eye-spec), and thermal_3d_fem.py (--thermal-3d-spec).
+#   - Integrates full-stack v6.1 gates (17 stages) and `--out <path>` machine-readable report output.
 #   - Claude Code Hook Mode (--claude-hook): maps any non-zero failure to exit 2 with stderr feedback.
 
 set -uo pipefail
@@ -59,6 +59,16 @@ RUN_EMC=0
 ALLOW_NO_EMC_SPEC=0
 REQUIRE_KICADIFF=0
 SKIP_ERC=0
+OUT_FILE=""
+
+emit_early_json() {
+  local payload="$1"
+  if [[ -n "$OUT_FILE" ]]; then
+    mkdir -p "$(dirname "$OUT_FILE")" 2>/dev/null || true
+    printf '%s\n' "$payload" > "$OUT_FILE" 2>/dev/null || true
+  fi
+  printf '%s\n' "$payload"
+}
 
 usage() {
   cat <<'EOF'
@@ -77,8 +87,9 @@ Options:
   --board-only                  Skip schematic parity requirement (board-only mode)
   --base-ref REF                Git base ref for kicadiff regression check (e.g. main)
   --sim-spec FILE               Optional .sim.json spec for ngspice Monte Carlo gate
-  --run-emc                     Run 5-pillar EMC/SI geometry gate (emc_si_gate.py; auto-enabled under --tier release)
-  --emc-spec FILE               Optional emc_spec.json for emc_si_gate.py (implies --run-emc)
+  --run-emc                     Run 7-pillar EMC/SI geometry gate (emc_si_gate.py; auto-enabled under --tier release)
+  --emc-spec FILE               emc_spec.json for emc_si_gate.py (implies --run-emc; required under --tier release unless --allow-no-emc-spec)
+  --allow-no-emc-spec           Explicitly allow --tier release to run emc_si_gate.py without --emc-spec
   --pdn-spec FILE               Optional pdn_spec.json for ngspice PDN AC/transient gate (pdn_sim_gate.py)
   --eye-spec FILE               Optional eye_spec.json for EM + PyBERT Eye Diagram gate (em_eye_gate.py)
   --thermal-3d-spec FILE        Optional thermal_spec.json for 3D orthotropic FEM gate (thermal_3d_fem.py)
@@ -104,8 +115,9 @@ Options:
   --skip-check-complete         Skip check_complete.py for fast inner-loop verification
   --require-kicadiff            Fail closed (exit 1) if kicadiff is unavailable
   --skip-erc                    Skip schematic ERC even if .kicad_sch exists
+  --out FILE                    Optional output path for JSON report (also printed to stdout)
   --claude-hook                 Map any non-zero failure to exit code 2 (Claude Code Stop/PostToolUse hook)
-  --self-test                   Test MCAD option validation and exit
+  --self-test                   Test MCAD, release EMC fail-closed, and --out validation and exit
   -h, --help                    Show this help
 EOF
 }
@@ -120,7 +132,7 @@ require_arg() {
 
 if [[ $# -eq 1 && "$1" == --self-test ]]; then
   test_dir="$(mktemp -d)" || exit 4
-  trap 'rmdir "$test_dir"' EXIT
+  trap 'rm -rf "$test_dir"' EXIT
   for option in --mcad-spec --mcad-board-step --mcad-enclosure; do
     output="$(bash "${BASH_SOURCE[0]}" --project-dir "$test_dir" "$option" "$test_dir/missing")"
     rc=$?
@@ -129,7 +141,23 @@ if [[ $# -eq 1 && "$1" == --self-test ]]; then
       exit 4
     fi
   done
-  echo '{"self_test":"PASS"}'
+  # Test --tier release without --emc-spec fails closed with exit 4 (MISSING_EMC_SPEC_FOR_RELEASE) and writes --out
+  touch "$test_dir/dummy.kicad_pcb"
+  out_path="$test_dir/sub/verify_out.json"
+  rel_out="$(bash "${BASH_SOURCE[0]}" --project-dir "$test_dir" --pcb "$test_dir/dummy.kicad_pcb" --mode new-audit --tier release --out "$out_path")"
+  rel_rc=$?
+  if [[ "$rel_rc" -ne 4 || "$rel_out" != *'MISSING_EMC_SPEC_FOR_RELEASE'* || ! -s "$out_path" ]]; then
+    echo "Release fail-closed EMC / --out self-test failed (exit $rel_rc)" >&2
+    exit 4
+  fi
+  # Test --out on early exit too
+  early_out_path="$test_dir/early_out.json"
+  bash "${BASH_SOURCE[0]}" --project-dir "$test_dir" --mcad-enclosure "$test_dir/missing" --out "$early_out_path" >/dev/null
+  if [[ ! -s "$early_out_path" ]]; then
+    echo "Early --out self-test failed" >&2
+    exit 4
+  fi
+  echo '{"self_test":"PASS","mcad_fail_closed":true,"release_missing_emc_spec_fail_closed":true,"out_file_written":true}'
   exit 0
 fi
 
@@ -182,6 +210,7 @@ while [[ $# -gt 0 ]]; do
     --skip-check-complete) SKIP_CHECK_COMPLETE=1; shift ;;
     --require-kicadiff) REQUIRE_KICADIFF=1; shift ;;
     --skip-erc) SKIP_ERC=1; shift ;;
+    --out) require_arg "$@"; OUT_FILE="$2"; shift 2 ;;
     --claude-hook) CLAUDE_HOOK=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2; exit 4 ;;
@@ -212,12 +241,12 @@ AGENT_MODE=0
 
 if [[ "$AGENT_MODE" -eq 1 ]]; then
   if [[ "$MODE" == "new-audit" && -n "${PCB_ORACLE_DIR:-}" ]]; then
-    echo '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"MODE_DOWNGRADE_WITH_ORACLE_PRESENT","release_ready":false,"error":"--mode new-audit is forbidden when PCB_AGENT_MODE=1 and PCB_ORACLE_DIR is set."}'
+    emit_early_json '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"MODE_DOWNGRADE_WITH_ORACLE_PRESENT","release_ready":false,"error":"--mode new-audit is forbidden when PCB_AGENT_MODE=1 and PCB_ORACLE_DIR is set."}'
     [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify tamper blocked: mode downgrade under PCB_AGENT_MODE=1" >&2; exit 2; }
     exit 5
   fi
   if [[ "$ALLOW_IN_WORKSPACE_ORACLE" -eq 1 || "$ALLOW_WRITABLE_ORACLE" -eq 1 ]]; then
-    echo '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"AGENT_MODE_RELAXATION_FORBIDDEN","release_ready":false,"error":"--allow-in-workspace-oracle and --allow-writable-oracle are forbidden when PCB_AGENT_MODE=1."}'
+    emit_early_json '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"AGENT_MODE_RELAXATION_FORBIDDEN","release_ready":false,"error":"--allow-in-workspace-oracle and --allow-writable-oracle are forbidden when PCB_AGENT_MODE=1."}'
     [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify tamper blocked: oracle relaxation flag under PCB_AGENT_MODE=1" >&2; exit 2; }
     exit 5
   fi
@@ -225,13 +254,13 @@ fi
 
 if [[ "$TIER" == "release" ]]; then
   if [[ "$ALLOW_IN_WORKSPACE_ORACLE" -eq 1 || "$ALLOW_WRITABLE_ORACLE" -eq 1 || "$BOARD_ONLY" -eq 1 || "$SKIP_ERC" -eq 1 ]]; then
-    echo '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"RELAXATION_FLAG_FORBIDDEN_IN_RELEASE","release_ready":false,"error":"--allow-in-workspace-oracle, --allow-writable-oracle, --board-only, and --skip-erc are forbidden under --tier release."}'
+    emit_early_json '{"status":"UNSOUND_TAMPER","exit_code":5,"reason":"RELAXATION_FLAG_FORBIDDEN_IN_RELEASE","release_ready":false,"error":"--allow-in-workspace-oracle, --allow-writable-oracle, --board-only, and --skip-erc are forbidden under --tier release."}'
     [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify tamper blocked: relaxation flag under --tier release" >&2; exit 2; }
     exit 5
   fi
 fi
 if [[ ! -d "$PROJECT_DIR" ]]; then
-  echo '{"status":"VALIDATION_INCOMPLETE","error":"--project-dir does not exist"}'
+  emit_early_json '{"status":"VALIDATION_INCOMPLETE","error":"--project-dir does not exist"}'
   [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify failed: project dir not found" >&2; exit 2; }
   exit 4
 fi
@@ -278,7 +307,7 @@ MCAD_REQUESTED=0
 if [[ -n "$MCAD_ENCLOSURE" || -n "$MCAD_BOARD_STEP" || -n "$MCAD_SPEC" ]]; then
   MCAD_REQUESTED=1
   if [[ ! -f "$MCAD_ENCLOSURE" ]]; then
-    echo '{"status":"VALIDATION_INCOMPLETE","stage":"mcad_fit","exit_code":4,"release_ready":false,"error":"MCAD options require --mcad-enclosure pointing to an existing file"}'
+    emit_early_json '{"status":"VALIDATION_INCOMPLETE","stage":"mcad_fit","exit_code":4,"release_ready":false,"error":"MCAD options require --mcad-enclosure pointing to an existing file"}'
     [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify failed: missing MCAD enclosure" >&2; exit 2; }
     exit 4
   fi
@@ -625,10 +654,13 @@ else
 fi
 update_rc "$PDFM_RC"
 
-# Stage 6: 5-pillar EMC/SI geometry gate (emc_si_gate.py; auto-enabled under --tier release!)
+# Stage 6: 7-pillar EMC/SI geometry gate (emc_si_gate.py; auto-enabled & fail-closed for --emc-spec under --tier release!)
 EMC_OUT="$TMP_DIR/emc_si.json"
 EMC_RC=0
-if [[ "$RUN_EMC" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
+if [[ "$TIER" == "release" && -z "$EMC_SPEC" && "$ALLOW_NO_EMC_SPEC" -eq 0 ]]; then
+  echo '{"status":"VALIDATION_INCOMPLETE","reason":"MISSING_EMC_SPEC_FOR_RELEASE","code":"MISSING_EMC_SPEC_FOR_RELEASE","exit_code":4,"error":"--tier release requires --emc-spec <emc_spec.json> (or explicit --allow-no-emc-spec) so EMC/SI cannot vacuous-PASS with {}."}' > "$EMC_OUT"
+  EMC_RC=4
+elif [[ "$RUN_EMC" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
   EMC_SCRIPT="$SKILLS_ROOT/pcb-route/scripts/emc_si_gate.py"
   if [[ -f "$EMC_SCRIPT" ]]; then
     EMC_ARGS=(--pcb "$PCB_FILE")
@@ -857,7 +889,7 @@ update_rc "$MCAD_RC"
 
 # Aggregate with STRICT fail-closed JSON integrity & release-tier mandatory-stage enforcement!
 AGG_RC=0
-"$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$BOARD_ONLY" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" \
+"$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$BOARD_ONLY" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" "$OUT_FILE" \
   "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$EMC_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" \
   "$SIM_OUT" "$PDN_OUT" "$EYE_OUT" "$T3D_OUT" "$RP_OUT" "$DCIR_OUT" "$STENCIL_OUT" "$MCAD_OUT" <<'PYEOF'
 import json, sys
@@ -893,6 +925,7 @@ if raw_final_rc not in rank:
 req_mode = sys.argv[2]
 tier = sys.argv[3]
 board_only = sys.argv[4] == "1"
+out_file = sys.argv[8]
 
 names = [
     "sentinel_drc", "schematic_erc", "check_complete", "check_weird",
@@ -905,7 +938,7 @@ executed = []
 any_tool_missing = False
 any_confirmations = False
 derived_rc = 0
-for name, path in zip(names, sys.argv[8:]):
+for name, path in zip(names, sys.argv[9:]):
     try:
         obj = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(obj, dict):
@@ -995,7 +1028,12 @@ report = {
     "schematic": sys.argv[7] or None,
     "stages": stages,
 }
-print(json.dumps(report, indent=2))
+payload = json.dumps(report, indent=2)
+if out_file:
+    op = Path(out_file)
+    op.parent.mkdir(parents=True, exist_ok=True)
+    op.write_text(payload + "\n", encoding="utf-8")
+print(payload)
 sys.exit(final_rc)
 PYEOF
 AGG_RC=$?

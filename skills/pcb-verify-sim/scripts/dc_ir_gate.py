@@ -52,6 +52,7 @@ from typing import Any
 
 
 EXAMPLE_SPEC = r"""{
+  "_example_template": true,
   "v_nom": 3.3,
   "vrm_pos": "J1.1",
   "vrm_gnd": "J1.2",
@@ -63,6 +64,16 @@ EXAMPLE_SPEC = r"""{
     "max_drop_mv": 30
   }]
 }"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
 
 # The standalone template is also available without the numeric solver stack.
 if __name__ == "__main__" and sys.argv[1:] == ["--example-spec"]:
@@ -1120,6 +1131,23 @@ def _solve_single_net_dc(
 def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
     """Execute full VDD + GND real-copper DC IR-drop & via current audit."""
     t0 = time.perf_counter()
+    if _has_example_template_flag(spec):
+        msg = "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'."
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "EXAMPLE_SPEC_UNMODIFIED",
+            "code": "EXAMPLE_SPEC_UNMODIFIED",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": msg,
+            "input_hashes": {"pcb_sha256": ir.source_sha256},
+            "expected_scope": {"rails": 0},
+            "executed_scope": {"rails": 0},
+            "findings": [{"code": "EXAMPLE_SPEC_UNMODIFIED", "detail": msg}],
+            "artifacts": {},
+            "wall_s": round(time.perf_counter() - t0, 4),
+            "peak_rss_bytes": peak_rss_bytes(),
+        }
     rails, val_errors = validate_dc_ir_spec(ir, spec)
     if val_errors:
         return {
@@ -1881,6 +1909,12 @@ def _run_self_test() -> dict[str, Any]:
         )
         all_ok = all_ok and ok6
 
+        # Test 7: Unmodified --example-spec template MUST fail closed with exit 4 (EXAMPLE_SPEC_UNMODIFIED)
+        res_ex = run_dc_ir_audit(ir1, json.loads(EXAMPLE_SPEC))
+        ok7 = res_ex["exit_code"] == EXIT_VALIDATION_INCOMPLETE and res_ex.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
+        checks.append({"name": "example_spec_poison_guard", "pass": ok7, "exit_code": res_ex["exit_code"], "reason": res_ex.get("reason")})
+        all_ok = all_ok and ok7
+
     exit_code = EXIT_PASS if all_ok else EXIT_VALIDATION_INCOMPLETE
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1928,56 +1962,94 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         res = _run_self_test()
-        print(_report_json(res, int(res["exit_code"])))
+        payload = _report_json(res, int(res["exit_code"]))
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(payload + "\n", encoding="utf-8")
+        print(payload)
         return int(res["exit_code"])
 
-    if not args.spec or not args.spec.is_file():
-        print(
-            _report_json(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "VALIDATION_INCOMPLETE",
-                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": f"Missing or unreadable --spec file: {args.spec}",
-                    "wall_s": round(time.perf_counter() - t0, 4),
-                    "peak_rss_bytes": peak_rss_bytes(),
-                },
-                EXIT_VALIDATION_INCOMPLETE,
-            )
-        )
-        return EXIT_VALIDATION_INCOMPLETE
+    def _emit_and_return(rep: dict[str, Any], code: int) -> int:
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            rep.setdefault("artifacts", {})["report_json"] = str(args.out)
+            payload = _report_json(rep, code)
+            args.out.write_text(payload + "\n", encoding="utf-8")
+        else:
+            payload = _report_json(rep, code)
+        print(payload)
+        return code
 
-    if not args.pcb and not args.ir:
-        print(
-            _report_json(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "VALIDATION_INCOMPLETE",
-                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": "Provide either --pcb <board.kicad_pcb> or --ir <ir.json>",
-                    "wall_s": round(time.perf_counter() - t0, 4),
-                    "peak_rss_bytes": peak_rss_bytes(),
-                },
-                EXIT_VALIDATION_INCOMPLETE,
-            )
+    if not args.spec or not args.spec.is_file():
+        return _emit_and_return(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "error": f"Missing or unreadable --spec file: {args.spec}",
+                "wall_s": round(time.perf_counter() - t0, 4),
+                "peak_rss_bytes": peak_rss_bytes(),
+            },
+            EXIT_VALIDATION_INCOMPLETE,
         )
-        return EXIT_VALIDATION_INCOMPLETE
 
     spec_raw = args.spec.read_bytes()
     spec_sha = hashlib.sha256(spec_raw).hexdigest()
-    spec = json.loads(spec_raw.decode("utf-8"))
+    try:
+        spec = json.loads(spec_raw.decode("utf-8"))
+    except Exception as exc:
+        return _emit_and_return(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "spec_sha256": spec_sha,
+                "error": f"Invalid --spec JSON: {exc}",
+                "wall_s": round(time.perf_counter() - t0, 4),
+                "peak_rss_bytes": peak_rss_bytes(),
+            },
+            EXIT_VALIDATION_INCOMPLETE,
+        )
+
+    if _has_example_template_flag(spec):
+        msg = "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'."
+        return _emit_and_return(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "VALIDATION_INCOMPLETE",
+                "reason": "EXAMPLE_SPEC_UNMODIFIED",
+                "code": "EXAMPLE_SPEC_UNMODIFIED",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "spec_sha256": spec_sha,
+                "input_hashes": {"spec_sha256": spec_sha},
+                "error": msg,
+                "findings": [{"code": "EXAMPLE_SPEC_UNMODIFIED", "detail": msg}],
+                "wall_s": round(time.perf_counter() - t0, 4),
+                "peak_rss_bytes": peak_rss_bytes(),
+            },
+            EXIT_VALIDATION_INCOMPLETE,
+        )
+
+    if not args.pcb and not args.ir:
+        return _emit_and_return(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "spec_sha256": spec_sha,
+                "error": "Provide either --pcb <board.kicad_pcb> or --ir <ir.json>",
+                "wall_s": round(time.perf_counter() - t0, 4),
+                "peak_rss_bytes": peak_rss_bytes(),
+            },
+            EXIT_VALIDATION_INCOMPLETE,
+        )
+
     stackup_override = spec.get("stackup_override") if isinstance(spec, dict) else None
     ir = load_board_ir(args.ir) if args.ir else extract_board_ir(args.pcb, stackup_override=stackup_override)
     res = run_dc_ir_audit(ir, spec)
+    res["spec_sha256"] = spec_sha
     res.setdefault("input_hashes", {})["spec_sha256"] = spec_sha
-
-    if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        res.setdefault("artifacts", {})["report_json"] = str(args.out)
-        args.out.write_text(_report_json(res, res["exit_code"]), encoding="utf-8")
-
-    print(_report_json(res, int(res["exit_code"])))
-    return int(res["exit_code"])
+    return _emit_and_return(res, int(res["exit_code"]))
 
 
 if __name__ == "__main__":

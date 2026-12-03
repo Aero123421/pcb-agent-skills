@@ -44,6 +44,7 @@ from typing import Any
 
 
 EXAMPLE_SPEC = r"""{
+  "_example_template": true,
   "layers": 2,
   "thickness_mm": 1.6,
   "copper_oz": 1,
@@ -59,14 +60,25 @@ EXAMPLE_SPEC = r"""{
 }"""
 
 
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
+
+
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
     """Serialize a CLI report, preserving the gate's native result fields."""
     report = dict(report)
     report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     report["exit_code"] = exit_code
     report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
-    findings = report.setdefault("findings", report.get("violations", []) + report.get("confirmations_required", []))
-    if not findings and (exit_code or report.get("error")):
+    # Do NOT mirror confirmations_required (exit 6) into blocking findings (preserves exit 6 in quarantine_review!)
+    findings = report.setdefault("findings", list(report.get("violations", [])))
+    if not findings and (exit_code not in (0, EXIT_EXTERNAL_CONFIRMATION) or report.get("error")):
         findings = [{
             "code": report.get("reason", report.get("code", report["status"])),
             "detail": report.get("error") or report.get("detail") or report["status"],
@@ -74,6 +86,14 @@ def _report_json(report: dict[str, Any], exit_code: int) -> str:
         report["findings"] = findings
     report.setdefault("summary", {"finding_count": len(findings)})
     return json.dumps(report, indent=2)
+
+
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
 
 
 EXIT_PASS = 0
@@ -368,6 +388,13 @@ def evaluate_jlc_order(
     base_dir: Path | None = None,
     gate_tier: str = "estimate",
 ) -> tuple[int, dict[str, Any]]:
+    if _has_example_template_flag(spec):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "EXAMPLE_SPEC_UNMODIFIED",
+            "code": "EXAMPLE_SPEC_UNMODIFIED",
+            "error": "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'.",
+        }
     if not isinstance(spec, dict) or not spec:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -720,7 +747,7 @@ def evaluate_jlc_order(
     }
 
 
-def run_self_test() -> int:
+def run_self_test(out: Path | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="jlc_order_v41_test_") as td:
         root = Path(td)
         bom_p = root / "bom.csv"
@@ -781,6 +808,11 @@ def run_self_test() -> int:
         # Cartesian trap & 4L VIPPO
         rc_blk, _ = evaluate_jlc_order(dict(s1, solder_mask_color="black"))
         rc_vippo, out_vippo = evaluate_jlc_order(dict(s1, requested_tier="standard", has_vippo=True))
+        # Unmodified --example-spec poison guard -> exit 4 (EXAMPLE_SPEC_UNMODIFIED)
+        rc_example, out_example = evaluate_jlc_order(json.loads(EXAMPLE_SPEC))
+        # Confirmations (exit 6) MUST NOT be mirrored into blocking findings
+        conf_payload = json.loads(_report_json(out_vippo, rc_vippo))
+        conf_findings_clean = conf_payload["findings"] == [] and len(conf_payload["confirmations_required"]) >= 1
 
         ok = (
             rc0 == EXIT_VALIDATION_INCOMPLETE
@@ -798,37 +830,42 @@ def run_self_test() -> int:
             and rc_blk == EXIT_DESIGN_VIOLATION
             and rc_vippo == EXIT_EXTERNAL_CONFIRMATION
             and out_vippo["fees"]["standard"]["vippo_usd"] is None
+            and rc_example == EXIT_VALIDATION_INCOMPLETE
+            and out_example.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
+            and conf_findings_clean
         )
-        print(
-            _report_json(
-                {
-                    "self_test": "PASS" if ok else "FAIL",
-                    "empty_json_rc": rc0,
-                    "econ_row10_rc": rc1,
-                    "release_bare_rot_rc": rc_rel_bare,
-                    "release_evidenced_rot_rc": rc_rel_ok,
-                    "release_inline_refs_rc": rc_rel_inline,
-                    "unknown_cpl_side_rc": rc_bad_side,
-                    "omitted_rot_approval_rc": rc_unapp,
-                    "xray_600_usd": out_xray["fees"]["economic"]["xray_usd"],
-                    "dup_cpl_rc": rc_dup,
-                    "4l_black_enig_rc": rc_blk,
-                    "4l_vippo_rc": rc_vippo,
-                },
-                0 if ok else 1,
-            )
+        _emit_report(
+            {
+                "self_test": "PASS" if ok else "FAIL",
+                "empty_json_rc": rc0,
+                "econ_row10_rc": rc1,
+                "release_bare_rot_rc": rc_rel_bare,
+                "release_evidenced_rot_rc": rc_rel_ok,
+                "release_inline_refs_rc": rc_rel_inline,
+                "unknown_cpl_side_rc": rc_bad_side,
+                "omitted_rot_approval_rc": rc_unapp,
+                "xray_600_usd": out_xray["fees"]["economic"]["xray_usd"],
+                "dup_cpl_rc": rc_dup,
+                "4l_black_enig_rc": rc_blk,
+                "4l_vippo_rc": rc_vippo,
+                "example_spec_rejected_rc": rc_example,
+                "confirmations_not_mirrored_into_findings": conf_findings_clean,
+            },
+            0 if ok else 1,
+            out,
         )
         return 0 if ok else 1
 
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="JLCPCB 11-row Economic matrix, Decimal fee calculator & BOM/CPL gate (v5.1)."
+        description="JLCPCB 11-row Economic matrix, Decimal fee calculator & BOM/CPL gate (v6.1)."
     )
     parser.add_argument("--input", type=Path, help="Path to jlc_order_spec.json")
     parser.add_argument("--tier", choices=("estimate", "release"), default="estimate", help="Gate strictness tier (default: estimate)")
+    parser.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
     parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 fail-closed orderability self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in fail-closed orderability self-tests")
     args = parser.parse_args()
 
     if args.example_spec:
@@ -836,19 +873,22 @@ def _main_inner() -> int:
         return 0
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.input:
         parser.error("--input is required unless --self-test is specified")
 
     try:
-        spec = json.loads(args.input.read_text(encoding="utf-8"))
+        spec_raw = args.input.read_bytes()
+        spec_sha256 = hashlib.sha256(spec_raw).hexdigest()
+        spec = json.loads(spec_raw.decode("utf-8"))
     except Exception as exc:
-        print(_report_json({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read order spec JSON: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read order spec JSON: {exc}"}, EXIT_VALIDATION_INCOMPLETE, args.out)
         return EXIT_VALIDATION_INCOMPLETE
 
     rc, res = evaluate_jlc_order(spec, base_dir=args.input.parent, gate_tier=args.tier)
-    print(_report_json(res, rc))
+    res["spec_sha256"] = spec_sha256
+    _emit_report(res, rc, args.out)
     return rc
 
 

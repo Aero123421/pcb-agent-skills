@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 EXAMPLE_SPEC = {
+    "_example_template": True,
     "signals": [{"net": "CLK"}], "reference_nets": ["GND"],
     "max_void_mm": 0.5, "max_stitch_via_mm": 2.0,
 }
@@ -94,6 +95,7 @@ except ImportError as exc:
 # ---------------------------------------------------------------------------
 
 ALLOWED_TOP_KEYS: set[str] = {
+    "_example_template",
     "schema_version",
     "description",
     "notes",
@@ -136,6 +138,15 @@ def validate_return_spec(ir: BoardIR, spec: dict[str, Any], *, unavailable: dict
     errors: list[str] = []
     if not isinstance(spec, dict):
         return [f"return_spec root must be a JSON object, got {type(spec).__name__}"]
+
+    if "_example_template" in spec:
+        if spec["_example_template"] is True:
+            return [
+                "EXAMPLE_SPEC_UNMODIFIED: return_spec contains '_example_template': true; "
+                "customize for your board and remove '_example_template'."
+            ]
+        if not isinstance(spec["_example_template"], bool):
+            errors.append("return_spec key '_example_template' must be a boolean (or omitted)")
 
     unk_top = sorted(set(spec.keys()) - ALLOWED_TOP_KEYS)
     if unk_top:
@@ -554,24 +565,80 @@ def _discover_cap_bridges(ir: BoardIR, spec: dict[str, Any]) -> list[dict[str, A
 # ---------------------------------------------------------------------------
 
 
-def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
+def run_return_path_audit(
+    ir: BoardIR,
+    spec: dict[str, Any],
+    *,
+    spec_sha256: str | None = None,
+) -> dict[str, Any]:
     """Execute real-copper connected-component return-path audit on BoardIR."""
     t0 = time.perf_counter()
-    unavailable: dict[str, str] = {}
-    errors = validate_return_spec(ir, spec, unavailable=unavailable)
-    if errors:
+    computed_spec_sha = spec_sha256
+    if computed_spec_sha is None and spec is not None:
+        try:
+            computed_spec_sha = hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()
+        except Exception:
+            computed_spec_sha = None
+    input_hashes: dict[str, Any] = {"pcb_sha256": ir.source_sha256}
+    if computed_spec_sha is not None:
+        input_hashes["spec_sha256"] = computed_spec_sha
+
+    if isinstance(spec, dict) and spec.get("_example_template") is True:
+        msg = (
+            "EXAMPLE_SPEC_UNMODIFIED: return_spec contains '_example_template': true; "
+            "customize for your board and remove '_example_template'."
+        )
         return {
             "schema_version": SCHEMA_VERSION,
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
-            "input_hashes": {"pcb_sha256": ir.source_sha256},
+            "spec_sha256": computed_spec_sha,
+            "input_hashes": input_hashes,
+            "solver_version": {"return_path_gate": "v6.1.0", "em_geometry_ir": SCHEMA_VERSION},
+            "expected_scope": {"signals": len(spec.get("signals", [])) if isinstance(spec.get("signals"), list) else 0},
+            "executed_scope": {"signals": 0},
+            "validity_band_hz": [0.0, 0.0],
+            "convergence": {},
+            "validation_errors": [msg],
+            "findings": [{"code": "EXAMPLE_SPEC_UNMODIFIED", "severity": "error", "detail": msg}],
+            "summary": {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "signals_expected": len(spec.get("signals", [])) if isinstance(spec.get("signals"), list) else 0,
+                "signals_executed": 0,
+                "finding_count": 1,
+                "validation_error_count": 1,
+            },
+            "artifacts": {},
+            "wall_s": round(time.perf_counter() - t0, 4),
+            "peak_rss_bytes": peak_rss_bytes(),
+        }
+
+    unavailable: dict[str, str] = {}
+    errors = validate_return_spec(ir, spec, unavailable=unavailable)
+    if errors:
+        val_errs = errors + list(unavailable.values())
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "spec_sha256": computed_spec_sha,
+            "input_hashes": input_hashes,
             "solver_version": {"return_path_gate": "v6.1.0", "em_geometry_ir": SCHEMA_VERSION},
             "expected_scope": {"signals": len(spec.get("signals", [])) if isinstance(spec, dict) else 0},
             "executed_scope": {"signals": 0},
             "validity_band_hz": [0.0, 0.0],
             "convergence": {},
-            "validation_errors": errors + list(unavailable.values()),
+            "validation_errors": val_errs,
             "findings": [],
+            "summary": {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "signals_expected": len(spec.get("signals", [])) if isinstance(spec, dict) and isinstance(spec.get("signals"), list) else 0,
+                "signals_executed": 0,
+                "finding_count": len(val_errs),
+                "validation_error_count": len(val_errs),
+            },
             "artifacts": {},
             "wall_s": round(time.perf_counter() - t0, 4),
             "peak_rss_bytes": peak_rss_bytes(),
@@ -972,11 +1039,13 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
 
     exit_code = combine_exit_codes([EXIT_VALIDATION_INCOMPLETE if unavailable else EXIT_PASS,
                                     EXIT_DESIGN_VIOLATION if findings else EXIT_PASS])
+    status_name = EXIT_STATUS_NAMES[exit_code]
     return {
         "schema_version": SCHEMA_VERSION,
-        "status": EXIT_STATUS_NAMES[exit_code],
+        "status": status_name,
         "exit_code": exit_code,
-        "input_hashes": {"pcb_sha256": ir.source_sha256},
+        "spec_sha256": computed_spec_sha,
+        "input_hashes": input_hashes,
         "solver_version": {
             "return_path_gate": "v6.1.0",
             "em_geometry_ir": SCHEMA_VERSION,
@@ -994,6 +1063,14 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         "signals": signal_reports,
         "validation_errors": list(unavailable.values()),
         "findings": findings,
+        "summary": {
+            "status": status_name,
+            "exit_code": exit_code,
+            "signals_expected": len(spec["signals"]),
+            "signals_executed": len(signal_reports),
+            "finding_count": len(findings),
+            "validation_error_count": len(unavailable),
+        },
         "artifacts": {},
         "wall_s": round(time.perf_counter() - t0, 4),
         "peak_rss_bytes": peak_rss_bytes(),
@@ -1131,11 +1208,33 @@ def _run_self_test() -> dict[str, Any]:
         p1.write_text(_make_4l_pcb(split_in1=False, stitch_via_layers=("F.Cu", "B.Cu")), encoding="utf-8")
         ir1 = extract_board_ir(p1)
         example = subprocess.check_output([sys.executable, __file__, "--example-spec"], text=True)
-        errors = validate_return_spec(ir1, json.loads(example))
+        example_parsed = json.loads(example)
+        r_ex = run_return_path_audit(ir1, example_parsed)
+        ex_codes = {f.get("code") for f in r_ex.get("findings", [])}
+        ok_ex_rej = (
+            example_parsed.get("_example_template") is True
+            and r_ex["exit_code"] == EXIT_VALIDATION_INCOMPLETE
+            and "EXAMPLE_SPEC_UNMODIFIED" in ex_codes
+            and isinstance(r_ex.get("spec_sha256"), str)
+            and len(r_ex["spec_sha256"]) == 64
+            and isinstance(r_ex.get("summary"), dict)
+        )
+        checks.append({"name": "unmodified_example_spec_rejected_exit4", "pass": ok_ex_rej, "exit_code": r_ex["exit_code"]})
+        all_ok = all_ok and ok_ex_rej
+
+        custom_example = {k: v for k, v in example_parsed.items() if k != "_example_template"}
+        errors = validate_return_spec(ir1, custom_example)
         checks.append({"name": "example_spec_passes_strict_validator", "pass": not errors})
         all_ok = all_ok and not errors
         r1 = run_return_path_audit(ir1, base_spec)
-        ok1 = r1["exit_code"] == EXIT_PASS and len(r1["findings"]) == 0
+        ok1 = (
+            r1["exit_code"] == EXIT_PASS
+            and len(r1["findings"]) == 0
+            and isinstance(r1.get("spec_sha256"), str)
+            and len(r1["spec_sha256"]) == 64
+            and isinstance(r1.get("summary"), dict)
+            and r1["summary"].get("status") == "PASS"
+        )
         checks.append({"name": "clean_4l_continuous_and_valid_stitch", "pass": ok1, "exit_code": r1["exit_code"]})
         all_ok = all_ok and ok1
 
@@ -1300,6 +1399,12 @@ def _run_self_test() -> dict[str, Any]:
         "convergence": {},
         "checks": checks,
         "findings": [c for c in checks if not c["pass"]],
+        "summary": {
+            "status": EXIT_STATUS_NAMES[exit_code],
+            "exit_code": exit_code,
+            "checks_passed": sum(1 for c in checks if c["pass"]),
+            "checks_total": len(checks),
+        },
         "artifacts": {},
         "wall_s": round(time.perf_counter() - t0, 4),
         "peak_rss_bytes": peak_rss_bytes(),
@@ -1336,10 +1441,12 @@ def main(argv: list[str] | None = None) -> int:
             if not args.pcb and not args.ir:
                 raise ValueError("Provide either --pcb <board.kicad_pcb> or --ir <ir.json>")
             spec_raw = args.spec.read_bytes()
+            spec_sha = hashlib.sha256(spec_raw).hexdigest()
             spec = json.loads(spec_raw.decode("utf-8"))
             ir = load_board_ir(args.ir) if args.ir else extract_board_ir(args.pcb)
-            res = run_return_path_audit(ir, spec)
-            res.setdefault("input_hashes", {})["spec_sha256"] = hashlib.sha256(spec_raw).hexdigest()
+            res = run_return_path_audit(ir, spec, spec_sha256=spec_sha)
+            res["spec_sha256"] = spec_sha
+            res.setdefault("input_hashes", {})["spec_sha256"] = spec_sha
     except Exception as exc:
         res = {
             "schema_version": SCHEMA_VERSION, "status": "VALIDATION_INCOMPLETE",
@@ -1352,6 +1459,14 @@ def main(argv: list[str] | None = None) -> int:
     if res["exit_code"] and not res["findings"]:
         details = res.get("validation_errors") or [res.get("error", res["status"])]
         res["findings"].extend({"code": res["status"], "detail": detail} for detail in details)
+    res.setdefault(
+        "summary",
+        {
+            "status": res.get("status"),
+            "exit_code": res.get("exit_code"),
+            "finding_count": len(res["findings"]),
+        },
+    )
     if args.out:
         res.setdefault("artifacts", {})["report_json"] = str(args.out)
     output = json.dumps(res, indent=2)

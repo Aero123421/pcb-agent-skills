@@ -1,20 +1,30 @@
-# PCB Floorplanning, Placement & Archetypes Reference (v5)
+# PCB Floorplanning, Placement & Archetypes Reference (v6.1)
 
 ## 1. CP-SAT Feasibility, Pose Export, Atomic PCB Apply & Cutline Capacity (`scripts/unsat_check.py`)
 
-Uses OR-Tools CP-SAT pure feasibility (`num_search_workers=1`, conservative `ceil` bounds) with exact `sufficient_conflict_core` on UNSAT, Stage-2 deterministic pose polish on SAT, clipped union-merged courtyard utilization pre-gate (`>70%` warning, `>85%` `exit 3`), pre-routing **Cutline Routing Channel Capacity Gate** (`routing_budget`: `>85%` warn, `>100%` `exit 3 CONGESTION_CUTLINE_OVERFLOW`), atomic `--export-poses`, and lossless `--apply-pcb` with `kicad-cli` reload verification and automatic rollback:
+Uses exact unrounded fixed-part pre-checking + OR-Tools CP-SAT pure feasibility (`num_search_workers=1`, conservative outward `floor`/`ceil` bounds) with exact `sufficient_conflict_core` on UNSAT, Stage-2 deterministic pose polish on SAT, clipped union-merged courtyard utilization pre-gate (`>70%` warning, `>85%` `exit 3`), pre-routing **Cutline Routing Channel Capacity Gate** (`routing_budget`: `>85%` warn, `>100%` `exit 3 CONGESTION_CUTLINE_OVERFLOW`), fine-pitch escape-ring capacity gate, atomic `--export-poses`, and lossless `--apply-pcb` (which leaves `fixed: true` components untouched) with `kicad-cli` reload verification and automatic rollback:
 
 ```bash
 PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 
-# Feasibility + cutline capacity check + export poses + atomically apply to board.kicad_pcb
+# Minute-1: Export enclosure height keepouts (returns EXPORTED_NOT_A_FIT_CHECK, never PASS)
+mcad-python ~/.agents/skills/pcb-floorplan/scripts/mcad_fit_gate.py \
+  --enclosure-step enc.step \
+  --board-bounds-mm 0,0,60,40 \
+  --export-height-keepouts keepouts.json \
+  --out mcad-export-report.json
+
+# Feasibility + height keepouts + cutline capacity check + export poses + atomically apply to board.kicad_pcb
 "$PY" ~/.agents/skills/pcb-floorplan/scripts/unsat_check.py \
   --input intent.json \
+  --height-keepouts keepouts.json \
   --export-poses poses.json \
   --apply-pcb board.kicad_pcb
 
 "$PY" ~/.agents/skills/pcb-floorplan/scripts/unsat_check.py --self-test
 ```
+
+Note: `--example-spec` emits a starter template marked `"_example_template": true`. Gates reject unmodified templates with `exit 4 (EXAMPLE_SPEC_UNMODIFIED)` — always edit for your project and remove `"_example_template"` before running.
 
 ### Runnable `intent.json` Schema Example (All Referenced Refs Defined + Optional `routing_budget`)
 ```json
@@ -22,12 +32,12 @@ PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
   "board": { "width_mm": 60.0, "height_mm": 40.0, "origin_x_mm": 0.0, "origin_y_mm": 0.0 },
   "default_clearance_mm": 0.5,
   "components": [
-    { "ref": "J1", "width_mm": 9.0, "height_mm": 7.5, "layer": "F.Cu", "fixed": true, "x_mm": 4.5, "y_mm": 20.0, "edge": "left", "edge_margin_mm": 0.0 },
-    { "ref": "U1", "width_mm": 10.0, "height_mm": 10.0, "layer": "F.Cu" },
-    { "ref": "Y1", "width_mm": 3.2, "height_mm": 2.5, "layer": "F.Cu" },
-    { "ref": "U2", "width_mm": 4.0, "height_mm": 4.0, "layer": "F.Cu" },
-    { "ref": "L1", "width_mm": 5.0, "height_mm": 5.0, "layer": "F.Cu" },
-    { "ref": "C_IN", "width_mm": 2.0, "height_mm": 1.4, "layer": "F.Cu" }
+    { "ref": "J1", "width_mm": 9.0, "depth_mm": 7.5, "mount_height_mm": 3.5, "layer": "F.Cu", "fixed": true, "x_mm": 4.5, "y_mm": 20.0, "edge": "left", "edge_margin_mm": 0.0 },
+    { "ref": "U1", "width_mm": 10.0, "depth_mm": 10.0, "mount_height_mm": 1.2, "layer": "F.Cu" },
+    { "ref": "Y1", "width_mm": 3.2, "depth_mm": 2.5, "mount_height_mm": 0.8, "layer": "F.Cu" },
+    { "ref": "U2", "width_mm": 4.0, "depth_mm": 4.0, "mount_height_mm": 1.0, "layer": "F.Cu" },
+    { "ref": "L1", "width_mm": 5.0, "depth_mm": 5.0, "mount_height_mm": 3.0, "layer": "F.Cu" },
+    { "ref": "C_IN", "width_mm": 2.0, "depth_mm": 1.4, "mount_height_mm": 1.2, "layer": "F.Cu" }
   ],
   "keepouts": [
     { "id": "ANT_KO", "x_min_mm": 48.0, "y_min_mm": 0.0, "width_mm": 12.0, "height_mm": 40.0, "layers": ["F.Cu", "B.Cu"] }
@@ -61,7 +71,7 @@ PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 
 ## 2. 2D Neumann Green's Function Thermal Surrogate (`scripts/thermal_green2d.py`)
 
-Defaults to realistic natural convection (`h_top_W_m2K=10.0`, `h_bot_W_m2K=8.0`), supports `--layers 2|4|6` (or `board.layers`) for realistic copper spreading $k_{\text{eff}}$, rejects `NaN`/`Inf` and out-of-board sources (`exit 4`), distinguishes $T_{\text{board}}$ from $T_j$, and flags unbacked $h > 25\;\text{W/(m}^2\cdot\text{K)}$:
+Defaults to realistic natural convection (`h_top_W_m2K=10.0`, `h_bot_W_m2K=8.0`), supports optional `board.origin_x_mm` / `board.origin_y_mm` (default `0.0`) so KiCad absolute board coordinates (e.g. `(100, 100)`) work directly, supports `--layers 2|4|6` (or `board.layers`) for realistic copper spreading $k_{\text{eff}}$, rejects `NaN`/`Inf`, unmodified `--example-spec` templates, and out-of-board sources (`exit 4`), estimates **2D board-surface temperatures** (`t_board_est_c`, NOT $T_j$), and flags unbacked $h > 25\;\text{W/(m}^2\cdot\text{K)}$:
 
 ```bash
 PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"

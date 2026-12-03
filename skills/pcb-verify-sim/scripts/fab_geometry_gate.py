@@ -48,6 +48,28 @@ from pathlib import Path
 from typing import Any
 
 
+EXAMPLE_SPEC = r"""{
+  "_example_template": true,
+  "default_thickness_mm": 0.10,
+  "thickness_regions": [
+    {
+      "name": "fine_pitch",
+      "side": "Top",
+      "bbox": [10, 10, 20, 20],
+      "thickness_mm": 0.08
+    }
+  ]
+}"""
+
+
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+
+
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
     """Serialize a CLI report, preserving the gate's native result fields."""
     report = dict(report)
@@ -1253,9 +1275,9 @@ def _make_gerber_zip(
             zf.writestr("board-PTH.drl", drill_file_text)
 
 
-def run_self_test() -> int:
+def run_self_test(out: Path | None = None) -> int:
     if not DEPS_OK:
-        print(_report_json({"self_test": "FAIL", "error": DEPS_ERR}, EXIT_TOOL_MISSING))
+        _emit_report({"self_test": "FAIL", "error": DEPS_ERR}, EXIT_TOOL_MISSING, out)
         return EXIT_TOOL_MISSING
 
     with tempfile.TemporaryDirectory(prefix="fab_geom_v41_test_") as td:
@@ -1433,39 +1455,38 @@ def run_self_test() -> int:
             and rc_stencil_int == EXIT_DESIGN_VIOLATION
             and "STENCIL_AREA_RATIO_LOW" in stencil_int_codes
         )
-        print(
-            _report_json(
-                {
-                    "self_test": "PASS" if ok else "FAIL",
-                    "max_test_arc_chord_error_mm": max(arc_errors),
-                    "clean_4l_rc": rc_clean,
-                    "lshape_polygon_area_mm2": l2_area,
-                    "unfilled_zone_rc": rc_unfilled,
-                    "unfilled_codes": sorted(unfilled_codes),
-                    "clear_polarity_silk_rc": rc_clear,
-                    "bad_rc": rc_bad,
-                    "slot_and_small_drill_ok_rc": rc_slot_ok,
-                    "slot_and_small_drill_thin_rc": rc_slot_thin,
-                    "edge_only_no_copper_rc": rc_edge_only,
-                    "floating_island_rc": rc_island,
-                    "circle_1p0_hole_0p5_area_mm2": round(ch_area, 4),
-                    "circle_hole_center_covered": ch_center_covered,
-                    "obround_2x1_area_mm2": round(ob_area, 4),
-                    "poly4_0330_ar_at_0100": round(p4_ar, 4),
-                    "macro_rot45_hole_area_mm2": round(mac_area, 4),
-                    "lpc_holed_flash_over_empty_is_empty": lpc_hole_empty,
-                    "unconverted_macro_rc": rc_bad_macro,
-                    "integrated_stencil_rc": rc_stencil_int,
-                },
-                0 if ok else EXIT_VALIDATION_INCOMPLETE,
-            )
+        _emit_report(
+            {
+                "self_test": "PASS" if ok else "FAIL",
+                "max_test_arc_chord_error_mm": max(arc_errors),
+                "clean_4l_rc": rc_clean,
+                "lshape_polygon_area_mm2": l2_area,
+                "unfilled_zone_rc": rc_unfilled,
+                "unfilled_codes": sorted(unfilled_codes),
+                "clear_polarity_silk_rc": rc_clear,
+                "bad_rc": rc_bad,
+                "slot_and_small_drill_ok_rc": rc_slot_ok,
+                "slot_and_small_drill_thin_rc": rc_slot_thin,
+                "edge_only_no_copper_rc": rc_edge_only,
+                "floating_island_rc": rc_island,
+                "circle_1p0_hole_0p5_area_mm2": round(ch_area, 4),
+                "circle_hole_center_covered": ch_center_covered,
+                "obround_2x1_area_mm2": round(ob_area, 4),
+                "poly4_0330_ar_at_0100": round(p4_ar, 4),
+                "macro_rot45_hole_area_mm2": round(mac_area, 4),
+                "lpc_holed_flash_over_empty_is_empty": lpc_hole_empty,
+                "unconverted_macro_rc": rc_bad_macro,
+                "integrated_stencil_rc": rc_stencil_int,
+            },
+            0 if ok else EXIT_VALIDATION_INCOMPLETE,
+            out,
         )
         return 0 if ok else EXIT_VALIDATION_INCOMPLETE
 
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Real-Gerber manufacturing geometry, exact primitive, zone-fill, paste-stencil & stackup gate (v6.0.0)."
+        description="Real-Gerber manufacturing geometry, exact primitive, zone-fill, paste-stencil & stackup gate (v6.1.0)."
     )
     parser.add_argument("--gerber", type=Path, help="Path to Gerber .zip archive or extracted directory")
     parser.add_argument("--pcb", type=Path, help="Optional .kicad_pcb to cross-check declared zone layers against shipped Gerbers")
@@ -1477,14 +1498,24 @@ def _main_inner() -> int:
     parser.add_argument("--min-area-ratio", type=float, default=None, help="Override minimum paste Area Ratio (default: 0.66)")
     parser.add_argument("--min-aspect-ratio", type=float, default=None, help="Override minimum paste Aspect Ratio (default: 1.5)")
     parser.add_argument("--min-web-mm", type=float, default=None, help="Override minimum paste stencil web in mm (default: 0.12)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v6.0 exact primitive, slot, zone-fill, stencil & LPC self-tests")
+    parser.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
+    parser.add_argument("--example-spec", action="store_true", help="Print a template --stencil-spec JSON and exit")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in exact primitive, slot, zone-fill, stencil & LPC self-tests")
     args = parser.parse_args()
 
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
+
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.gerber:
         parser.error("--gerber is required unless --self-test is specified")
+
+    stencil_spec_sha256: str | None = None
+    if args.stencil_spec and args.stencil_spec.is_file():
+        stencil_spec_sha256 = hashlib.sha256(args.stencil_spec.read_bytes()).hexdigest()
 
     rc, res = audit_gerbers(
         args.gerber,
@@ -1498,7 +1529,9 @@ def _main_inner() -> int:
         min_aspect_ratio=args.min_aspect_ratio,
         min_web_mm=args.min_web_mm,
     )
-    print(_report_json(res, rc))
+    if stencil_spec_sha256 is not None:
+        res["spec_sha256"] = stencil_spec_sha256
+    _emit_report(res, rc, args.out)
     return rc
 
 

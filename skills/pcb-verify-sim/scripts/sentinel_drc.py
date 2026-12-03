@@ -43,6 +43,14 @@ from pathlib import Path
 from typing import Any
 
 
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+
+
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
     """Serialize a CLI report, preserving the gate's native result fields."""
     report = dict(report)
@@ -1532,7 +1540,7 @@ def run_sentinel_drc(
     }
 
 
-def run_self_test() -> int:
+def run_self_test(out: Path | None = None) -> int:
     """Self-test exit codes 0, 1, 3 (DRC & parity), 4 (sentinel & silent parity skip), 5 (min, max, condition, excl)."""
     with tempfile.TemporaryDirectory(prefix="sentinel_selftest_v3_") as td:
         root = Path(td)
@@ -1901,13 +1909,13 @@ sys.exit(0)
         )
 
         all_ok = all(results.values())
-        print(_report_json({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, 0 if all_ok else EXIT_VALIDATION_INCOMPLETE))
+        _emit_report({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, 0 if all_ok else EXIT_VALIDATION_INCOMPLETE, out)
         return 0 if all_ok else EXIT_VALIDATION_INCOMPLETE
 
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="KiCad 9/10 DRC + Schematic Parity + .kicad_dru Sentinel + Oracle Anti-Tamper Gate (v5.1)."
+        description="KiCad 9/10 DRC + Schematic Parity + .kicad_dru Sentinel + Oracle Anti-Tamper Gate (v6.1)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--kicad-cli", dest="kicad_cli", help="Explicit kicad-cli or kicad10-cli executable")
@@ -1924,11 +1932,12 @@ def _main_inner() -> int:
     parser.add_argument("--temp-dir", type=Path, default=None, help="Optional parent dir for isolated copies")
     parser.add_argument("--timeout", type=int, default=DEFAULT_DRC_TIMEOUT_S, help="Per-pass kicad-cli timeout (s)")
     parser.add_argument("--generate-oracle", type=Path, help="Generate baseline oracle JSON and exit (blocked when PCB_AGENT_MODE=1)")
+    parser.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in negative & positive self-tests")
     args = parser.parse_args()
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.pcb:
         parser.error("--pcb is required unless --self-test is specified")
@@ -1937,43 +1946,40 @@ def _main_inner() -> int:
 
     if args.generate_oracle:
         if agent_mode:
-            print(
-                _report_json(
-                    {
-                        "status": "UNSOUND_TAMPER",
-                        "error": "--generate-oracle is forbidden when PCB_AGENT_MODE=1; oracle must be pre-sealed outside the agent.",
-                    },
-                    EXIT_UNSOUND_TAMPER,
-                )
+            _emit_report(
+                {
+                    "status": "UNSOUND_TAMPER",
+                    "error": "--generate-oracle is forbidden when PCB_AGENT_MODE=1; oracle must be pre-sealed outside the agent.",
+                },
+                EXIT_UNSOUND_TAMPER,
+                args.out,
             )
             return EXIT_UNSOUND_TAMPER
         oracle = generate_oracle(args.pcb, args.generate_oracle)
-        print(_report_json({"status": "ORACLE_GENERATED", "oracle_path": str(args.generate_oracle), "oracle": oracle}, EXIT_PASS))
+        _emit_report({"status": "ORACLE_GENERATED", "oracle_path": str(args.generate_oracle), "oracle": oracle}, EXIT_PASS, args.out)
         return EXIT_PASS
 
     if agent_mode:
         if args.allow_in_workspace_oracle or args.allow_writable_oracle:
-            print(
-                _report_json(
-                    {
-                        "status": "UNSOUND_TAMPER",
-                        "reason": "AGENT_MODE_RELAXATION_FORBIDDEN",
-                        "error": "--allow-in-workspace-oracle and --allow-writable-oracle are forbidden when PCB_AGENT_MODE=1.",
-                    },
-                    EXIT_UNSOUND_TAMPER,
-                )
+            _emit_report(
+                {
+                    "status": "UNSOUND_TAMPER",
+                    "reason": "AGENT_MODE_RELAXATION_FORBIDDEN",
+                    "error": "--allow-in-workspace-oracle and --allow-writable-oracle are forbidden when PCB_AGENT_MODE=1.",
+                },
+                EXIT_UNSOUND_TAMPER,
+                args.out,
             )
             return EXIT_UNSOUND_TAMPER
         if args.mode == "new-audit" and os.environ.get("PCB_ORACLE_DIR", "").strip():
-            print(
-                _report_json(
-                    {
-                        "status": "UNSOUND_TAMPER",
-                        "reason": "MODE_DOWNGRADE_WITH_ORACLE_PRESENT",
-                        "error": "--mode new-audit is forbidden when PCB_AGENT_MODE=1 and PCB_ORACLE_DIR is set.",
-                    },
-                    EXIT_UNSOUND_TAMPER,
-                )
+            _emit_report(
+                {
+                    "status": "UNSOUND_TAMPER",
+                    "reason": "MODE_DOWNGRADE_WITH_ORACLE_PRESENT",
+                    "error": "--mode new-audit is forbidden when PCB_AGENT_MODE=1 and PCB_ORACLE_DIR is set.",
+                },
+                EXIT_UNSOUND_TAMPER,
+                args.out,
             )
             return EXIT_UNSOUND_TAMPER
 
@@ -1995,7 +2001,7 @@ def _main_inner() -> int:
         temp_root=args.temp_dir,
         timeout_s=args.timeout,
     )
-    print(_report_json(result, rc))
+    _emit_report(result, rc, args.out)
     return rc
 
 

@@ -43,6 +43,7 @@ from typing import Any
 
 
 EXAMPLE_SPEC = r"""{
+  "_example_template": true,
   "default_thickness_mm": 0.10,
   "thickness_regions": [
     {
@@ -53,6 +54,24 @@ EXAMPLE_SPEC = r"""{
     }
   ]
 }"""
+
+
+def _has_example_template_flag(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if obj.get("_example_template") is True:
+            return True
+        return any(_has_example_template_flag(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_example_template_flag(v) for v in obj)
+    return False
+
+
+def _emit_report(report: dict[str, Any], exit_code: int, out: Path | None = None) -> None:
+    payload = _report_json(report, exit_code)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
 
 
 def _report_json(report: dict[str, Any], exit_code: int) -> str:
@@ -220,16 +239,20 @@ def _parse_spec(spec_path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not spec_path.is_file():
         return None, f"Stencil spec file not found: {spec_path}"
     try:
-        raw = json.loads(spec_path.read_text(encoding="utf-8"))
+        raw_bytes = spec_path.read_bytes()
+        spec_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        raw = json.loads(raw_bytes.decode("utf-8"))
     except Exception as exc:
         return None, f"Failed to parse stencil spec JSON '{spec_path}': {exc}"
+    if _has_example_template_flag(raw):
+        return {"_spec_sha256": spec_sha256}, "EXAMPLE_SPEC_UNMODIFIED: Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'."
     if not isinstance(raw, dict):
         return None, f"Stencil spec must be a JSON object, got {type(raw).__name__}"
     bad_nf = _find_nonfinite_path(raw)
     if bad_nf is not None:
         return None, f"Stencil spec contains non-finite number at {bad_nf}"
 
-    parsed: dict[str, Any] = {}
+    parsed: dict[str, Any] = {"_spec_sha256": spec_sha256}
     try:
         t_raw = raw.get("default_thickness_mm", raw.get("thickness_mm"))
         if t_raw is not None:
@@ -394,15 +417,24 @@ def audit_stencil(
         }
 
     spec_data: dict[str, Any] = {"thickness_regions": []}
+    spec_sha256: str | None = None
     if spec_path is not None:
         parsed_spec, spec_err = _parse_spec(spec_path)
+        if isinstance(parsed_spec, dict) and parsed_spec.get("_spec_sha256"):
+            spec_sha256 = str(parsed_spec["_spec_sha256"])
         if spec_err or parsed_spec is None:
-            return EXIT_VALIDATION_INCOMPLETE, {
+            is_ex = bool(spec_err and "EXAMPLE_SPEC_UNMODIFIED" in spec_err)
+            rep: dict[str, Any] = {
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                "code": "INVALID_STENCIL_SPEC",
+                "code": "EXAMPLE_SPEC_UNMODIFIED" if is_ex else "INVALID_STENCIL_SPEC",
                 "error": spec_err or "Invalid stencil spec",
             }
+            if is_ex:
+                rep["reason"] = "EXAMPLE_SPEC_UNMODIFIED"
+            if spec_sha256:
+                rep["spec_sha256"] = spec_sha256
+            return EXIT_VALIDATION_INCOMPLETE, rep
         spec_data = parsed_spec
 
     # Resolve thickness & thresholds (CLI overrides spec; missing/non-positive/NaN fails closed exit 4)
@@ -686,7 +718,7 @@ def audit_stencil(
         }
 
     rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
-    return rc, {
+    out_payload: dict[str, Any] = {
         "status": "DESIGN_VIOLATION" if violations else "PASS",
         "exit_code": rc,
         "default_thickness_mm": eff_thickness,
@@ -700,11 +732,14 @@ def audit_stencil(
         "violation_count": len(violations),
         "violations": violations,
     }
+    if spec_sha256:
+        out_payload["spec_sha256"] = spec_sha256
+    return rc, out_payload
 
 
-def run_self_test() -> int:
+def run_self_test(out: Path | None = None) -> int:
     if not DEPS_OK:
-        print(_report_json({"self_test": "FAIL", "error": DEPS_ERR}, EXIT_TOOL_MISSING))
+        _emit_report({"self_test": "FAIL", "error": DEPS_ERR}, EXIT_TOOL_MISSING, out)
         return EXIT_TOOL_MISSING
 
     with tempfile.TemporaryDirectory(prefix="stencil_gate_v6_test_") as td:
@@ -837,6 +872,10 @@ def run_self_test() -> int:
         step_spec.write_text(json.dumps(split), encoding="utf-8")
         _, local_rule = audit_stencil(paste_files=[sq_gbr], spec_path=step_spec, step_keepout_mm=0.2)
 
+        example_spec_file = root / "example_stencil.json"
+        example_spec_file.write_text(EXAMPLE_SPEC, encoding="utf-8")
+        rc_example, out_example = audit_stencil(paste_files=[qfn_ok_gbr], spec_path=example_spec_file)
+
         ok = (
             rc_seam == EXIT_PASS
             and local_rule["side_stats"]["Top"]["step_keepout_violations"] == 1
@@ -865,38 +904,40 @@ def run_self_test() -> int:
             and rc_t_nan == EXIT_VALIDATION_INCOMPLETE
             and rc_aspr == EXIT_DESIGN_VIOLATION
             and "STENCIL_ASPECT_RATIO_LOW" in aspr_codes
+            and rc_example == EXIT_VALIDATION_INCOMPLETE
+            and out_example.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
         )
-        print(
-            _report_json(
-                {
-                    "self_test": "PASS" if ok else "FAIL",
-                    "curved_channel_aspect_ratio": channel_aspect,
-                    "split_step_rc": rc_seam,
-                    "sq_0330_at_0100_rc": rc_sq,
-                    "sq_0330_at_0100_ar": sq_ar,
-                    "sq_0330_step_0075_rc": rc_step_ok,
-                    "sq_0330_step_0075_ar": step_ok_ar,
-                    "step_keepout_breach_rc": rc_step_ko,
-                    "qfn_4_valid_windowpanes_rc": rc_qfn_ok,
-                    "qfn_4_valid_windowpanes_count": out_qfn_ok["side_stats"]["Top"]["aperture_count"],
-                    "qfn_1_micro_windowpane_rc": rc_qfn_bad,
-                    "web_008mm_rc": rc_web,
-                    "web_008mm_observed_mm": web_obs,
-                    "aspect_ratio_low_rc": rc_aspr,
-                    "aspect_ratio_low_obs": out_aspr["side_stats"]["Top"]["min_aspect_ratio"],
-                    "thickness_missing_rc": rc_t_missing,
-                    "thickness_neg_rc": rc_t_neg,
-                    "thickness_nan_rc": rc_t_nan,
-                },
-                EXIT_PASS if ok else EXIT_VALIDATION_INCOMPLETE,
-            )
+        _emit_report(
+            {
+                "self_test": "PASS" if ok else "FAIL",
+                "curved_channel_aspect_ratio": channel_aspect,
+                "split_step_rc": rc_seam,
+                "sq_0330_at_0100_rc": rc_sq,
+                "sq_0330_at_0100_ar": sq_ar,
+                "sq_0330_step_0075_rc": rc_step_ok,
+                "sq_0330_step_0075_ar": step_ok_ar,
+                "step_keepout_breach_rc": rc_step_ko,
+                "qfn_4_valid_windowpanes_rc": rc_qfn_ok,
+                "qfn_4_valid_windowpanes_count": out_qfn_ok["side_stats"]["Top"]["aperture_count"],
+                "qfn_1_micro_windowpane_rc": rc_qfn_bad,
+                "web_008mm_rc": rc_web,
+                "web_008mm_observed_mm": web_obs,
+                "aspect_ratio_low_rc": rc_aspr,
+                "aspect_ratio_low_obs": out_aspr["side_stats"]["Top"]["min_aspect_ratio"],
+                "thickness_missing_rc": rc_t_missing,
+                "thickness_neg_rc": rc_t_neg,
+                "thickness_nan_rc": rc_t_nan,
+                "example_spec_rejected_rc": rc_example,
+            },
+            EXIT_PASS if ok else EXIT_VALIDATION_INCOMPLETE,
+            out,
         )
         return EXIT_PASS if ok else EXIT_VALIDATION_INCOMPLETE
 
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Exact Paste Gerber Stencil Area Ratio, Aspect Ratio, Web & Step-Stencil CAM Gate (v6.0.0)."
+        description="Exact Paste Gerber Stencil Area Ratio, Aspect Ratio, Web & Step-Stencil CAM Gate (v6.1.0)."
     )
     parser.add_argument("--gerber", type=Path, help="Gerber .zip archive or extracted directory (auto-detects F.Paste/B.Paste)")
     parser.add_argument("--paste", type=Path, action="append", help="Explicit Paste Gerber file (repeatable)")
@@ -906,8 +947,9 @@ def _main_inner() -> int:
     parser.add_argument("--min-aspect-ratio", type=float, default=None, help="Minimum Aspect Ratio threshold (default: 1.5)")
     parser.add_argument("--min-web-mm", type=float, default=None, help="Minimum aperture-to-aperture stencil web in mm (default: 0.12)")
     parser.add_argument("--step-keepout-mm", type=float, default=None, help="Default keepout clearance around step-stencil boundaries in mm (default: 1.5)")
+    parser.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
     parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v6.0 paste stencil CAM self-test suite")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in paste stencil CAM self-test suite")
     args = parser.parse_args()
 
     if args.example_spec:
@@ -915,7 +957,7 @@ def _main_inner() -> int:
         return 0
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.gerber and not args.paste:
         parser.error("Either --gerber or --paste is required unless --self-test is specified")
@@ -930,7 +972,7 @@ def _main_inner() -> int:
         min_web_mm=args.min_web_mm,
         step_keepout_mm=args.step_keepout_mm,
     )
-    print(_report_json(res, rc))
+    _emit_report(res, rc, args.out)
     return rc
 
 
