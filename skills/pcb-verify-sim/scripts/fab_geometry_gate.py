@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Real-Gerber manufacturing geometry, zone-fill & stackup gate powered by gerbonara + shapely + rtree (v4.1.0).
+"""Real-Gerber manufacturing geometry, zone-fill, paste-stencil & stackup gate powered by gerbonara + shapely + rtree (v6.0.0).
 
 Audits the ACTUAL exported Gerber ZIP or folder:
   1. `.gbrjob` LayerNumber & L1..LN vs Gerber X2 `%TF.FileFunction` stackup consistency + duplicate-layer guard.
-  2. Unfilled-Zone / Missing-Plane Gerber Detection (`UNFILLED_ZONE_GERBER`, exit 3):
-       - Converts every `gerbonara` `Region.outline` (including curved arc edges & inch-to-mm scaling) into
-         exact Shapely polygons (NEVER coarse bounding boxes!) and composites dark/clear polarity (`LPD`/`LPC`).
+  2. Exact Gerber primitive-to-Shapely expansion (ZERO hole erasure, ZERO silent bounding-box fallback!):
+       - CircleAperture (with exact inner hole subtraction when hole_dia > 0)
+       - ObroundAperture (exact stadium capsule minus hole)
+       - RectangleAperture & PolygonAperture (exact rotated corners / N-gon minus hole)
+       - ApertureMacroInstance (dark/clear sub-primitive sequence in exact Gerber order)
+       - Region / ArcPoly (curved arc approximation & inch-to-mm scaling)
+       - Unconvertible or unsupported primitives record `unconverted_primitives` and fail closed (`exit 4`).
+  3. Unfilled-Zone / Missing-Plane Gerber Detection (`UNFILLED_ZONE_GERBER`, exit 3):
+       - Composites dark/clear polarity (`LPD`/`LPC`) properly (holed LPC clears ring without painting dark inside hole).
        - If `--pcb` is given, cross-checks every layer containing a non-keepout `(zone ...)` in `.kicad_pcb`
          (and fails closed with exit 4 if explicit `--pcb` is unreadable/missing).
        - Even without `--pcb`, flags any 4L+ inner reference plane (`L2`) containing zero poured Region copper.
-  3. Accurate Gerber Clear Polarity (`LPC`/`LPD`) compositing on silkscreen, soldermask & copper.
   4. Real remaining solder-mask dam width between adjacent mask openings:
        - 1 oz green/red/yellow/blue/purple: >= 0.10 mm
        - 1 oz black/white/matte_black/matte_green: >= 0.13 mm
@@ -18,12 +23,14 @@ Audits the ACTUAL exported Gerber ZIP or folder:
   6. Plated through-hole & routed-slot (Excellon `.drl` `Flash` + `G85` `Line`) minimum copper annular ring
      audit across ALL plated diameters (no naive `<= 0.45 mm` skip!) on L1 & bottom copper layers
      (2L >= 0.18 mm, 4L+ >= 0.13 mm). Fails closed (`exit 4`) on unparseable Excellon files.
+  7. Optional Paste Stencil CAM Audit (`--stencil-thickness-mm` / `--stencil-spec` / `--check-stencil`):
+     delegates to `stencil_gate.py` for exact Area Ratio (>= 0.66), Aspect Ratio (>= 1.5), web & step-stencil checks.
 
 Semantic exit codes:
-    0 = PASS (all Gerber X2, zone-fill, mask dam, annular ring, and silkscreen checks passed)
+    0 = PASS (all Gerber X2, zone-fill, mask dam, annular ring, silkscreen & optional stencil checks passed)
     1 = TOOL_MISSING_FAIL_CLOSED (`gerbonara`, `shapely`, or `rtree` not installed)
-    3 = DESIGN_VIOLATION (unfilled zone Gerber, stackup mismatch, narrow mask dam, thin annular ring, silk defect)
-    4 = VALIDATION_INCOMPLETE (missing/corrupt Gerber/Excellon, duplicate layer files, unreadable --pcb, oversized ZIP)
+    3 = DESIGN_VIOLATION (unfilled zone Gerber, stackup mismatch, narrow mask dam, thin annular ring, silk/stencil defect)
+    4 = VALIDATION_INCOMPLETE (missing/corrupt Gerber/Excellon, unconverted primitives, duplicate layers, unreadable --pcb)
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ import math
 import re
 import sys
 import tempfile
+import warnings
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -48,9 +56,11 @@ MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap per archive member
 
 try:
     from gerbonara import ExcellonFile, GerberFile
+    from gerbonara import apertures as gerb_apertures
+    from gerbonara import graphic_primitives as gp
     from gerbonara.graphic_objects import Arc, Flash, Line, Region
     from rtree import index as rtree_index
-    from shapely.geometry import LineString, Point, Polygon, box as shapely_box
+    from shapely.geometry import LineString, Point, Polygon
     from shapely.ops import unary_union
     DEPS_OK = True
     DEPS_ERR = ""
@@ -91,33 +101,34 @@ def _aperture_width_mm(ap: Any, scale: float = 1.0) -> float:
     return 0.0
 
 
-def _sample_arc_pts(
+def _sample_arc_pts_abs(
     x1: float,
     y1: float,
     x2: float,
     y2: float,
-    cx_rel: float,
-    cy_rel: float,
+    cx: float,
+    cy: float,
     clockwise: bool,
-    n_segs: int = 16,
+    n_segs: int = 32,
 ) -> list[tuple[float, float]]:
-    """Sample circular arc from (x1, y1) to (x2, y2) with center at (x1 + cx_rel, y1 + cy_rel)."""
-    cx = x1 + cx_rel
-    cy = y1 + cy_rel
+    """Sample circular arc from (x1, y1) to (x2, y2) around absolute center (cx, cy)."""
     r = math.hypot(x1 - cx, y1 - cy)
     if r < 1e-9:
         return [(x1, y1), (x2, y2)]
     a1 = math.atan2(y1 - cy, x1 - cx)
-    a2 = math.atan2(y2 - cy, x2 - cx)
-    if clockwise:
-        delta = a2 - a1
-        if delta >= -1e-9:
-            delta -= 2.0 * math.pi
+    if math.hypot(x2 - x1, y2 - y1) <= 1e-6:
+        delta = -2.0 * math.pi if clockwise else 2.0 * math.pi
     else:
-        delta = a2 - a1
-        if delta <= 1e-9:
-            delta += 2.0 * math.pi
-    steps = max(4, min(64, int(math.ceil(abs(delta) / (math.pi / max(4, n_segs))))))
+        a2 = math.atan2(y2 - cy, x2 - cx)
+        if clockwise:
+            delta = a2 - a1
+            if delta >= -1e-9:
+                delta -= 2.0 * math.pi
+        else:
+            delta = a2 - a1
+            if delta <= 1e-9:
+                delta += 2.0 * math.pi
+    steps = max(8, min(128, int(math.ceil(abs(delta) / (math.pi / max(8, n_segs))))))
     pts = [(x1, y1)]
     for k in range(1, steps):
         ang = a1 + delta * (k / steps)
@@ -126,113 +137,196 @@ def _sample_arc_pts(
     return pts
 
 
-def _region_to_polygon(obj: Any, scale: float) -> Any | None:
-    """Convert a gerbonara Region (with straight and/or arc outline segments) into an exact Shapely polygon."""
-    outline = getattr(obj, "outline", None)
-    if not outline or len(outline) < 3:
-        return None
-    arc_centers = getattr(obj, "arc_centers", None) or []
-    pts: list[tuple[float, float]] = []
+def _rotated_rect_polygon(cx: float, cy: float, w: float, h: float, rotation_rad: float = 0.0) -> Any | None:
+    """Exact rotated rectangle polygon centered at (cx, cy) rotated CCW by rotation_rad.
 
-    def _pt(item: Any) -> tuple[float, float] | None:
-        if isinstance(item, (tuple, list)) and len(item) >= 2:
-            return (float(item[0]) * scale, float(item[1]) * scale)
-        if hasattr(item, "p1"):
-            return (float(item.p1[0]) * scale, float(item.p1[1]) * scale)
+    NOTE: Avoids gerbonara's Rectangle.to_arc_poly() which computes an axis-aligned inflated box on rotation.
+    """
+    hw = float(w) / 2.0
+    hh = float(h) / 2.0
+    if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(hw) and math.isfinite(hh) and math.isfinite(rotation_rad)):
+        raise ValueError(f"Non-finite rectangle parameters: cx={cx}, cy={cy}, w={w}, h={h}, rot={rotation_rad}")
+    if hw <= 1e-9 or hh <= 1e-9:
         return None
+    c = math.cos(float(rotation_rad))
+    s = math.sin(float(rotation_rad))
+    corners = [
+        (float(cx) + dx * c - dy * s, float(cy) + dx * s + dy * c)
+        for dx, dy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))
+    ]
+    poly = Polygon(corners)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    return poly if not poly.is_empty else None
 
-    for idx, item in enumerate(outline):
-        p = _pt(item)
-        if p is None:
-            continue
-        if idx > 0 and idx - 1 < len(arc_centers) and arc_centers[idx - 1] is not None and pts:
-            ac = arc_centers[idx - 1]
-            # gerbonara arc_centers entries are typically (clockwise, (cx_rel, cy_rel)) or (cx_rel, cy_rel, cw)
-            cw = False
-            cx_rel = cy_rel = 0.0
-            if isinstance(ac, (tuple, list)) and len(ac) == 2 and isinstance(ac[1], (tuple, list)):
-                cw = bool(ac[0])
-                cx_rel, cy_rel = float(ac[1][0]) * scale, float(ac[1][1]) * scale
-            elif isinstance(ac, (tuple, list)) and len(ac) >= 2 and isinstance(ac[0], (int, float)):
-                cx_rel, cy_rel = float(ac[0]) * scale, float(ac[1]) * scale
-                cw = bool(ac[2]) if len(ac) >= 3 else False
-            if math.hypot(cx_rel, cy_rel) > 1e-9:
-                arc_pts = _sample_arc_pts(pts[-1][0], pts[-1][1], p[0], p[1], cx_rel, cy_rel, cw, n_segs=12)
-                pts.extend(arc_pts[1:])
-                continue
-        pts.append(p)
 
-    if len(pts) < 3:
-        return None
-    try:
+def _primitive_to_shapely(prim: Any) -> Any | None:
+    """Convert a single gerbonara GraphicPrimitive (already in mm) to an exact Shapely geometry."""
+    if isinstance(prim, gp.Circle):
+        x, y, r = float(prim.x), float(prim.y), float(prim.r)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(r)) or r < 0.0:
+            raise ValueError(f"Invalid Circle primitive: x={x}, y={y}, r={r}")
+        if r <= 1e-9:
+            return None
+        return Point(x, y).buffer(r, quad_segs=64)
+
+    if isinstance(prim, gp.Rectangle):
+        return _rotated_rect_polygon(
+            float(prim.x),
+            float(prim.y),
+            float(prim.w),
+            float(prim.h),
+            float(getattr(prim, "rotation", 0.0) or 0.0),
+        )
+
+    if isinstance(prim, gp.Line):
+        x1, y1 = float(prim.x1), float(prim.y1)
+        x2, y2 = float(prim.x2), float(prim.y2)
+        w = float(prim.width)
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2, w)) or w < 0.0:
+            raise ValueError(f"Invalid Line primitive: ({x1},{y1})->({x2},{y2}) w={w}")
+        r = w / 2.0
+        if r <= 1e-9:
+            return None
+        if math.hypot(x2 - x1, y2 - y1) <= 1e-9:
+            return Point(x1, y1).buffer(r, quad_segs=64)
+        return LineString([(x1, y1), (x2, y2)]).buffer(r, quad_segs=64)
+
+    if isinstance(prim, gp.Arc):
+        x1, y1 = float(prim.x1), float(prim.y1)
+        x2, y2 = float(prim.x2), float(prim.y2)
+        cx, cy = float(prim.cx), float(prim.cy)
+        w = float(prim.width)
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2, cx, cy, w)) or w < 0.0:
+            raise ValueError(f"Invalid Arc primitive: ({x1},{y1})->({x2},{y2}) c=({cx},{cy}) w={w}")
+        r = w / 2.0
+        if r <= 1e-9:
+            return None
+        pts = _sample_arc_pts_abs(x1, y1, x2, y2, cx, cy, bool(prim.clockwise), n_segs=32)
+        if len(pts) < 2:
+            return Point(x1, y1).buffer(r, quad_segs=32)
+        return LineString(pts).buffer(r, quad_segs=16)
+
+    if isinstance(prim, gp.ArcPoly):
+        outline = getattr(prim, "outline", None)
+        if not outline or len(outline) < 2:
+            return None
+        arc_centers = getattr(prim, "arc_centers", None) or []
+        if any(ac is not None for ac in arc_centers):
+            approx = prim.approximate_arcs(max_error=1e-3, clip_max_error=True)
+            pts_raw = approx.outline
+        else:
+            pts_raw = outline
+        pts = [(float(p[0]), float(p[1])) for p in pts_raw]
+        if len(pts) < 3:
+            return None
+        for px, py in pts:
+            if not (math.isfinite(px) and math.isfinite(py)):
+                raise ValueError(f"Non-finite ArcPoly vertex: ({px}, {py})")
         poly = Polygon(pts)
         if not poly.is_valid:
             poly = poly.buffer(0)
-        if not poly.is_empty:
-            return poly
-    except Exception:
-        return None
-    return None
+        return poly if not poly.is_empty else None
+
+    raise TypeError(f"Unsupported Gerber graphic primitive type: {type(prim).__name__}")
 
 
-def _obj_to_shapely(obj: Any, ignore_polarity: bool = False) -> Any | None:
+def _obj_to_shapely(
+    obj: Any,
+    ignore_polarity: bool = False,
+    unconverted: list[dict[str, Any]] | None = None,
+) -> Any | None:
+    """Convert a gerbonara GraphicObject into an exact mm-unit Shapely geometry.
+
+    NEVER silently falls back to a coarse bounding box!
+    - Preserves circular/rectangular/obround/polygon inner holes (`hole_dia > 0`).
+    - Expands ApertureMacroInstance dark/clear sub-primitives in exact sequence.
+    - Builds a Flash's intrinsic positive geometry first so LPC clears the ring without painting dark inside holes.
+    - Records any unconvertible/unknown primitive into `unconverted` so callers fail closed (`exit 4`).
+    """
     if not ignore_polarity and not getattr(obj, "polarity_dark", True):
         return None
-    scale = _unit_scale_mm(obj)
-    if isinstance(obj, Flash):
-        bb = obj.bounding_box()
-        if bb is None:
-            return None
-        (x0, y0), (x1, y1) = bb
-        x0, y0, x1, y1 = float(x0) * scale, float(y0) * scale, float(x1) * scale, float(y1) * scale
-        ap = getattr(obj, "aperture", None)
-        if ap is not None and hasattr(ap, "diameter") and getattr(ap, "diameter", None):
-            dia = _aperture_width_mm(ap, scale)
-            return Point(float(obj.x) * scale, float(obj.y) * scale).buffer(dia / 2.0, quad_segs=12)
-        if abs(x1 - x0) < 1e-6 and abs(y1 - y0) < 1e-6:
-            return None
-        return shapely_box(x0, y0, x1, y1)
-    if isinstance(obj, Line):
-        r = max(_aperture_width_mm(getattr(obj, "aperture", None), scale) / 2.0, 0.005)
-        x1, y1 = float(obj.x1) * scale, float(obj.y1) * scale
-        x2, y2 = float(obj.x2) * scale, float(obj.y2) * scale
-        if math.hypot(x2 - x1, y2 - y1) < 1e-6:
-            return Point(x1, y1).buffer(r, quad_segs=8)
-        return LineString([(x1, y1), (x2, y2)]).buffer(r, quad_segs=6)
-    if isinstance(obj, Arc):
-        r = max(_aperture_width_mm(getattr(obj, "aperture", None), scale) / 2.0, 0.005)
-        x1, y1 = float(obj.x1) * scale, float(obj.y1) * scale
-        x2, y2 = float(obj.x2) * scale, float(obj.y2) * scale
-        cx_rel = float(getattr(obj, "cx", 0.0)) * scale
-        cy_rel = float(getattr(obj, "cy", 0.0)) * scale
-        cw = bool(getattr(obj, "clockwise", False))
-        pts = _sample_arc_pts(x1, y1, x2, y2, cx_rel, cy_rel, cw, n_segs=16)
-        return LineString(pts).buffer(r, quad_segs=6)
-    if isinstance(obj, Region):
-        poly = _region_to_polygon(obj, scale)
-        if poly is not None:
-            return poly
-        bb = obj.bounding_box()
-        if bb:
-            (x0, y0), (x1, y1) = bb
-            return shapely_box(float(x0) * scale, float(y0) * scale, float(x1) * scale, float(y1) * scale)
-    return None
+
+    def _record_err(reason: str) -> None:
+        if unconverted is not None:
+            ap_obj = getattr(obj, "aperture", None)
+            unconverted.append(
+                {
+                    "object_type": type(obj).__name__,
+                    "aperture_type": type(ap_obj).__name__ if ap_obj is not None else None,
+                    "detail": reason,
+                }
+            )
+
+    try:
+        if isinstance(obj, Flash):
+            ap = getattr(obj, "aperture", None)
+            if ap is None:
+                _record_err("Flash has no aperture")
+                return None
+            conv = obj.converted("mm")
+            # Always expand intrinsic positive aperture geometry (dark=True) so holes/clear macro sub-primitives
+            # subtract from the flash body rather than painting spurious dark copper when the Flash itself is LPC!
+            prims = list(ap.flash(float(conv.x), float(conv.y), "mm", True))
+            geom: Any | None = None
+            for prim in prims:
+                pg = _primitive_to_shapely(prim)
+                if pg is None or pg.is_empty:
+                    continue
+                if getattr(prim, "polarity_dark", True):
+                    geom = pg if geom is None else geom.union(pg)
+                else:
+                    if geom is not None and not geom.is_empty:
+                        geom = geom.difference(pg)
+            if geom is not None and not geom.is_valid:
+                geom = geom.buffer(0)
+            return geom if (geom is not None and not geom.is_empty) else None
+
+        if isinstance(obj, Line):
+            ap = getattr(obj, "aperture", None)
+            if isinstance(ap, gerb_apertures.RectangleAperture):
+                conv = obj.converted("mm")
+                ap_scale = _unit_scale_mm(ap)
+                w = float(ap.w) * ap_scale
+                h = float(ap.h) * ap_scale
+                r1 = _rotated_rect_polygon(float(conv.x1), float(conv.y1), w, h, 0.0)
+                r2 = _rotated_rect_polygon(float(conv.x2), float(conv.y2), w, h, 0.0)
+                if r1 is None or r2 is None:
+                    return None
+                return unary_union([r1, r2]).convex_hull
+            prims = list(obj.to_primitives("mm"))
+            geoms = [pg for pg in (_primitive_to_shapely(p) for p in prims) if pg is not None and not pg.is_empty]
+            return unary_union(geoms) if geoms else None
+
+        if isinstance(obj, (Arc, Region)):
+            prims = list(obj.to_primitives("mm"))
+            geoms = [pg for pg in (_primitive_to_shapely(p) for p in prims) if pg is not None and not pg.is_empty]
+            return unary_union(geoms) if geoms else None
+
+        _record_err(f"Unsupported Gerber object type: {type(obj).__name__}")
+        return None
+    except Exception as exc:
+        _record_err(f"{type(exc).__name__}: {exc}")
+        return None
 
 
-def _composite_polarity_geoms(objects: list[Any]) -> tuple[list[Any], bool]:
+def _composite_polarity_geoms(
+    objects: list[Any],
+    unconverted: list[dict[str, Any]] | None = None,
+) -> tuple[list[Any], bool]:
     """Return effective dark geometries after subtracting any subsequent LPC (clear polarity) objects."""
     has_clear = any(not getattr(o, "polarity_dark", True) for o in objects)
     if not has_clear:
         geoms = []
         for obj in objects:
-            g = _obj_to_shapely(obj, ignore_polarity=False)
+            g = _obj_to_shapely(obj, ignore_polarity=False, unconverted=unconverted)
             if g is not None and not g.is_empty:
                 geoms.append(g)
         return geoms, False
 
     active: list[Any] = []
     for obj in objects:
-        g = _obj_to_shapely(obj, ignore_polarity=True)
+        g = _obj_to_shapely(obj, ignore_polarity=True, unconverted=unconverted)
         if g is None or g.is_empty:
             continue
         if getattr(obj, "polarity_dark", True):
@@ -250,6 +344,27 @@ def _composite_polarity_geoms(objects: list[Any]) -> tuple[list[Any], bool]:
                     next_active.append(prev)
             active = next_active
     return active, True
+
+
+def _parse_gerber_strict(raw_text: str, filename: str, unconverted: list[dict[str, Any]] | None = None) -> GerberFile:
+    """Parse Gerber string while capturing unsupported aperture transform/block statements (LM/LR/LS/AB)."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gf = GerberFile.from_string(raw_text, filename=filename)
+    if unconverted is not None:
+        for w in caught:
+            msg = str(w.message)
+            # Flag unsupported Gerber geometry-mutating commands that gerbonara ignores
+            if re.search(r'"(LM|LR|LS|AB|SR)', msg):
+                unconverted.append(
+                    {
+                        "file": filename,
+                        "object_type": "GerberStatement",
+                        "aperture_type": None,
+                        "detail": f"Unsupported Gerber statement ignored by parser: {msg}",
+                    }
+                )
+    return gf
 
 
 def _extract_pcb_zone_layers(pcb_path: Path) -> tuple[set[str] | None, str | None]:
@@ -343,10 +458,14 @@ def _classify_layer(filename: str, file_attrs: dict[str, Any]) -> tuple[str, str
         return "soldermask", "Top"
     if fn.endswith(".gbs") or "b_mask" in fn or "b.mask" in fn:
         return "soldermask", "Bot"
-    if fn.endswith(".gto") or "f_silks" in fn or "f_silkscreen" in fn:
+    if fn.endswith(".gto") or "f_silks" in fn or "f_silkscreen" in fn or "f.silks" in fn or "f.silkscreen" in fn:
         return "silkscreen", "Top"
-    if fn.endswith(".gbo") or "b_silks" in fn or "b_silkscreen" in fn:
+    if fn.endswith(".gbo") or "b_silks" in fn or "b_silkscreen" in fn or "b.silks" in fn or "b.silkscreen" in fn:
         return "silkscreen", "Bot"
+    if fn.endswith(".gtp") or "f_paste" in fn or "f.paste" in fn or "paste_top" in fn or "top_paste" in fn:
+        return "paste", "Top"
+    if fn.endswith(".gbp") or "b_paste" in fn or "b.paste" in fn or "paste_bot" in fn or "bot_paste" in fn or "bottom_paste" in fn:
+        return "paste", "Bot"
     if fn.endswith((".gm1", ".gko")) or "edge_cuts" in fn or "edge.cuts" in fn or "profile" in fn:
         return "profile", "Edge"
     return "other", ""
@@ -410,6 +529,12 @@ def audit_gerbers(
     pcb_path: Path | None = None,
     min_silk_stroke_mm: float = 0.15,
     min_silk_height_mm: float = 1.00,
+    stencil_thickness_mm: float | None = None,
+    stencil_spec: Path | None = None,
+    check_stencil: bool = False,
+    min_area_ratio: float | None = None,
+    min_aspect_ratio: float | None = None,
+    min_web_mm: float | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if not DEPS_OK:
         return EXIT_TOOL_MISSING, {
@@ -432,11 +557,13 @@ def audit_gerbers(
 
     req_dam = min_mask_dam_mm(copper_oz, mask_color)
     violations: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
+    warnings_out: list[dict[str, Any]] = []
+    unconverted_primitives: list[dict[str, Any]] = []
 
     copper_layers: dict[str, tuple[str, GerberFile]] = {}
     mask_files: dict[str, GerberFile] = {}
     silk_files: dict[str, GerberFile] = {}
+    paste_files_found: dict[str, str] = {}
     profile_gf: GerberFile | None = None
     has_profile = False
     x2_map: dict[str, Any] = {}
@@ -444,7 +571,7 @@ def audit_gerbers(
 
     for fname, data in raw_files:
         try:
-            gf = GerberFile.from_string(data.decode("utf-8", errors="replace"), filename=fname)
+            gf = _parse_gerber_strict(data.decode("utf-8", errors="replace"), filename=fname, unconverted=unconverted_primitives)
         except Exception as exc:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
@@ -465,6 +592,8 @@ def audit_gerbers(
             if tag in silk_files:
                 duplicate_layers.append({"role": role, "tag": tag, "duplicate": fname})
             silk_files[tag] = gf
+        elif role == "paste" and tag in ("Top", "Bot"):
+            paste_files_found[tag] = fname
         elif role == "profile":
             has_profile = True
             profile_gf = gf
@@ -496,11 +625,16 @@ def audit_gerbers(
     # Compute approximate board area from Profile Gerber (for sanity reporting)
     board_area_mm2: float | None = None
     if profile_gf is not None:
-        p_geoms, _ = _composite_polarity_geoms(profile_gf.objects)
+        p_geoms, _ = _composite_polarity_geoms(profile_gf.objects, unconverted=unconverted_primitives)
         if p_geoms:
             pu = unary_union(p_geoms)
             bx0, by0, bx1, by1 = pu.bounds
             board_area_mm2 = round((bx1 - bx0) * (by1 - by0), 2)
+        else:
+            pbb = profile_gf.bounding_box("mm")
+            if pbb is not None:
+                (bx0, by0), (bx1, by1) = pbb
+                board_area_mm2 = round(abs(bx1 - bx0) * abs(by1 - by0), 2)
 
     # 1. .gbrjob vs actual Gerber X2 stackup consistency
     if not has_profile:
@@ -542,7 +676,11 @@ def audit_gerbers(
 
     # 2. Unfilled-Zone / Missing-Plane Copper Gerber Audit (using TRUE polygons + polarity compositing!)
     zone_layer_stats: dict[str, dict[str, Any]] = {}
+    all_cu_geoms_cache: dict[str, list[Any]] = {}
     for ltag, (fname, gf) in sorted(copper_layers.items()):
+        # Convert ALL copper objects to catch any unconverted primitives/macros on any copper layer
+        cu_all, _ = _composite_polarity_geoms(gf.objects, unconverted=unconverted_primitives)
+        all_cu_geoms_cache[ltag] = cu_all
         region_all = [o for o in gf.objects if isinstance(o, Region)]
         dark_regions = [o for o in region_all if getattr(o, "polarity_dark", True)]
         # Composite all Region dark+clear objects (plus any clear cutouts on copper layer)
@@ -597,7 +735,7 @@ def audit_gerbers(
         mask_geoms: list[Any] = []
         idx_mask = rtree_index.Index()
         if side in mask_files:
-            mask_geoms, _ = _composite_polarity_geoms(mask_files[side].objects)
+            mask_geoms, _ = _composite_polarity_geoms(mask_files[side].objects, unconverted=unconverted_primitives)
             for i, g in enumerate(mask_geoms):
                 idx_mask.insert(i, g.bounds)
 
@@ -637,7 +775,7 @@ def audit_gerbers(
                     }
                 )
             if gang_merges > 0:
-                warnings.append(
+                warnings_out.append(
                     {
                         "code": "GANG_MASK_MERGED_OPENINGS",
                         "side": side,
@@ -656,7 +794,7 @@ def audit_gerbers(
                     if 0.0 < w_mm < min_silk_stroke_mm - 1e-4:
                         thin_strokes.append({"width_mm": round(w_mm, 4), "required_min_mm": min_silk_stroke_mm})
 
-            silk_geoms, had_clear = _composite_polarity_geoms(silk_files[side].objects)
+            silk_geoms, had_clear = _composite_polarity_geoms(silk_files[side].objects, unconverted=unconverted_primitives)
             silk_on_mask_hits = 0
             for g in silk_geoms:
                 if mask_geoms:
@@ -755,7 +893,7 @@ def audit_gerbers(
     layer_cu_geoms: dict[str, tuple[list[Any], Any]] = {}
     if drill_files and outer_cu_tags:
         for ltag in outer_cu_tags:
-            cu_geoms, _ = _composite_polarity_geoms(copper_layers[ltag][1].objects)
+            cu_geoms = all_cu_geoms_cache[ltag]
             cidx = rtree_index.Index()
             for ci, cg in enumerate(cu_geoms):
                 cidx.insert(ci, cg.bounds)
@@ -867,7 +1005,7 @@ def audit_gerbers(
             dark_regions = [o for o in gf.objects if isinstance(o, Region) and getattr(o, "polarity_dark", True)]
             if not dark_regions:
                 continue
-            cu_geoms = layer_cu_geoms[ltag][0] if ltag in layer_cu_geoms else _composite_polarity_geoms(gf.objects)[0]
+            cu_geoms = layer_cu_geoms[ltag][0] if ltag in layer_cu_geoms else all_cu_geoms_cache[ltag]
             if not cu_geoms:
                 continue
             region_geoms, _ = _composite_polarity_geoms(
@@ -933,27 +1071,88 @@ def audit_gerbers(
             }
         )
 
-    rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
-    return rc, {
-        "status": "DESIGN_VIOLATION" if violations else "PASS",
+    if unconverted_primitives:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "code": "UNCONVERTED_GERBER_PRIMITIVES",
+            "gerber_source": str(gerber_path),
+            "unconverted_primitives_count": len(unconverted_primitives),
+            "unconverted_primitives": unconverted_primitives[:20],
+            "violations": violations,
+            "warnings": warnings_out,
+            "error": (
+                f"Encountered {len(unconverted_primitives)} unconvertible/unsupported Gerber primitive(s); "
+                "refusing silent bounding-box fallback (fail-closed)."
+            ),
+        }
+
+    # 7. Optional Paste Stencil Audit delegation to stencil_gate.py
+    stencil_audit: dict[str, Any] | None = None
+    stencil_rc: int | None = None
+    run_stencil = bool(check_stencil or stencil_thickness_mm is not None or stencil_spec is not None)
+    if run_stencil:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        try:
+            import stencil_gate as _sg
+        except Exception as exc:
+            return EXIT_TOOL_MISSING, {
+                "status": "TOOL_MISSING_FAIL_CLOSED",
+                "exit_code": EXIT_TOOL_MISSING,
+                "error": f"Failed to import stencil_gate.py for paste stencil audit: {exc}",
+            }
+        stencil_rc, stencil_audit = _sg.audit_stencil(
+            gerber_path=gerber_path,
+            thickness_mm=stencil_thickness_mm,
+            spec_path=stencil_spec,
+            min_area_ratio=min_area_ratio,
+            min_aspect_ratio=min_aspect_ratio,
+            min_web_mm=min_web_mm,
+        )
+        if stencil_audit and isinstance(stencil_audit.get("violations"), list):
+            violations.extend(stencil_audit["violations"])
+
+    # Exit code precedence: 1 (TOOL_MISSING) > 4 (VALIDATION_INCOMPLETE) > 3 (DESIGN_VIOLATION) > 0 (PASS)
+    if stencil_rc == EXIT_TOOL_MISSING:
+        rc = EXIT_TOOL_MISSING
+        status = "TOOL_MISSING_FAIL_CLOSED"
+    elif stencil_rc == EXIT_VALIDATION_INCOMPLETE:
+        rc = EXIT_VALIDATION_INCOMPLETE
+        status = "VALIDATION_INCOMPLETE"
+    elif violations or stencil_rc == EXIT_DESIGN_VIOLATION:
+        rc = EXIT_DESIGN_VIOLATION
+        status = "DESIGN_VIOLATION"
+    else:
+        rc = EXIT_PASS
+        status = "PASS"
+
+    out: dict[str, Any] = {
+        "status": status,
+        "exit_code": rc,
         "gerber_source": str(gerber_path),
         "copper_oz": copper_oz,
         "mask_color": mask_color,
         "required_mask_dam_mm": req_dam,
         "copper_layers_found": n_copper,
+        "paste_layers_found": sorted(paste_files_found.keys()),
         "board_bbox_area_mm2": board_area_mm2,
         "drills_audited": drills_audited,
         "floating_copper_islands_count": len(floating_islands),
+        "unconverted_primitives_count": 0,
         "has_profile": has_profile,
         "gbrjob_present": gbrjob is not None,
         "zone_layer_stats": zone_layer_stats,
         "mask_stats": mask_stats,
         "silk_stats": silk_stats,
+        "stencil_audit": stencil_audit,
         "violation_count": len(violations),
-        "warning_count": len(warnings),
+        "warning_count": len(warnings_out),
         "violations": violations,
-        "warnings": warnings,
+        "warnings": warnings_out,
     }
+    return rc, out
 
 
 def _make_gerber_zip(
@@ -1087,6 +1286,84 @@ def run_self_test() -> int:
         rc_island, out_island = audit_gerbers(island_zip, copper_oz=1.0, mask_color="green")
         island_codes = {v["code"] for v in out_island["violations"]}
 
+        # 10. v6 Exact Gerber Primitive Regression Tests (ZERO hole erasure, ZERO bbox inflation!)
+        # 10a. CircleAperture 1.0 mm OD / 0.5 mm hole -> exact area = pi*(0.5^2 - 0.25^2) = 0.589049 mm^2 (NOT 0.7832!)
+        gf_circ_hole = _parse_gerber_strict(
+            "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0X0.5*%\nD10*\nX0Y0D03*\nM02*\n",
+            "circ_hole.gbr",
+        )
+        unc_ch: list[dict[str, Any]] = []
+        g_ch, _ = _composite_polarity_geoms(gf_circ_hole.objects, unconverted=unc_ch)
+        ch_geom = unary_union(g_ch)
+        ch_area = float(ch_geom.area)
+        ch_expected = math.pi * (0.5**2 - 0.25**2)  # 0.589049 mm^2
+        ch_center_covered = ch_geom.contains(Point(0.0, 0.0))
+
+        # 10b. ObroundAperture 2.0 x 1.0 mm -> exact area = 1.0 + pi*0.25 = 1.785398 mm^2 (NOT 2.0000!)
+        gf_obround = _parse_gerber_strict(
+            "%FSLAX46Y46*%\n%MOMM*%\n%ADD10O,2.0X1.0*%\nD10*\nX0Y0D03*\nM02*\n",
+            "obround.gbr",
+        )
+        g_ob, _ = _composite_polarity_geoms(gf_obround.objects)
+        ob_area = float(unary_union(g_ob).area)
+        ob_expected = 1.0 + math.pi * 0.25  # 1.785398 mm^2
+
+        # 10c. 0.330 mm circumdiameter square (PolygonAperture n=4) -> side 0.2333 mm, AR = 0.583 @ t=0.100 mm (NOT 0.823!)
+        gf_poly4 = _parse_gerber_strict(
+            "%FSLAX46Y46*%\n%MOMM*%\n%ADD10P,0.330X4X0*%\nD10*\nX0Y0D03*\nM02*\n",
+            "poly4.gbr",
+        )
+        g_p4, _ = _composite_polarity_geoms(gf_poly4.objects)
+        p4_geom = unary_union(g_p4)
+        p4_ar = float(p4_geom.area) / (float(p4_geom.length) * 0.100)
+        p4_ar_expected = (0.330 / math.sqrt(2.0)) / (4.0 * 0.100)  # 0.583363
+
+        # 10d. Rotated ApertureMacroInstance (45 deg 1.0 x 0.6 rect minus 0.2 hole) -> 0.6 - pi*0.01 = 0.568584 mm^2
+        gf_macro = _parse_gerber_strict(
+            "%FSLAX46Y46*%\n%MOMM*%\n%AMROTRECT*\n21,1,$1,$2,0,0,$3*\n1,0,$4,0,0*\n%\n"
+            "%ADD14ROTRECT,1.0X0.6X45X0.2*%\nD14*\nX0Y0D03*\nM02*\n",
+            "macro_rot.gbr",
+        )
+        g_mac, _ = _composite_polarity_geoms(gf_macro.objects)
+        mac_area = float(unary_union(g_mac).area)
+        mac_expected = 1.0 * 0.6 - math.pi * (0.1**2)
+
+        # 10e. LPC clear flash of holed circle over empty space -> MUST produce empty geometry (zero spurious dark hole dot!)
+        gf_lpc_hole = _parse_gerber_strict(
+            "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0X0.5*%\n%LPC*%\nD10*\nX0Y0D03*\nM02*\n",
+            "lpc_hole.gbr",
+        )
+        g_lpc_h, _ = _composite_polarity_geoms(gf_lpc_hole.objects)
+        lpc_hole_empty = len(g_lpc_h) == 0
+
+        # 10f. Unconvertible macro (Moire) -> MUST fail closed (exit 4, UNCONVERTED_GERBER_PRIMITIVES)!
+        bad_macro_zip = root / "bad_macro.zip"
+        _make_gerber_zip(
+            bad_macro_zip,
+            gbrjob_layers=2,
+            mask_gap_mm=0.25,
+            silk_stroke_mm=0.15,
+            silk_on_mask=False,
+            extra_cu_pads="%AMBADMOIRE*\n6,0,0,2.0,0.1,0.1,2,0.1,2.5,0*\n%\n%ADD25BADMOIRE*%\nD25*\nX2000000Y2000000D03*\n",
+        )
+        rc_bad_macro, out_bad_macro = audit_gerbers(bad_macro_zip, copper_oz=1.0, mask_color="green")
+
+        # 10g. Integrated paste stencil check delegation (--stencil-thickness-mm 0.100) on ZIP with 0.330 mm paste square -> exit 3!
+        stencil_zip = root / "stencil_fail_2l.zip"
+        _make_gerber_zip(stencil_zip, gbrjob_layers=2, mask_gap_mm=0.25, silk_stroke_mm=0.15, silk_on_mask=False)
+        with zipfile.ZipFile(stencil_zip, "a") as zf:
+            zf.writestr(
+                "board-F_Paste.gbr",
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Paste,Top*%\n%ADD10P,0.330X4X0*%\nD10*\nX0Y0D03*\nM02*\n",
+            )
+        rc_stencil_int, out_stencil_int = audit_gerbers(
+            stencil_zip,
+            copper_oz=1.0,
+            mask_color="green",
+            stencil_thickness_mm=0.100,
+        )
+        stencil_int_codes = {v["code"] for v in out_stencil_int["violations"]}
+
         rc_clean, _ = audit_gerbers(clean_zip, copper_oz=1.0, mask_color="green")
         rc_lshape, out_lshape = audit_gerbers(lshape_zip, copper_oz=1.0, mask_color="green")
         l2_area = out_lshape["zone_layer_stats"]["L2"]["region_area_mm2"]
@@ -1116,6 +1393,17 @@ def run_self_test() -> int:
             and out_edge_only.get("code") == "FAB_PACKAGE_NO_COPPER_LAYERS"
             and rc_island == EXIT_DESIGN_VIOLATION
             and "FLOATING_COPPER_POUR_ISLAND" in island_codes
+            and len(unc_ch) == 0
+            and abs(ch_area - ch_expected) / ch_expected < 0.005
+            and (not ch_center_covered)
+            and abs(ob_area - ob_expected) / ob_expected < 0.005
+            and abs(p4_ar - p4_ar_expected) < 0.005
+            and abs(mac_area - mac_expected) / mac_expected < 0.005
+            and lpc_hole_empty
+            and rc_bad_macro == EXIT_VALIDATION_INCOMPLETE
+            and out_bad_macro.get("code") == "UNCONVERTED_GERBER_PRIMITIVES"
+            and rc_stencil_int == EXIT_DESIGN_VIOLATION
+            and "STENCIL_AREA_RATIO_LOW" in stencil_int_codes
         )
         print(
             json.dumps(
@@ -1131,6 +1419,14 @@ def run_self_test() -> int:
                     "slot_and_small_drill_thin_rc": rc_slot_thin,
                     "edge_only_no_copper_rc": rc_edge_only,
                     "floating_island_rc": rc_island,
+                    "circle_1p0_hole_0p5_area_mm2": round(ch_area, 4),
+                    "circle_hole_center_covered": ch_center_covered,
+                    "obround_2x1_area_mm2": round(ob_area, 4),
+                    "poly4_0330_ar_at_0100": round(p4_ar, 4),
+                    "macro_rot45_hole_area_mm2": round(mac_area, 4),
+                    "lpc_holed_flash_over_empty_is_empty": lpc_hole_empty,
+                    "unconverted_macro_rc": rc_bad_macro,
+                    "integrated_stencil_rc": rc_stencil_int,
                 },
                 indent=2,
             )
@@ -1140,13 +1436,19 @@ def run_self_test() -> int:
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Real-Gerber manufacturing geometry, zone-fill, copper-island & stackup gate (v5.1)."
+        description="Real-Gerber manufacturing geometry, exact primitive, zone-fill, paste-stencil & stackup gate (v6.0.0)."
     )
     parser.add_argument("--gerber", type=Path, help="Path to Gerber .zip archive or extracted directory")
     parser.add_argument("--pcb", type=Path, help="Optional .kicad_pcb to cross-check declared zone layers against shipped Gerbers")
     parser.add_argument("--copper-oz", type=float, default=1.0, help="Outer copper weight in oz (default: 1.0)")
     parser.add_argument("--mask-color", default="green", help="Solder mask color (default: green)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 polygon, slot, zone-fill, copper-island & LPC self-tests")
+    parser.add_argument("--check-stencil", action="store_true", help="Enable paste stencil CAM audit (delegates to stencil_gate.py)")
+    parser.add_argument("--stencil-thickness-mm", type=float, default=None, help="Stencil foil thickness in mm (enables paste stencil audit)")
+    parser.add_argument("--stencil-spec", type=Path, default=None, help="Optional stencil_spec.json for step-stencil audit (enables paste stencil audit)")
+    parser.add_argument("--min-area-ratio", type=float, default=None, help="Override minimum paste Area Ratio (default: 0.66)")
+    parser.add_argument("--min-aspect-ratio", type=float, default=None, help="Override minimum paste Aspect Ratio (default: 1.5)")
+    parser.add_argument("--min-web-mm", type=float, default=None, help="Override minimum paste stencil web in mm (default: 0.12)")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v6.0 exact primitive, slot, zone-fill, stencil & LPC self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -1160,6 +1462,12 @@ def _main_inner() -> int:
         copper_oz=args.copper_oz,
         mask_color=args.mask_color,
         pcb_path=args.pcb,
+        stencil_thickness_mm=args.stencil_thickness_mm,
+        stencil_spec=args.stencil_spec,
+        check_stencil=args.check_stencil,
+        min_area_ratio=args.min_area_ratio,
+        min_aspect_ratio=args.min_aspect_ratio,
+        min_web_mm=args.min_web_mm,
     )
     print(json.dumps(res, indent=2))
     return rc

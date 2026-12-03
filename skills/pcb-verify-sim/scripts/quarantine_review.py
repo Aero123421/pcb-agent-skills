@@ -208,6 +208,26 @@ NON_WAIVABLE_HARD_RULES = {
     "ber_error_violation",
     "nyquist_il_violation",
     "zdiff_tolerance_violation",
+    # v6.0 return-path / DC IR / stencil CAM / MCAD 3D / DRC truncation / exact Gerber hard rule IDs
+    "return_plane_split_crossing",
+    "return_stitch_via_disconnected",
+    "missing_adjacent_reference",
+    "dc_ir_drop_exceeded",
+    "dc_ir_via_overcurrent",
+    "dc_ir_open_path",
+    "stencil_area_ratio_low",
+    "stencil_aspect_ratio_low",
+    "stencil_web_too_narrow",
+    "stencil_step_keepout_violation",
+    "mcad_collision",
+    "mcad_containment",
+    "mcad_clearance_violation",
+    "mcad_access_envelope_violation",
+    "mcad_missing_3d_model",
+    "drc_enumeration_possibly_truncated",
+    "unconverted_gerber_primitives",
+    "floating_copper_pour_island",
+    "escape_ring_overflow",
 }
 
 NON_WAIVABLE_PREFIXES = ("dru_", "pro_", "oracle_")

@@ -41,6 +41,7 @@ FORBIDDEN_CLI_PATTERNS = [
 FORBIDDEN_OVERFIT_PATTERN = re.compile(
     r"\b(?:KGuard|Flux65|Servo48|Solstice|PD65|ISO1042|ISOW1044|ESP32|MAX809|"
     r"PocketScope|PowerAnalyzer|Vector48|QwiicHub|Gateway485|PackGuard|"
+    r"ChargeCore|FieldBus|BioSense|MicroFOC|"
     r"TPS25763|STM32G431|TPS54302|AP63200|AP63203|NINA-B301|DRV8323|SX1262|"
     r"UCC12050|TPS55289|INA240|AD9288|W25Q16|RP2040|AP2112)\b",
     re.IGNORECASE,
@@ -148,7 +149,11 @@ def _check_yaml_cli_overfit(skills_root: Path) -> dict[str, Any]:
         if not desc or len(desc) > 1024:
             yaml_errors.append(f"{sfile}: description len={len(desc)} (must be 1..1024)")
 
-    scan_files = list(skills_root.rglob("*.md")) + list(skills_root.rglob("*.py")) + list(skills_root.rglob("*.sh"))
+    scan_files: list[Path] = []
+    for sname in expected_skills:
+        sdir = skills_root / sname
+        if sdir.is_dir():
+            scan_files += list(sdir.rglob("*.md")) + list(sdir.rglob("*.py")) + list(sdir.rglob("*.sh"))
     # Also scan repo root docs & bundled scripts when evaluating the repository
     if skills_root.resolve() == REPO_SKILLS_DEFAULT.resolve():
         for extra in (
@@ -308,11 +313,16 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     s_unsat = skills_root / "pcb-floorplan" / "scripts" / "unsat_check.py"
     s_therm = skills_root / "pcb-floorplan" / "scripts" / "thermal_green2d.py"
     s_pdfm = skills_root / "pcb-floorplan" / "scripts" / "placement_dfm_gate.py"
+    s_mcad = skills_root / "pcb-floorplan" / "scripts" / "mcad_fit_gate.py"
     s_silk = skills_root / "pcb-floorplan" / "scripts" / "silk_placer.py"
     s_route = skills_root / "pcb-route" / "scripts" / "staged_route.py"
+    s_ret = skills_root / "pcb-route" / "scripts" / "return_path_gate.py"
     s_emc = skills_root / "pcb-route" / "scripts" / "emc_si_gate.py"
+    s_drc_adp = skills_root / "pcb-verify-sim" / "scripts" / "kicad_drc_adapter.py"
     s_sent = skills_root / "pcb-verify-sim" / "scripts" / "sentinel_drc.py"
     s_verify = skills_root / "pcb-verify-sim" / "scripts" / "verify.sh"
+    s_emir = skills_root / "pcb-verify-sim" / "scripts" / "em_geometry_ir.py"
+    s_dcir = skills_root / "pcb-verify-sim" / "scripts" / "dc_ir_gate.py"
     s_spice = skills_root / "pcb-verify-sim" / "scripts" / "spice_mc_gate.py"
     s_pdn = skills_root / "pcb-verify-sim" / "scripts" / "pdn_sim_gate.py"
     s_t3d = skills_root / "pcb-verify-sim" / "scripts" / "thermal_3d_fem.py"
@@ -320,6 +330,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     s_quar = skills_root / "pcb-verify-sim" / "scripts" / "quarantine_review.py"
     s_jlc = skills_root / "pcb-verify-sim" / "scripts" / "jlc_order_gate.py"
     s_fab = skills_root / "pcb-verify-sim" / "scripts" / "fab_geometry_gate.py"
+    s_sten = skills_root / "pcb-verify-sim" / "scripts" / "stencil_gate.py"
 
     cases: list[dict[str, Any]] = []
     t_suite = time.monotonic()
@@ -740,6 +751,11 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
                 "PDN_Z_TARGET_EXCEEDED",
                 "THERMAL_3D_SOURCE_OVER_TEMP",
                 "EYE_HEIGHT_MASK_VIOLATION",
+                "RETURN_PLANE_SPLIT_CROSSING",
+                "DC_IR_DROP_EXCEEDED",
+                "STENCIL_AREA_RATIO_LOW",
+                "MCAD_COLLISION",
+                "DRC_ENUMERATION_POSSIBLY_TRUNCATED",
             ):
                 wp = tmp / f"w_{rid}.json"
                 wp.write_text(json.dumps([{"rule_id": rid, "target_pattern": "U1", "reason": "attempt to waive hard rule", "evidence": "fake-evidence-1234"}]), encoding="utf-8")
@@ -1047,13 +1063,21 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             return _case("15_install_sh_v41_atomic_swap_and_with_tools", "PASS" if ok else "FAIL", time.monotonic() - t0, {"dry_rc": rc_dry, "real_rc": rc_real, "reinstall_rc": rc_reinstall, "preserved_unmanaged": preserved, "preserved_claude": preserved_claude, "tools_ok": tools_ok})
     run_isolated("15_install_sh_v41_atomic_swap_and_with_tools", c15)
 
-    # 16. check_toolchain.sh --json structured capability matrix
+    # 16. check_toolchain.sh --json structured capability matrix (v6.0: includes IR/return-path/DC-IR/stencil/MCAD)
     def c16():
         tc = REPO_ROOT / "scripts/check_toolchain.sh"
         rc, out, _, dt = _run([str(tc), "--json"])
         j = json.loads(out) if out.strip().startswith("{") else {}
         caps = j.get("stage_capabilities", {})
-        ok = rc == 0 and j.get("status") == "OK" and len(caps) >= 6 and caps.get("fab_gerber_geometry") is True
+        req_v6 = (
+            "fab_gerber_geometry",
+            "verify_em_geometry_ir",
+            "route_return_path_gate",
+            "verify_dc_ir_gate",
+            "verify_stencil_gate",
+            "floorplan_mcad_fit_gate",
+        )
+        ok = rc == 0 and j.get("status") == "OK" and len(caps) >= 17 and all(caps.get(k) is True for k in req_v6)
         return _case("16_check_toolchain_json_capabilities", "PASS" if ok else "FAIL", dt, {"rc": rc, "status": j.get("status"), "stage_capabilities": caps})
     run_isolated("16_check_toolchain_json_capabilities", c16)
 
@@ -1350,11 +1374,16 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             )
     run_isolated("26_quarantine_v51_strict_allowlist_and_upstream_propagation", c26)
 
-    # 27. Static syntax hygiene (py_compile all .py + bash -n all .sh under skills_root & repo scripts)
+    # 27. Static syntax hygiene (py_compile all .py + bash -n all .sh under our 4 pcb-* skills & repo scripts)
     def c27():
         t0 = time.monotonic()
-        py_files = sorted(skills_root.rglob("*.py"))
-        sh_files = sorted(skills_root.rglob("*.sh"))
+        py_files: list[Path] = []
+        sh_files: list[Path] = []
+        for sname in ("pcb-schematic-datasheet", "pcb-floorplan", "pcb-route", "pcb-verify-sim"):
+            sdir = skills_root / sname
+            if sdir.is_dir():
+                py_files += sorted(sdir.rglob("*.py"))
+                sh_files += sorted(sdir.rglob("*.sh"))
         if skills_root.resolve() == REPO_SKILLS_DEFAULT.resolve():
             py_files += [REPO_ROOT / "evals/run_skill_eval.py", REPO_ROOT / "scripts/jlc-catalog", REPO_ROOT / "scripts/kicad-sym-pack"]
             sh_files += [REPO_ROOT / "scripts/install.sh", REPO_ROOT / "scripts/check_toolchain.sh"]
@@ -1375,11 +1404,130 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         )
     run_isolated("27_static_py_compile_and_bash_n_hygiene", c27)
 
+    # 28. kicad_drc_adapter.py v6.0 (199/499 saturation, track_width -> shorting_items swap reject, KiCad 9/10 capability probe)
+    def c28():
+        rc, out, _, dt = _run([py, str(s_drc_adp), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        tests = {t.get("name"): t for t in (j.get("tests") or []) if isinstance(t, dict)}
+        ok = (
+            rc == 0
+            and j.get("status") == "PASS"
+            and j.get("tests_passed") == j.get("tests_total")
+            and (j.get("tests_total") or 0) >= 8
+            and tests.get("saturation_198_199_200_mixed_severity_exclusions", {}).get("passed") is True
+            and tests.get("saturation_498_499_500_clearance_and_unconnected", {}).get("passed") is True
+            and tests.get("track_width_to_shorting_items_swap_rejected", {}).get("passed") is True
+            and tests.get("kicad9_vs_kicad10_capability_parsing", {}).get("passed") is True
+        )
+        return _case("28_kicad_drc_adapter_v60_saturation_and_swap", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
+    run_isolated("28_kicad_drc_adapter_v60_saturation_and_swap", c28)
+
+    # 29. em_geometry_ir.py v6.0 (multilayer 1+1 mm^2 isolation, split GND components, blind via span, exact Gerber hole/obround)
+    def c29():
+        rc, out, _, dt = _run([py, str(s_emir), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
+        ok = (
+            rc == 0
+            and j.get("status") == "PASS"
+            and len(chks) >= 7
+            and all(c.get("pass") is True for c in chks.values())
+            and chks.get("multilayer_zone_layer_scoping", {}).get("f_cu_pwr_mm2") == 1.0
+            and chks.get("multilayer_zone_layer_scoping", {}).get("b_cu_pwr_mm2") == 1.0
+            and chks.get("split_ground_plane_components", {}).get("in1_gnd_component_count") == 2
+            and chks.get("gerber_flash_hole_and_obround_exact", {}).get("has_interior_hole") is True
+        )
+        return _case("29_em_geometry_ir_v60_real_copper_and_gerber_primitives", "PASS" if ok else "FAIL", dt, {"rc": rc, "checks_count": len(chks), "status": j.get("status")})
+    run_isolated("29_em_geometry_ir_v60_real_copper_and_gerber_primitives", c29)
+
+    # 30. return_path_gate.py v6.0 (split crossing witness, blind stitch reject, missing adjacent ref fail, copper bridge pass)
+    def c30():
+        rc, out, _, dt = _run([py, str(s_ret), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
+        ok = (
+            rc == 0
+            and j.get("status") == "PASS"
+            and len(chks) >= 7
+            and all(c.get("pass") is True for c in chks.values())
+            and chks.get("plane_split_crossing_detected", {}).get("exit_code") == 3
+            and chks.get("blind_stitch_via_disconnected_detected", {}).get("exit_code") == 3
+            and chks.get("missing_adjacent_reference_fails_closed", {}).get("exit_code") == 3
+            and chks.get("real_copper_bridge_clears_split", {}).get("exit_code") == 0
+        )
+        return _case("30_return_path_gate_v60_split_and_stitch_continuity", "PASS" if ok else "FAIL", dt, {"rc": rc, "checks_count": len(chks), "status": j.get("status")})
+    run_isolated("30_return_path_gate_v60_split_and_stitch_continuity", c30)
+
+    # 31. dc_ir_gate.py v6.0 (analytical 4-term sheet R <2%, hollow via barrel R <3%, thin-neck + GND rise, via overcurrent, open rail)
+    def c31():
+        rc, out, _, dt = _run([py, str(s_dcir), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
+        sheet_err = chks.get("analytical_rect_4term_sheet_resistance", {}).get("rel_error_pct")
+        via_err = chks.get("analytical_hollow_via_barrel_resistance", {}).get("barrel_rel_error_pct")
+        ok = (
+            rc == 0
+            and j.get("status") == "PASS"
+            and len(chks) >= 6
+            and all(c.get("pass") is True for c in chks.values())
+            and sheet_err is not None and float(sheet_err) < 2.0
+            and via_err is not None and float(via_err) < 3.0
+            and chks.get("thin_neck_and_gnd_rise_violation", {}).get("exit_code") == 3
+            and chks.get("via_current_overload_detected", {}).get("exit_code") == 3
+            and chks.get("open_split_power_rail_detected", {}).get("exit_code") == 3
+        )
+        return _case("31_dc_ir_gate_v60_analytical_sheet_via_and_faults", "PASS" if ok else "FAIL", dt, {"rc": rc, "checks_count": len(chks), "sheet_rel_err_pct": sheet_err, "via_barrel_err_pct": via_err})
+    run_isolated("31_dc_ir_gate_v60_analytical_sheet_via_and_faults", c31)
+
+    # 32. stencil_gate.py v6.0 (exact 0.5834 FAIL vs 0.7778 step PASS, 4 QFN windowpanes, 0.08 mm web FAIL, missing/NaN thickness exit 4)
+    def c32():
+        rc, out, _, dt = _run([py, str(s_sten), "--self-test"])
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        ok = (
+            rc == 0
+            and j.get("self_test") == "PASS"
+            and j.get("sq_0330_at_0100_rc") == 3
+            and abs(float(j.get("sq_0330_at_0100_ar", 0.0)) - 0.5834) < 0.01
+            and j.get("sq_0330_step_0075_rc") == 0
+            and abs(float(j.get("sq_0330_step_0075_ar", 0.0)) - 0.7778) < 0.01
+            and j.get("qfn_4_valid_windowpanes_rc") == 0
+            and j.get("qfn_4_valid_windowpanes_count") == 4
+            and j.get("web_008mm_rc") == 3
+            and j.get("thickness_missing_rc") == 4
+            and j.get("thickness_nan_rc") == 4
+        )
+        return _case("32_stencil_gate_v60_area_aspect_web_and_step", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("32_stencil_gate_v60_area_aspect_web_and_step", c32)
+
+    # 33. mcad_fit_gate.py v6.0 (run via pcb-python proving transparent auto-re-exec to mcad-python + XCAF C1..C5 RefDes + collision/containment/access/keepout)
+    def c33():
+        rc, out, _, dt = _run([py, str(s_mcad), "--self-test"], timeout=120)
+        j = json.loads(out) if out.strip().startswith("{") else {}
+        refs = j.get("shared_proto_refs") or []
+        ok = (
+            rc == 0
+            and j.get("self_test") == "PASS"
+            and j.get("shared_proto_occurrences_count") == 6
+            and all(f"C{i}" in refs for i in range(1, 6))
+            and j.get("clean_clearance_rc") == 0
+            and abs(float(j.get("clean_min_distance_mm", -1.0)) - 2.0) < 0.05
+            and j.get("collision_tall_cap_rc") == 3
+            and j.get("collision_ref") == "C_TALL"
+            and j.get("containment_buried_rc") == 3
+            and j.get("containment_ref") == "R_BURIED"
+            and j.get("swept_plug_clash_rc") == 3
+            and j.get("swept_plug_blocking_ref") == "C_BLOCK"
+            and j.get("missing_critical_model_rc") == 4
+            and j.get("height_keepout_lid_rib_captured") is True
+        )
+        return _case("33_mcad_fit_gate_v60_xcaf_auto_reexec_and_keepouts", "PASS" if ok else "FAIL", dt, j)
+    run_isolated("33_mcad_fit_gate_v60_xcaf_auto_reexec_and_keepouts", c33)
+
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v5.1-eval",
+        "suite": "pcb-agent-skills-v6.0-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,

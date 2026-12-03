@@ -115,6 +115,31 @@ def probe_pybert():
 
 pybert_bin, pybert_ver = probe_pybert()
 
+def probe_mcad():
+    venvs_root = Path.home() / ".local" / "share" / "pcb-tools" / "venvs"
+    cands = [
+        os.environ.get("MCAD_PYTHON"),
+        shutil.which("mcad-python"),
+        str(venvs_root / "mcad-py" / "bin" / "python"),
+        str(venvs_root / "mcad" / "bin" / "python"),
+        py_bin,
+    ]
+    for c in cands:
+        if not c or not Path(c).is_file():
+            continue
+        try:
+            p = subprocess.run(
+                [c, "-c", "import OCP, OCP.STEPCAFControl; print(getattr(OCP, '__version__', 'ok'))"],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            if p.returncode == 0:
+                return c, (p.stdout.strip() or "ok")
+        except Exception:
+            continue
+    return None, None
+
+mcad_bin, mcad_ver = probe_mcad()
+
 bins = {
     "kicad_cli": kicad_bin or None,
     "python": py_bin or None,
@@ -136,29 +161,36 @@ bins = {
     "gmsh": shutil.which("gmsh"),
     "elmer_solver": shutil.which("ElmerSolver"),
     "pybert_python": pybert_bin,
+    "mcad_python": mcad_bin,
     "pcb_thermal": shutil.which("pcb-thermal"),
 }
 
 py_mods = {}
-for mod in ("ortools", "scipy", "numpy", "shapely", "gerbonara", "rtree", "matplotlib", "yaml"):
+for mod in ("ortools", "scipy", "numpy", "shapely", "gerbonara", "rtree", "matplotlib", "skfem", "yaml"):
     try:
         m = __import__(mod)
         py_mods[mod] = getattr(m, "__version__", "ok")
     except ImportError:
         py_mods[mod] = None
 py_mods["pybert"] = pybert_ver
+py_mods["OCP"] = mcad_ver
 
 stages = {
     "schematic_datasheet": bool(bins["kicad_cli"] and bins["pdftotext"]),
     "floorplan_cpsat": bool(py_mods["ortools"] and py_mods["scipy"]),
     "floorplan_dfm_silk": bool(bins["python"]),
+    "floorplan_mcad_fit_gate": bool(bins["mcad_python"]),
     "route_automation": bool(bins["tracemaker"] or bins["krt_route"] or bins["freerouting_cli"]),
     "route_emc_si_gate": bool(bins["python"] and py_mods["shapely"]),
+    "route_return_path_gate": bool(bins["python"] and py_mods["shapely"]),
     "verify_sentinel_drc": bool(bins["kicad_cli"]),
+    "verify_em_geometry_ir": bool(bins["python"] and py_mods["shapely"]),
+    "verify_dc_ir_gate": bool(py_mods["scipy"] and py_mods["numpy"] and py_mods["shapely"]),
     "verify_spice_mc": bool(bins["ngspice"]),
     "verify_pdn_sim": bool(bins["ngspice"]),
     "verify_thermal_3d_fem": bool(bins["gmsh"] and bins["elmer_solver"]),
     "verify_em_eye": bool(bins["pybert_python"]),
+    "verify_stencil_gate": bool(py_mods["gerbonara"] and py_mods["shapely"] and py_mods["rtree"]),
     "fab_gerber_geometry": bool(py_mods["gerbonara"] and py_mods["shapely"] and py_mods["rtree"]),
     "fab_jlc_order": bool(bins["python"]),
 }

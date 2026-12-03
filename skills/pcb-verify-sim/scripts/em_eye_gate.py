@@ -722,26 +722,57 @@ def _synthesize_lineforge_s4p_raw(
 
 
 def _read_touchstone_numpy(path: Path) -> tuple[Any, Any, float, int]:
-    """Minimal RFC-compliant Touchstone v1 (.s2p / .s4p) parser using pure numpy."""
+    """IBIS Touchstone v1/v2 (.s2p / .s4p / .ts) parser with strict parameter, port, and Z0 validation."""
     import numpy as np
 
     ext = path.suffix.lower()
     if ext == ".s2p":
-        nports = 2
+        ext_nports: int | None = 2
     elif ext == ".s4p":
-        nports = 4
+        ext_nports = 4
+    elif ext == ".ts":
+        ext_nports = None
     else:
-        raise ValueError(f"Unsupported Touchstone extension '{ext}'; only .s2p and .s4p supported.")
+        raise ValueError(f"Unsupported Touchstone extension '{ext}'; only .s2p, .s4p, and .ts supported.")
 
     unit_scale = 1e9
+    param_type = "S"
     fmt = "MA"
-    z0 = 50.0
+    z0: float = 50.0
+    saw_option_line = False
+
+    # Touchstone v2 metadata state
+    is_v2 = False
+    decl_nports: int | None = None
+    two_port_order: str | None = None
+    expected_nfreqs: int | None = None
+    matrix_format = "full"
+    ref_impedances: list[float] | None = None
+    saw_network_data = False
+    in_network_data = False
+    in_reference_block = False
+    in_info_block = False
+    in_noise_data = False
+
     nums: list[float] = []
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    kw_re = re.compile(r"^\[\s*([^\]]+?)\s*\](.*)$")
+
+    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
         line = raw_line.split("!", 1)[0].strip()
         if not line:
             continue
+
+        if in_info_block:
+            m_info = kw_re.match(line)
+            if m_info and " ".join(m_info.group(1).lower().split()) == "end information":
+                in_info_block = False
+            continue
+
         if line.startswith("#"):
+            in_reference_block = False
+            if saw_option_line:
+                raise ValueError(f"Duplicate Touchstone option line '#' at line {lineno} of {path.name}.")
+            saw_option_line = True
             toks = line[1:].upper().split()
             i = 0
             while i < len(toks):
@@ -754,26 +785,207 @@ def _read_touchstone_numpy(path: Path) -> tuple[Any, Any, float, int]:
                     unit_scale = 1e6
                 elif t == "GHZ":
                     unit_scale = 1e9
+                elif t in ("S", "Y", "Z", "H", "G"):
+                    param_type = t
                 elif t in ("RI", "MA", "DB"):
                     fmt = t
-                elif t == "R" and i + 1 < len(toks):
-                    z0 = float(toks[i + 1])
+                elif t == "R":
+                    if i + 1 >= len(toks):
+                        raise ValueError(f"INVALID_TOUCHSTONE_Z0: Missing impedance value after 'R' at line {lineno}.")
+                    try:
+                        z0_val = float(toks[i + 1])
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"INVALID_TOUCHSTONE_Z0: Non-numeric reference impedance {toks[i + 1]!r} at line {lineno}."
+                        ) from exc
+                    if not (math.isfinite(z0_val) and z0_val > 0.0):
+                        raise ValueError(
+                            f"INVALID_TOUCHSTONE_Z0: Reference impedance must be finite and > 0 (got {z0_val})."
+                        )
+                    z0 = z0_val
                     i += 1
+                else:
+                    raise ValueError(f"Malformed Touchstone option token {t!r} at line {lineno} of {path.name}.")
                 i += 1
+            if param_type != "S":
+                raise ValueError(
+                    f"UNSUPPORTED_TOUCHSTONE_PARAM: Touchstone option line declares '{param_type}' parameters; "
+                    "only S-parameters ('S') are supported (refusing to misinterpret Y/Z/H/G as S-parameters)."
+                )
             continue
-        if line.startswith("["):
-            continue
-        for tok in line.split():
-            nums.append(float(tok))
 
-    vals_per_row = 1 + 2 * nports * nports
+        m_kw = kw_re.match(line)
+        if m_kw:
+            raw_kw = m_kw.group(1).strip()
+            kw = " ".join(raw_kw.lower().split())
+            rest = m_kw.group(2).strip()
+            in_reference_block = False
+
+            if kw == "version":
+                if not rest:
+                    raise ValueError(f"Missing version value after [Version] at line {lineno}.")
+                ver_tok = rest.split()[0]
+                if not re.match(r"^2(?:\.\d+)?$", ver_tok):
+                    raise ValueError(f"Unsupported Touchstone [Version] {ver_tok!r} (expected 2.x).")
+                is_v2 = True
+            elif kw == "number of ports":
+                is_v2 = True
+                if not rest:
+                    raise ValueError(f"Missing integer after [Number of Ports] at line {lineno}.")
+                try:
+                    decl_nports = int(rest.split()[0])
+                except ValueError as exc:
+                    raise ValueError(f"Invalid [Number of Ports] value {rest!r} at line {lineno}.") from exc
+                if decl_nports not in (2, 4):
+                    raise ValueError(f"Unsupported [Number of Ports] {decl_nports}; only 2-port and 4-port supported.")
+                if ext_nports is not None and decl_nports != ext_nports:
+                    raise ValueError(
+                        f"Touchstone port count mismatch: extension '{ext}' implies {ext_nports} ports, "
+                        f"but [Number of Ports] declares {decl_nports}."
+                    )
+            elif kw == "two-port data order":
+                is_v2 = True
+                ord_tok = rest.split()[0].upper() if rest else ""
+                if ord_tok not in ("21_12", "12_21"):
+                    raise ValueError(
+                        f"Invalid [Two-Port Data Order] {ord_tok!r} at line {lineno}; expected '21_12' or '12_21'."
+                    )
+                two_port_order = ord_tok
+            elif kw == "number of frequencies":
+                is_v2 = True
+                try:
+                    expected_nfreqs = int(rest.split()[0])
+                except (IndexError, ValueError) as exc:
+                    raise ValueError(f"Invalid [Number of Frequencies] {rest!r} at line {lineno}.") from exc
+                if expected_nfreqs <= 0:
+                    raise ValueError(f"[Number of Frequencies] must be positive (got {expected_nfreqs}).")
+            elif kw == "number of noise frequencies":
+                is_v2 = True
+                try:
+                    nf_noise = int(rest.split()[0])
+                except (IndexError, ValueError) as exc:
+                    raise ValueError(f"Invalid [Number of Noise Frequencies] {rest!r} at line {lineno}.") from exc
+                if nf_noise < 0:
+                    raise ValueError(f"[Number of Noise Frequencies] must be >= 0 (got {nf_noise}).")
+            elif kw == "reference":
+                is_v2 = True
+                in_reference_block = True
+                if ref_impedances is None:
+                    ref_impedances = []
+                for tok in rest.split():
+                    try:
+                        rv = float(tok)
+                    except ValueError as exc:
+                        raise ValueError(f"INVALID_TOUCHSTONE_Z0: Invalid [Reference] value {tok!r} at line {lineno}.") from exc
+                    if not (math.isfinite(rv) and rv > 0.0):
+                        raise ValueError(f"INVALID_TOUCHSTONE_Z0: [Reference] impedance must be finite and > 0 (got {rv}).")
+                    ref_impedances.append(rv)
+            elif kw == "matrix format":
+                is_v2 = True
+                mf_tok = rest.split()[0].lower() if rest else ""
+                if mf_tok not in ("full", "lower", "upper"):
+                    raise ValueError(f"Unsupported [Matrix Format] {mf_tok!r} at line {lineno}; expected Full/Lower/Upper.")
+                matrix_format = mf_tok
+            elif kw == "mixed-mode order":
+                raise ValueError(
+                    "UNSUPPORTED_TOUCHSTONE_MIXED_MODE: Touchstone [Mixed-Mode Order] requires explicit mixed-mode mapping."
+                )
+            elif kw == "begin information":
+                is_v2 = True
+                in_info_block = True
+            elif kw == "end information":
+                in_info_block = False
+            elif kw == "network data":
+                is_v2 = True
+                saw_network_data = True
+                in_network_data = True
+                in_noise_data = False
+                for tok in rest.split():
+                    nums.append(float(tok))
+            elif kw == "noise data":
+                is_v2 = True
+                in_network_data = False
+                in_noise_data = True
+            elif kw == "end":
+                break
+            else:
+                raise ValueError(f"Unsupported Touchstone v2 keyword '[{raw_kw}]' at line {lineno} of {path.name}.")
+            continue
+
+        if in_reference_block:
+            assert ref_impedances is not None
+            for tok in line.split():
+                try:
+                    rv = float(tok)
+                except ValueError as exc:
+                    raise ValueError(f"INVALID_TOUCHSTONE_Z0: Invalid [Reference] value {tok!r} at line {lineno}.") from exc
+                if not (math.isfinite(rv) and rv > 0.0):
+                    raise ValueError(f"INVALID_TOUCHSTONE_Z0: [Reference] impedance must be finite and > 0 (got {rv}).")
+                ref_impedances.append(rv)
+            continue
+
+        if in_noise_data:
+            continue
+
+        if is_v2 and not in_network_data:
+            raise ValueError(
+                f"Unexpected numeric/text data outside [Network Data] at line {lineno} of Touchstone v2 file {path.name}."
+            )
+
+        for tok in line.split():
+            try:
+                val = float(tok)
+            except ValueError as exc:
+                raise ValueError(f"Non-numeric token {tok!r} in Touchstone data at line {lineno} of {path.name}.") from exc
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite numeric value {tok!r} in Touchstone data at line {lineno} of {path.name}.")
+            nums.append(val)
+
+    # Finalize and validate port count & Touchstone v2 structural invariants
+    if is_v2:
+        if decl_nports is None:
+            raise ValueError(f"Touchstone v2 file {path.name} is missing required [Number of Ports] keyword.")
+        if not saw_network_data:
+            raise ValueError(f"Touchstone v2 file {path.name} is missing required [Network Data] section.")
+    nports = decl_nports if decl_nports is not None else ext_nports
+    if nports is None:
+        raise ValueError(f"Touchstone file {path.name} did not declare [Number of Ports].")
+    if two_port_order is not None and nports != 2:
+        raise ValueError(f"[Two-Port Data Order] is only valid for 2-port files (got {nports} ports).")
+
+    if ref_impedances is not None:
+        if len(ref_impedances) != nports:
+            raise ValueError(
+                f"Touchstone [Reference] specifies {len(ref_impedances)} impedance(s), expected {nports}."
+            )
+        if not all(math.isclose(r, ref_impedances[0], rel_tol=1e-9, abs_tol=1e-12) for r in ref_impedances):
+            raise ValueError(
+                f"UNSUPPORTED_TOUCHSTONE_REFERENCE: Per-port non-uniform [Reference] impedances {ref_impedances} "
+                "are not supported."
+            )
+        z0 = ref_impedances[0]
+
+    if not (math.isfinite(z0) and z0 > 0.0):
+        raise ValueError(f"INVALID_TOUCHSTONE_Z0: Reference impedance must be finite and > 0 (got {z0}).")
+
+    if matrix_format == "full":
+        n_entries = nports * nports
+    else:
+        n_entries = (nports * (nports + 1)) // 2
+
+    vals_per_row = 1 + 2 * n_entries
     if len(nums) == 0 or len(nums) % vals_per_row != 0:
         raise ValueError(f"Malformed Touchstone {path.name}: {len(nums)} floats not divisible by {vals_per_row}.")
 
     n_f = len(nums) // vals_per_row
+    if expected_nfreqs is not None and n_f != expected_nfreqs:
+        raise ValueError(
+            f"Touchstone [Number of Frequencies] declared {expected_nfreqs}, but parsed {n_f} frequency point(s)."
+        )
+
     arr = np.asarray(nums, dtype=float).reshape(n_f, vals_per_row)
     f_hz = arr[:, 0] * unit_scale
-    pairs = arr[:, 1:].reshape(n_f, nports * nports, 2)
+    pairs = arr[:, 1:].reshape(n_f, n_entries, 2)
     a, b = pairs[:, :, 0], pairs[:, :, 1]
     if fmt == "RI":
         cvals = a + 1j * b
@@ -785,15 +997,38 @@ def _read_touchstone_numpy(path: Path) -> tuple[Any, Any, float, int]:
         rad = np.deg2rad(b)
         cvals = mag * (np.cos(rad) + 1j * np.sin(rad))
 
-    if nports == 2:
-        # Touchstone 2-port order: S11, S21, S12, S22!
-        s = np.zeros((n_f, 2, 2), dtype=complex)
-        s[:, 0, 0] = cvals[:, 0]
-        s[:, 1, 0] = cvals[:, 1]
-        s[:, 0, 1] = cvals[:, 2]
-        s[:, 1, 1] = cvals[:, 3]
-    else:
-        s = cvals.reshape(n_f, 4, 4)
+    s = np.zeros((n_f, nports, nports), dtype=complex)
+    if matrix_format == "full":
+        if nports == 2:
+            order = two_port_order or "21_12"
+            if order == "12_21":
+                # Row-major 2-port order: S11, S12, S21, S22
+                s[:, 0, 0] = cvals[:, 0]
+                s[:, 0, 1] = cvals[:, 1]
+                s[:, 1, 0] = cvals[:, 2]
+                s[:, 1, 1] = cvals[:, 3]
+            else:
+                # Standard Touchstone 2-port order (21_12): S11, S21, S12, S22
+                s[:, 0, 0] = cvals[:, 0]
+                s[:, 1, 0] = cvals[:, 1]
+                s[:, 0, 1] = cvals[:, 2]
+                s[:, 1, 1] = cvals[:, 3]
+        else:
+            s = cvals.reshape(n_f, nports, nports)
+    elif matrix_format == "lower":
+        idx_k = 0
+        for r in range(nports):
+            for c in range(r + 1):
+                s[:, r, c] = cvals[:, idx_k]
+                s[:, c, r] = cvals[:, idx_k]
+                idx_k += 1
+    else:  # upper
+        idx_k = 0
+        for r in range(nports):
+            for c in range(r, nports):
+                s[:, r, c] = cvals[:, idx_k]
+                s[:, c, r] = cvals[:, idx_k]
+                idx_k += 1
 
     return f_hz, s, z0, nports
 
@@ -1588,11 +1823,22 @@ def run_em_eye(
                 }
             sim_res = json.loads(resp_f.read_text(encoding="utf-8"))
             if "worker_error" in sim_res:
-                return EXIT_INCOMPLETE, {
+                w_err = str(sim_res["worker_error"])
+                err_rep: dict[str, Any] = {
                     "status": "VALIDATION_INCOMPLETE",
                     "exit_code": EXIT_INCOMPLETE,
-                    "error": f"Eye simulation error: {sim_res['worker_error']}",
+                    "error": f"Eye simulation error: {w_err}",
                 }
+                for code_tag in (
+                    "UNSUPPORTED_TOUCHSTONE_PARAM",
+                    "UNSUPPORTED_TOUCHSTONE_REFERENCE",
+                    "UNSUPPORTED_TOUCHSTONE_MIXED_MODE",
+                    "INVALID_TOUCHSTONE_Z0",
+                ):
+                    if code_tag in w_err:
+                        err_rep["reason"] = code_tag
+                        break
+                return EXIT_INCOMPLETE, err_rep
     except subprocess.TimeoutExpired:
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -1854,14 +2100,78 @@ def run_self_test(pybert_python: str | None = None, lineforge_bin: str | None = 
         closed_eye_ok = (closed_eye["true_slicer_errors"] > 50) and (closed_eye["eye_height_worst_mv_raw"] == 0.0)
 
         # Case 6 (P0 regression): Touchstone with f_max = 1.0 GHz at 5 Gbps (2*f_Nyq = 5.0 GHz) -> exit 4!
+        # Case 8 (v6.0): Touchstone v2 (.ts) with [Two-Port Data Order] 12_21 & [Reference] 100 100 -> PASS (0)!
+        # Case 9 (v6.0): Non-S Touchstone (Y-parameters) -> exit 4 UNSUPPORTED_TOUCHSTONE_PARAM!
+        # Case 10 (v6.0): Touchstone port-count mismatch & invalid negative Z0 -> rejected!
         with tempfile.TemporaryDirectory(prefix="em_eye_st_") as td:
-            low_s2p = Path(td) / "low_bw.s2p"
+            td_p = Path(td)
+            low_s2p = td_p / "low_bw.s2p"
             low_s2p.write_text("# GHZ S RI R 100\n0.01 0 0 0.99 0 0.99 0 0 0\n1.0 0 0 0.90 0 0.90 0 0 0\n", encoding="utf-8")
             low_bw_spec = {
                 "link": {"name": "LOW_BW_TS", "bit_rate_gbps": 5.0, "nbits": 800, "eye_bits": 200, "nspui": 32, "z_diff_ohm": 100.0},
                 "mask": {"min_eye_height_mv": 100.0, "min_eye_width_ui": 0.5, "max_bit_errors": 0},
             }
             rc_low_bw, r_low_bw = run_em_eye(low_bw_spec, touchstone_override=low_s2p, engine="lti", timeout_s=60)
+
+            # Case 8: Valid Touchstone v2.0 with [Two-Port Data Order] 12_21 and [Reference] 100 100
+            v2_ts = td_p / "channel_v2.ts"
+            v2_ts.write_text(
+                "! Touchstone v2.0 2-port with 12_21 order and [Reference] override\n"
+                "[Version] 2.0\n"
+                "# GHZ S RI R 50\n"
+                "[Number of Ports] 2\n"
+                "[Two-Port Data Order] 12_21\n"
+                "[Number of Frequencies] 4\n"
+                "[Reference] 100.0 100.0\n"
+                "[Network Data]\n"
+                "0.001  0.0 0.0   0.98 0.0   0.95 0.0   0.0 0.0\n"
+                "0.500  0.0 0.0   0.96 0.0   0.93 0.0   0.0 0.0\n"
+                "1.000  0.0 0.0   0.94 0.0   0.91 0.0   0.0 0.0\n"
+                "2.000  0.0 0.0   0.90 0.0   0.88 0.0   0.0 0.0\n"
+                "[End]\n",
+                encoding="utf-8",
+            )
+            f_v2, s_v2, z0_v2, np_v2 = _read_touchstone_numpy(v2_ts)
+            v2_parse_ok = (
+                np_v2 == 2
+                and math.isclose(z0_v2, 100.0, rel_tol=1e-9)
+                and len(f_v2) == 4
+                and math.isclose(float(np.real(s_v2[0, 0, 1])), 0.98, abs_tol=1e-9)  # S12
+                and math.isclose(float(np.real(s_v2[0, 1, 0])), 0.95, abs_tol=1e-9)  # S21
+            )
+            v2_eye_spec = {
+                "link": {"name": "TS_V2_12_21", "bit_rate_mbps": 500.0, "nbits": 800, "eye_bits": 200, "nspui": 32, "z_diff_ohm": 100.0},
+                "tx": {"vod_v": 1.0, "rs_ohm": 100.0, "cout_pf": 0.2},
+                "rx": {"rin_ohm": 100.0, "cin_pf": 0.2, "bw_ghz": 1.5, "ctle_enable": False},
+                "mask": {"min_eye_height_mv": 300.0, "min_eye_width_ui": 0.60, "max_bit_errors": 0},
+            }
+            rc_v2, r_v2 = run_em_eye(v2_eye_spec, touchstone_override=v2_ts, engine="lti", timeout_s=60)
+
+            # Case 9: Y-parameter Touchstone -> MUST reject with exit 4 UNSUPPORTED_TOUCHSTONE_PARAM!
+            y_s2p = td_p / "admittance.s2p"
+            y_s2p.write_text(
+                "# GHZ Y RI R 50\n"
+                "0.01  0.02 0.0  -0.01 0.0  -0.01 0.0  0.02 0.0\n"
+                "2.00  0.02 0.0  -0.01 0.0  -0.01 0.0  0.02 0.0\n",
+                encoding="utf-8",
+            )
+            rc_y, r_y = run_em_eye(v2_eye_spec, touchstone_override=y_s2p, engine="lti", timeout_s=60)
+
+            # Case 10: Port-count mismatch (.s2p with [Number of Ports] 4) & non-positive Z0 rejected
+            bad_port_s2p = td_p / "mismatch.s2p"
+            bad_port_s2p.write_text("[Version] 2.0\n# GHZ S RI R 50\n[Number of Ports] 4\n[Network Data]\n0.1 0 0\n[End]\n", encoding="utf-8")
+            bad_z0_s2p = td_p / "bad_z0.s2p"
+            bad_z0_s2p.write_text("# GHZ S RI R -50\n0.01 0 0 0.99 0 0.99 0 0 0\n2.0 0 0 0.9 0 0.9 0 0 0\n", encoding="utf-8")
+            port_mismatch_rejected = False
+            try:
+                _read_touchstone_numpy(bad_port_s2p)
+            except ValueError as exc:
+                port_mismatch_rejected = "port count mismatch" in str(exc).lower()
+            bad_z0_rejected = False
+            try:
+                _read_touchstone_numpy(bad_z0_s2p)
+            except ValueError as exc:
+                bad_z0_rejected = "INVALID_TOUCHSTONE_Z0" in str(exc)
 
         # Case 7: Invalid NaN spec -> exit 4
         bad_nan_spec = {
@@ -1887,6 +2197,12 @@ def run_self_test(pybert_python: str | None = None, lineforge_bin: str | None = 
             and closed_eye_ok
             and rc_low_bw == EXIT_INCOMPLETE
             and rc7 == EXIT_INCOMPLETE
+            and v2_parse_ok
+            and rc_v2 == EXIT_PASS
+            and rc_y == EXIT_INCOMPLETE
+            and r_y.get("reason") == "UNSUPPORTED_TOUCHSTONE_PARAM"
+            and port_mismatch_rejected
+            and bad_z0_rejected
         )
         out = {
             "self_test": "PASS" if ok else "FAIL",
@@ -1935,6 +2251,24 @@ def run_self_test(pybert_python: str | None = None, lineforge_bin: str | None = 
                 "nan_rejected": {
                     "expected_rc": EXIT_INCOMPLETE,
                     "actual_rc": rc7,
+                },
+                "touchstone_v2_12_21_and_reference": {
+                    "parse_ok": v2_parse_ok,
+                    "expected_rc": EXIT_PASS,
+                    "actual_rc": rc_v2,
+                    "eye_height_worst_mv": (r_v2.get("eye_metrics") or {}).get("eye_height_worst_mv"),
+                    "error": r_v2.get("error"),
+                },
+                "touchstone_y_param_rejected": {
+                    "expected_rc": EXIT_INCOMPLETE,
+                    "actual_rc": rc_y,
+                    "reason": r_y.get("reason"),
+                    "error": r_y.get("error"),
+                },
+                "touchstone_port_mismatch_and_bad_z0_rejected": {
+                    "port_mismatch_rejected": port_mismatch_rejected,
+                    "bad_z0_rejected": bad_z0_rejected,
+                    "pass": port_mismatch_rejected and bad_z0_rejected,
                 },
             },
         }

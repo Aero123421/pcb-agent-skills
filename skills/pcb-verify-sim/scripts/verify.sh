@@ -28,6 +28,13 @@ EMC_SPEC=""
 PDN_SPEC=""
 EYE_SPEC=""
 THERMAL_3D_SPEC=""
+RETURN_PATH_SPEC=""
+DC_IR_SPEC=""
+STENCIL_THICKNESS_MM=""
+STENCIL_SPEC=""
+MCAD_ENCLOSURE=""
+MCAD_BOARD_STEP=""
+MCAD_SPEC=""
 JLC_ORDER_SPEC=""
 FAB_GERBER=""
 MODE="auto"
@@ -75,6 +82,13 @@ Options:
   --pdn-spec FILE               Optional pdn_spec.json for ngspice PDN AC/transient gate (pdn_sim_gate.py)
   --eye-spec FILE               Optional eye_spec.json for EM + PyBERT Eye Diagram gate (em_eye_gate.py)
   --thermal-3d-spec FILE        Optional thermal_spec.json for 3D orthotropic FEM gate (thermal_3d_fem.py)
+  --return-path-spec FILE       Optional return_spec.json for real-copper return-path gate (return_path_gate.py)
+  --dc-ir-spec FILE             Optional dc_ir_spec.json for real-copper DC IR-drop & via current gate (dc_ir_gate.py)
+  --stencil-thickness-mm FLOAT  Optional stencil foil thickness mm for paste stencil CAM gate (stencil_gate.py)
+  --stencil-spec FILE           Optional stencil_spec.json for step-stencil CAM gate (stencil_gate.py)
+  --mcad-enclosure FILE         Optional enclosure STEP file for 3D XCAF ECAD-MCAD fit gate (mcad_fit_gate.py)
+  --mcad-board-step FILE        Optional board assembly STEP file (auto-exported via kicad-cli if omitted)
+  --mcad-spec FILE              Optional mcad_spec.json forwarded to mcad_fit_gate.py
   --check-weird                 Run KRT py_router/check_weird.py copper hygiene gate
   --placement-dfm               Run placement_dfm_gate.py on board
   --parts-lock FILE             Optional parts.lock.json forwarded to placement_dfm_gate.py & emc_si_gate.py
@@ -130,6 +144,13 @@ while [[ $# -gt 0 ]]; do
     --pdn-spec) require_arg "$@"; PDN_SPEC="$2"; shift 2 ;;
     --eye-spec) require_arg "$@"; EYE_SPEC="$2"; shift 2 ;;
     --thermal-3d-spec) require_arg "$@"; THERMAL_3D_SPEC="$2"; shift 2 ;;
+    --return-path-spec) require_arg "$@"; RETURN_PATH_SPEC="$2"; shift 2 ;;
+    --dc-ir-spec) require_arg "$@"; DC_IR_SPEC="$2"; shift 2 ;;
+    --stencil-thickness-mm) require_arg "$@"; STENCIL_THICKNESS_MM="$2"; shift 2 ;;
+    --stencil-spec) require_arg "$@"; STENCIL_SPEC="$2"; shift 2 ;;
+    --mcad-enclosure) require_arg "$@"; MCAD_ENCLOSURE="$2"; shift 2 ;;
+    --mcad-board-step) require_arg "$@"; MCAD_BOARD_STEP="$2"; shift 2 ;;
+    --mcad-spec) require_arg "$@"; MCAD_SPEC="$2"; shift 2 ;;
     --check-weird) RUN_CHECK_WEIRD=1; shift ;;
     --placement-dfm) RUN_PLACEMENT_DFM=1; shift ;;
     --parts-lock) require_arg "$@"; PARTS_LOCK="$2"; shift 2 ;;
@@ -231,6 +252,12 @@ EMC_SPEC="$(resolve_rel_path "$EMC_SPEC")"
 PDN_SPEC="$(resolve_rel_path "$PDN_SPEC")"
 EYE_SPEC="$(resolve_rel_path "$EYE_SPEC")"
 THERMAL_3D_SPEC="$(resolve_rel_path "$THERMAL_3D_SPEC")"
+RETURN_PATH_SPEC="$(resolve_rel_path "$RETURN_PATH_SPEC")"
+DC_IR_SPEC="$(resolve_rel_path "$DC_IR_SPEC")"
+STENCIL_SPEC="$(resolve_rel_path "$STENCIL_SPEC")"
+MCAD_ENCLOSURE="$(resolve_rel_path "$MCAD_ENCLOSURE")"
+MCAD_BOARD_STEP="$(resolve_rel_path "$MCAD_BOARD_STEP")"
+MCAD_SPEC="$(resolve_rel_path "$MCAD_SPEC")"
 JLC_ORDER_SPEC="$(resolve_rel_path "$JLC_ORDER_SPEC")"
 FAB_GERBER="$(resolve_rel_path "$FAB_GERBER")"
 PARTS_LOCK="$(resolve_rel_path "$PARTS_LOCK")"
@@ -701,11 +728,113 @@ else
 fi
 update_rc "$T3D_RC"
 
+# Stage 14: Optional Real-Copper Return-Path Continuity gate (return_path_gate.py, v6.0)
+RP_OUT="$TMP_DIR/return_path.json"
+RP_RC=0
+if [[ -n "$RETURN_PATH_SPEC" ]]; then
+  RP_SCRIPT="$SKILLS_ROOT/pcb-route/scripts/return_path_gate.py"
+  if [[ -z "$PCB_FILE" || ! -f "$PCB_FILE" ]]; then
+    echo '{"status":"VALIDATION_INCOMPLETE","error":"--return-path-spec requires a valid .kicad_pcb file"}' > "$RP_OUT"
+    RP_RC=4
+  elif [[ -f "$RP_SCRIPT" ]]; then
+    "$PYTHON_BIN" "$RP_SCRIPT" --pcb "$PCB_FILE" --spec "$RETURN_PATH_SPEC" > "$RP_OUT" 2>"$TMP_DIR/rp.stderr"
+    RP_RC=$?
+  else
+    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"return_path_gate.py not found"}' > "$RP_OUT"
+    RP_RC=1
+  fi
+else
+  echo '{"status":"SKIPPED","reason":"--return-path-spec not provided"}' > "$RP_OUT"
+fi
+update_rc "$RP_RC"
+
+# Stage 15: Optional Real-Copper Multi-Layer DC IR-Drop & Via Current gate (dc_ir_gate.py, v6.0)
+DCIR_OUT="$TMP_DIR/dc_ir.json"
+DCIR_RC=0
+if [[ -n "$DC_IR_SPEC" ]]; then
+  if [[ -z "$PCB_FILE" || ! -f "$PCB_FILE" ]]; then
+    echo '{"status":"VALIDATION_INCOMPLETE","error":"--dc-ir-spec requires a valid .kicad_pcb file"}' > "$DCIR_OUT"
+    DCIR_RC=4
+  elif [[ -f "$SCRIPT_DIR/dc_ir_gate.py" ]]; then
+    "$PYTHON_BIN" "$SCRIPT_DIR/dc_ir_gate.py" --pcb "$PCB_FILE" --spec "$DC_IR_SPEC" > "$DCIR_OUT" 2>"$TMP_DIR/dcir.stderr"
+    DCIR_RC=$?
+  else
+    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"dc_ir_gate.py not found"}' > "$DCIR_OUT"
+    DCIR_RC=1
+  fi
+else
+  echo '{"status":"SKIPPED","reason":"--dc-ir-spec not provided"}' > "$DCIR_OUT"
+fi
+update_rc "$DCIR_RC"
+
+# Stage 16: Optional Exact Paste Stencil CAM gate (stencil_gate.py, v6.0)
+STENCIL_OUT="$TMP_DIR/stencil_cam.json"
+STENCIL_RC=0
+if [[ -n "$STENCIL_THICKNESS_MM" || -n "$STENCIL_SPEC" ]]; then
+  if [[ -z "$FAB_GERBER" ]]; then
+    echo '{"status":"VALIDATION_INCOMPLETE","error":"--stencil-thickness-mm / --stencil-spec requires --fab-gerber"}' > "$STENCIL_OUT"
+    STENCIL_RC=4
+  elif [[ -f "$SCRIPT_DIR/stencil_gate.py" ]]; then
+    ST_ARGS=(--gerber "$FAB_GERBER")
+    [[ -n "$STENCIL_THICKNESS_MM" ]] && ST_ARGS+=(--thickness-mm "$STENCIL_THICKNESS_MM")
+    [[ -n "$STENCIL_SPEC" ]] && ST_ARGS+=(--spec "$STENCIL_SPEC")
+    "$PYTHON_BIN" "$SCRIPT_DIR/stencil_gate.py" "${ST_ARGS[@]}" > "$STENCIL_OUT" 2>"$TMP_DIR/stencil.stderr"
+    STENCIL_RC=$?
+  else
+    echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"stencil_gate.py not found"}' > "$STENCIL_OUT"
+    STENCIL_RC=1
+  fi
+else
+  echo '{"status":"SKIPPED","reason":"--stencil-thickness-mm / --stencil-spec not provided"}' > "$STENCIL_OUT"
+fi
+update_rc "$STENCIL_RC"
+
+# Stage 17: Optional 3D ECAD-MCAD XCAF Enclosure Fit gate (mcad_fit_gate.py, v6.0)
+MCAD_OUT="$TMP_DIR/mcad_fit.json"
+MCAD_RC=0
+if [[ -n "$MCAD_ENCLOSURE" ]]; then
+  MCAD_SCRIPT="$SKILLS_ROOT/pcb-floorplan/scripts/mcad_fit_gate.py"
+  EFF_BOARD_STEP="$MCAD_BOARD_STEP"
+  if [[ -z "$EFF_BOARD_STEP" ]]; then
+    if [[ -z "$PCB_FILE" || ! -f "$PCB_FILE" ]]; then
+      echo '{"status":"VALIDATION_INCOMPLETE","error":"--mcad-enclosure requires --mcad-board-step or a valid .kicad_pcb"}' > "$MCAD_OUT"
+      MCAD_RC=4
+    elif [[ -z "$KICAD_CLI" ]]; then
+      echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"kicad-cli not found to auto-export board STEP (or pass --mcad-board-step)"}' > "$MCAD_OUT"
+      MCAD_RC=1
+    else
+      EFF_BOARD_STEP="$TMP_DIR/board_auto_export.step"
+      LC_ALL=C "$KICAD_CLI" pcb export step --subst-models --user-origin 0x0mm --no-extra-pad-thickness --output "$EFF_BOARD_STEP" "$PCB_FILE" >"$TMP_DIR/step_exp.stdout" 2>"$TMP_DIR/step_exp.stderr"
+      EXP_RC=$?
+      if [[ "$EXP_RC" -ne 0 || ! -s "$EFF_BOARD_STEP" ]]; then
+        echo '{"status":"VALIDATION_INCOMPLETE","error":"Failed to auto-export board STEP via kicad-cli"}' > "$MCAD_OUT"
+        MCAD_RC=4
+        EFF_BOARD_STEP=""
+      fi
+    fi
+  fi
+  if [[ "$MCAD_RC" -eq 0 && -n "$EFF_BOARD_STEP" ]]; then
+    if [[ -f "$MCAD_SCRIPT" ]]; then
+      MCAD_ARGS=(--board-step "$EFF_BOARD_STEP" --enclosure-step "$MCAD_ENCLOSURE")
+      [[ -n "$PCB_FILE" && -f "$PCB_FILE" ]] && MCAD_ARGS+=(--pcb "$PCB_FILE")
+      [[ -n "$MCAD_SPEC" ]] && MCAD_ARGS+=(--spec "$MCAD_SPEC")
+      "$PYTHON_BIN" "$MCAD_SCRIPT" "${MCAD_ARGS[@]}" > "$MCAD_OUT" 2>"$TMP_DIR/mcad.stderr"
+      MCAD_RC=$?
+    else
+      echo '{"status":"TOOL_MISSING_FAIL_CLOSED","error":"mcad_fit_gate.py not found"}' > "$MCAD_OUT"
+      MCAD_RC=1
+    fi
+  fi
+else
+  echo '{"status":"SKIPPED","reason":"--mcad-enclosure not provided"}' > "$MCAD_OUT"
+fi
+update_rc "$MCAD_RC"
+
 # Aggregate with STRICT fail-closed JSON integrity & release-tier mandatory-stage enforcement!
 AGG_RC=0
 "$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$BOARD_ONLY" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" \
   "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$EMC_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" \
-  "$SIM_OUT" "$PDN_OUT" "$EYE_OUT" "$T3D_OUT" <<'PYEOF'
+  "$SIM_OUT" "$PDN_OUT" "$EYE_OUT" "$T3D_OUT" "$RP_OUT" "$DCIR_OUT" "$STENCIL_OUT" "$MCAD_OUT" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
@@ -744,6 +873,7 @@ names = [
     "sentinel_drc", "schematic_erc", "check_complete", "check_weird",
     "placement_dfm", "emc_si", "jlc_order", "fab_geometry", "kicadiff",
     "spice_mc", "pdn_sim", "em_eye", "thermal_3d",
+    "return_path", "dc_ir", "stencil_cam", "mcad_fit",
 ]
 stages = {}
 executed = []

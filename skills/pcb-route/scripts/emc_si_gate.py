@@ -626,7 +626,7 @@ def parse_board(pcb_path: Path) -> BoardModel:
             )
         )
 
-    # 8. Copper Zones (store real filled_polygon geometry; exclude keepout rule areas)
+    # 8. Copper Zones (store real filled_polygon geometry strictly per its OWN layer; exclude keepout rule areas)
     for zn in _find_children(root, "zone"):
         if _find_child(zn, "keepout") is not None:
             continue
@@ -640,9 +640,15 @@ def parse_board(pcb_path: Path) -> BoardModel:
             lsn = _find_child(zn, "layers")
             if lsn:
                 lyrs = _expand_copper_layers([_unquote(x) for x in lsn[1:]], bm.copper_layers)
+
         filled_nodes = _find_children(zn, "filled_polygon")
-        filled_polys: list[Any] = []
+        polys_by_layer: dict[str, list[Any]] = defaultdict(list)
         for pnode in filled_nodes:
+            fp_ln = _find_child(pnode, "layer")
+            fp_lyr = _unquote(fp_ln[1]) if fp_ln and len(fp_ln) >= 2 else (lyrs[0] if len(lyrs) == 1 else "")
+            if not fp_lyr:
+                # Never broadcast an unlabeled filled_polygon across all layers of a multilayer zone
+                continue
             pts_n = _find_child(pnode, "pts")
             if pts_n:
                 coords = [(float(xy[1]), float(xy[2])) for xy in _find_children(pts_n, "xy") if len(xy) >= 3]
@@ -652,13 +658,22 @@ def parse_board(pcb_path: Path) -> BoardModel:
                         if not p.is_valid:
                             p = p.buffer(0)
                         if not p.is_empty:
-                            filled_polys.append(p)
+                            polys_by_layer[fp_lyr].append(p)
                     except Exception:
                         pass
-        fgeom = unary_union(filled_polys) if filled_polys else Polygon()
-        farea = float(fgeom.area) if not fgeom.is_empty else 0.0
-        for lyr in lyrs:
-            bm.zones.append(ZoneObj(net=net_name, layer=lyr, area_mm2=farea, filled_geom=fgeom, is_filled=bool(filled_polys)))
+
+        # Emit strictly isolated per-layer ZoneObj entries (never union/broadcast across layers!)
+        target_lyrs = list(lyrs)
+        for fp_lyr in polys_by_layer:
+            if fp_lyr not in target_lyrs and (fp_lyr in bm.copper_layers or fp_lyr.endswith(".Cu")):
+                target_lyrs.append(fp_lyr)
+        for lyr in target_lyrs:
+            l_polys = polys_by_layer.get(lyr, [])
+            fgeom = unary_union(l_polys) if l_polys else Polygon()
+            farea = float(fgeom.area) if not fgeom.is_empty else 0.0
+            bm.zones.append(
+                ZoneObj(net=net_name, layer=lyr, area_mm2=farea, filled_geom=fgeom, is_filled=bool(l_polys))
+            )
 
     return bm
 
@@ -1270,16 +1285,150 @@ def check_diff_pairs(
 # Check 4: SW Radiating Area (Pads+Traces+Zones) & Layer-Span Stitch Vias
 # ---------------------------------------------------------------------------
 
-def _via_bridges_signal_span(sig_via: ViaObj, ref_via: ViaObj, ref_layers: set[str]) -> bool:
-    """True only when ref_via spans copper layers that overlap sig_via's span (rejects disjoint blind/buried vias!)."""
+def _extract_polygon_components(geom: Any) -> list[Any]:
+    """Decompose a Shapely geometry into its disjoint non-empty Polygon connected components."""
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "Polygon":
+        return [geom] if geom.area > 1e-8 else []
+    if geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+        out: list[Any] = []
+        for sub in geom.geoms:
+            out.extend(_extract_polygon_components(sub))
+        return out
+    return []
+
+
+def _build_ref_copper_by_layer(
+    bm: BoardModel,
+    ref_nets: set[str],
+    allowed_layers: set[str] | None = None,
+) -> dict[str, list[Any]]:
+    """Build per-layer list of connected copper Polygon components belonging to reference nets."""
+    geoms_by_layer: dict[str, list[Any]] = defaultdict(list)
+    for z in bm.zones:
+        if allowed_layers is not None and z.layer not in allowed_layers:
+            continue
+        if z.is_filled and not z.filled_geom.is_empty and _norm_net(z.net).upper() in ref_nets:
+            geoms_by_layer[z.layer].append(z.filled_geom)
+    for s in bm.segments:
+        if allowed_layers is not None and s.layer not in allowed_layers:
+            continue
+        if _norm_net(s.net).upper() in ref_nets:
+            geoms_by_layer[s.layer].append(s.geom)
+    for p in bm.pads:
+        if _norm_net(p.net).upper() in ref_nets:
+            for lyr in p.layers:
+                if allowed_layers is not None and lyr not in allowed_layers:
+                    continue
+                if lyr in bm.copper_layers:
+                    geoms_by_layer[lyr].append(p.geom)
+
+    comps_by_layer: dict[str, list[Any]] = {}
+    for lyr, gs in geoms_by_layer.items():
+        if not gs:
+            continue
+        merged = unary_union(gs)
+        comps = _extract_polygon_components(merged)
+        if comps:
+            comps_by_layer[lyr] = comps
+    return comps_by_layer
+
+
+def _required_ref_components_for_signal_via(
+    bm: BoardModel,
+    sig_via: ViaObj,
+    net_segs: list[SegmentObj],
+    ref_layers: set[str],
+    ref_comps_by_layer: dict[str, list[Any]],
+) -> tuple[set[str], dict[str, set[int]]]:
+    """Identify ALL reference layers & specific copper components required to bridge `sig_via`.
+
+    For a signal transitioning between two signal layers with different adjacent reference layers
+    (e.g. F.Cu over In1.Cu -> B.Cu over In2.Cu), BOTH reference layers AND the actual copper
+    components beneath the signal near `sig_via` are required.
+    """
+    s_set = set(sig_via.layers)
+    via_probe = Point(sig_via.x, sig_via.y).buffer(max(sig_via.size / 2.0, 0.25) + 0.15)
+    near_segs = [s for s in net_segs if s.layer in s_set and s.geom.intersects(via_probe)]
+    seg_layers = {s.layer for s in near_segs} if near_segs else ({s.layer for s in net_segs} & s_set)
+
+    req_layers: set[str] = set()
+    req_comp_ids: dict[str, set[int]] = defaultdict(set)
+
+    # 1. Adjacent reference layers for each signal layer connected to this via
+    for sl in seg_layers:
+        if sl not in bm.copper_layers:
+            continue
+        idx = bm.copper_layers.index(sl)
+        adj_cands: list[str] = []
+        for nidx in (idx - 1, idx + 1):
+            if 0 <= nidx < len(bm.copper_layers):
+                cand = bm.copper_layers[nidx]
+                if cand in ref_layers or cand in ref_comps_by_layer:
+                    adj_cands.append(cand)
+        for rl in adj_cands:
+            req_layers.add(rl)
+            comps = ref_comps_by_layer.get(rl, [])
+            if comps:
+                # Match the actual return copper component(s) beneath segments on `sl` near this via
+                sl_segs = [s for s in near_segs if s.layer == sl] or [s for s in net_segs if s.layer == sl]
+                probe_geom = unary_union([s.geom for s in sl_segs]) if sl_segs else via_probe
+                for cid, comp in enumerate(comps):
+                    if comp.intersects(probe_geom):
+                        req_comp_ids[rl].add(cid)
+
+    # 2. Also include ALL reference layers spanned by the signal via itself
+    spanned_refs = s_set & ref_layers
+    if spanned_refs:
+        req_layers.update(spanned_refs)
+
+    return req_layers, dict(req_comp_ids)
+
+
+def _via_bridges_signal_span(
+    sig_via: ViaObj,
+    ref_via: ViaObj,
+    ref_layers: set[str],
+    *,
+    required_ref_layers: set[str] | None = None,
+    ref_comps_by_layer: dict[str, list[Any]] | None = None,
+    required_comp_ids: dict[str, set[int]] | None = None,
+) -> bool:
+    """True ONLY when `ref_via` spans AND physically connects ALL required reference layers' actual copper components.
+
+    Rejects:
+      - disjoint blind/buried vias,
+      - single-sided blind stitch vias that touch only one of two required reference planes,
+      - vias landing in a void/antipad without contacting actual reference copper on every required layer,
+      - vias touching a disconnected copper island instead of the signal's return copper component.
+    """
     s_set = set(sig_via.layers)
     r_set = set(ref_via.layers)
     if not (s_set & r_set):
         return False
-    # If reference layers exist within the signal via's span, ref_via must contact at least one of them
-    ref_in_span = s_set & ref_layers
-    if ref_in_span and not (r_set & ref_in_span):
+
+    req_lyrs = set(required_ref_layers) if required_ref_layers is not None else (s_set & ref_layers)
+    if not req_lyrs:
+        return True
+
+    # Must span ALL required reference layers (not merely overlap at least one!)
+    if not req_lyrs.issubset(r_set):
         return False
+
+    # Must physically connect actual reference copper connected components on EVERY required reference layer!
+    if ref_comps_by_layer is not None:
+        rv_pad = ref_via.geom.buffer(0.02)
+        for rl in req_lyrs:
+            comps = ref_comps_by_layer.get(rl, [])
+            if not comps:
+                return False
+            touched_ids = {cid for cid, comp in enumerate(comps) if comp.intersects(rv_pad)}
+            if not touched_ids:
+                return False
+            needed = (required_comp_ids or {}).get(rl)
+            if needed and not (touched_ids & needed):
+                return False
     return True
 
 
@@ -1355,13 +1504,34 @@ def check_sw_and_stitch_vias(
         _norm_net(x).upper()
         for x in spec.get("reference_nets", ["GND", "PGND", "AGND", "DGND", "VSS"])
     }
+    explicit_ref_lyrs = (
+        {str(x) for x in spec["reference_layers"]}
+        if ("reference_layers" in spec and isinstance(spec["reference_layers"], list))
+        else None
+    )
+    ref_comps_by_layer = _build_ref_copper_by_layer(bm, ref_nets, allowed_layers=explicit_ref_lyrs)
     ref_vias = [v for v in bm.vias if _norm_net(v.net).upper() in ref_nets]
     vias_checked = 0
     for net in hs_nets:
+        net_segs = [s for s in bm.segments if _net_matches(s.net, net)]
         sig_vias = [v for v in bm.vias if _net_matches(v.net, net)]
         for sv in sig_vias:
             vias_checked += 1
-            valid_ref_vias = [rv for rv in ref_vias if _via_bridges_signal_span(sv, rv, ref_layers)]
+            req_ref_lyrs, req_comp_ids = _required_ref_components_for_signal_via(
+                bm, sv, net_segs, ref_layers, ref_comps_by_layer
+            )
+            valid_ref_vias = [
+                rv
+                for rv in ref_vias
+                if _via_bridges_signal_span(
+                    sv,
+                    rv,
+                    ref_layers,
+                    required_ref_layers=req_ref_lyrs,
+                    ref_comps_by_layer=ref_comps_by_layer,
+                    required_comp_ids=req_comp_ids,
+                )
+            ]
             if not valid_ref_vias:
                 violations.append(
                     {
@@ -1369,11 +1539,13 @@ def check_sw_and_stitch_vias(
                         "net": net,
                         "via_at": [round(sv.x, 3), round(sv.y, 3)],
                         "via_layers": sv.layers,
+                        "required_reference_layers": sorted(req_ref_lyrs),
                         "nearest_ref_via_mm": None,
                         "max_stitch_mm": max_stitch_mm,
                         "detail": (
                             f"High-speed via on '{net}' at ({sv.x:.2f}, {sv.y:.2f}) spanning {sv.layers} "
-                            f"has 0 layer-span-compatible reference-net vias."
+                            f"has 0 reference-net stitch vias connecting actual copper on all required "
+                            f"reference layer(s) {sorted(req_ref_lyrs)}."
                         ),
                     }
                 )
@@ -1644,12 +1816,18 @@ def check_return_path_detour(
                 if s and s not in target_nets:
                     target_nets.append(s)
 
-    if not target_nets or not ref_layers:
+    if not target_nets:
         return violations, {"nets_checked": 0, "detour_limit_mm": detour_limit_mm, "violations": 0}
 
-    # Build filled reference-plane polygon per reference layer
+    # Build filled reference-plane polygon per copper layer (strictly honoring explicit reference_layers if set)
+    explicit_ref_lyrs = (
+        {str(x) for x in spec["reference_layers"]}
+        if ("reference_layers" in spec and isinstance(spec["reference_layers"], list))
+        else None
+    )
+    candidate_ref_layers = explicit_ref_lyrs if explicit_ref_lyrs is not None else set(bm.copper_layers)
     ref_poly_by_layer: dict[str, Any] = {}
-    for lyr in ref_layers:
+    for lyr in candidate_ref_layers:
         polys = [
             z.filled_geom
             for z in bm.zones
@@ -1658,6 +1836,7 @@ def check_return_path_detour(
         if polys:
             ref_poly_by_layer[lyr] = unary_union(polys)
 
+    ref_comps_by_layer = _build_ref_copper_by_layer(bm, ref_nets, allowed_layers=explicit_ref_lyrs)
     ref_vias = [v for v in bm.vias if _norm_net(v.net).upper() in ref_nets]
 
     def _adjacent_ref_layers(sig_lyr: str) -> list[str]:
@@ -1674,18 +1853,41 @@ def check_return_path_detour(
 
     for net in target_nets:
         segs = [s for s in bm.segments if _net_matches(s.net, net)]
-        # 7A: Check plane-split / void crossing on adjacent filled reference plane
+        # 7A: Check plane-split / void crossing AND missing adjacent reference plane copper!
         void_cross_len = 0.0
         void_layers: set[str] = set()
+        missing_ref_len = 0.0
+        missing_ref_layers: set[str] = set()
         for seg in segs:
             adj_refs = _adjacent_ref_layers(seg.layer)
             if not adj_refs:
+                # Never silently `continue` and pass when a declared high-speed/clock/diff signal
+                # has NO adjacent filled reference plane copper!
+                missing_ref_len += float(seg.length)
+                missing_ref_layers.add(seg.layer)
                 continue
             ref_union = unary_union([ref_poly_by_layer[rl] for rl in adj_refs])
             unbacked = seg.line.difference(ref_union)
             if not unbacked.is_empty and unbacked.length > 1e-4:
                 void_cross_len += float(unbacked.length)
                 void_layers.add(seg.layer)
+
+        if missing_ref_len > 1e-4:
+            violations.append(
+                {
+                    "code": "MISSING_REFERENCE_PLANE",
+                    "net": net,
+                    "kind": "missing_adjacent_reference_plane",
+                    "layers": sorted(missing_ref_layers),
+                    "unbacked_length_mm": round(missing_ref_len, 3),
+                    "limit_mm": round(detour_limit_mm, 3),
+                    "detail": (
+                        f"High-speed/clock/diff net '{net}' routes {missing_ref_len:.2f} mm on layer(s) "
+                        f"{sorted(missing_ref_layers)} with NO adjacent filled reference plane copper."
+                    ),
+                }
+            )
+
         if void_cross_len > detour_limit_mm:
             violations.append(
                 {
@@ -1702,12 +1904,26 @@ def check_return_path_detour(
                 }
             )
 
-        # 7B: Check reference-layer change at vias (if net routes on multiple layers with different reference planes)
+        # 7B: Check reference-layer change at vias (stitch via must connect BOTH actual ref copper components!)
         net_layers = {s.layer for s in segs}
         if len(net_layers) > 1:
             sig_vias = [v for v in bm.vias if _net_matches(v.net, net)]
             for sv in sig_vias:
-                valid_rv = [rv for rv in ref_vias if _via_bridges_signal_span(sv, rv, ref_layers)]
+                req_ref_lyrs, req_comp_ids = _required_ref_components_for_signal_via(
+                    bm, sv, segs, ref_layers, ref_comps_by_layer
+                )
+                valid_rv = [
+                    rv
+                    for rv in ref_vias
+                    if _via_bridges_signal_span(
+                        sv,
+                        rv,
+                        ref_layers,
+                        required_ref_layers=req_ref_lyrs,
+                        ref_comps_by_layer=ref_comps_by_layer,
+                        required_comp_ids=req_comp_ids,
+                    )
+                ]
                 min_d = min((math.hypot(sv.x - rv.x, sv.y - rv.y) for rv in valid_rv), default=None)
                 if min_d is None or min_d > detour_limit_mm:
                     violations.append(
@@ -1716,11 +1932,13 @@ def check_return_path_detour(
                             "net": net,
                             "kind": "unbridged_layer_transition",
                             "via_at": [round(sv.x, 3), round(sv.y, 3)],
+                            "required_reference_layers": sorted(req_ref_lyrs),
                             "nearest_stitch_via_mm": round(min_d, 3) if min_d is not None else None,
                             "limit_mm": round(detour_limit_mm, 3),
                             "detail": (
                                 f"Layer transition via on '{net}' at ({sv.x:.2f}, {sv.y:.2f}) lacks a "
-                                f"bridging reference via within {detour_limit_mm:.2f} mm."
+                                f"bridging reference via connecting actual copper on all required reference "
+                                f"layer(s) {sorted(req_ref_lyrs)} within {detour_limit_mm:.2f} mm."
                             ),
                         }
                     )
@@ -1938,7 +2156,8 @@ def _build_synthetic_pcb(
         parts.append('  (segment (start 10 25) (end 10 35) (width 0.2) (layer "B.Cu") (net "SIG_Y"))\n')
 
     # 3. Diff pair (DP_P, DP_N)
-    dp_n_layer = "B.Cu" if diff_split_layer else "F.Cu"
+    # Note: split onto In2.Cu (still backed by In1.Cu GND) so diff_split_layer isolates split+coupling
+    dp_n_layer = "In2.Cu" if diff_split_layer else "F.Cu"
     dp_n_y = 24.0 if diff_low_coupling else 20.5
     dp_n_end_x = 34.0 if diff_skew else 30.0
     parts.append('  (segment (start 20 20) (end 30 20) (width 0.25) (layer "F.Cu") (net "DP_P"))\n')
@@ -2098,6 +2317,133 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
             rc_swp, rep_swp = evaluate_board(p_clean, spec=sw_pad_spec, parts_lock=clean_lock)
             got_swp = {v["code"] for v in rep_swp.get("violations", [])}
             results.append({"name": "sw_area_includes_pad_copper", "passed": rc_swp == EXIT_DESIGN_VIOLATION and "SW_NODE_TOO_LONG" in got_swp, "rc": rc_swp})
+
+            # Adversarial Test I (v6.0): Multilayer zone filled_polygon strict layer isolation (1 mm^2 F.Cu + 1 mm^2 B.Cu != 2 mm^2!)
+            p_mlz = td / "multilayer_zone.kicad_pcb"
+            p_mlz.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (2 "B.Cu" signal))\n'
+                + _fp_block("U1", "IC", 0, 0, [("1", 0, 0, 0.5, 0.5, "GND")])
+                + '  (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net "GND"))\n'
+                + '  (zone (net_name "GND") (layers "F.Cu" "B.Cu")\n'
+                + '    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))\n'
+                + '    (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 1)))\n'
+                + '    (filled_polygon (layer "B.Cu") (pts (xy 5 5) (xy 6 5) (xy 6 6) (xy 5 6)))\n'
+                + '  )\n)\n',
+                encoding="utf-8",
+            )
+            bm_mlz = parse_board(p_mlz)
+            z_f = next(z for z in bm_mlz.zones if z.layer == "F.Cu")
+            z_b = next(z for z in bm_mlz.zones if z.layer == "B.Cu")
+            mlz_ok = (
+                math.isclose(z_f.area_mm2, 1.0, abs_tol=1e-6)
+                and math.isclose(z_b.area_mm2, 1.0, abs_tol=1e-6)
+                and z_f.filled_geom.intersection(z_b.filled_geom).is_empty
+            )
+            results.append({
+                "name": "multilayer_zone_isolation_1mm2_per_layer",
+                "passed": mlz_ok,
+                "f_cu_area_mm2": round(z_f.area_mm2, 6),
+                "b_cu_area_mm2": round(z_b.area_mm2, 6),
+            })
+
+            # Adversarial Test J (v6.0): Single-sided stitch via (blind F.Cu..In1.Cu OR voided on In2.Cu) MUST be REJECTED; dual-connected stitch PASSES!
+            def _dual_plane_transition_pcb(stitch_mode: str) -> str:
+                # 4-layer stackup: F.Cu (sig), In1.Cu (GND), In2.Cu (GND), B.Cu (sig)
+                # Signal HS_SIG transitions F.Cu -> B.Cu at via (20, 20).
+                if stitch_mode == "in2_void":
+                    # In2.Cu GND has a cutout around stitch via (20.8, 20): copper only in x=0..18 and x=23..40
+                    in2_zone = (
+                        '  (zone (net_name "GND") (layer "In2.Cu")\n'
+                        '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                        '    (filled_polygon (layer "In2.Cu") (pts (xy 0 0) (xy 18 0) (xy 18 40) (xy 0 40)))\n'
+                        '    (filled_polygon (layer "In2.Cu") (pts (xy 23 0) (xy 40 0) (xy 40 40) (xy 23 40)))\n'
+                        '  )\n'
+                    )
+                    stitch_via = '  (via (at 20.8 20) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net "GND"))\n'
+                elif stitch_mode == "blind_one_side":
+                    in2_zone = (
+                        '  (zone (net_name "GND") (layer "In2.Cu")\n'
+                        '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                        '    (filled_polygon (layer "In2.Cu") (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                        '  )\n'
+                    )
+                    stitch_via = '  (via (at 20.8 20) (size 0.5) (drill 0.25) (layers "F.Cu" "In1.Cu") (net "GND"))\n'
+                else:
+                    in2_zone = (
+                        '  (zone (net_name "GND") (layer "In2.Cu")\n'
+                        '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                        '    (filled_polygon (layer "In2.Cu") (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                        '  )\n'
+                    )
+                    stitch_via = '  (via (at 20.8 20) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net "GND"))\n'
+                return (
+                    '(kicad_pcb (version 20241229)\n'
+                    '  (layers (0 "F.Cu" signal) (4 "In1.Cu" power) (6 "In2.Cu" power) (2 "B.Cu" signal))\n'
+                    '  (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))\n'
+                    '  (zone (net_name "GND") (layer "In1.Cu")\n'
+                    '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                    '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                    '  )\n'
+                    + in2_zone
+                    + _fp_block("U1", "IC", 10, 20, [("1", 0, 0, 0.8, 0.8, "HS_SIG")])
+                    + _fp_block("U2", "IC", 30, 20, [("1", 0, 0, 0.8, 0.8, "HS_SIG")], layer="B.Cu")
+                    + '  (segment (start 10 20) (end 20 20) (width 0.2) (layer "F.Cu") (net "HS_SIG"))\n'
+                    + '  (segment (start 20 20) (end 30 20) (width 0.2) (layer "B.Cu") (net "HS_SIG"))\n'
+                    + '  (via (at 20 20) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net "HS_SIG"))\n'
+                    + stitch_via
+                    + ')\n'
+                )
+
+            sp_hs = {"high_speed_nets": ["HS_SIG"]}
+            p_blind = td / "stitch_blind.kicad_pcb"
+            p_void = td / "stitch_void.kicad_pcb"
+            p_good = td / "stitch_good.kicad_pcb"
+            p_blind.write_text(_dual_plane_transition_pcb("blind_one_side"), encoding="utf-8")
+            p_void.write_text(_dual_plane_transition_pcb("in2_void"), encoding="utf-8")
+            p_good.write_text(_dual_plane_transition_pcb("good"), encoding="utf-8")
+            rc_bl, rep_bl = evaluate_board(p_blind, spec=sp_hs)
+            rc_vd, rep_vd = evaluate_board(p_void, spec=sp_hs)
+            rc_gd, rep_gd = evaluate_board(p_good, spec=sp_hs)
+            codes_bl = {v["code"] for v in rep_bl.get("violations", [])}
+            codes_vd = {v["code"] for v in rep_vd.get("violations", [])}
+            results.append({
+                "name": "single_sided_and_antipad_stitch_via_rejected",
+                "passed": (
+                    rc_bl == EXIT_DESIGN_VIOLATION
+                    and {"MISSING_STITCH_VIA", "RETURN_PATH_DETOUR"}.issubset(codes_bl)
+                    and rc_vd == EXIT_DESIGN_VIOLATION
+                    and {"MISSING_STITCH_VIA", "RETURN_PATH_DETOUR"}.issubset(codes_vd)
+                    and rc_gd == EXIT_PASS
+                ),
+                "rc_blind": rc_bl,
+                "rc_void": rc_vd,
+                "rc_good": rc_gd,
+            })
+
+            # Adversarial Test K (v6.0): Missing adjacent reference plane MUST emit MISSING_REFERENCE_PLANE (never silent continue!)
+            p_noref = td / "missing_ref_plane.kicad_pcb"
+            p_noref.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (4 "In1.Cu" power) (6 "In2.Cu" signal) (2 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))\n'
+                '  (zone (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))\n'
+                '  )\n'
+                + _fp_block("U1", "IC", 10, 20, [("1", 0, 0, 0.8, 0.8, "CLK_NO_REF")], layer="B.Cu")
+                + '  (segment (start 10 20) (end 25 20) (width 0.2) (layer "B.Cu") (net "CLK_NO_REF"))\n'
+                + ')\n',
+                encoding="utf-8",
+            )
+            rc_nr, rep_nr = evaluate_board(p_noref, spec={"clock_nets": ["CLK_NO_REF"]})
+            codes_nr = {v["code"] for v in rep_nr.get("violations", [])}
+            results.append({
+                "name": "missing_adjacent_reference_plane_detected",
+                "passed": (rc_nr == EXIT_DESIGN_VIOLATION and "MISSING_REFERENCE_PLANE" in codes_nr),
+                "rc": rc_nr,
+                "got_codes": sorted(codes_nr),
+            })
 
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {

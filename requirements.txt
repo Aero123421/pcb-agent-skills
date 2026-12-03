@@ -1,8 +1,13 @@
-# Core Python dependencies for pcb-agent-skills (install into a dedicated venv, e.g. pcb-python)
+# Core Python dependencies for pcb-agent-skills v6.0.0 (install into a dedicated venv, e.g. pcb-python)
 # Usage:
 #   python3 -m venv "$HOME/.local/share/pcb-tools/venvs/pcb-py"
 #   "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/pip" install -r requirements.txt
 #   ln -sf "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/python" "$HOME/.local/bin/pcb-python"
+#
+# Optional isolated ECAD-MCAD 3D STEP/XCAF venv (for mcad_fit_gate.py):
+#   python3 -m venv "$HOME/.local/share/pcb-tools/venvs/mcad-py"
+#   "$HOME/.local/share/pcb-tools/venvs/mcad-py/bin/pip" install cadquery-ocp-novtk numpy shapely
+#   ln -sf "$HOME/.local/share/pcb-tools/venvs/mcad-py/bin/python" "$HOME/.local/bin/mcad-python"
 
 ortools>=9.8
 scipy>=1.11
@@ -11,4 +16,5 @@ shapely>=2.0
 gerbonara>=1.6
 rtree>=1.2
 matplotlib>=3.7
+scikit-fem>=9.0
 PyYAML>=6.0

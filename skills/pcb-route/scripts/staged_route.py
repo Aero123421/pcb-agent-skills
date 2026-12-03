@@ -68,6 +68,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+import importlib.util
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,26 @@ EXIT_TOOL_MISSING = 1
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
+
+
+def _load_kicad_drc_adapter() -> Any:
+    """Resolve shared `kicad_drc_adapter.py` via relative path with clean fallback."""
+    adapter_path = (
+        Path(__file__).resolve().parents[2]
+        / "pcb-verify-sim"
+        / "scripts"
+        / "kicad_drc_adapter.py"
+    )
+    if adapter_path.is_file():
+        spec = importlib.util.spec_from_file_location("kicad_drc_adapter", str(adapter_path))
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+_DRC_ADAPTER = _load_kicad_drc_adapter()
 
 
 # ---------------------------------------------------------------------------
@@ -280,15 +301,87 @@ def extract_board_signature(pcb_path: Path) -> dict[str, Any]:
                 vippo_hits += 1
                 break
 
-    # Copper zones (explicitly exclude keepout / rule areas!)
+    # Copper layers declared in board stackup (for multilayer zone fill coverage verification)
+    board_cu_layers: list[str] = []
+    lyrs_root = _child(root, "layers")
+    if lyrs_root:
+        for ch in lyrs_root[1:]:
+            if isinstance(ch, list) and len(ch) >= 2:
+                lname = _unq(ch[1])
+                if lname.endswith(".Cu"):
+                    board_cu_layers.append(lname)
+    if not board_cu_layers:
+        board_cu_layers = ["F.Cu", "B.Cu"]
+
+    # Copper zones (explicitly exclude keepout / rule areas; verify per-zone & per-layer fill coverage!)
     copper_zones = 0
     filled_copper_zones = 0
-    for zn in _children(root, "zone"):
+    unfilled_copper_zones: list[dict[str, Any]] = []
+    for z_idx, zn in enumerate(_children(root, "zone")):
         if _child(zn, "keepout") is not None:
             continue
+        raw_lyrs: list[str] = []
+        ln = _child(zn, "layer")
+        if ln and len(ln) >= 2:
+            raw_lyrs = [_unq(ln[1])]
+        else:
+            lsn = _child(zn, "layers")
+            if lsn:
+                raw_lyrs = [_unq(x) for x in lsn[1:]]
+
+        declared_cu: list[str] = []
+        for token in raw_lyrs:
+            if token == "*.Cu":
+                for cl in board_cu_layers:
+                    if cl not in declared_cu:
+                        declared_cu.append(cl)
+            elif token == "F&B.Cu":
+                for cl in ("F.Cu", "B.Cu"):
+                    if cl in board_cu_layers and cl not in declared_cu:
+                        declared_cu.append(cl)
+            elif token.endswith(".Cu"):
+                if token not in declared_cu:
+                    declared_cu.append(token)
+        # Skip explicitly non-copper zones (e.g. silkscreen/mask/fab)
+        if raw_lyrs and not declared_cu:
+            continue
+
         copper_zones += 1
-        if _children(zn, "filled_polygon"):
+        nn = _child(zn, "net_name")
+        z_net = _unq(nn[1]) if nn and len(nn) >= 2 else ""
+        filled_layers: set[str] = set()
+        nonempty_fills = 0
+        for fp_node in _children(zn, "filled_polygon"):
+            pts_n = _child(fp_node, "pts")
+            has_pts = bool(pts_n and len(_children(pts_n, "xy")) >= 3)
+            if not has_pts:
+                continue
+            nonempty_fills += 1
+            fp_ln = _child(fp_node, "layer")
+            if fp_ln and len(fp_ln) >= 2:
+                filled_layers.add(_unq(fp_ln[1]))
+            elif len(declared_cu) == 1:
+                filled_layers.add(declared_cu[0])
+
+        if declared_cu:
+            missing_layers = [cl for cl in declared_cu if cl not in filled_layers]
+            zone_is_filled = len(missing_layers) == 0
+        else:
+            missing_layers = [] if nonempty_fills > 0 else ["<unspecified>"]
+            zone_is_filled = nonempty_fills > 0
+
+        if zone_is_filled:
             filled_copper_zones += 1
+        else:
+            unfilled_copper_zones.append(
+                {
+                    "zone_index": z_idx,
+                    "net": z_net,
+                    "declared_layers": declared_cu,
+                    "filled_layers": sorted(filled_layers),
+                    "missing_layers": missing_layers,
+                }
+            )
 
     return {
         "ok": True,
@@ -298,6 +391,7 @@ def extract_board_signature(pcb_path: Path) -> dict[str, Any]:
         "net_count": len(nets),
         "copper_zone_count": copper_zones,
         "filled_copper_zone_count": filled_copper_zones,
+        "unfilled_copper_zones": unfilled_copper_zones,
         "vippo_count": vippo_hits,
     }
 
@@ -427,6 +521,84 @@ def _extract_terminal_pair_key(item: dict[str, Any]) -> str:
     return f"{net}::{'|'.join(endpoints)}" if endpoints else f"{net}::{item.get('description', '')}"
 
 
+def _public_drc_dict(drc: dict[str, Any]) -> dict[str, Any]:
+    """Return a JSON-report-safe shallow copy without large `_raw_drc` payloads."""
+    return {k: v for k, v in drc.items() if k != "_raw_drc"}
+
+
+def _fallback_analyze_drc_truncation(data: dict[str, Any]) -> dict[str, Any]:
+    """Fallback saturation analyzer when `kicad_drc_adapter.py` cannot be imported."""
+    counts: Counter[tuple[str, str]] = Counter()
+    for arr_name in ("violations", "unconnected_items", "schematic_parity"):
+        raw = data.get(arr_name)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            vt = str(item.get("type") or ("unconnected_items" if arr_name == "unconnected_items" else "unknown")).lower()
+            counts[(arr_name, vt)] += 1
+    capped: list[dict[str, Any]] = []
+    for (arr_name, vt), cnt in sorted(counts.items()):
+        lim = 499 if (vt in ("clearance", "unconnected_items") or arr_name == "unconnected_items") else 199
+        if cnt >= lim:
+            capped.append(
+                {
+                    "array": arr_name,
+                    "type": vt,
+                    "observed_count": cnt,
+                    "limit": lim,
+                    "possibly_truncated": True,
+                    "count_lower_bound": cnt,
+                    "count_upper_bound": None,
+                }
+            )
+    unc_trunc = any(c["array"] == "unconnected_items" or c["type"] == "unconnected_items" for c in capped)
+    return {
+        "possibly_truncated": bool(capped),
+        "capped_types": sorted({c["type"] for c in capped}),
+        "capped_entries": capped,
+        "unconnected_possibly_truncated": unc_trunc,
+    }
+
+
+def _compare_drc_pair(best_drc: dict[str, Any], cand_drc: dict[str, Any]) -> dict[str, Any]:
+    """Compare baseline/best vs candidate DRC using `kicad_drc_adapter.compare_drc_reports`."""
+    b_raw = best_drc.get("_raw_drc")
+    c_raw = cand_drc.get("_raw_drc")
+    if _DRC_ADAPTER is not None and isinstance(b_raw, dict) and isinstance(c_raw, dict):
+        return _DRC_ADAPTER.compare_drc_reports(b_raw, c_raw, errors_only=True, check_unconnected_net_regressions=True)
+
+    # Clean fallback if called with synthetic summary dicts lacking `_raw_drc`
+    b_types = Counter(best_drc.get("error_types") or {})
+    c_types = Counter(cand_drc.get("error_types") or {})
+    added_types = sorted(t for t, cnt in c_types.items() if cnt > b_types.get(t, 0))
+    critical = {"shorting_items", "clearance", "solder_mask_bridge", "malformed_outline", "unconnected_items"}
+    added_crit = sorted(t for t in added_types if t in critical)
+    b_trunc = bool((best_drc.get("truncation") or {}).get("possibly_truncated"))
+    c_trunc = bool((cand_drc.get("truncation") or {}).get("possibly_truncated"))
+    unresolved = sorted(
+        set((best_drc.get("truncation") or {}).get("capped_types") or [])
+        | set((cand_drc.get("truncation") or {}).get("capped_types") or [])
+    )
+    if added_types or (cand_drc.get("drc_errors") or 0) > (best_drc.get("drc_errors") or 0):
+        no_new: bool | str = False
+    elif b_trunc or c_trunc:
+        no_new = "unknown"
+    else:
+        no_new = True
+    return {
+        "no_new_violations": no_new,
+        "added_count": sum(max(0, c_types[t] - b_types.get(t, 0)) for t in c_types),
+        "removed_count": sum(max(0, b_types[t] - c_types.get(t, 0)) for t in b_types),
+        "added_types": added_types,
+        "added_critical_types": added_crit,
+        "unresolved_truncated_types": unresolved,
+        "baseline_possibly_truncated": b_trunc,
+        "candidate_possibly_truncated": c_trunc,
+    }
+
+
 def run_kicad_drc(
     kicad_cli: str,
     pcb_path: Path,
@@ -434,6 +606,7 @@ def run_kicad_drc(
     *,
     timeout: int = 180,
     save_board: bool = False,
+    kicad_python: str | None = None,
 ) -> dict[str, Any]:
     balanced, reason = check_sexpr_balanced(pcb_path)
     if not balanced:
@@ -447,52 +620,88 @@ def run_kicad_drc(
             "unconnected_nets": [],
             "unconnected_terminal_pairs": [],
             "per_net_open_counts": {},
+            "truncation": None,
         }
-    cmd = [
-        kicad_cli,
-        "pcb",
-        "drc",
-        "--format",
-        "json",
-        "--severity-all",
-        "--refill-zones",
-    ]
-    if save_board:
-        cmd.append("--save-board")
-    cmd.extend(["--output", str(out_json), str(pcb_path)])
 
-    rc, stdout, stderr, timed_out = run_subprocess(cmd, cwd=pcb_path.parent, timeout=timeout)
-    # Fail closed: KiCad CLI DRC only succeeds on rc in (0, 5)!
-    if timed_out or rc not in (0, 5) or not out_json.exists() or out_json.stat().st_size == 0:
-        return {
-            "ok": False,
-            "rc": rc,
-            "timed_out": timed_out,
-            "error": (
-                f"KiCad DRC failed (rc={rc}, timed_out={timed_out}): "
-                f"{stderr.strip() or stdout.strip() or 'missing/empty DRC JSON'}"
-            ),
-            "drc_errors": None,
-            "drc_warnings": None,
-            "unconnected_count": None,
-            "unconnected_nets": [],
-            "unconnected_terminal_pairs": [],
-            "per_net_open_counts": {},
-        }
-    try:
-        data = json.loads(out_json.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return {
-            "ok": False,
-            "rc": rc,
-            "error": f"Failed to parse DRC JSON: {exc}",
-            "drc_errors": None,
-            "drc_warnings": None,
-            "unconnected_count": None,
-            "unconnected_nets": [],
-            "unconnected_terminal_pairs": [],
-            "per_net_open_counts": {},
-        }
+    refill_method = "kicad_cli_refill_zones"
+    if _DRC_ADAPTER is not None:
+        ad_res = _DRC_ADAPTER.run_drc_with_refill(
+            kicad_cli,
+            pcb_path,
+            out_json,
+            refill_zones=True,
+            save_board=save_board,
+            schematic_parity=False,
+            severity_all=True,
+            kicad_python=kicad_python,
+            cwd=pcb_path.parent,
+            timeout_s=timeout,
+            accepted_returncodes=(0, 5),
+        )
+        if not ad_res.get("ok"):
+            return {
+                "ok": False,
+                "tool_missing": bool(ad_res.get("tool_missing")),
+                "rc": ad_res.get("rc", -1),
+                "timed_out": bool(ad_res.get("timed_out")),
+                "refill_method": ad_res.get("refill_method"),
+                "error": (
+                    f"KiCad DRC failed (rc={ad_res.get('rc')}, timed_out={ad_res.get('timed_out')}): "
+                    f"{ad_res.get('error')}"
+                ),
+                "drc_errors": None,
+                "drc_warnings": None,
+                "unconnected_count": None,
+                "unconnected_nets": [],
+                "unconnected_terminal_pairs": [],
+                "per_net_open_counts": {},
+                "truncation": None,
+            }
+        rc = int(ad_res["rc"])
+        data = ad_res["drc_data"]
+        refill_method = str(ad_res.get("refill_method") or refill_method)
+    else:
+        cmd = [kicad_cli, "pcb", "drc", "--format", "json", "--severity-all"]
+        if _kicad_cli_supports_refill_zones(kicad_cli):
+            cmd.append("--refill-zones")
+            if save_board and _kicad_cli_supports_save_board(kicad_cli):
+                cmd.append("--save-board")
+                refill_method = "kicad_cli_save_board"
+        cmd.extend(["--output", str(out_json), str(pcb_path)])
+        rc, stdout, stderr, timed_out = run_subprocess(cmd, cwd=pcb_path.parent, timeout=timeout)
+        if timed_out or rc not in (0, 5) or not out_json.exists() or out_json.stat().st_size == 0:
+            return {
+                "ok": False,
+                "rc": rc,
+                "timed_out": timed_out,
+                "error": (
+                    f"KiCad DRC failed (rc={rc}, timed_out={timed_out}): "
+                    f"{stderr.strip() or stdout.strip() or 'missing/empty DRC JSON'}"
+                ),
+                "drc_errors": None,
+                "drc_warnings": None,
+                "unconnected_count": None,
+                "unconnected_nets": [],
+                "unconnected_terminal_pairs": [],
+                "per_net_open_counts": {},
+                "truncation": None,
+            }
+        try:
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {
+                "ok": False,
+                "rc": rc,
+                "error": f"Failed to parse DRC JSON: {exc}",
+                "drc_errors": None,
+                "drc_warnings": None,
+                "unconnected_count": None,
+                "unconnected_nets": [],
+                "unconnected_terminal_pairs": [],
+                "per_net_open_counts": {},
+                "truncation": None,
+            }
+
     if (
         not isinstance(data, dict)
         or not isinstance(data.get("violations"), list)
@@ -508,17 +717,24 @@ def run_kicad_drc(
             "unconnected_nets": [],
             "unconnected_terminal_pairs": [],
             "per_net_open_counts": {},
+            "truncation": None,
         }
 
     violations = data["violations"]
     unconnected = data["unconnected_items"]
-    err_cnt = sum(1 for v in violations if isinstance(v, dict) and v.get("severity") == "error")
-    warn_cnt = sum(1 for v in violations if isinstance(v, dict) and v.get("severity") == "warning")
+    err_cnt = sum(
+        1 for v in violations if isinstance(v, dict) and not v.get("excluded") and v.get("severity") == "error"
+    )
+    warn_cnt = sum(
+        1 for v in violations if isinstance(v, dict) and not v.get("excluded") and v.get("severity") == "warning"
+    )
     per_net = Counter(_extract_unconnected_net_name(u) for u in unconnected if isinstance(u, dict))
     term_pairs = sorted(_extract_terminal_pair_key(u) for u in unconnected if isinstance(u, dict))
+    trunc = _DRC_ADAPTER.analyze_drc_report(data) if _DRC_ADAPTER is not None else _fallback_analyze_drc_truncation(data)
     return {
         "ok": True,
         "rc": rc,
+        "refill_method": refill_method,
         "drc_errors": err_cnt,
         "drc_warnings": warn_cnt,
         "unconnected_count": len(unconnected),
@@ -529,9 +745,15 @@ def run_kicad_drc(
             Counter(
                 v.get("type", "unknown")
                 for v in violations
-                if isinstance(v, dict) and v.get("severity") == "error"
+                if isinstance(v, dict) and not v.get("excluded") and v.get("severity") == "error"
             )
         ),
+        "truncation": {
+            "possibly_truncated": bool(trunc.get("possibly_truncated")),
+            "capped_types": list(trunc.get("capped_types") or []),
+            "unconnected_possibly_truncated": bool(trunc.get("unconnected_possibly_truncated")),
+        },
+        "_raw_drc": data,
     }
 
 
@@ -601,7 +823,18 @@ def run_return_paths(tracemaker_bin: str | None, pcb_path: Path, timeout: int = 
     }
 
 
+def _kicad_cli_supports_refill_zones(kicad_cli: str) -> bool:
+    if _DRC_ADAPTER is not None:
+        return bool(_DRC_ADAPTER.probe_kicad_drc_capabilities(kicad_cli).get("supports_refill_zones"))
+    rc, so, se, timed_out = run_subprocess([kicad_cli, "pcb", "drc", "--help"], timeout=15)
+    if timed_out:
+        return False
+    return "--refill-zones" in f"{so}\n{se}"
+
+
 def _kicad_cli_supports_save_board(kicad_cli: str) -> bool:
+    if _DRC_ADAPTER is not None:
+        return bool(_DRC_ADAPTER.probe_kicad_drc_capabilities(kicad_cli).get("supports_save_board"))
     rc, so, se, timed_out = run_subprocess([kicad_cli, "pcb", "drc", "--help"], timeout=15)
     if timed_out:
         return False
@@ -618,22 +851,44 @@ def refill_and_save_zones(
 ) -> dict[str, Any]:
     """Refills copper zones & saves into `.kicad_pcb` WITHOUT mutating `.kicad_pro`.
 
-    Primary path: `kicad10-cli pcb drc --refill-zones --save-board` (verified not to touch `.kicad_pro`).
-    Fallback path (only if `--save-board` unsupported): `pcbnew.SaveBoard(path, b, True)` (`aSkipSettings=True`).
+    Primary path (KiCad 10): `kicad-cli pcb drc --refill-zones --save-board` (verified not to touch `.kicad_pro`).
+    Fallback path (KiCad 9 / when `--save-board` unsupported): isolated `pcbnew.ZONE_FILLER` +
+    `pcbnew.SaveBoard(path, b, True)` (`aSkipSettings=True`).
+    Verifies PER-ZONE fill coverage (every non-keepout copper zone must be filled on all declared copper layers!).
     """
     sig_before = extract_board_signature(pcb_path)
     if not sig_before.get("ok"):
         return {"ok": False, "tool_missing": False, "error": sig_before.get("error")}
     cu_zones = sig_before["copper_zone_count"]
 
-    method = "kicad_cli_save_board"
-    if _kicad_cli_supports_save_board(kicad_cli):
+    if _DRC_ADAPTER is not None:
         refill_drc = run_kicad_drc(
             kicad_cli,
             pcb_path,
             work_dir / "drc_refill_save.json",
             timeout=timeout,
             save_board=True,
+            kicad_python=kicad_python,
+        )
+        method = str(refill_drc.get("refill_method") or "kicad_cli_save_board")
+        if not refill_drc.get("ok"):
+            return {
+                "ok": False,
+                "tool_missing": bool(refill_drc.get("tool_missing")),
+                "method": method,
+                "rc": refill_drc.get("rc"),
+                "zone_count": cu_zones,
+                "error": f"Zone refill-and-save failed ({method}): {refill_drc.get('error')}",
+            }
+    elif _kicad_cli_supports_save_board(kicad_cli) and _kicad_cli_supports_refill_zones(kicad_cli):
+        method = "kicad_cli_save_board"
+        refill_drc = run_kicad_drc(
+            kicad_cli,
+            pcb_path,
+            work_dir / "drc_refill_save.json",
+            timeout=timeout,
+            save_board=True,
+            kicad_python=kicad_python,
         )
         if not refill_drc.get("ok"):
             return {
@@ -652,7 +907,7 @@ def refill_and_save_zones(
                 "tool_missing": True,
                 "method": method,
                 "zone_count": cu_zones,
-                "error": "Neither kicad-cli --save-board nor kicad10-python is available for zone refill-and-save",
+                "error": "Neither kicad-cli --save-board nor kicad-python is available for zone refill-and-save",
             }
         py_snippet = (
             "import pcbnew, sys; "
@@ -688,20 +943,28 @@ def refill_and_save_zones(
             "error": f"PCB corrupted after zone refill-and-save: {sig_after.get('error')}",
         }
     filled_cu = sig_after["filled_copper_zone_count"]
-    if cu_zones > 0 and filled_cu == 0:
+    unfilled_zones = sig_after.get("unfilled_copper_zones", [])
+    if cu_zones > 0 and (filled_cu < cu_zones or unfilled_zones):
         return {
             "ok": False,
             "tool_missing": False,
             "method": method,
             "zone_count": cu_zones,
             "filled_polygons": filled_cu,
-            "error": f"Board declares {cu_zones} copper zone(s) but 0 filled copper zones were saved",
+            "filled_zones": filled_cu,
+            "unfilled_zones": unfilled_zones,
+            "error": (
+                f"Incomplete copper zone fill: only {filled_cu}/{cu_zones} non-keepout copper zone(s) "
+                f"were filled across all declared copper layers"
+            ),
         }
     return {
         "ok": True,
         "method": method,
         "zone_count": cu_zones,
         "filled_polygons": filled_cu,
+        "filled_zones": filled_cu,
+        "unfilled_zones": [],
     }
 
 
@@ -758,7 +1021,7 @@ def _accept_candidate(
     allow_vippo: bool,
     require_strict_improvement: bool = True,
 ) -> tuple[bool, list[str]]:
-    """Strict candidate gate: structural integrity + zero new DRC errors + zero new VIPPO."""
+    """Strict candidate gate: structural integrity + multiset zero-new-DRC + saturation guard + zero new VIPPO."""
     reasons: list[str] = []
     if not cand_drc.get("ok"):
         return False, [f"DRC invalid: {cand_drc.get('error')}"]
@@ -766,7 +1029,27 @@ def _accept_candidate(
     if not ok_struct:
         return False, struct_errs
 
-    # NEVER accept a candidate that introduces new DRC errors!
+    # Multiset violation diff & KiCad 199/499 saturation guard (prevents track_width->shorting_items swap & 499->499 blind acceptance!)
+    diff = _compare_drc_pair(best_drc, cand_drc)
+    no_new = diff["no_new_violations"]
+    if no_new is False:
+        crit = diff.get("added_critical_types") or []
+        atypes = diff.get("added_types") or []
+        if "shorting_items" in crit:
+            reasons.append(
+                f"Rejected candidate introducing new shorting_items violation(s) (added_types={atypes})"
+            )
+        else:
+            reasons.append(
+                f"Rejected new DRC violation(s) detected by multiset diff (added_count={diff.get('added_count')}, added_types={atypes}, added_critical={crit})"
+            )
+    elif no_new == "unknown":
+        capped = diff.get("unresolved_truncated_types") or (cand_drc.get("truncation") or {}).get("capped_types") or []
+        reasons.append(
+            f"Rejected unproven candidate: DRC saturation prevents proving no_new_violations (capped_types={capped})"
+        )
+
+    # NEVER accept a candidate that increases aggregate DRC error count either!
     if cand_drc["drc_errors"] > best_drc["drc_errors"]:
         reasons.append(
             f"Rejected DRC error regression ({best_drc['drc_errors']} -> {cand_drc['drc_errors']})"
@@ -1177,7 +1460,7 @@ def run_staged_route(
             }
 
     kicad_cli = resolve_tool("PCB_KICAD_CLI", ["kicad10-cli", "kicad-cli"])
-    kicad_py = resolve_tool("PCB_KICAD_PYTHON", ["kicad10-python", "kicad-python"])
+    kicad_py = resolve_tool("PCB_KICAD_PYTHON", ["kicad10-python", "kicad9-python", "kicad-python"])
     tracemaker_bin = resolve_tool("PCB_TRACEMAKER_CMD", ["tracemaker"])
     kce_bin = resolve_tool("PCB_KCE_CMD", ["kce"])
     freerouting_bin = resolve_tool("PCB_FREEROUTING_CMD", ["freerouting-cli"])
@@ -1284,9 +1567,20 @@ def run_staged_route(
                 "vippo_count": base_sig["vippo_count"],
             }
 
-            base_drc = run_kicad_drc(kicad_cli, iso_pcb, work_dir / "drc_baseline.json", timeout=min(180, timeout))
-            report["baseline_drc"] = base_drc
+            base_drc = run_kicad_drc(
+                kicad_cli,
+                iso_pcb,
+                work_dir / "drc_baseline.json",
+                timeout=min(180, timeout),
+                kicad_python=kicad_py,
+            )
+            report["baseline_drc"] = _public_drc_dict(base_drc)
             if not base_drc["ok"]:
+                if base_drc.get("tool_missing"):
+                    report["status"] = "TOOL_MISSING"
+                    report["exit_code"] = EXIT_TOOL_MISSING
+                    report["error"] = f"Baseline KiCad DRC tool missing: {base_drc.get('error')}"
+                    return EXIT_TOOL_MISSING, report
                 report["error"] = f"Baseline PCB failed KiCad DRC/parse: {base_drc.get('error')}"
                 return EXIT_VALIDATION_INCOMPLETE, report
 
@@ -1329,8 +1623,14 @@ def run_staged_route(
                     eval_pcb, _, _ = _mirror_project_dir(iso_pcb, eval_dir)
                     shutil.copy2(cand_p, eval_pcb)
                     s1_sig = extract_board_signature(eval_pcb)
-                    s1_drc = run_kicad_drc(kicad_cli, eval_pcb, work_dir / "drc_stage1.json", timeout=min(180, timeout))
-                    s1["drc"] = s1_drc
+                    s1_drc = run_kicad_drc(
+                        kicad_cli,
+                        eval_pcb,
+                        work_dir / "drc_stage1.json",
+                        timeout=min(180, timeout),
+                        kicad_python=kicad_py,
+                    )
+                    s1["drc"] = _public_drc_dict(s1_drc)
                     s1["vippo_count"] = s1_sig.get("vippo_count")
                     ok_acc, rej = _accept_candidate(
                         s1_drc, best_drc, base_sig, s1_sig, allow_vippo=allow_vippo, require_strict_improvement=False
@@ -1410,8 +1710,14 @@ def run_staged_route(
                     eval_pcb, _, _ = _mirror_project_dir(iso_pcb, eval_dir)
                     shutil.copy2(cand_pcb, eval_pcb)
                     p_sig = extract_board_signature(eval_pcb)
-                    p_drc = run_kicad_drc(kicad_cli, eval_pcb, work_dir / f"drc_pass_{pass_idx}.json", timeout=min(180, timeout))
-                    p_info["drc"] = p_drc
+                    p_drc = run_kicad_drc(
+                        kicad_cli,
+                        eval_pcb,
+                        work_dir / f"drc_pass_{pass_idx}.json",
+                        timeout=min(180, timeout),
+                        kicad_python=kicad_py,
+                    )
+                    p_info["drc"] = _public_drc_dict(p_drc)
                     p_info["vippo_count"] = p_sig.get("vippo_count")
                     if not p_drc["ok"]:
                         any_pass_corrupt = True
@@ -1434,19 +1740,26 @@ def run_staged_route(
                             p_info["accepted"] = False
                             p_info["reject_reasons"] = rej
 
-                        # Terminal-pair connected-component progress tracking (skip if budget-starved!)
+                        # Terminal-pair connected-component progress tracking
+                        # Skip if budget-starved OR if unconnected_items is saturated (>= 499)!
+                        unc_saturated = bool((p_drc.get("truncation") or {}).get("unconnected_possibly_truncated"))
                         if not starved_this_pass:
                             all_passes_budget_starved = False
-                            cur_terms = frozenset(p_drc["unconnected_terminal_pairs"])
-                            if cur_terms:
-                                if prev_term_set is not None and cur_terms == prev_term_set:
-                                    consecutive_same_terms += 1
-                                else:
-                                    consecutive_same_terms = 1
-                                prev_term_set = cur_terms
-                            else:
+                            if unc_saturated:
+                                p_info["two_strike_suppressed_due_to_saturation"] = True
                                 consecutive_same_terms = 0
-                                prev_term_set = cur_terms
+                                prev_term_set = None
+                            else:
+                                cur_terms = frozenset(p_drc["unconnected_terminal_pairs"])
+                                if cur_terms:
+                                    if prev_term_set is not None and cur_terms == prev_term_set:
+                                        consecutive_same_terms += 1
+                                    else:
+                                        consecutive_same_terms = 1
+                                    prev_term_set = cur_terms
+                                else:
+                                    consecutive_same_terms = 0
+                                    prev_term_set = cur_terms
                 else:
                     p_info["accepted"] = False
 
@@ -1511,11 +1824,17 @@ def run_staged_route(
 
             # Stage 4: Final Audit on isolated mirror BEFORE promoting to live PCB
             final_sig = extract_board_signature(iso_pcb)
-            final_drc = run_kicad_drc(kicad_cli, iso_pcb, work_dir / "drc_final.json", timeout=min(180, timeout))
+            final_drc = run_kicad_drc(
+                kicad_cli,
+                iso_pcb,
+                work_dir / "drc_final.json",
+                timeout=min(180, timeout),
+                kicad_python=kicad_py,
+            )
             cw_res = run_check_weird(iso_pcb, timeout=min(120, timeout))
             rp_res = run_return_paths(tracemaker_bin, iso_pcb, timeout=min(120, timeout))
             report["stages"]["stage4_audit"] = {
-                "drc": final_drc,
+                "drc": _public_drc_dict(final_drc),
                 "structure": final_sig,
                 "check_weird": cw_res,
                 "return_paths": rp_res,
@@ -1546,12 +1865,27 @@ def run_staged_route(
                 report["elapsed_s"] = round(time.monotonic() - t_start, 2)
                 return EXIT_VALIDATION_INCOMPLETE, report
 
-            if final_drc["drc_errors"] > base_drc["drc_errors"] or final_drc["unconnected_count"] > base_drc["unconnected_count"]:
+            final_diff = _compare_drc_pair(base_drc, final_drc)
+            report["stages"]["stage4_audit"]["drc_diff_vs_baseline"] = {
+                "no_new_violations": final_diff["no_new_violations"],
+                "added_count": final_diff["added_count"],
+                "removed_count": final_diff["removed_count"],
+                "added_types": final_diff["added_types"],
+                "added_critical_types": final_diff["added_critical_types"],
+                "unresolved_truncated_types": final_diff["unresolved_truncated_types"],
+            }
+            if (
+                final_drc["drc_errors"] > base_drc["drc_errors"]
+                or final_drc["unconnected_count"] > base_drc["unconnected_count"]
+                or final_diff["no_new_violations"] is False
+            ):
                 report["rolled_back"] = True
                 report["rollback_reason"] = (
                     f"Final metrics regressed vs baseline "
                     f"(errors {base_drc['drc_errors']}->{final_drc['drc_errors']}, "
-                    f"unconnected {base_drc['unconnected_count']}->{final_drc['unconnected_count']})"
+                    f"unconnected {base_drc['unconnected_count']}->{final_drc['unconnected_count']}, "
+                    f"no_new_violations={final_diff['no_new_violations']}, "
+                    f"added_types={final_diff['added_types']})"
                 )
                 report["status"] = "DESIGN_VIOLATION"
                 report["exit_code"] = EXIT_DESIGN_VIOLATION
@@ -2050,6 +2384,186 @@ sys.exit(0)
                 "name": "option_injection_net_rejected_exit4",
                 "passed": (rc10 == EXIT_VALIDATION_INCOMPLETE),
                 "rc": rc10,
+            })
+
+            # Test 11 (v6.0): Equal-count swap track_width(1) -> shorting_items(1) while opens 2->1 MUST be REJECTED!
+            sig_dummy = extract_board_signature(pcb1)
+            base_swap_raw = {
+                "violations": [
+                    {
+                        "type": "track_width",
+                        "severity": "error",
+                        "description": "Track width violation",
+                        "items": [{"description": "Track [SIG_A] on F.Cu", "pos": {"x": 10.0, "y": 10.0}}],
+                    }
+                ],
+                "unconnected_items": [
+                    {"type": "unconnected_items", "items": [{"description": "Pad 1 [SIG_A] of U1"}, {"description": "Pad 2 [SIG_A] of U2"}]},
+                    {"type": "unconnected_items", "items": [{"description": "Pad 2 [SIG_A] of U2"}, {"description": "Pad 3 [SIG_A] of U3"}]},
+                ],
+                "schematic_parity": [],
+            }
+            cand_swap_raw = {
+                "violations": [
+                    {
+                        "type": "shorting_items",
+                        "severity": "error",
+                        "description": "Items shorting two nets (nets SIG_A and GND)",
+                        "items": [
+                            {"description": "Track [SIG_A] on F.Cu", "pos": {"x": 10.0, "y": 10.0}},
+                            {"description": "Pad 1 [GND] of U1 on F.Cu", "pos": {"x": 10.0, "y": 10.0}},
+                        ],
+                    }
+                ],
+                "unconnected_items": [base_swap_raw["unconnected_items"][0]],
+                "schematic_parity": [],
+            }
+            base_swap_drc = {
+                "ok": True,
+                "drc_errors": 1,
+                "unconnected_count": 2,
+                "error_types": {"track_width": 1},
+                "truncation": {"possibly_truncated": False, "capped_types": [], "unconnected_possibly_truncated": False},
+                "_raw_drc": base_swap_raw,
+            }
+            cand_swap_drc = {
+                "ok": True,
+                "drc_errors": 1,
+                "unconnected_count": 1,
+                "error_types": {"shorting_items": 1},
+                "truncation": {"possibly_truncated": False, "capped_types": [], "unconnected_possibly_truncated": False},
+                "_raw_drc": cand_swap_raw,
+            }
+            ok_swap, rej_swap = _accept_candidate(
+                cand_swap_drc, base_swap_drc, sig_dummy, sig_dummy, allow_vippo=False, require_strict_improvement=True
+            )
+            tests.append({
+                "name": "reject_track_width_to_shorting_items_swap",
+                "passed": (ok_swap is False and any("shorting_items" in r for r in rej_swap)),
+                "reject_reasons": rej_swap,
+            })
+
+            # Test 12 (v6.0): Saturated 499->499 clearance while opens 2->1 MUST be REJECTED as unproven!
+            v_499 = [
+                {
+                    "type": "clearance",
+                    "severity": "error",
+                    "description": "Clearance violation",
+                    "items": [{"description": f"Pad {i} [N{i}] of U1 on F.Cu", "pos": {"x": float(i), "y": 1.0}}],
+                }
+                for i in range(499)
+            ]
+            base_sat_raw = {"violations": v_499, "unconnected_items": base_swap_raw["unconnected_items"], "schematic_parity": []}
+            cand_sat_raw = {"violations": list(v_499), "unconnected_items": [base_swap_raw["unconnected_items"][0]], "schematic_parity": []}
+            base_sat_drc = {
+                "ok": True,
+                "drc_errors": 499,
+                "unconnected_count": 2,
+                "error_types": {"clearance": 499},
+                "truncation": {"possibly_truncated": True, "capped_types": ["clearance"], "unconnected_possibly_truncated": False},
+                "_raw_drc": base_sat_raw,
+            }
+            cand_sat_drc = {
+                "ok": True,
+                "drc_errors": 499,
+                "unconnected_count": 1,
+                "error_types": {"clearance": 499},
+                "truncation": {"possibly_truncated": True, "capped_types": ["clearance"], "unconnected_possibly_truncated": False},
+                "_raw_drc": cand_sat_raw,
+            }
+            ok_sat, rej_sat = _accept_candidate(
+                cand_sat_drc, base_sat_drc, sig_dummy, sig_dummy, allow_vippo=False, require_strict_improvement=True
+            )
+            tests.append({
+                "name": "reject_499_clearance_saturation_unproven",
+                "passed": (ok_sat is False and any("saturation" in r.lower() or "unproven" in r.lower() for r in rej_sat)),
+                "reject_reasons": rej_sat,
+            })
+
+            # Test 13 (v6.0): Partial zone fill (1 of 2 copper zones filled) MUST be caught by refill_and_save_zones!
+            t13 = td / "t13"
+            t13.mkdir()
+            pcb13 = t13 / "two_zones.kicad_pcb"
+            pcb13.write_text(
+                '(kicad_pcb (version 20241229) (generator "pcbnew")\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" power) (31 "B.Cu" signal))\n'
+                '  (net 0 "") (net 1 "SIG_A") (net 2 "GND") (net 3 "VDD")\n'
+                '  (footprint "Generic:FP" (layer "F.Cu") (at 10 10)\n'
+                '    (property "Reference" "U1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG_A"))\n'
+                '  )\n'
+                '  (segment (start 10 10) (end 20 10) (width 0.25) (layer "F.Cu") (net 1))\n'
+                '  (zone (net 2) (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n'
+                '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n'
+                '  )\n'
+                '  (zone (net 3) (net_name "VDD") (layer "In2.Cu")\n'
+                '    (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (t13 / "two_zones.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_ok)
+            rc13, rep13 = run_staged_route(pcb13, critical_nets=[], diff_pairs=[], router="tracemaker", max_passes=1, timeout=60)
+            s3_13 = rep13.get("stages", {}).get("stage3_zone_refill_save", {})
+            tests.append({
+                "name": "partial_zone_fill_1_of_2_caught_exit4",
+                "passed": (
+                    rc13 == EXIT_VALIDATION_INCOMPLETE
+                    and s3_13.get("ok") is False
+                    and s3_13.get("zone_count") == 2
+                    and s3_13.get("filled_zones") == 1
+                    and len(s3_13.get("unfilled_zones") or []) == 1
+                ),
+                "rc": rc13,
+            })
+
+            # Test 14 (v6.0): Saturated unconnected_items (>= 499) MUST NOT falsely trigger 2-strike anti-churn!
+            mock_kicad_unc499 = bin_dir / "mock_kicad_unc499"
+            _write_exec(
+                mock_kicad_unc499,
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: pcb drc [--refill-zones] [--save-board] [--output FILE] INPUT")
+    sys.exit(0)
+out = Path(args[args.index("--output") + 1])
+pcb_p = Path(args[-1])
+pcb = pcb_p.read_text(encoding="utf-8")
+if "--save-board" in args and "(filled_polygon" not in pcb:
+    pcb = pcb.replace(
+        "(polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))",
+        "(polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\\n    (filled_polygon (layer \\"In1.Cu\\") (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))"
+    )
+    pcb_p.write_text(pcb, encoding="utf-8")
+items = [
+    {{"type": "unconnected_items", "items": [{{"uuid": f"u_{{i}}", "description": f"Pad {{i}} [NET_{{i}}] of U1"}}]}}
+    for i in range(499)
+]
+out.write_text(json.dumps({{"violations": [], "unconnected_items": items, "schematic_parity": []}}), encoding="utf-8")
+sys.exit(0)
+""",
+            )
+            t14 = td / "t14"
+            t14.mkdir()
+            pcb14 = t14 / "sat_unc.kicad_pcb"
+            pcb14.write_text(_mini_pcb(), encoding="utf-8")
+            (t14 / "sat_unc.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            os.environ["PCB_KICAD_CLI"] = str(mock_kicad_unc499)
+            os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_stall)
+            rc14, rep14 = run_staged_route(pcb14, critical_nets=[], diff_pairs=[], router="tracemaker", max_passes=3, timeout=60)
+            passes14 = rep14.get("stages", {}).get("stage2_bulk_passes") or []
+            tests.append({
+                "name": "saturated_unconnected_499_suppresses_two_strike",
+                "passed": (
+                    rep14.get("two_strike_triggered") is False
+                    and len(passes14) == 3
+                    and all(p.get("two_strike_suppressed_due_to_saturation") is True for p in passes14)
+                ),
+                "rc": rc14,
             })
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {

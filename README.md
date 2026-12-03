@@ -1,19 +1,19 @@
-# PCB Agent Skills (`pcb-agent-skills` v5.1.0)
+# PCB Agent Skills (`pcb-agent-skills` v6.0.0)
 
-**Full-stack cross-harness (Antigravity / Claude Code / Codex) 0→1 and ECO PCB design, automated staged routing, 5-pillar mechanical EMC/SI auditing, multi-physics simulation (PDN / 3D Thermal FEM / High-Speed EM+Eye), DFM/Gerber geometry, and anti-reward-hacking verification skills for KiCad 9 & 10.**
+**Full-stack cross-harness (Antigravity / Claude Code / Codex) 0→1 and ECO PCB design, automated staged routing, real-copper return-path & DC IR-drop FEM, mechanical EMC/SI auditing, multi-physics simulation (PDN / 3D Thermal FEM / High-Speed EM+Eye), exact Gerber/paste-stencil CAM, 3D ECAD-MCAD STEP/XCAF fit, and anti-reward-hacking verification skills for KiCad 9 & 10.**
 
-自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けの 4 分割スキルセット＋**17 本の決定論的ゲート＆オーケストレータ（Python 16 本 + 統合 13 ステージ Bash 1 本）**＋**同梱ポータブル CLI 2 本（`jlc-catalog`, `kicad-sym-pack`）**＋**自己完結型回帰・実ソルバー評価スイート**を提供する OSS リポジトリです。特定基板や特定 IC への過学習を完全に排し、普遍的な PCB 物理・EDA 契約・工場 DFM・フェイルクローズ検証規約のみで構成されています。
+自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けの 4 分割スキルセット＋**23 本の決定論的ゲート＆オーケストレータ（Python 22 本 + 統合 17 ステージ Bash 1 本）**＋**同梱ポータブル CLI 2 本（`jlc-catalog`, `kicad-sym-pack`）**＋**自己完結型 33 ケース回帰・実ソルバー評価スイート**を提供する OSS リポジトリです。特定基板や特定 IC への過学習を完全に排し、普遍的な PCB 物理・EDA 契約・工場 DFM/CAM・3D 筐体適合・フェイルクローズ検証規約のみで構成されています。
 
 ---
 
-## Architecture & Included Tools (4 Skills, 17 Executable Scripts, 2 Portable CLIs)
+## Architecture & Included Tools (4 Skills, 23 Executable Scripts, 2 Portable CLIs)
 
 | Skill / Tool | Stages & Responsibility | Executable Scripts |
 | :--- | :--- | :--- |
-| **`pcb-schematic-datasheet`** | **Stages 1–2**: Quantitative `pdftotext` datasheet grounding (multi-column pin tables, page-footer rejection, `>=2` distinct pin verification, `PARTIAL` / `CANNOT_VERIFY` gate); `parts.lock.json` validation (symbol-vs-footprint pin/pad, polarity- & boundary-preserving `pin_functions`, `package_span_mm` / `body_width_mm` mechanical span check, MLCC `1.5–2×` derating & dielectric gate); deterministic `kce sch apply` / `SKiDL`; ERC + `kicad-happy` + KLC + firmware pinout cross-check | `scripts/extract_datasheet_facts.py`<br>`scripts/parts_lock.py` |
-| **`pcb-floorplan`** | **Stage 3**: Neuro-symbolic constraint placement (`intent.json`/`groups.json`); OR-Tools CP-SAT feasibility (`sufficient_conflict_core`), Stage-2 pose polish, atomic `--export-poses` & lossless `--apply-pcb` (with `kicad-cli` reload rollback), clipped union-merged keepout density pre-gate, and **Cutline Routing Channel Capacity Gate (`CONGESTION_CUTLINE_OVERFLOW`)**; 2D Neumann Green's thermal surrogate (`--layers 2\|4\|6`); physical DFM / 2-axis capsule slotted-PTH & VIPPO gate (`--parts-lock`); rollback-safe Zero Silkscreen-on-Pad/Body/Keepout placer | `scripts/unsat_check.py`<br>`scripts/thermal_green2d.py`<br>`scripts/placement_dfm_gate.py`<br>`scripts/silk_placer.py` |
-| **`pcb-route`** | **Stage 4**: Automated staged autorouting orchestrator (`staged_route.py`: critical nets, TraceMaker/Freerouting bulk routing, 2-strike anti-churn cutoff, `.kicad_pro` SHA-256 anti-tamper guard, mandatory zone refill-and-SAVE, atomic rollback) + **Mechanical 5-Pillar EMC/SI Gate (`emc_si_gate.py`)** verifying ESD `Terminal->TVS->R->IC` & capacitance, Kelvin-over-SW & broadside crosstalk, diff-pair split/coupling/skew, SW length & stitch vias, and AVDD digital leakage | `scripts/staged_route.py`<br>`scripts/emc_si_gate.py` |
-| **`pcb-verify-sim`** | **Stages 5–6**: Unified fail-closed 13-stage `verify.sh` (`--mode modify\|new-sealed\|new-audit`, `--tier fast\|milestone\|release` enforcing all mandatory release gates); KiCad 9/10 `sentinel_drc.py` ($O(N)$ DRU sentinel, parity, `.kicad_pro` netclass-pattern & read-only oracle guard); sanitized mandatory-corner $2^k$ `ngspice` Monte Carlo (`spice_mc_gate.py`); **ngspice PDN AC impedance & load-step transient (`pdn_sim_gate.py`)**; **Gmsh + ElmerSolver 3D orthotropic thermal FEM (`thermal_3d_fem.py`)**; **lineforge + PyBERT High-Speed EM & Eye Diagram (`em_eye_gate.py`)**; multi-array synchronized non-waivable quarantine triage; JLCPCB 11-row Economic matrix + `Decimal` fees + release-tier real BOM/CPL CSV & bound rotation evidence; `gerbonara` exact-polygon zone-fill (`UNFILLED_ZONE_GERBER`), `LPC`/`LPD`, mask dam, and round + G85 slotted PTH annular ring gate | `scripts/sentinel_drc.py`<br>`scripts/verify.sh`<br>`scripts/spice_mc_gate.py`<br>`scripts/pdn_sim_gate.py`<br>`scripts/thermal_3d_fem.py`<br>`scripts/em_eye_gate.py`<br>`scripts/quarantine_review.py`<br>`scripts/jlc_order_gate.py`<br>`scripts/fab_geometry_gate.py` |
+| **`pcb-schematic-datasheet`** | **Stages 1–2**: Quantitative `pdftotext` datasheet grounding (multi-column pin tables, multi-line `°C/W` thermal tables, page-footer rejection, `>=2` distinct pin verification, `PARTIAL` / `CANNOT_VERIFY` gate); `parts.lock.json` validation (symbol-vs-footprint pin/pad, polarity- & boundary-preserving `pin_functions`, `package_span_mm` / `body_width_mm` mechanical span check, MLCC `1.5–2×` derating & dielectric gate); deterministic `kce sch apply` / `SKiDL`; ERC + `kicad-happy` + KLC + firmware pinout cross-check | `scripts/extract_datasheet_facts.py`<br>`scripts/parts_lock.py` |
+| **`pcb-floorplan`** | **Stage 3**: Neuro-symbolic constraint placement (`intent.json`/`groups.json`); OR-Tools CP-SAT feasibility (`sufficient_conflict_core`), Stage-2 pose polish, atomic `--export-poses` & lossless `--apply-pcb` (updating KiCad 9/10 board-absolute child pad/property angles with reload rollback), rotated BBoxes, clipped union-merged keepout density pre-gate, **Cutline Routing Channel Capacity (`CONGESTION_CUTLINE_OVERFLOW`)**, and **Fine-Pitch Escape-Ring Gate (`ESCAPE_RING_OVERFLOW`)**; 2D Neumann Green's thermal surrogate (`--layers 2\|4\|6`); physical DFM / 2-axis capsule slotted-PTH & VIPPO gate; **OCCT XCAF 3D ECAD-MCAD collision/containment/clearance/swept-access/height-keepout gate (`mcad_fit_gate.py`)**; rollback-safe Zero Silkscreen-on-Pad/Body/Keepout placer | `scripts/unsat_check.py`<br>`scripts/thermal_green2d.py`<br>`scripts/placement_dfm_gate.py`<br>`scripts/mcad_fit_gate.py`<br>`scripts/silk_placer.py` |
+| **`pcb-route`** | **Stage 4**: Automated staged autorouting orchestrator (`staged_route.py`: isolated project mirror, shared `kicad_drc_adapter` 199/499 truncation & violation-swap guard, coupled diff-pairs, default `--keep-vias-off-pads`, terminal-pair 2-strike cutoff, `.kicad_pro`/`.kicad_dru` tamper guard, non-mutating `kicad-cli --refill-zones --save-board`, atomic promotion); **Real-Copper Connected-Component Return-Path Continuity & Dual-Component Stitch-Via Gate (`return_path_gate.py`)**; **Mechanical 7-Pillar EMC/SI Gate (`emc_si_gate.py`)** | `scripts/staged_route.py`<br>`scripts/return_path_gate.py`<br>`scripts/emc_si_gate.py` |
+| **`pcb-verify-sim`** | **Stages 5–6**: Unified fail-closed **17-stage `verify.sh`** (`--mode modify\|new-sealed\|new-audit`, `--tier fast\|milestone\|release` with strict `PCB_AGENT_MODE=1` & `exit 0 ⇔ release_ready=true` invariant); shared **`kicad_drc_adapter.py`** (199/499 saturation & swap guard) + **`sentinel_drc.py`** ($O(N)$ DRU sentinel, `USER_DRU_PARSE_ERROR` vs #23339, ERC/DRC oracle guard); canonical **`em_geometry_ir.py`** (exact multi-layer copper/Gerber IR); **Real-Copper Multi-Layer DC IR-Drop & Via Current FEM (`dc_ir_gate.py`)**; sanitized $2^k$ `ngspice` Monte Carlo (`spice_mc_gate.py`); **ngspice PDN AC & load-step transient (`pdn_sim_gate.py`)**; **Gmsh + ElmerSolver 3D orthotropic thermal FEM (`thermal_3d_fem.py`)**; **lineforge + PyBERT / sub-100 Mbps causal LTI Eye Diagram (`em_eye_gate.py`)**; strict heuristic-only allowlist `quarantine_review.py`; JLCPCB 11-row Economic matrix + `Decimal` fees + release-tier real BOM/CPL CSV (`jlc_order_gate.py`); exact-primitive Gerber zone-fill, floating copper-island & PTH annular-ring gate (`fab_geometry_gate.py`); **Exact Paste Stencil Area/Aspect/Web & Step-Stencil CAM Gate (`stencil_gate.py`)** | `scripts/kicad_drc_adapter.py`<br>`scripts/sentinel_drc.py`<br>`scripts/verify.sh`<br>`scripts/em_geometry_ir.py`<br>`scripts/dc_ir_gate.py`<br>`scripts/spice_mc_gate.py`<br>`scripts/pdn_sim_gate.py`<br>`scripts/thermal_3d_fem.py`<br>`scripts/em_eye_gate.py`<br>`scripts/quarantine_review.py`<br>`scripts/jlc_order_gate.py`<br>`scripts/fab_geometry_gate.py`<br>`scripts/stencil_gate.py` |
 | **Portable Helper CLIs** | Self-contained stdlib-only offline JLCPCB Basic/Preferred SQLite catalog (`sync`/`search`/`lookup`/`audit` with shrinkage guard) and KiCad 9/10 `.kicad_symdir`/`.kicad_sym` normalizer (inline & multiline `extends`, collision guard) | `scripts/jlc-catalog`<br>`scripts/kicad-sym-pack` |
 
 ---
@@ -52,12 +52,17 @@ Install KiCad 9 or 10 (`kicad-cli` / `kicad10-cli`, both officially supported) a
 git clone https://github.com/Aero123421/pcb-agent-skills.git
 cd pcb-agent-skills
 
-# Create a dedicated core Python environment for solver/Gerber gates
+# Create a dedicated core Python environment for solver/Gerber/FEM gates
 python3 -m venv "$HOME/.local/share/pcb-tools/venvs/pcb-py"
 "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/pip" install -r requirements.txt
 mkdir -p "$HOME/.local/bin"
 ln -sf "$HOME/.local/share/pcb-tools/venvs/pcb-py/bin/python" "$HOME/.local/bin/pcb-python"
 export PATH="$HOME/.local/bin:$PATH"
+
+# Optional: isolated OCCT XCAF venv for 3D ECAD-MCAD enclosure fit (mcad_fit_gate.py auto-re-execs it)
+python3 -m venv "$HOME/.local/share/pcb-tools/venvs/mcad-py"
+"$HOME/.local/share/pcb-tools/venvs/mcad-py/bin/pip" install cadquery-ocp-novtk numpy shapely
+ln -sf "$HOME/.local/share/pcb-tools/venvs/mcad-py/bin/python" "$HOME/.local/bin/mcad-python"
 ```
 
 ### 2. Install Skills + Portable Helper CLIs and Check Toolchain
@@ -86,6 +91,7 @@ jlc-catalog sync
 | `PCB_KICAD_CLI` | Explicit `kicad10-cli` / `kicad-cli` binary override (KiCad 9.x and 10.x both supported). |
 | `KRT_REPO` | Optional path to KiCadRoutingTools checkout providing `check_complete.py` and `py_router/check_weird.py`. |
 | `PYBERT_PYTHON` | Explicit Python interpreter with `pybert` + `skrf` installed for `em_eye_gate.py`. |
+| `MCAD_PYTHON` | Explicit Python interpreter with `OCP` (`cadquery-ocp-novtk`) installed for `mcad_fit_gate.py` (auto-discovered via `mcad-python` / `venvs/mcad-py`). |
 
 ### 3. Run the Self-Contained Automated Evaluation & Multi-Physics Regression Suite
 ```bash

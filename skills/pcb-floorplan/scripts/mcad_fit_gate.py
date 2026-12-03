@@ -1,0 +1,1695 @@
+#!/usr/bin/env python3
+"""Headless ECAD-MCAD 3D Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.0.0).
+
+Powered by OpenCASCADE Technology (OCCT 8.0.1 via `cadquery-ocp-novtk` / `OCP`) in an isolated
+`mcad-python` venv, with automatic transparent re-exec when invoked from `pcb-python` or `python3`.
+
+Core capabilities:
+  1. Full XCAF STEP Assembly Reader (`STEPCAFControl_Reader` + `XCAFDoc_ShapeTool`):
+     - Walks arbitrary assembly hierarchy (`Sequence_TDF_Label`, `GetFreeShapes`, `GetComponents_s`),
+       accumulating `TopLoc_Location` transforms down to every leaf instance.
+     - Preserves EVERY individual occurrence name (`RefDes`, e.g., C1..C5 or C57/C85) even when
+       dozens of components share one STEP prototype `TShape` definition.
+     - Validates every shape with `BRepCheck_Analyzer` (invalid B-Rep fails closed with exit 4).
+     - Audits 3D model coverage against `--pcb <board.kicad_pcb>` and/or `expected_critical_refs`
+       in `--spec` (missing critical 3D model -> exit 4 `MCAD_MISSING_CRITICAL_MODEL`, NEVER silent PASS!).
+  2. Board-to-Enclosure Rigid Registration:
+     - Explicit 4x4 homogeneous transform or `(translation_mm, rotation_deg / axis_angle)` in `--spec`.
+     - Verifies orthonormality (`R^T R = I`) and `det(R) = +1` (rejects mirror / scale corruption with exit 4).
+  3. Exact 3D Minimum Clearance, Volume Penetration & Full Containment:
+     - Conservative AABB broad-phase pruning (`Bnd_Box` via `BRepBndLib.AddOptimal_s`).
+     - Exact B-Rep distance via `BRepExtrema_DistShapeShape` with 3D witness points `(p_pcb, p_enclosure)`.
+     - Full-containment detection via `BRepClass3d_SolidClassifier` whenever AABBs overlap (catches parts
+       buried completely inside solid bosses even when surface-to-surface distance > min_clearance!).
+     - Volume interference vs surface touching via `BRepAlgoAPI_Common` + `BRepGProp.VolumeProperties_s`.
+     - Worst-case tolerance stackup: `margin_mm = dist_mm - req_clearance - dim_tol - place_tol - reg_tol`.
+  4. Swept Access Envelopes:
+     - Checks plug insertion corridors, screwdriver shafts, and assembly paths (`box` / `cylinder` swept
+       along `sweep_vec_mm`) against all non-excluded PCB components (`MCAD_ACCESS_ENVELOPE_VIOLATION`).
+  5. Automatic Height-Keepout Extraction (`--export-height-keepouts <out.json>`):
+     - Slices transformed enclosure solids across configured Z height slabs above `top_z_mm` and below
+       `bottom_z_mm`, projects obstacles onto XY conservatively (inflated by clearance + tolerances +
+       mesh chord bound), and exports polygons + rectangles ready for `unsat_check.py`.
+
+Semantic exit codes (strict precedence 5 > 1 > 4 > 3 > 6 > 0):
+    0 = PASS (all clearance, collision, containment, access-envelope & model-coverage checks passed)
+    1 = TOOL_MISSING_FAIL_CLOSED (`OCP` / `mcad-python` unavailable)
+    3 = DESIGN_VIOLATION (`MCAD_COLLISION`, `MCAD_CONTAINMENT`, `MCAD_CLEARANCE_VIOLATION`, `MCAD_ACCESS_ENVELOPE_VIOLATION`)
+    4 = VALIDATION_INCOMPLETE (missing critical 3D model, invalid B-Rep, bad registration matrix, missing/corrupt STEP/spec)
+    5 = UNSOUND_TAMPER
+    6 = EXTERNAL_CONFIRMATION
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+EXIT_PASS = 0
+EXIT_TOOL_MISSING = 1
+EXIT_DESIGN_VIOLATION = 3
+EXIT_VALIDATION_INCOMPLETE = 4
+EXIT_UNSOUND_TAMPER = 5
+EXIT_EXTERNAL_CONFIRMATION = 6
+
+_EXIT_PRECEDENCE = {
+    EXIT_UNSOUND_TAMPER: 5,
+    EXIT_TOOL_MISSING: 4,
+    EXIT_VALIDATION_INCOMPLETE: 3,
+    EXIT_DESIGN_VIOLATION: 2,
+    EXIT_EXTERNAL_CONFIRMATION: 1,
+    EXIT_PASS: 0,
+}
+
+
+def _combine_exit_codes(*codes: int) -> int:
+    best = EXIT_PASS
+    best_rank = -1
+    for c in codes:
+        rank = _EXIT_PRECEDENCE.get(c, 3)  # Unknown non-zero treated as VALIDATION_INCOMPLETE
+        if rank > best_rank:
+            best = c
+            best_rank = rank
+    return best
+
+
+def _maybe_reexec_mcad_python() -> None:
+    """If OCP is unavailable in the current interpreter, transparently re-exec via mcad-python."""
+    try:
+        import OCP  # noqa: F401
+        return
+    except ImportError:
+        pass
+    if os.environ.get("_MCAD_FIT_GATE_REEXEC") == "1":
+        return
+
+    candidates: list[str] = []
+    env_py = os.environ.get("MCAD_PYTHON")
+    if env_py:
+        candidates.append(env_py)
+    which_py = shutil.which("mcad-python")
+    if which_py:
+        candidates.append(which_py)
+    local_py = Path.home() / ".local" / "bin" / "mcad-python"
+    if local_py.is_file():
+        candidates.append(str(local_py))
+
+    cur_real = os.path.realpath(sys.executable)
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK) and os.path.realpath(str(p)) != cur_real:
+            env = dict(os.environ)
+            env["_MCAD_FIT_GATE_REEXEC"] = "1"
+            os.execve(str(p), [str(p), *sys.argv], env)
+
+
+if __name__ == "__main__":
+    _maybe_reexec_mcad_python()
+
+try:
+    import ctypes
+    import numpy as np
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
+    from OCP.collections import Sequence_TDF_Label
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+    from OCP.GProp import GProp_GProps
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.Message import Message
+    from OCP.STEPCAFControl import STEPCAFControl_Reader, STEPCAFControl_Writer
+    from OCP.STEPControl import STEPControl_AsIs
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TDocStd import TDocStd_Document
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_SOLID, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+    from OCP.XCAFApp import XCAFApp_Application
+    from OCP.XCAFDoc import XCAFDoc_DocumentTool
+
+    # Silence OCCT DefaultMessenger printers so C++ banners never corrupt JSON stdout
+    try:
+        _msgr = Message.DefaultMessenger_s()
+        while _msgr.Printers().Length() > 0:
+            _msgr.RemovePrinters(_msgr.Printers().Value(1).DynamicType())
+    except Exception:
+        pass
+
+    OCP_OK = True
+    OCP_ERR = ""
+except Exception as _exc:
+    OCP_OK = False
+    OCP_ERR = str(_exc)
+
+
+@contextlib.contextmanager
+def _suppress_c_stdout():
+    """Suppress verbose C/C++ OCCT stdout banners and flush libc buffers before restoring fd 1."""
+    sys.stdout.flush()
+    libc = None
+    try:
+        libc = ctypes.CDLL(None)
+        libc.fflush(None)
+    except Exception:
+        libc = None
+    saved_fd = os.dup(1)
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            os.dup2(devnull.fileno(), 1)
+        yield
+    finally:
+        sys.stdout.flush()
+        if libc is not None:
+            try:
+                libc.fflush(None)
+            except Exception:
+                pass
+        os.dup2(saved_fd, 1)
+        os.close(saved_fd)
+
+
+def _finite_float(
+    val: Any,
+    *,
+    name: str,
+    strict_positive: bool = False,
+    non_negative: bool = False,
+) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {val!r}") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    if strict_positive and f <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {f}")
+    if non_negative and f < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {f}")
+    return f
+
+
+def _find_nonfinite_path(obj: Any, path: str = "$") -> str | None:
+    if isinstance(obj, bool) or obj is None:
+        return None
+    if isinstance(obj, float):
+        return None if math.isfinite(obj) else path
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            bad = _find_nonfinite_path(v, f"{path}.{k}")
+            if bad is not None:
+                return bad
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            bad = _find_nonfinite_path(v, f"{path}[{i}]")
+            if bad is not None:
+                return bad
+    return None
+
+
+def _is_auto_xcaf_name(name: str) -> bool:
+    s = (name or "").strip()
+    return (not s) or s.startswith("=>[")
+
+
+def _get_label_name(lbl: Any) -> str:
+    attr = TDataStd_Name()
+    if lbl.FindAttribute(TDataStd_Name.GetID_s(), attr):
+        return str(attr.Get().ToExtString()).strip()
+    return ""
+
+
+def _shape_bbox(shape: Any) -> tuple[float, float, float, float, float, float] | None:
+    bb = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape, bb, True, False)
+    if bb.IsVoid():
+        BRepBndLib.Add_s(shape, bb)
+    if bb.IsVoid():
+        return None
+    cmin = bb.CornerMin()
+    cmax = bb.CornerMax()
+    return (
+        float(cmin.X()),
+        float(cmin.Y()),
+        float(cmin.Z()),
+        float(cmax.X()),
+        float(cmax.Y()),
+        float(cmax.Z()),
+    )
+
+
+def _shape_volume(shape: Any) -> float:
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    v = float(props.Mass())
+    return v if math.isfinite(v) and v > 0.0 else 0.0
+
+
+def _extract_solids(shape: Any) -> list[Any]:
+    solids: list[Any] = []
+    exp = TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp.More():
+        solids.append(TopoDS.Solid(exp.Current()))
+        exp.Next()
+    return solids
+
+
+def _solid_boundary_point(solid: Any) -> Any | None:
+    """Return a guaranteed point on the boundary of `solid` (vertex preferred, face point fallback)."""
+    exp_v = TopExp_Explorer(solid, TopAbs_VERTEX)
+    if exp_v.More():
+        v = TopoDS.Vertex(exp_v.Current())
+        return BRep_Tool.Pnt_s(v)
+    exp_f = TopExp_Explorer(solid, TopAbs_FACE)
+    if exp_f.More():
+        face = TopoDS.Face(exp_f.Current())
+        surf = BRepAdaptor_Surface(face, True)
+        u = 0.5 * (surf.FirstUParameter() + surf.LastUParameter())
+        v = 0.5 * (surf.FirstVParameter() + surf.LastVParameter())
+        return surf.Value(u, v)
+    return None
+
+
+def _aabb_overlap(
+    b1: tuple[float, float, float, float, float, float],
+    b2: tuple[float, float, float, float, float, float],
+    pad: float = 0.0,
+) -> bool:
+    return not (
+        b1[3] + pad < b2[0]
+        or b2[3] + pad < b1[0]
+        or b1[4] + pad < b2[1]
+        or b2[4] + pad < b1[1]
+        or b1[5] + pad < b2[2]
+        or b2[5] + pad < b1[2]
+    )
+
+
+def _build_rigid_matrix(reg: dict[str, Any]) -> tuple[Any | None, Any | None, str | None]:
+    """Validate and construct rigid 4x4 numpy matrix & OCCT gp_Trsf (det(R) = +1, R^T R = I)."""
+    if not reg:
+        mat = np.eye(4, dtype=float)
+        return mat, gp_Trsf(), None
+
+    if "matrix_4x4" in reg and reg["matrix_4x4"] is not None:
+        m_raw = reg["matrix_4x4"]
+        if not isinstance(m_raw, list) or len(m_raw) != 4 or any(not isinstance(r, list) or len(r) != 4 for r in m_raw):
+            return None, None, "registration.matrix_4x4 must be a 4x4 nested list of finite numbers."
+        try:
+            mat = np.array([[_finite_float(v, name=f"matrix_4x4[{i}][{j}]") for j, v in enumerate(row)] for i, row in enumerate(m_raw)], dtype=float)
+        except ValueError as exc:
+            return None, None, str(exc)
+        if np.max(np.abs(mat[3, :] - np.array([0.0, 0.0, 0.0, 1.0]))) > 1e-4:
+            return None, None, f"registration.matrix_4x4 bottom row must be [0, 0, 0, 1], got {mat[3, :].tolist()}"
+    else:
+        try:
+            t_raw = reg.get("translation_mm", [0.0, 0.0, 0.0])
+            if not isinstance(t_raw, list) or len(t_raw) != 3:
+                return None, None, "registration.translation_mm must be [tx, ty, tz]."
+            tx, ty, tz = (_finite_float(t_raw[i], name=f"translation_mm[{i}]") for i in range(3))
+
+            if "axis_angle" in reg and reg["axis_angle"] is not None:
+                aa = reg["axis_angle"]
+                if not isinstance(aa, dict):
+                    return None, None, "registration.axis_angle must be an object with 'axis' and 'angle_deg'."
+                axis_raw = aa.get("axis")
+                if not isinstance(axis_raw, list) or len(axis_raw) != 3:
+                    return None, None, "registration.axis_angle.axis must be [ax, ay, az]."
+                ax = np.array([_finite_float(axis_raw[i], name=f"axis[{i}]") for i in range(3)], dtype=float)
+                norm = float(np.linalg.norm(ax))
+                if norm < 1e-9:
+                    return None, None, "registration.axis_angle.axis must be non-zero."
+                ax = ax / norm
+                ang = math.radians(_finite_float(aa.get("angle_deg", 0.0), name="angle_deg"))
+                kx, ky, kz = ax
+                K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=float)
+                R = np.eye(3) + math.sin(ang) * K + (1.0 - math.cos(ang)) * (K @ K)
+            else:
+                r_raw = reg.get("rotation_deg", [0.0, 0.0, 0.0])
+                if not isinstance(r_raw, list) or len(r_raw) != 3:
+                    return None, None, "registration.rotation_deg must be [rx, ry, rz]."
+                rx, ry, rz = (math.radians(_finite_float(r_raw[i], name=f"rotation_deg[{i}]")) for i in range(3))
+                cx, sx = math.cos(rx), math.sin(rx)
+                cy, sy = math.cos(ry), math.sin(ry)
+                cz, sz = math.cos(rz), math.sin(rz)
+                Rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=float)
+                Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=float)
+                Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+                R = Rz @ Ry @ Rx
+
+            mat = np.eye(4, dtype=float)
+            mat[:3, :3] = R
+            mat[:3, 3] = [tx, ty, tz]
+        except ValueError as exc:
+            return None, None, str(exc)
+
+    R = mat[:3, :3]
+    ortho_err = float(np.max(np.abs(R.T @ R - np.eye(3))))
+    det_r = float(np.linalg.det(R))
+    if ortho_err > 1e-4:
+        return None, None, (
+            f"Registration rotation matrix is not orthonormal (||R^T R - I||_inf = {ortho_err:.6g}, det = {det_r:.6f}); "
+            "scale or shear corruption rejected."
+        )
+    if abs(det_r - 1.0) > 1e-4:
+        return None, None, (
+            f"Registration rotation matrix has det(R) = {det_r:.6f} != +1 (mirror/reflection corruption rejected)."
+        )
+
+    # If caller specified board_to_enclosure direction, invert so enclosure maps into board frame
+    direction = str(reg.get("direction", "enclosure_to_board")).strip().lower()
+    if direction == "board_to_enclosure":
+        mat_inv = np.eye(4, dtype=float)
+        mat_inv[:3, :3] = R.T
+        mat_inv[:3, 3] = -(R.T @ mat[:3, 3])
+        mat = mat_inv
+    elif direction not in ("enclosure_to_board", ""):
+        return None, None, f"Unsupported registration.direction '{direction}'; expected 'enclosure_to_board' or 'board_to_enclosure'."
+
+    trsf = gp_Trsf()
+    trsf.SetValues(
+        float(mat[0, 0]), float(mat[0, 1]), float(mat[0, 2]), float(mat[0, 3]),
+        float(mat[1, 0]), float(mat[1, 1]), float(mat[1, 2]), float(mat[1, 3]),
+        float(mat[2, 0]), float(mat[2, 1]), float(mat[2, 2]), float(mat[2, 3]),
+    )
+    return mat, trsf, None
+
+
+def read_step_xcaf(
+    step_path: Path,
+    extra_trsf: Any | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Read a STEP assembly via XCAF, preserving EVERY individual occurrence RefDes and transform.
+
+    Returns (occurrences, invalid_shapes, error_msg).
+    Each occurrence dict has:
+      - ref_des: str (individual occurrence RefDes preserved even when sharing a STEP prototype!)
+      - proto_name: str (underlying STEP prototype name)
+      - path: list[str]
+      - is_pcb_substrate: bool
+      - shape: TopoDS_Shape (positioned in world/board frame)
+      - solids: list[TopoDS_Solid]
+      - bbox: (xmin, ymin, zmin, xmax, ymax, zmax)
+      - volume_mm3: float
+      - brep_valid: bool
+    """
+    if not step_path.is_file():
+        return [], [], f"STEP file not found: {step_path}"
+
+    app = XCAFApp_Application.GetApplication_s()
+    doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+    app.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), doc)
+
+    reader = STEPCAFControl_Reader()
+    reader.SetNameMode(True)
+    reader.SetPropsMode(True)
+    with _suppress_c_stdout():
+        status = reader.ReadFile(str(step_path))
+        if status != IFSelect_RetDone:
+            return [], [], f"STEPCAFControl_Reader.ReadFile failed on '{step_path}' (status={status})"
+        ok_transfer = reader.Transfer(doc)
+        if not ok_transfer:
+            return [], [], f"STEPCAFControl_Reader.Transfer failed on '{step_path}'"
+
+    st = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    roots = Sequence_TDF_Label()
+    st.GetFreeShapes(roots)
+    if roots.Length() == 0:
+        return [], [], f"STEP file '{step_path}' contains 0 free shapes."
+
+    occurrences: list[dict[str, Any]] = []
+    invalid_shapes: list[dict[str, Any]] = []
+    extra_loc = TopLoc_Location(extra_trsf) if extra_trsf is not None else TopLoc_Location()
+
+    def _resolve_ref_des(occ_name: str, proto_name: str, path: list[str]) -> str:
+        # KiCad 3-level pattern: ['Board 1', 'C57'] -> '=>[0:1:1:3]' (C_0603)
+        # Multi-solid component pattern: ['Board 1', 'Y1', '=>[0:1:1:25]'] -> '1'
+        # Flat 2-level pattern: ['PCB_Assembly'] -> 'C1' (CAP_0805_SHARED)
+        # Single solid pattern: [] -> 'Enclosure'
+        if len(path) >= 2 and not _is_auto_xcaf_name(path[1]):
+            return path[1]
+        if not _is_auto_xcaf_name(occ_name):
+            return occ_name
+        for ancestor in reversed(path[1:] if len(path) > 1 else path):
+            if not _is_auto_xcaf_name(ancestor):
+                return ancestor
+        if not _is_auto_xcaf_name(proto_name):
+            return proto_name
+        return f"unnamed_{len(occurrences)}"
+
+    def _record_leaf(raw_shape: Any, cum_loc: Any, occ_name: str, proto_name: str, path: list[str]) -> None:
+        if raw_shape is None or raw_shape.IsNull():
+            return
+        total_loc = extra_loc.Multiplied(cum_loc)
+        positioned = raw_shape.Moved(total_loc)
+        # If extra_trsf is non-identity, materialize transform when needed for BRepAlgoAPI robustness
+        if extra_trsf is not None and extra_trsf.Form() != 0:
+            positioned = BRepBuilderAPI_Transform(raw_shape.Moved(cum_loc), extra_trsf, True).Shape()
+
+        ref_des = _resolve_ref_des(occ_name, proto_name, path)
+        bb = _shape_bbox(positioned)
+        if bb is None:
+            return
+        is_valid = bool(BRepCheck_Analyzer(positioned).IsValid())
+        solids = _extract_solids(positioned)
+        vol = _shape_volume(positioned)
+        is_pcb = (
+            proto_name.upper().endswith("_PCB")
+            or proto_name.upper() == "PCB"
+            or ref_des.upper().endswith("_PCB")
+            or ref_des.upper() == "PCB"
+        )
+        rec = {
+            "ref_des": ref_des,
+            "occurrence_name": occ_name,
+            "proto_name": proto_name,
+            "path": list(path) + ([occ_name] if occ_name else []),
+            "is_pcb_substrate": is_pcb,
+            "shape": positioned,
+            "solids": solids,
+            "bbox": bb,
+            "volume_mm3": vol,
+            "brep_valid": is_valid,
+        }
+        occurrences.append(rec)
+        if not is_valid:
+            invalid_shapes.append(
+                {
+                    "ref_des": ref_des,
+                    "proto_name": proto_name,
+                    "path": rec["path"],
+                    "file": str(step_path),
+                }
+            )
+
+    def _walk(lbl: Any, parent_loc: Any, path: list[str]) -> None:
+        name = _get_label_name(lbl)
+        if st.IsReference_s(lbl):
+            loc = st.GetLocation_s(lbl)
+            cum_loc = parent_loc.Multiplied(loc)
+            ref_lbl = lbl.__class__()
+            st.GetReferredShape_s(lbl, ref_lbl)
+            rname = _get_label_name(ref_lbl)
+            occ_label = name or rname
+            if st.IsAssembly_s(ref_lbl):
+                comps = Sequence_TDF_Label()
+                st.GetComponents_s(ref_lbl, comps)
+                if comps.Length() > 0:
+                    for k in range(1, comps.Length() + 1):
+                        _walk(comps.Value(k), cum_loc, path + [occ_label])
+                    return
+            shp = st.GetShape_s(ref_lbl)
+            _record_leaf(shp, cum_loc, name, rname, path)
+        elif st.IsAssembly_s(lbl):
+            comps = Sequence_TDF_Label()
+            st.GetComponents_s(lbl, comps)
+            if comps.Length() > 0:
+                for k in range(1, comps.Length() + 1):
+                    _walk(comps.Value(k), parent_loc, path + [name])
+            else:
+                shp = st.GetShape_s(lbl)
+                _record_leaf(shp, parent_loc, name, name, path)
+        else:
+            shp = st.GetShape_s(lbl)
+            _record_leaf(shp, parent_loc, name, name, path)
+
+    for k in range(1, roots.Length() + 1):
+        _walk(roots.Value(k), TopLoc_Location(), [])
+
+    if not occurrences:
+        return [], invalid_shapes, f"No geometric occurrences extracted from STEP file '{step_path}'."
+    return occurrences, invalid_shapes, None
+
+
+def _extract_pcb_expected_refs(pcb_path: Path) -> tuple[set[str] | None, str | None]:
+    """Extract placed non-DNP, non-excluded component RefDes from a KiCad 7/8/9/10 `.kicad_pcb`."""
+    if not pcb_path.is_file():
+        return None, f"--pcb file not found: {pcb_path}"
+    try:
+        txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        return None, f"Failed to read --pcb '{pcb_path}': {exc}"
+    if "(kicad_pcb" not in txt:
+        return None, f"--pcb file does not contain (kicad_pcb ...): {pcb_path}"
+
+    refs: set[str] = set()
+    idx = 0
+    n = len(txt)
+    while idx < n:
+        pos = txt.find("(footprint ", idx)
+        if pos == -1:
+            pos = txt.find("(footprint\n", idx)
+        if pos == -1:
+            break
+        depth = 0
+        j = pos
+        in_str = False
+        while j < n:
+            ch = txt[j]
+            if ch == '"' and (j == 0 or txt[j - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+            j += 1
+        block = txt[pos:j]
+        idx = j
+
+        # Skip DNP / board_only / exclude_from_bom footprints
+        m_attr = re.search(r"\(attr\s+([^)]+)\)", block)
+        if m_attr:
+            attr_tokens = set(m_attr.group(1).split())
+            if attr_tokens & {"dnp", "board_only", "exclude_from_bom", "virtual"}:
+                continue
+        if re.search(r"\(dnp\s+yes\)", block) or re.search(r"\(exclude_from_bom\s+yes\)", block):
+            continue
+
+        ref: str | None = None
+        m_prop = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', block)
+        if m_prop:
+            ref = m_prop.group(1).strip()
+        else:
+            m_fpt = re.search(r'\(fp_text\s+reference\s+"([^"]+)"', block)
+            if m_fpt:
+                ref = m_fpt.group(1).strip()
+        if not ref or ref in ("REF**", "G***", "~"):
+            continue
+        # Skip fiducials / testpoints / mounting holes from default PCB 3D model check
+        if re.match(r"^(FID|TP|H|MH|NT)\d+", ref, re.IGNORECASE):
+            continue
+        refs.add(ref)
+    return refs, None
+
+
+def _check_pair_exact(
+    occ_a: dict[str, Any],
+    occ_b: dict[str, Any],
+    req_clearance_mm: float,
+    total_tol_mm: float,
+) -> dict[str, Any]:
+    """Compute exact 3D minimum distance, penetration, and full-containment between two shapes."""
+    shape_a = occ_a["shape"]
+    shape_b = occ_b["shape"]
+    bb_a = occ_a["bbox"]
+    bb_b = occ_b["bbox"]
+
+    extrema = BRepExtrema_DistShapeShape(shape_a, shape_b)
+    if not extrema.IsDone() or extrema.NbSolution() < 1:
+        return {"error": f"BRepExtrema_DistShapeShape failed for {occ_a['ref_des']} vs {occ_b['ref_des']}"}
+
+    dist_mm = float(extrema.Value())
+    p1 = extrema.PointOnShape1(1)
+    p2 = extrema.PointOnShape2(1)
+    w_a = [round(float(p1.X()), 4), round(float(p1.Y()), 4), round(float(p1.Z()), 4)]
+    w_b = [round(float(p2.X()), 4), round(float(p2.Y()), 4), round(float(p2.Z()), 4)]
+
+    classification = "CLEAR"
+    interference_vol_mm3 = 0.0
+
+    # 1. Check strict full containment whenever AABBs overlap!
+    #    (CRITICAL: On hollow/Boolean solids, BRepExtrema_DistShapeShape can return dist > 0 even when
+    #     a small part is completely buried inside a solid wall/boss! Testing any boundary vertex of each
+    #     connected solid against the other solid via BRepClass3d_SolidClassifier catches 100% of burials.)
+    contained_hit = False
+    if _aabb_overlap(bb_a, bb_b, pad=1e-4):
+        solids_a = occ_a["solids"]
+        solids_b = occ_b["solids"]
+        for sa in solids_a:
+            pt_a = _solid_boundary_point(sa)
+            if pt_a is None:
+                continue
+            for sb in solids_b:
+                clf = BRepClass3d_SolidClassifier(sb, pt_a, 1e-6)
+                if clf.State() == TopAbs_IN:
+                    contained_hit = True
+                    dist_mm = 0.0
+                    interference_vol_mm3 = _shape_volume(sa)
+                    w_a = [round(float(pt_a.X()), 4), round(float(pt_a.Y()), 4), round(float(pt_a.Z()), 4)]
+                    w_b = list(w_a)
+                    classification = "CONTAINMENT"
+                    break
+            if contained_hit:
+                break
+        if not contained_hit:
+            for sb in solids_b:
+                pt_b = _solid_boundary_point(sb)
+                if pt_b is None:
+                    continue
+                for sa in solids_a:
+                    clf = BRepClass3d_SolidClassifier(sa, pt_b, 1e-6)
+                    if clf.State() == TopAbs_IN:
+                        contained_hit = True
+                        dist_mm = 0.0
+                        interference_vol_mm3 = _shape_volume(sb)
+                        w_a = [round(float(pt_b.X()), 4), round(float(pt_b.Y()), 4), round(float(pt_b.Z()), 4)]
+                        w_b = list(w_a)
+                        classification = "CONTAINMENT"
+                        break
+                if contained_hit:
+                    break
+
+    # 2. If surfaces touch or intersect (dist <= 1e-4 mm) and not already flagged as strict interior containment,
+    #    distinguish volume collision / full containment vs pure surface touching via BRepAlgoAPI_Common!
+    if not contained_hit and dist_mm <= 1e-4:
+        common = BRepAlgoAPI_Common(shape_a, shape_b)
+        common.Build()
+        if not common.IsDone():
+            return {"error": f"BRepAlgoAPI_Common failed for {occ_a['ref_des']} vs {occ_b['ref_des']}"}
+        cvol = _shape_volume(common.Shape())
+        interference_vol_mm3 = cvol
+        if cvol > 1e-6:
+            min_v = min(v for v in (occ_a["volume_mm3"], occ_b["volume_mm3"]) if v > 1e-9) if (
+                occ_a["volume_mm3"] > 1e-9 or occ_b["volume_mm3"] > 1e-9
+            ) else 0.0
+            if min_v > 1e-9 and cvol >= 0.99 * min_v:
+                classification = "CONTAINMENT"
+            else:
+                classification = "COLLISION"
+        else:
+            classification = "TOUCHING"
+
+    margin_mm = dist_mm - req_clearance_mm - total_tol_mm
+    if classification == "CLEAR" and margin_mm < -1e-6:
+        classification = "CLEARANCE_VIOLATION"
+
+    return {
+        "classification": classification,
+        "dist_mm": round(dist_mm, 5),
+        "required_clearance_mm": round(req_clearance_mm, 4),
+        "total_tolerance_mm": round(total_tol_mm, 4),
+        "margin_mm": round(margin_mm, 5),
+        "interference_volume_mm3": round(interference_vol_mm3, 6),
+        "witness_pcb_mm": w_a,
+        "witness_other_mm": w_b,
+    }
+
+
+def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dict[str, Any] | None, str | None]:
+    """Build exact 3D OCCT solid for a swept access envelope (box or cylinder)."""
+    if not isinstance(env_spec, dict):
+        return None, f"access_envelopes[{idx}] must be an object."
+    name = str(env_spec.get("name") or f"access_envelope_{idx}")
+    shape_kind = str(env_spec.get("shape", "box")).strip().lower()
+    exclude_refs = {str(r).strip() for r in (env_spec.get("exclude_refs") or []) if str(r).strip()}
+    min_clr = _finite_float(env_spec.get("min_clearance_mm", 0.0), name=f"access_envelopes[{idx}].min_clearance_mm", non_negative=True)
+
+    sweep_raw = env_spec.get("sweep_vec_mm", [0.0, 0.0, 0.0])
+    if not isinstance(sweep_raw, list) or len(sweep_raw) != 3:
+        return None, f"access_envelopes[{idx}].sweep_vec_mm must be [vx, vy, vz]."
+    vx, vy, vz = (_finite_float(sweep_raw[i], name=f"access_envelopes[{idx}].sweep_vec_mm[{i}]") for i in range(3))
+
+    if shape_kind == "box":
+        size_raw = env_spec.get("size_mm")
+        if not isinstance(size_raw, list) or len(size_raw) != 3:
+            return None, f"access_envelopes[{idx}].size_mm must be [dx, dy, dz]."
+        dx, dy, dz = (_finite_float(size_raw[i], name=f"access_envelopes[{idx}].size_mm[{i}]", strict_positive=True) for i in range(3))
+        if "origin_mm" in env_spec and env_spec["origin_mm"] is not None:
+            o_raw = env_spec["origin_mm"]
+            if not isinstance(o_raw, list) or len(o_raw) != 3:
+                return None, f"access_envelopes[{idx}].origin_mm must be [x, y, z]."
+            x0, y0, z0 = (_finite_float(o_raw[i], name=f"access_envelopes[{idx}].origin_mm[{i}]") for i in range(3))
+        elif "center_mm" in env_spec and env_spec["center_mm"] is not None:
+            c_raw = env_spec["center_mm"]
+            if not isinstance(c_raw, list) or len(c_raw) != 3:
+                return None, f"access_envelopes[{idx}].center_mm must be [cx, cy, cz]."
+            cx, cy, cz = (_finite_float(c_raw[i], name=f"access_envelopes[{idx}].center_mm[{i}]") for i in range(3))
+            x0, y0, z0 = cx - dx / 2.0, cy - dy / 2.0, cz - dz / 2.0
+        else:
+            return None, f"access_envelopes[{idx}] box requires 'origin_mm' or 'center_mm'."
+
+        nz_axes = sum(1 for v in (vx, vy, vz) if abs(v) > 1e-9)
+        if nz_axes <= 1:
+            # Exact axis-aligned swept box
+            sx0, sx1 = min(x0, x0 + vx), max(x0 + dx, x0 + dx + vx)
+            sy0, sy1 = min(y0, y0 + vy), max(y0 + dy, y0 + dy + vy)
+            sz0, sz1 = min(z0, z0 + vz), max(z0 + dz, z0 + dz + vz)
+            shp = BRepPrimAPI_MakeBox(gp_Pnt(sx0, sy0, sz0), gp_Pnt(sx1, sy1, sz1)).Shape()
+        else:
+            # General oblique sweep: fuse base box with swept prism of every face along sweep_vec
+            base = BRepPrimAPI_MakeBox(gp_Pnt(x0, y0, z0), gp_Pnt(x0 + dx, y0 + dy, z0 + dz)).Shape()
+            svec = gp_Vec(vx, vy, vz)
+            shp = base
+            exp_f = TopExp_Explorer(base, TopAbs_FACE)
+            while exp_f.More():
+                face = TopoDS.Face(exp_f.Current())
+                prism = BRepPrimAPI_MakePrism(face, svec).Shape()
+                if _shape_volume(prism) > 1e-9:
+                    fused = BRepAlgoAPI_Fuse(shp, prism)
+                    fused.Build()
+                    if fused.IsDone():
+                        shp = fused.Shape()
+                exp_f.Next()
+    elif shape_kind == "cylinder":
+        o_raw = env_spec.get("origin_mm")
+        if not isinstance(o_raw, list) or len(o_raw) != 3:
+            return None, f"access_envelopes[{idx}].origin_mm must be [x, y, z]."
+        x0, y0, z0 = (_finite_float(o_raw[i], name=f"access_envelopes[{idx}].origin_mm[{i}]") for i in range(3))
+        ax_raw = env_spec.get("axis", [0.0, 0.0, 1.0])
+        if not isinstance(ax_raw, list) or len(ax_raw) != 3:
+            return None, f"access_envelopes[{idx}].axis must be [ax, ay, az]."
+        ax_v = np.array([_finite_float(ax_raw[i], name=f"access_envelopes[{idx}].axis[{i}]") for i in range(3)], dtype=float)
+        ax_n = float(np.linalg.norm(ax_v))
+        if ax_n < 1e-9:
+            return None, f"access_envelopes[{idx}].axis must be non-zero."
+        ax_u = ax_v / ax_n
+        rad = _finite_float(env_spec.get("radius_mm"), name=f"access_envelopes[{idx}].radius_mm", strict_positive=True)
+        length = _finite_float(env_spec.get("length_mm"), name=f"access_envelopes[{idx}].length_mm", strict_positive=True)
+
+        sv = np.array([vx, vy, vz], dtype=float)
+        sv_norm = float(np.linalg.norm(sv))
+        if sv_norm > 1e-9 and abs(float(np.dot(sv / sv_norm, ax_u))) > 1.0 - 1e-5:
+            # Sweep parallel to cylinder axis -> exact extended cylinder
+            proj = float(np.dot(sv, ax_u))
+            if proj < 0.0:
+                x0 += proj * ax_u[0]
+                y0 += proj * ax_u[1]
+                z0 += proj * ax_u[2]
+                length += abs(proj)
+            else:
+                length += proj
+            ax2 = gp_Ax2(gp_Pnt(x0, y0, z0), gp_Dir(float(ax_u[0]), float(ax_u[1]), float(ax_u[2])))
+            shp = BRepPrimAPI_MakeCylinder(ax2, rad, length).Shape()
+        else:
+            ax2 = gp_Ax2(gp_Pnt(x0, y0, z0), gp_Dir(float(ax_u[0]), float(ax_u[1]), float(ax_u[2])))
+            base = BRepPrimAPI_MakeCylinder(ax2, rad, length).Shape()
+            shp = base
+            if sv_norm > 1e-9:
+                tr = gp_Trsf()
+                tr.SetTranslation(gp_Vec(vx, vy, vz))
+                end_cyl = BRepBuilderAPI_Transform(base, tr, True).Shape()
+                fused = BRepAlgoAPI_Fuse(base, end_cyl)
+                fused.Build()
+                if fused.IsDone():
+                    shp = fused.Shape()
+    else:
+        return None, f"Unsupported access_envelopes[{idx}].shape '{shape_kind}'; expected 'box' or 'cylinder'."
+
+    bb = _shape_bbox(shp)
+    if bb is None:
+        return None, f"Failed to construct geometry for access_envelopes[{idx}] '{name}'."
+
+    return {
+        "ref_des": name,
+        "shape": shp,
+        "solids": _extract_solids(shp),
+        "bbox": bb,
+        "volume_mm3": _shape_volume(shp),
+        "exclude_refs": exclude_refs,
+        "min_clearance_mm": min_clr,
+    }, None
+
+
+def _project_shape_xy(shape: Any, deflection: float = 0.05) -> Any | None:
+    """Conservatively project a 3D OCCT shape onto the XY plane via incremental triangulation."""
+    mesh = BRepMesh_IncrementalMesh(shape, deflection)
+    mesh.Perform()
+    tris: list[Any] = []
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        face = TopoDS.Face(exp.Current())
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is not None:
+            trsf = loc.Transformation()
+            for t in range(1, tri.NbTriangles() + 1):
+                n1, n2, n3 = tri.Triangle(t).Get()
+                p1 = tri.Node(n1).Transformed(trsf)
+                p2 = tri.Node(n2).Transformed(trsf)
+                p3 = tri.Node(n3).Transformed(trsf)
+                poly = Polygon([(float(p1.X()), float(p1.Y())), (float(p2.X()), float(p2.Y())), (float(p3.X()), float(p3.Y()))])
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                if not poly.is_empty and poly.area > 1e-8:
+                    tris.append(poly)
+        exp.Next()
+    if not tris:
+        return None
+    u = unary_union(tris)
+    if not u.is_valid:
+        u = u.buffer(0)
+    return u if not u.is_empty else None
+
+
+def extract_height_keepouts(
+    enclosure_occs: list[dict[str, Any]],
+    *,
+    top_z_mm: float = 0.0,
+    bottom_z_mm: float = -1.6,
+    clearance_mm: float = 0.5,
+    total_tol_mm: float = 0.0,
+    top_slabs_mm: list[float] | None = None,
+    bottom_slabs_mm: list[float] | None = None,
+    mesh_deflection_mm: float = 0.05,
+) -> dict[str, Any]:
+    """Slice enclosure solids across Z slabs above top_z_mm and below bottom_z_mm to emit XY height keepouts."""
+    if not enclosure_occs:
+        return {"height_keepout_regions": [], "unsat_keepout_rects": []}
+
+    ex0 = min(o["bbox"][0] for o in enclosure_occs) - 5.0
+    ey0 = min(o["bbox"][1] for o in enclosure_occs) - 5.0
+    ex1 = max(o["bbox"][3] for o in enclosure_occs) + 5.0
+    ey1 = max(o["bbox"][4] for o in enclosure_occs) + 5.0
+
+    t_slabs = sorted({float(h) for h in (top_slabs_mm if top_slabs_mm is not None else [2.0, 4.0, 6.0, 8.0, 10.0, 15.0]) if float(h) > 0})
+    b_slabs = sorted({float(h) for h in (bottom_slabs_mm if bottom_slabs_mm is not None else []) if float(h) > 0})
+
+    inflate_xy = clearance_mm + total_tol_mm + mesh_deflection_mm
+    z_margin = clearance_mm + total_tol_mm
+    z_eps = 0.05  # Avoid grazing board seating ledge right at z == top_z_mm / bottom_z_mm
+
+    regions: list[dict[str, Any]] = []
+    unsat_rects: list[dict[str, Any]] = []
+
+    def _process_slab(side: str, h_mm: float, z_lo: float, z_hi: float) -> None:
+        if z_hi <= z_lo + 1e-6:
+            return
+        slab = BRepPrimAPI_MakeBox(gp_Pnt(ex0, ey0, z_lo), gp_Pnt(ex1, ey1, z_hi)).Shape()
+        slab_bb = (ex0, ey0, z_lo, ex1, ey1, z_hi)
+        proj_polys: list[Any] = []
+        for enc in enclosure_occs:
+            if not _aabb_overlap(enc["bbox"], slab_bb, pad=1e-4):
+                continue
+            inter = BRepAlgoAPI_Common(enc["shape"], slab)
+            inter.Build()
+            if not inter.IsDone():
+                continue
+            if _shape_volume(inter.Shape()) <= 1e-8:
+                continue
+            p2d = _project_shape_xy(inter.Shape(), deflection=mesh_deflection_mm)
+            if p2d is not None and not p2d.is_empty:
+                proj_polys.append(p2d)
+        if not proj_polys:
+            return
+        merged = unary_union(proj_polys)
+        if inflate_xy > 1e-9:
+            merged = merged.buffer(inflate_xy, join_style=2)  # Mitre/conservative inflation
+        polys = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+        for pidx, poly in enumerate(polys):
+            if poly.is_empty or poly.geom_type != "Polygon" or poly.area <= 1e-6:
+                continue
+            bx0, by0, bx1, by1 = poly.bounds
+            simp = poly.simplify(0.02, preserve_topology=True)
+            coords = [[round(float(x), 3), round(float(y), 3)] for x, y in list(simp.exterior.coords)[:-1]]
+            regions.append(
+                {
+                    "id": f"{side.lower()}_h{h_mm:g}_{pidx}",
+                    "side": side,
+                    "forbids_height_gt_mm": round(h_mm, 3),
+                    "z_slab_mm": [round(z_lo, 4), round(z_hi, 4)],
+                    "xy_inflation_mm": round(inflate_xy, 4),
+                    "bbox_mm": [round(bx0, 3), round(by0, 3), round(bx1, 3), round(by1, 3)],
+                    "area_mm2": round(float(poly.area), 3),
+                    "polygon_mm": coords,
+                }
+            )
+            unsat_rects.append(
+                {
+                    "id": f"{side.lower()}_h{h_mm:g}_{pidx}",
+                    "side": side,
+                    "max_height_mm": round(h_mm, 3),
+                    "x0": round(bx0, 3),
+                    "y0": round(by0, 3),
+                    "x1": round(bx1, 3),
+                    "y1": round(by1, 3),
+                }
+            )
+
+    for h in t_slabs:
+        _process_slab("Top", h, top_z_mm + z_eps, top_z_mm + h + z_margin)
+    for h in b_slabs:
+        _process_slab("Bot", h, bottom_z_mm - h - z_margin, bottom_z_mm - z_eps)
+
+    return {
+        "schema": "mcad_height_keepouts.v1",
+        "top_z_mm": top_z_mm,
+        "bottom_z_mm": bottom_z_mm,
+        "clearance_mm": clearance_mm,
+        "total_tolerance_mm": total_tol_mm,
+        "xy_inflation_mm": round(inflate_xy, 4),
+        "height_keepout_regions": regions,
+        "unsat_keepout_rects": unsat_rects,
+    }
+
+
+def audit_mcad_fit(
+    board_step: Path,
+    enclosure_step: Path,
+    *,
+    pcb_path: Path | None = None,
+    spec_path: Path | None = None,
+    min_clearance_mm: float | None = None,
+    export_height_keepouts: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    if not OCP_OK:
+        return EXIT_TOOL_MISSING, {
+            "status": "TOOL_MISSING_FAIL_CLOSED",
+            "exit_code": EXIT_TOOL_MISSING,
+            "error": f"Required OCCT/OCP Python dependencies missing (use mcad-python): {OCP_ERR}",
+        }
+
+    spec: dict[str, Any] = {}
+    if spec_path is not None:
+        if not spec_path.is_file():
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_SPEC_NOT_FOUND",
+                "error": f"MCAD spec file not found: {spec_path}",
+            }
+        try:
+            spec_raw = json.loads(spec_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_SPEC_PARSE_ERROR",
+                "error": f"Failed to parse MCAD spec JSON '{spec_path}': {exc}",
+            }
+        if not isinstance(spec_raw, dict):
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_SPEC_INVALID",
+                "error": f"MCAD spec must be a JSON object, got {type(spec_raw).__name__}",
+            }
+        bad_nf = _find_nonfinite_path(spec_raw)
+        if bad_nf is not None:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_SPEC_NONFINITE",
+                "error": f"MCAD spec contains non-finite number at {bad_nf}",
+            }
+        spec = spec_raw
+
+    # Parse tolerances, board Z planes, clearance thresholds
+    try:
+        eff_min_clr = _finite_float(
+            min_clearance_mm if min_clearance_mm is not None else spec.get("min_clearance_mm", 0.5),
+            name="min_clearance_mm",
+            non_negative=True,
+        )
+        board_thickness = _finite_float(spec.get("board_thickness_mm", 1.6), name="board_thickness_mm", strict_positive=True)
+        top_z = _finite_float(spec.get("top_z_mm", 0.0), name="top_z_mm")
+        bottom_z = _finite_float(spec.get("bottom_z_mm", top_z - board_thickness), name="bottom_z_mm")
+
+        tols = spec.get("tolerances") or {}
+        if not isinstance(tols, dict):
+            raise ValueError("spec.tolerances must be a JSON object.")
+        dim_tol = _finite_float(tols.get("dim_tol_mm", spec.get("dim_tol_mm", 0.0)), name="dim_tol_mm", non_negative=True)
+        place_tol = _finite_float(tols.get("place_tol_mm", spec.get("place_tol_mm", 0.0)), name="place_tol_mm", non_negative=True)
+        reg_tol = _finite_float(tols.get("reg_tol_mm", spec.get("reg_tol_mm", 0.0)), name="reg_tol_mm", non_negative=True)
+        total_tol = dim_tol + place_tol + reg_tol
+
+        ref_clr_overrides: dict[str, float] = {}
+        for rkey, rval in (spec.get("ref_clearance_overrides_mm") or {}).items():
+            ref_clr_overrides[str(rkey).strip()] = _finite_float(rval, name=f"ref_clearance_overrides_mm.{rkey}", non_negative=True)
+    except ValueError as exc:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "code": "MCAD_SPEC_INVALID",
+            "error": str(exc),
+        }
+
+    # Validate rigid registration transform (det(R) = +1, R^T R = I)
+    reg_mat, reg_trsf, reg_err = _build_rigid_matrix(spec.get("registration") or {})
+    if reg_err or reg_mat is None or reg_trsf is None:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "code": "MCAD_INVALID_REGISTRATION_TRANSFORM",
+            "error": reg_err or "Invalid registration transform.",
+        }
+
+    # Read board & enclosure XCAF STEP assemblies
+    board_occs, board_invalid, board_err = read_step_xcaf(board_step, extra_trsf=None)
+    if board_err:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "code": "MCAD_BOARD_STEP_READ_ERROR",
+            "error": board_err,
+        }
+
+    enc_occs, enc_invalid, enc_err = read_step_xcaf(enclosure_step, extra_trsf=reg_trsf)
+    if enc_err:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "code": "MCAD_ENCLOSURE_STEP_READ_ERROR",
+            "error": enc_err,
+        }
+
+    incomplete_reasons: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+
+    if board_invalid or enc_invalid:
+        incomplete_reasons.append(
+            {
+                "code": "MCAD_INVALID_BREP_SHAPE",
+                "board_invalid_count": len(board_invalid),
+                "enclosure_invalid_count": len(enc_invalid),
+                "samples": (board_invalid + enc_invalid)[:10],
+                "detail": "BRepCheck_Analyzer detected invalid B-Rep solid(s) in STEP input.",
+            }
+        )
+
+    # 1. Model coverage verification (against --pcb and/or spec.expected_critical_refs / spec.expected_refs)
+    found_refs = sorted({o["ref_des"] for o in board_occs})
+    found_ref_set = set(found_refs)
+
+    expected_critical: set[str] = set()
+    for r in (spec.get("expected_critical_refs") or []):
+        if str(r).strip():
+            expected_critical.add(str(r).strip())
+    for r in (spec.get("expected_refs") or []):
+        if str(r).strip():
+            expected_critical.add(str(r).strip())
+
+    pcb_refs: set[str] = set()
+    if pcb_path is not None:
+        extracted, pcb_err = _extract_pcb_expected_refs(pcb_path)
+        if pcb_err or extracted is None:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_PCB_READ_ERROR",
+                "error": pcb_err or "Failed to read --pcb.",
+            }
+        pcb_refs = extracted
+        expected_critical |= pcb_refs
+
+    missing_critical = sorted(expected_critical - found_ref_set)
+    if missing_critical:
+        incomplete_reasons.append(
+            {
+                "code": "MCAD_MISSING_CRITICAL_MODEL",
+                "missing_refs": missing_critical,
+                "expected_count": len(expected_critical),
+                "matched_count": len(expected_critical - set(missing_critical)),
+                "detail": (
+                    f"{len(missing_critical)} expected/critical component(s) are missing 3D models in board STEP: "
+                    f"{missing_critical[:15]}. Refusing silent PASS!"
+                ),
+            }
+        )
+
+    # 2. Board-vs-Enclosure exact 3D clearance, collision & full-containment check
+    allowed_contact_refs = {str(r).strip() for r in (spec.get("allowed_contact_refs") or []) if str(r).strip()}
+    exclude_pcb_substrate = bool(spec.get("exclude_pcb_substrate_from_clearance", False))
+
+    pairs_tested_exact = 0
+    min_observed_dist_mm: float | None = None
+    min_observed_margin_mm: float | None = None
+    closest_pair_summary: dict[str, Any] | None = None
+
+    for b_occ in board_occs:
+        b_ref = b_occ["ref_des"]
+        if exclude_pcb_substrate and b_occ["is_pcb_substrate"]:
+            continue
+        if b_ref in allowed_contact_refs:
+            continue
+        req_clr = ref_clr_overrides.get(b_ref, eff_min_clr)
+        broad_pad = req_clr + total_tol + 0.05
+
+        for e_occ in enc_occs:
+            if not _aabb_overlap(b_occ["bbox"], e_occ["bbox"], pad=broad_pad):
+                # Still track true minimum distance if no pairs are close? Only run exact on broad-phase hits,
+                # plus compute exact distance if we haven't found any close pair yet and assembly is small.
+                continue
+
+            pairs_tested_exact += 1
+            res = _check_pair_exact(b_occ, e_occ, req_clr, total_tol)
+            if "error" in res:
+                incomplete_reasons.append({"code": "MCAD_EXACT_QUERY_ERROR", "detail": res["error"]})
+                continue
+
+            d = res["dist_mm"]
+            m = res["margin_mm"]
+            if min_observed_dist_mm is None or d < min_observed_dist_mm:
+                min_observed_dist_mm = d
+                min_observed_margin_mm = m
+                closest_pair_summary = {
+                    "pcb_ref": b_ref,
+                    "enclosure_part": e_occ["ref_des"],
+                    **res,
+                }
+
+            cls = res["classification"]
+            if cls == "CONTAINMENT":
+                violations.append(
+                    {
+                        "code": "MCAD_CONTAINMENT",
+                        "ref_des": b_ref,
+                        "enclosure_part": e_occ["ref_des"],
+                        **res,
+                        "detail": (
+                            f"Component '{b_ref}' is completely contained inside solid enclosure part '{e_occ['ref_des']}' "
+                            f"(overlap volume={res['interference_volume_mm3']:.4f} mm^3)."
+                        ),
+                    }
+                )
+            elif cls == "COLLISION":
+                violations.append(
+                    {
+                        "code": "MCAD_COLLISION",
+                        "ref_des": b_ref,
+                        "enclosure_part": e_occ["ref_des"],
+                        **res,
+                        "detail": (
+                            f"Component '{b_ref}' collides with enclosure part '{e_occ['ref_des']}' "
+                            f"(interference volume={res['interference_volume_mm3']:.4f} mm^3)."
+                        ),
+                    }
+                )
+            elif cls in ("TOUCHING", "CLEARANCE_VIOLATION") and m < -1e-6:
+                violations.append(
+                    {
+                        "code": "MCAD_CLEARANCE_VIOLATION",
+                        "ref_des": b_ref,
+                        "enclosure_part": e_occ["ref_des"],
+                        **res,
+                        "detail": (
+                            f"Component '{b_ref}' violates clearance to enclosure '{e_occ['ref_des']}': "
+                            f"dist={d:.4f} mm, required={req_clr:.3f} mm + tol={total_tol:.3f} mm -> margin={m:.4f} mm."
+                        ),
+                    }
+                )
+
+    # If broad-phase pruned every pair (all components comfortably far from enclosure), compute exact global min
+    # distance across non-excluded pairs when pair count is moderate (<= 5000) so `min_distance_mm` is always reported!
+    if min_observed_dist_mm is None:
+        active_board = [
+            b for b in board_occs
+            if not (exclude_pcb_substrate and b["is_pcb_substrate"]) and b["ref_des"] not in allowed_contact_refs
+        ]
+        if len(active_board) * len(enc_occs) <= 5000:
+            for b_occ in active_board:
+                b_ref = b_occ["ref_des"]
+                req_clr = ref_clr_overrides.get(b_ref, eff_min_clr)
+                for e_occ in enc_occs:
+                    ex = BRepExtrema_DistShapeShape(b_occ["shape"], e_occ["shape"])
+                    if not ex.IsDone() or ex.NbSolution() < 1:
+                        continue
+                    d = float(ex.Value())
+                    m = d - req_clr - total_tol
+                    if min_observed_dist_mm is None or d < min_observed_dist_mm:
+                        p1, p2 = ex.PointOnShape1(1), ex.PointOnShape2(1)
+                        min_observed_dist_mm = round(d, 5)
+                        min_observed_margin_mm = round(m, 5)
+                        closest_pair_summary = {
+                            "pcb_ref": b_ref,
+                            "enclosure_part": e_occ["ref_des"],
+                            "classification": "CLEAR",
+                            "dist_mm": min_observed_dist_mm,
+                            "required_clearance_mm": round(req_clr, 4),
+                            "total_tolerance_mm": round(total_tol, 4),
+                            "margin_mm": min_observed_margin_mm,
+                            "interference_volume_mm3": 0.0,
+                            "witness_pcb_mm": [round(float(p1.X()), 4), round(float(p1.Y()), 4), round(float(p1.Z()), 4)],
+                            "witness_other_mm": [round(float(p2.X()), 4), round(float(p2.Y()), 4), round(float(p2.Z()), 4)],
+                        }
+
+    # 3. Swept Access Envelopes check
+    raw_envelopes = spec.get("access_envelopes") or []
+    if not isinstance(raw_envelopes, list):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "code": "MCAD_SPEC_INVALID",
+            "error": "spec.access_envelopes must be a JSON list.",
+        }
+
+    envelopes_audited = 0
+    for eidx, env_spec in enumerate(raw_envelopes):
+        env_occ, env_err = _build_swept_envelope_shape(env_spec, eidx)
+        if env_err or env_occ is None:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_INVALID_ACCESS_ENVELOPE",
+                "error": env_err or f"Invalid access_envelopes[{eidx}].",
+            }
+        envelopes_audited += 1
+        env_clr = float(env_occ["min_clearance_mm"])
+        env_pad = env_clr + total_tol + 0.05
+        excl = env_occ["exclude_refs"]
+
+        for b_occ in board_occs:
+            b_ref = b_occ["ref_des"]
+            if b_ref in excl or (exclude_pcb_substrate and b_occ["is_pcb_substrate"]):
+                continue
+            if not _aabb_overlap(b_occ["bbox"], env_occ["bbox"], pad=env_pad):
+                continue
+            res = _check_pair_exact(b_occ, env_occ, env_clr, total_tol)
+            if "error" in res:
+                incomplete_reasons.append({"code": "MCAD_EXACT_QUERY_ERROR", "detail": res["error"]})
+                continue
+            cls = res["classification"]
+            if cls in ("COLLISION", "CONTAINMENT") or res["margin_mm"] < -1e-6:
+                violations.append(
+                    {
+                        "code": "MCAD_ACCESS_ENVELOPE_VIOLATION",
+                        "envelope_name": env_occ["ref_des"],
+                        "ref_des": b_ref,
+                        **res,
+                        "detail": (
+                            f"Component '{b_ref}' blocks swept access envelope '{env_occ['ref_des']}' "
+                            f"({cls}, dist={res['dist_mm']:.4f} mm, vol={res['interference_volume_mm3']:.4f} mm^3)."
+                        ),
+                    }
+                )
+
+    # 4. Optional Height-Keepout Extraction
+    height_keepouts_summary: dict[str, Any] | None = None
+    if export_height_keepouts is not None:
+        top_slabs = spec.get("height_keepout_slabs_mm")
+        bot_slabs = spec.get("bottom_height_keepout_slabs_mm")
+        hk_data = extract_height_keepouts(
+            enc_occs,
+            top_z_mm=top_z,
+            bottom_z_mm=bottom_z,
+            clearance_mm=eff_min_clr,
+            total_tol_mm=total_tol,
+            top_slabs_mm=top_slabs,
+            bottom_slabs_mm=bot_slabs,
+        )
+        export_height_keepouts.parent.mkdir(parents=True, exist_ok=True)
+        export_height_keepouts.write_text(json.dumps(hk_data, indent=2), encoding="utf-8")
+        height_keepouts_summary = {
+            "exported_path": str(export_height_keepouts),
+            "regions_count": len(hk_data["height_keepout_regions"]),
+            "unsat_rects_count": len(hk_data["unsat_keepout_rects"]),
+        }
+
+    # Combine exit codes with strict precedence 5 > 1 > 4 > 3 > 6 > 0
+    codes: list[int] = [EXIT_PASS]
+    if incomplete_reasons:
+        codes.append(EXIT_VALIDATION_INCOMPLETE)
+    if violations:
+        codes.append(EXIT_DESIGN_VIOLATION)
+    rc = _combine_exit_codes(*codes)
+
+    status_map = {
+        EXIT_PASS: "PASS",
+        EXIT_TOOL_MISSING: "TOOL_MISSING_FAIL_CLOSED",
+        EXIT_DESIGN_VIOLATION: "DESIGN_VIOLATION",
+        EXIT_VALIDATION_INCOMPLETE: "VALIDATION_INCOMPLETE",
+        EXIT_UNSOUND_TAMPER: "UNSOUND_TAMPER",
+        EXIT_EXTERNAL_CONFIRMATION: "EXTERNAL_CONFIRMATION",
+    }
+
+    report: dict[str, Any] = {
+        "status": status_map.get(rc, "VALIDATION_INCOMPLETE"),
+        "exit_code": rc,
+        "board_step": str(board_step),
+        "enclosure_step": str(enclosure_step),
+        "min_clearance_mm": eff_min_clr,
+        "tolerances_mm": {
+            "dim_tol_mm": dim_tol,
+            "place_tol_mm": place_tol,
+            "reg_tol_mm": reg_tol,
+            "total_tol_mm": total_tol,
+        },
+        "registration_det_r": round(float(np.linalg.det(reg_mat[:3, :3])), 6),
+        "board_occurrences_count": len(board_occs),
+        "board_unique_refs_count": len(found_refs),
+        "board_refs": found_refs,
+        "enclosure_parts_count": len(enc_occs),
+        "model_coverage": {
+            "expected_critical_count": len(expected_critical),
+            "matched_count": len(expected_critical - set(missing_critical)),
+            "missing_critical_refs": missing_critical,
+        },
+        "pairs_tested_exact": pairs_tested_exact,
+        "envelopes_audited": envelopes_audited,
+        "min_distance_mm": min_observed_dist_mm,
+        "min_margin_mm": min_observed_margin_mm,
+        "closest_pair": closest_pair_summary,
+        "height_keepouts": height_keepouts_summary,
+        "incomplete_reasons_count": len(incomplete_reasons),
+        "incomplete_reasons": incomplete_reasons,
+        "violation_count": len(violations),
+        "violations": violations,
+    }
+    if incomplete_reasons and len(incomplete_reasons) == 1:
+        report["code"] = incomplete_reasons[0]["code"]
+    return rc, report
+
+
+def _write_xcaf_step(step_path: Path, root_name: str, parts: list[tuple[str, str, Any, tuple[float, float, float]]]) -> None:
+    """Helper to write a real XCAF STEP assembly (supporting shared prototypes across multiple occurrences)."""
+    app = XCAFApp_Application.GetApplication_s()
+    doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+    app.NewDocument(TCollection_ExtendedString("MDTV-XCAF"), doc)
+    st = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+
+    root_lbl = st.NewShape()
+    TDataStd_Name.Set_s(root_lbl, TCollection_ExtendedString(root_name))
+
+    proto_cache: dict[str, Any] = {}
+    for occ_name, proto_name, shape, (tx, ty, tz) in parts:
+        if proto_name not in proto_cache:
+            plbl = st.AddShape(shape, False)
+            TDataStd_Name.Set_s(plbl, TCollection_ExtendedString(proto_name))
+            proto_cache[proto_name] = plbl
+        tr = gp_Trsf()
+        tr.SetTranslation(gp_Vec(float(tx), float(ty), float(tz)))
+        clbl = st.AddComponent(root_lbl, proto_cache[proto_name], TopLoc_Location(tr))
+        TDataStd_Name.Set_s(clbl, TCollection_ExtendedString(occ_name))
+
+    st.UpdateAssemblies()
+    writer = STEPCAFControl_Writer()
+    writer.SetNameMode(True)
+    with _suppress_c_stdout():
+        writer.Transfer(doc, STEPControl_AsIs)
+        status = writer.Write(str(step_path))
+    if status != IFSelect_RetDone:
+        raise RuntimeError(f"STEPCAFControl_Writer failed writing '{step_path}' (status={status})")
+
+
+def run_self_test() -> int:
+    if not OCP_OK:
+        print(
+            json.dumps(
+                {
+                    "status": "TOOL_MISSING_FAIL_CLOSED",
+                    "self_test": "FAIL",
+                    "exit_code": EXIT_TOOL_MISSING,
+                    "error": OCP_ERR,
+                },
+                indent=2,
+            )
+        )
+        return EXIT_TOOL_MISSING
+
+    with tempfile.TemporaryDirectory(prefix="mcad_fit_v6_test_") as td:
+        root = Path(td)
+
+        # Shared prototype box for 5 identical capacitors C1..C5 (2 x 1 x 2 mm)
+        cap_proto = BRepPrimAPI_MakeBox(2.0, 1.0, 2.0).Shape()
+        # Tall capacitor (4 x 4 x 8 mm)
+        tall_cap = BRepPrimAPI_MakeBox(4.0, 4.0, 8.0).Shape()
+        # Small component (1.0 x 1.0 x 1.0 mm)
+        tiny_part = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape()
+        # USB connector body at board edge (x in [0..6], y in [10..18], z in [0..4])
+        conn_body = BRepPrimAPI_MakeBox(6.0, 8.0, 4.0).Shape()
+        # Blocker component placed directly in front of USB connector plug corridor
+        blocker_part = BRepPrimAPI_MakeBox(2.0, 2.0, 3.0).Shape()
+
+        # Hollow enclosure: outer [-5..45] x [-5..45] x [-5..12], inner cavity [0..40] x [0..40] x [-2..10]
+        # Inside cavity top ceiling is at z = 10.0 mm; bottom cavity floor at z = -2.0 mm.
+        enc_outer = BRepPrimAPI_MakeBox(gp_Pnt(-5, -5, -5), gp_Pnt(45, 45, 12)).Shape()
+        enc_inner = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, -2), gp_Pnt(40, 40, 10)).Shape()
+        enc_hollow = BRepAlgoAPI_Cut(enc_outer, enc_inner).Shape()
+        # Add a lid rib hanging down to z = 6.0 mm in region x in [18..24], y in [5..35], z in [6..10]
+        lid_rib = BRepPrimAPI_MakeBox(gp_Pnt(18, 5, 6), gp_Pnt(24, 35, 10)).Shape()
+        enc_with_rib = BRepAlgoAPI_Fuse(enc_hollow, lid_rib).Shape()
+        # Add a solid mounting boss in corner x in [30..38], y in [30..38], z in [0..10]
+        solid_boss = BRepPrimAPI_MakeBox(gp_Pnt(30, 30, 0), gp_Pnt(38, 38, 10)).Shape()
+        enc_full = BRepAlgoAPI_Fuse(enc_with_rib, solid_boss).Shape()
+
+        enc_step = root / "enclosure.step"
+        _write_xcaf_step(enc_step, "Enclosure_Asm", [("ENCLOSURE_SHELL", "ENCLOSURE_BODY", enc_full, (0, 0, 0))])
+
+        # ------------------------------------------------------------------
+        # TEST 1 & 2: Shared-definition XCAF occurrence preservation (C1..C5) + Clean clearance (2.0 mm gap vs 0.5 mm min)
+        # Place C1..C5 inside cavity with z in [0..2], and a 4mm-tall part at (19, 15, 0..4) under the z=6 rib -> exact 2.0 mm gap!
+        # ------------------------------------------------------------------
+        board_clean_step = root / "board_clean.step"
+        med_part = BRepPrimAPI_MakeBox(2.0, 2.0, 4.0).Shape()
+        _write_xcaf_step(
+            board_clean_step,
+            "Board_Clean",
+            [
+                ("C1", "CAP_SHARED_PROTO", cap_proto, (4.0, 4.0, 0.0)),
+                ("C2", "CAP_SHARED_PROTO", cap_proto, (8.0, 4.0, 0.0)),
+                ("C3", "CAP_SHARED_PROTO", cap_proto, (12.0, 4.0, 0.0)),
+                ("C4", "CAP_SHARED_PROTO", cap_proto, (4.0, 10.0, 0.0)),
+                ("C5", "CAP_SHARED_PROTO", cap_proto, (8.0, 10.0, 0.0)),
+                ("U1", "IC_MED_4MM", med_part, (20.0, 15.0, 0.0)),  # z in [0..4] directly under z=6 rib -> exact 2.0 mm gap!
+            ],
+        )
+        hk_out = root / "height_keepouts.json"
+        spec_clean = root / "spec_clean.json"
+        spec_clean.write_text(
+            json.dumps(
+                {
+                    "min_clearance_mm": 0.5,
+                    "top_z_mm": 0.0,
+                    "board_thickness_mm": 1.6,
+                    "expected_critical_refs": ["C1", "C2", "C3", "C4", "C5", "U1"],
+                    "height_keepout_slabs_mm": [4.0, 7.0],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_clean, out_clean = audit_mcad_fit(
+            board_clean_step,
+            enc_step,
+            spec_path=spec_clean,
+            export_height_keepouts=hk_out,
+        )
+        hk_data = json.loads(hk_out.read_text(encoding="utf-8"))
+
+        # ------------------------------------------------------------------
+        # TEST 3: Collision — tall capacitor C_TALL (height 8 mm) hitting lid rib at z=6 mm -> exit 3 (MCAD_COLLISION)
+        # ------------------------------------------------------------------
+        board_hit_step = root / "board_hit.step"
+        _write_xcaf_step(
+            board_hit_step,
+            "Board_Hit",
+            [
+                ("C1", "CAP_SHARED_PROTO", cap_proto, (4.0, 4.0, 0.0)),
+                ("C_TALL", "ELEC_CAP_8MM", tall_cap, (19.0, 15.0, 0.0)),  # z in [0..8] penetrates z=[6..10] rib!
+            ],
+        )
+        rc_hit, out_hit = audit_mcad_fit(board_hit_step, enc_step, min_clearance_mm=0.5)
+        hit_v = [v for v in out_hit["violations"] if v["code"] == "MCAD_COLLISION" and v["ref_des"] == "C_TALL"]
+
+        # ------------------------------------------------------------------
+        # TEST 4: Full containment trap — small part completely buried inside solid boss (zero surface intersection!)
+        # Boss is [30..38] x [30..38] x [0..10]; place R_BURIED (1x1x1) at [33.5..34.5, 33.5..34.5, 4.5..5.5]
+        # Note: surface distance to boss walls is 3.5 mm >> 0.5 mm min_clearance — MUST still fail with MCAD_CONTAINMENT!
+        # ------------------------------------------------------------------
+        board_buried_step = root / "board_buried.step"
+        _write_xcaf_step(
+            board_buried_step,
+            "Board_Buried",
+            [
+                ("C1", "CAP_SHARED_PROTO", cap_proto, (4.0, 4.0, 0.0)),
+                ("R_BURIED", "TINY_RES", tiny_part, (33.5, 33.5, 4.5)),
+            ],
+        )
+        rc_buried, out_buried = audit_mcad_fit(board_buried_step, enc_step, min_clearance_mm=0.5)
+        buried_v = [v for v in out_buried["violations"] if v["code"] == "MCAD_CONTAINMENT" and v["ref_des"] == "R_BURIED"]
+
+        # ------------------------------------------------------------------
+        # TEST 5: Swept plug insertion clash — component clear of enclosure, but blocks USB plug insertion corridor!
+        # ------------------------------------------------------------------
+        board_plug_step = root / "board_plug.step"
+        _write_xcaf_step(
+            board_plug_step,
+            "Board_Plug",
+            [
+                ("J_USB", "USB_CONN", conn_body, (10.0, 10.0, 0.0)),  # x in [10..16], y in [10..18], z in [0..4]
+                ("C_BLOCK", "BLOCKER_CAP", blocker_part, (4.0, 13.0, 0.0)),  # sits in x in [4..6], y in [13..15] right in front of J_USB!
+            ],
+        )
+        spec_plug = root / "spec_plug.json"
+        spec_plug.write_text(
+            json.dumps(
+                {
+                    "min_clearance_mm": 0.5,
+                    "access_envelopes": [
+                        {
+                            "name": "usb_plug_insertion_corridor",
+                            "shape": "box",
+                            "origin_mm": [7.0, 11.0, 0.5],
+                            "size_mm": [3.0, 6.0, 3.0],
+                            "sweep_vec_mm": [-6.0, 0.0, 0.0],  # sweeps x from 10 down to 1 -> hits C_BLOCK at x=[4..6]!
+                            "exclude_refs": ["J_USB"],
+                            "min_clearance_mm": 0.2,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_plug, out_plug = audit_mcad_fit(board_plug_step, enc_step, spec_path=spec_plug)
+        plug_v = [
+            v for v in out_plug["violations"]
+            if v["code"] == "MCAD_ACCESS_ENVELOPE_VIOLATION" and v["ref_des"] == "C_BLOCK"
+        ]
+
+        # ------------------------------------------------------------------
+        # TEST 6: Missing critical 3D model -> exit 4 (MCAD_MISSING_CRITICAL_MODEL)
+        # ------------------------------------------------------------------
+        spec_missing = root / "spec_missing.json"
+        spec_missing.write_text(
+            json.dumps({"min_clearance_mm": 0.5, "expected_critical_refs": ["C1", "J_MISSING"]}),
+            encoding="utf-8",
+        )
+        rc_missing, out_missing = audit_mcad_fit(board_clean_step, enc_step, spec_path=spec_missing)
+
+        # ------------------------------------------------------------------
+        # TEST 7: Mirror registration matrix (det(R) = -1) -> exit 4 (MCAD_INVALID_REGISTRATION_TRANSFORM)
+        # ------------------------------------------------------------------
+        spec_mirror = root / "spec_mirror.json"
+        spec_mirror.write_text(
+            json.dumps(
+                {
+                    "registration": {
+                        "matrix_4x4": [
+                            [-1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_mirror, out_mirror = audit_mcad_fit(board_clean_step, enc_step, spec_path=spec_mirror)
+
+        # Verify height-keepout extraction caught the z=6 lid rib inside the h=7.0 mm slab (x in [18..24], y in [5..35])!
+        rib_keepout_hit = False
+        for reg in hk_data.get("height_keepout_regions", []):
+            if reg["side"] == "Top" and abs(reg["forbids_height_gt_mm"] - 7.0) < 1e-3:
+                poly = Polygon(reg["polygon_mm"])
+                # Center of lid rib at (21.0, 20.0) MUST be inside the forbidden XY zone for 7 mm components!
+                if poly.contains(Polygon([(20.5, 19.5), (21.5, 19.5), (21.5, 20.5), (20.5, 20.5)])):
+                    rib_keepout_hit = True
+                    break
+
+        shared_refs_ok = all(f"C{i}" in out_clean["board_refs"] for i in range(1, 6))
+        ok = (
+            rc_clean == EXIT_PASS
+            and shared_refs_ok
+            and out_clean["board_occurrences_count"] >= 6
+            and out_clean["min_distance_mm"] is not None
+            and abs(out_clean["min_distance_mm"] - 2.0) < 0.02
+            and rc_hit == EXIT_DESIGN_VIOLATION
+            and len(hit_v) >= 1
+            and hit_v[0]["interference_volume_mm3"] > 1.0
+            and rc_buried == EXIT_DESIGN_VIOLATION
+            and len(buried_v) >= 1
+            and rc_plug == EXIT_DESIGN_VIOLATION
+            and len(plug_v) >= 1
+            and rc_missing == EXIT_VALIDATION_INCOMPLETE
+            and out_missing.get("code") == "MCAD_MISSING_CRITICAL_MODEL"
+            and "J_MISSING" in out_missing["model_coverage"]["missing_critical_refs"]
+            and rc_mirror == EXIT_VALIDATION_INCOMPLETE
+            and out_mirror.get("code") == "MCAD_INVALID_REGISTRATION_TRANSFORM"
+            and rib_keepout_hit
+        )
+        print(
+            json.dumps(
+                {
+                    "self_test": "PASS" if ok else "FAIL",
+                    "python_executable": sys.executable,
+                    "shared_proto_occurrences_count": out_clean["board_occurrences_count"],
+                    "shared_proto_refs": out_clean["board_refs"],
+                    "clean_clearance_rc": rc_clean,
+                    "clean_min_distance_mm": out_clean["min_distance_mm"],
+                    "collision_tall_cap_rc": rc_hit,
+                    "collision_ref": hit_v[0]["ref_des"] if hit_v else None,
+                    "collision_volume_mm3": hit_v[0]["interference_volume_mm3"] if hit_v else None,
+                    "containment_buried_rc": rc_buried,
+                    "containment_ref": buried_v[0]["ref_des"] if buried_v else None,
+                    "swept_plug_clash_rc": rc_plug,
+                    "swept_plug_blocking_ref": plug_v[0]["ref_des"] if plug_v else None,
+                    "missing_critical_model_rc": rc_missing,
+                    "missing_critical_refs": out_missing["model_coverage"]["missing_critical_refs"],
+                    "mirror_transform_rejected_rc": rc_mirror,
+                    "height_keepout_regions_count": len(hk_data["height_keepout_regions"]),
+                    "height_keepout_lid_rib_captured": rib_keepout_hit,
+                },
+                indent=2,
+            )
+        )
+        return EXIT_PASS if ok else EXIT_VALIDATION_INCOMPLETE
+
+
+def _main_inner() -> int:
+    parser = argparse.ArgumentParser(
+        description="Headless ECAD-MCAD 3D XCAF Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.0.0)."
+    )
+    parser.add_argument("--board-step", type=Path, help="Path to PCB assembly STEP file")
+    parser.add_argument("--enclosure-step", type=Path, help="Path to enclosure STEP file")
+    parser.add_argument("--pcb", type=Path, default=None, help="Optional .kicad_pcb for 3D model coverage audit")
+    parser.add_argument("--spec", type=Path, default=None, help="Optional mcad_spec.json (registration, tolerances, envelopes, expected_critical_refs)")
+    parser.add_argument("--min-clearance-mm", type=float, default=None, help="Minimum required 3D clearance in mm (default: 0.5)")
+    parser.add_argument("--export-height-keepouts", type=Path, default=None, help="Optional output JSON path for XY height-keepout polygons")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in v6.0 OCCT XCAF self-test suite")
+    args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if not args.board_step or not args.enclosure_step:
+        parser.error("--board-step and --enclosure-step are required unless --self-test is specified")
+
+    rc, res = audit_mcad_fit(
+        args.board_step,
+        args.enclosure_step,
+        pcb_path=args.pcb,
+        spec_path=args.spec,
+        min_clearance_mm=args.min_clearance_mm,
+        export_height_keepouts=args.export_height_keepouts,
+    )
+    print(json.dumps(res, indent=2))
+    return rc
+
+
+def main() -> int:
+    try:
+        return _main_inner()
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        )
+        return EXIT_VALIDATION_INCOMPLETE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

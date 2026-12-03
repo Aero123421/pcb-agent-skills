@@ -2,6 +2,29 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [6.0.0] — 2026-12-03 (Real-Copper IR, DC IR FEM, Return-Path, Paste Stencil CAM & 3D ECAD-MCAD XCAF Edition)
+
+### Added (6 New Deterministic Physics, CAM & 3D MCAD Gates — 23 Scripts Total)
+- **`pcb-verify-sim/scripts/kicad_drc_adapter.py`**:
+  - Shared KiCad 9/10 DRC capability probe, **199/499 per-category violation truncation saturation detector** (`DRC_ENUMERATION_POSSIBLY_TRUNCATED`), UUID-invariant violation diffing, and critical violation-type swap rejection (e.g. rejects replacing `track_width` with `shorting_items`), integrated into both `staged_route.py` and `sentinel_drc.py`.
+- **`pcb-verify-sim/scripts/em_geometry_ir.py`**:
+  - Canonical KiCad 9/10 real-copper geometry & port IR extractor: per-layer polygon & connected-component builder (correct multi-layer zone layer scoping), blind/buried/through via span contact graphs, stackup provenance & Z-coordinates, and exact Gerber flash-hole / obround / arc primitive conversion.
+- **`pcb-route/scripts/return_path_gate.py`**:
+  - Real-copper connected-component return-path continuity gate verifying high-speed/clock/diff traces against exact split reference planes (`RETURN_PLANE_SPLIT_CROSSING`), adjacent reference-plane presence (`MISSING_ADJACENT_REFERENCE`), dual-component layer-spanning stitch vias (`RETURN_STITCH_VIA_DISCONNECTED`, rejecting blind/floating stitch vias), and explicit cross-net decoupling-capacitor return bridges.
+- **`pcb-verify-sim/scripts/dc_ir_gate.py`**:
+  - Real-copper multi-layer 2D FEM sheet-resistance + hollow via-barrel DC IR-drop & current-density gate (`DC_IR_DROP_EXCEEDED`, `DC_IR_VIA_OVERCURRENT`, `DC_IR_OPEN_PATH`) with KCL and power-balance verification (`< 2%` sheet R and `< 3%` hollow via barrel R vs analytical solutions).
+- **`pcb-verify-sim/scripts/stencil_gate.py` + `fab_geometry_gate.py` v6.0**:
+  - Exact paste-Gerber stencil CAM gate checking Area Ratio (`>= 0.66`), Aspect Ratio (`>= 1.5`), aperture-to-aperture web (`>= 0.12 mm`), QFN windowpane arrays, and step-stencil thickness regions & keepout clearances (`STENCIL_AREA_RATIO_LOW`, `STENCIL_ASPECT_RATIO_LOW`, `STENCIL_WEB_TOO_NARROW`, `STENCIL_STEP_KEEPOUT_VIOLATION`), plus exact Gerber primitive expansion with fail-closed `UNCONVERTED_GERBER_PRIMITIVES` and `--check-stencil` delegation in `fab_geometry_gate.py`.
+- **`pcb-floorplan/scripts/mcad_fit_gate.py`**:
+  - Headless OpenCASCADE (`OCP`) XCAF 3D ECAD-MCAD enclosure fit gate with transparent `pcb-python` → `mcad-python` auto-re-exec: preserves per-occurrence RefDes on shared STEP prototypes, detects exact 3D collision (`MCAD_COLLISION`), full containment (`MCAD_CONTAINMENT`), minimum clearance breaches (`MCAD_CLEARANCE_VIOLATION`), swept connector/plug access clashes (`MCAD_ACCESS_ENVELOPE_VIOLATION`), missing critical 3D models (`exit 4`), and exports lid/rib XY height-keepouts (`--export-height-keepouts`) for `unsat_check.py`.
+
+### Changed (17-Stage Unified Harness, Quarantine Sync, Toolchain Matrix & 33-Case Eval Suite)
+- **`verify.sh` (17 stages)**: Wired `--return-path-spec`, `--dc-ir-spec`, `--stencil-thickness-mm` / `--stencil-spec`, and `--mcad-enclosure` / `--mcad-board-step` / `--mcad-spec` (with optional KiCad STEP auto-export via `--subst-models --user-origin 0x0mm --no-extra-pad-thickness`) into the unified fail-closed aggregator (`5 > 1 > 4 > 3 > 6 > 0`).
+- **`staged_route.py`, `sentinel_drc.py`, `emc_si_gate.py`, `em_eye_gate.py`**: Upgraded to `kicad_drc_adapter` saturation/swap guards, per-layer filled-zone scoping fix in `emc_si_gate.py`, and hardened multi-engine checks in `em_eye_gate.py`.
+- **`quarantine_review.py`**: Added all v6.0 hard violation IDs (`RETURN_*`, `MISSING_ADJACENT_REFERENCE`, `DC_IR_*`, `STENCIL_*`, `MCAD_*`, `DRC_ENUMERATION_POSSIBLY_TRUNCATED`, `UNCONVERTED_GERBER_PRIMITIVES`) to `NON_WAIVABLE_HARD_RULES` alongside the strict heuristic-only allowlist.
+- **`scripts/check_toolchain.sh` & `requirements.txt`**: Added `scikit-fem` (`skfem`) and `mcad-python` (`OCP` XCAF) probing plus 5 new v6.0 `stage_capabilities` (`verify_em_geometry_ir`, `route_return_path_gate`, `verify_dc_ir_gate`, `verify_stencil_gate`, `floorplan_mcad_fit_gate`).
+- **Docs & Evals**: Updated `SKILL.md` files (all frontmatter descriptions `<= 1024` chars), `README.md`, and expanded `evals/run_skill_eval.py` to **33 self-contained live-solver & anti-reward-hacking regression cases**.
+
 ## [5.1.0] — 2026-12-02 (7-Auditor Hardening, Physical Accuracy & Anti-Tamper Release)
 
 ### Fixed (Cross-Cutting Reliability & Anti-Reward-Hacking Hardening)

@@ -1,9 +1,9 @@
 ---
 name: pcb-floorplan
-description: "Neuro-symbolic KiCad PCB floorplanning, placement, DFM, and silkscreen automation (v5): OR-Tools CP-SAT feasibility, pose export (--export-poses), atomic PCB apply (--apply-pcb), and pre-routing cutline channel capacity gate (unsat_check.py); 2D Neumann Green's thermal surrogate (--layers 2|4|6, thermal_green2d.py); 2-axis capsule slotted-PTH & VIPPO DFM gate (placement_dfm_gate.py); rollback-safe zero-overlap silkscreen placer (silk_placer.py); and bounded kce legalize."
+description: "Neuro-symbolic KiCad PCB floorplanning, placement, DFM, 3D ECAD-MCAD fit, and silkscreen automation (v6.0): OR-Tools CP-SAT feasibility, pose export, atomic PCB apply, cutline & escape-ring capacity (unsat_check.py); 2D Neumann Green's thermal surrogate (thermal_green2d.py); 2-axis capsule slotted-PTH & VIPPO DFM gate (placement_dfm_gate.py); OCCT XCAF 3D enclosure collision/clearance/access/height-keepout gate (mcad_fit_gate.py); rollback-safe zero-overlap silkscreen placer (silk_placer.py); and bounded kce legalize."
 ---
 
-# PCB Neuro-Symbolic Floorplanning, Placement & Silkscreen (v5 — Stage 3)
+# PCB Neuro-Symbolic Floorplanning, Placement, 3D MCAD Fit & Silkscreen (v6.0 — Stage 3)
 
 ## RUN CONTRACT v5
 - **Declarative First + Zero Manual Pose Boilerplate**: Express floorplan intent and optional `routing_budget` in `intent.json`. Run `unsat_check.py --input intent.json --export-poses poses.json --apply-pcb board.kicad_pcb` to verify feasibility, check cutline routing congestion, and atomically write verified coordinates into `.kicad_pcb` with KiCad reload verification.
@@ -26,19 +26,24 @@ description: "Neuro-symbolic KiCad PCB floorplanning, placement, DFM, and silksc
      - **MLCC vs Electrolytic/Tantalum Edge Stress**: excludes electrolytic/tantalum/film caps and honors `--parts-lock parts.lock.json`; enforces MLCC `< 1.5 mm` hard (`exit 3`), `< 5.0 mm` review, and `--allowed-overhang-refs`.
      - **0402 Tombstone Symmetry**: flags asymmetric pads, wide/narrow trace imbalance, and one-sided direct thermal-sink vias within `0.65 mm`.
      - **Exact 2-Axis Capsule Slotted-PTH & Real-Disk VIPPO**: models round vias and rotated oval/slotted PTH pads accurately for BOTH annular ring (`>= 0.18 mm` 2L / `>= 0.13 mm` 4L+) and SMD pad-edge encroachment (excluding true `np_thru_hole` mechanical drills).
-4. **Zero Silkscreen-on-Pad / Body / Keepout Placer (`scripts/silk_placer.py`)**:
-   - Blocks silkscreen over solder-mask openings (`+0.20 mm`), OTHER component bodies (`*.Fab`/`*.CrtYd`), large housings (`>= 6 mm`), and keepout zones.
+4. **3D ECAD-MCAD XCAF Enclosure Fit & Height-Keepout Gate (`scripts/mcad_fit_gate.py`)**:
+   - Uses OpenCASCADE XCAF (`mcad-python` auto-re-exec from `pcb-python`) to preserve per-occurrence RefDes on shared STEP component prototypes (`C1..C5`), checking exact 3D collision (`MCAD_COLLISION`), full containment (`MCAD_CONTAINMENT`), exact minimum clearance (`MCAD_CLEARANCE_VIOLATION`), swept connector/plug insertion envelopes (`MCAD_ACCESS_ENVELOPE_VIOLATION`), and critical 3D model coverage (`exit 4`).
+   - Exports enclosure lid/rib XY height-keepouts (`--export-height-keepouts`) directly consumable by `unsat_check.py`.
+   - **KiCad STEP Export Contract**: ALWAYS export board STEP with `kicad-cli pcb export step --subst-models --user-origin 0x0mm --no-extra-pad-thickness`. **NEVER** pass `--fuse-shapes` (destroys RefDes occurrences) and **NEVER** treat `--min-distance` as a clearance guarantee!
+5. **Zero Silkscreen-on-Pad / Body / Keepout Placer (`scripts/silk_placer.py`)**:
+   - Blocks silkscreen over solder-mask openings (`+0.20 mm`), OTHER component bodies (`*.Fab`/`*.CrtYd`), large housings (`>= 6 mm`), and keepout zones (`F&B.Cu` inclusive).
    - Enforces exact `>= 0.30 mm` label-to-label gap, `>= 0.50 mm` edge inset, `>= 1.00 mm` height / `>= 0.15 mm` stroke, `0°/90°` orientation, rollback-safe `--apply` (never overwrites original PCB if post-audit fails), and zero-silk cheat guard (`exit 3`).
 
 ## Workflow Table
 
 | Step | Script / Tool | Exit Gate |
 |---|---|---|
-| 1. Feasibility & Cutline | `scripts/unsat_check.py --input intent.json --export-poses poses.json --apply-pcb board.kicad_pcb` | `0` SAT+Applied / `3` UNSAT or Cutline Overflow |
+| 1. Feasibility & Cutline | `scripts/unsat_check.py --input intent.json --export-poses poses.json --apply-pcb board.kicad_pcb` | `0` SAT+Applied / `3` UNSAT, Cutline or Escape-Ring Overflow |
 | 2. 2D Thermal | `scripts/thermal_green2d.py --input thermal_spec.json --layers 4 --strict-cooling` | `0` PASS / `3` over-temp / `4` invalid |
 | 3. Place & Legalize | `tracemaker-place --mode routable` + `kce pcb legalize --max-dist 5 --strict` | Zero overlap; STEP 3D Z-height verified |
 | 4. Physical DFM | `scripts/placement_dfm_gate.py --pcb board.kicad_pcb --sides single --parts-lock parts.lock.json` | `0` PASS (0 spacing/VIPPO/annular/edge defects) |
-| 5. Clean Silk | `scripts/silk_placer.py --pcb board.kicad_pcb --apply` | `0` PASS (0 pad/body/keepout/text collisions) |
+| 5. 3D MCAD Fit | `scripts/mcad_fit_gate.py --board-step board.step --enclosure-step enc.step --pcb board.kicad_pcb` | `0` PASS / `3` collision, containment, clearance or access clash |
+| 6. Clean Silk | `scripts/silk_placer.py --pcb board.kicad_pcb --apply` | `0` PASS (0 pad/body/keepout/text collisions) |
 
 ## Reference
 See [COMMANDS.md](references/COMMANDS.md) for runnable `intent.json`/`routing_budget`/`thermal_spec.json` schemas, package-pair spacing matrix, THT/fiducial DFM rules, and 3 generic architecture archetypes.

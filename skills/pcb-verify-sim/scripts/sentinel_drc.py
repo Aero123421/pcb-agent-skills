@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -40,6 +41,21 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
+
+def _load_kicad_drc_adapter() -> Any:
+    """Resolve sibling `kicad_drc_adapter.py` with clean fallback."""
+    adapter_path = Path(__file__).resolve().parent / "kicad_drc_adapter.py"
+    if adapter_path.is_file():
+        spec = importlib.util.spec_from_file_location("kicad_drc_adapter", str(adapter_path))
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
+
+_DRC_ADAPTER = _load_kicad_drc_adapter()
 
 
 EXIT_PASS = 0
@@ -784,6 +800,23 @@ def _run_kicad_drc(
     schematic_parity: bool = True,
     timeout_s: int = DEFAULT_DRC_TIMEOUT_S,
 ) -> tuple[bool, dict[str, Any] | None, str, str]:
+    if _DRC_ADAPTER is not None:
+        ad_res = _DRC_ADAPTER.run_drc_with_refill(
+            kicad_cli,
+            work_dir / pcb_filename,
+            work_dir / out_filename,
+            refill_zones=True,
+            save_board=False,
+            schematic_parity=schematic_parity,
+            severity_all=True,
+            cwd=work_dir,
+            timeout_s=timeout_s,
+            accepted_returncodes=(0,),
+        )
+        if not ad_res.get("ok") or ad_res.get("drc_data") is None:
+            return False, None, str(ad_res.get("stdout") or ""), str(ad_res.get("error") or ad_res.get("stderr") or "")
+        return True, ad_res["drc_data"], str(ad_res.get("stdout") or ""), str(ad_res.get("stderr") or "")
+
     cmd = [
         kicad_cli,
         "pcb",
@@ -1345,6 +1378,33 @@ def run_sentinel_drc(
         et = str(e.get("type") or "unknown")
         errors_by_type[et] = errors_by_type.get(et, 0) + 1
 
+    # KiCad 199/499 DRC saturation guard (never claim complete enumeration when capped!)
+    if _DRC_ADAPTER is not None:
+        raw_trunc = _DRC_ADAPTER.analyze_drc_report(real_json)
+        drc_truncation: dict[str, Any] = {
+            "possibly_truncated": bool(raw_trunc["possibly_truncated"]),
+            "enumeration_complete": not bool(raw_trunc["possibly_truncated"]),
+            "capped_types": list(raw_trunc["capped_types"]),
+            "blocking_capped_types": list(raw_trunc["blocking_capped_types"]),
+            "capped_entries": list(raw_trunc["capped_entries"]),
+            "coverage": "possibly_truncated" if raw_trunc["possibly_truncated"] else "complete",
+        }
+    else:
+        drc_truncation = {
+            "possibly_truncated": False,
+            "enumeration_complete": True,
+            "capped_types": [],
+            "blocking_capped_types": [],
+            "capped_entries": [],
+            "coverage": "complete",
+        }
+
+    if drc_truncation["possibly_truncated"]:
+        oracle_warnings.append(
+            f"DRC_ENUMERATION_POSSIBLY_TRUNCATED: KiCad per-code error cap reached for "
+            f"{drc_truncation['capped_types']} (observed counts are lower bounds only; enumeration is incomplete)."
+        )
+
     failed_design = (
         len(active_errors) > 0
         or len(active_unconnected) > 0
@@ -1352,6 +1412,46 @@ def run_sentinel_drc(
         or len(pad_mismatches) > 0
         or (fail_on_warning and len(active_warnings) > 0)
     )
+    if not failed_design and drc_truncation["possibly_truncated"]:
+        # Fail closed: saturated warnings/exclusions could hide blocking errors beyond KiCad's cap!
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "DRC_ENUMERATION_POSSIBLY_TRUNCATED",
+            "mode": effective_mode,
+            "kicad_cli": kicad_cli,
+            "pcb": str(pcb_path),
+            "input_sha256": sha256_file(pcb_path),
+            "sentinel_fired": True,
+            "parity_checked": require_parity,
+            "oracle_checked": oracle_checked,
+            "oracle_verified": False,
+            "local_checks_passed": False,
+            "release_ready": False,
+            "oracle_path": str(oracle_path) if oracle_path else None,
+            "drc_truncation": drc_truncation,
+            "warnings": oracle_warnings,
+            "error": (
+                f"KiCad DRC report hit error-code cap for {drc_truncation['capped_types']}; "
+                "cannot prove 0 hidden blocking violations (refusing incomplete PASS)."
+            ),
+            "summary": {
+                "errors": len(active_errors),
+                "warnings": len(active_warnings),
+                "unconnected_items": len(active_unconnected),
+                "schematic_parity_errors": len(active_parity_errors),
+                "schematic_parity_total": len(parity),
+                "pad_net_mismatches": len(pad_mismatches),
+                "pads_checked": int(pad_crosscheck.get("pads_checked", 0)),
+                "matched_pins": int(pad_crosscheck.get("matched_pins", 0)),
+                "unmatched_xml_pins": int(pad_crosscheck.get("unmatched_xml_pins", 0)),
+                "exclusions": exclusions_count,
+            },
+            "errors_by_type": errors_by_type,
+            "warnings_by_type": warnings_by_type,
+            "sample_errors": [],
+            "pad_net_mismatches_sample": pad_mismatches[:10],
+        }
+
     rc = EXIT_DESIGN_VIOLATION if failed_design else EXIT_PASS
     local_passed = not failed_design
     oracle_verified = oracle_checked and local_passed
@@ -1370,6 +1470,7 @@ def run_sentinel_drc(
         "local_checks_passed": local_passed,
         "release_ready": release_ready,
         "oracle_path": str(oracle_path) if oracle_path else None,
+        "drc_truncation": drc_truncation,
         "warnings": oracle_warnings,
         "summary": {
             "errors": len(active_errors),
@@ -1466,6 +1567,9 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: pcb drc [--output FILE] [--format FORMAT] [--severity-all] [--schematic-parity] [--refill-zones] [--save-board] INPUT")
+    sys.exit(0)
 out_path = Path(args[args.index("--output") + 1])
 mode = os.environ.get("MOCK_DRC_MODE", "pass")
 if args[0] == "sch":
@@ -1502,6 +1606,16 @@ elif mode == "silent_parity_skip":
     sys.stderr.write("Failed to fetch schematic netlist for parity tests.\\n")
 elif mode == "excluded_hack":
     violations.append({"type": "clearance", "severity": "error", "description": "Excluded violation", "excluded": True})
+elif mode == "saturated_errors_199":
+    violations.extend(
+        {"type": "courtyards_overlap", "severity": "error", "description": f"Courtyards overlap {i}", "excluded": False}
+        for i in range(199)
+    )
+elif mode == "saturated_warnings_199":
+    violations.extend(
+        {"type": "courtyards_overlap", "severity": "warning", "description": f"Courtyards overlap warning {i}", "excluded": False}
+        for i in range(199)
+    )
 
 out_path.write_text(json.dumps({"violations": violations, "unconnected_items": unconnected, "schematic_parity": parity}), encoding="utf-8")
 sys.exit(0)
@@ -1686,6 +1800,64 @@ sys.exit(0)
             and "erc_exclusions_exceeded" in erc_t_kinds
         )
         pro.write_text(pro_erc_orig, encoding="utf-8")
+
+        # 20. Blocking DRC saturation (199 courtyards_overlap errors) -> exit 3 + drc_truncation flagged!
+        os.environ["MOCK_DRC_MODE"] = "saturated_errors_199"
+        rc_sat_e, out_sat_e = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        tr_e = out_sat_e.get("drc_truncation") or {}
+        results["drc_saturation_199_errors_flagged"] = (
+            rc_sat_e == EXIT_DESIGN_VIOLATION
+            and tr_e.get("possibly_truncated") is True
+            and tr_e.get("enumeration_complete") is False
+            and "courtyards_overlap" in (tr_e.get("capped_types") or [])
+            and "courtyards_overlap" in (tr_e.get("blocking_capped_types") or [])
+        )
+
+        # 21. Warning-only 199 saturation (0 visible errors, yet capped!) -> exit 4 VALIDATION_INCOMPLETE (NEVER exit 0 PASS!)
+        os.environ["MOCK_DRC_MODE"] = "saturated_warnings_199"
+        rc_sat_w, out_sat_w = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        tr_w = out_sat_w.get("drc_truncation") or {}
+        results["drc_saturation_199_warnings_refuses_pass_exit4"] = (
+            rc_sat_w == EXIT_VALIDATION_INCOMPLETE
+            and out_sat_w.get("reason") == "DRC_ENUMERATION_POSSIBLY_TRUNCATED"
+            and out_sat_w.get("release_ready") is False
+            and tr_w.get("possibly_truncated") is True
+            and tr_w.get("enumeration_complete") is False
+        )
+
+        # 22. KiCad 9 CLI without --refill-zones: sentinel_drc MUST omit --refill-zones and still PASS!
+        mock_k9_cli = root / "mock_kicad9_cli.py"
+        mock_k9_cli.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: pcb drc [--output FILE] [--format FORMAT] [--severity-all] [--schematic-parity] INPUT")
+    sys.exit(0)
+assert "--refill-zones" not in args, f"KiCad 9 CLI must NOT receive --refill-zones: {args}"
+out_path = Path(args[args.index("--output") + 1])
+if args[0] == "sch":
+    out_path.write_text('<export><nets><net name="VDD"><node ref="R1" pin="1"/></net><net name="GND"><node ref="R1" pin="2"/></net></nets></export>', encoding="utf-8")
+    sys.exit(0)
+pcb_path = Path(args[-1])
+dru_path = pcb_path.with_suffix(".kicad_dru")
+dru_text = dru_path.read_text(encoding="utf-8") if dru_path.is_file() else ""
+violations = []
+if "__sentinel_dru_track_width_check__" in dru_text:
+    violations.append({"type": "track_width", "severity": "error", "description": "sentinel __sentinel_dru_track_width_check__", "excluded": False})
+out_path.write_text(json.dumps({"violations": violations, "unconnected_items": [], "schematic_parity": []}), encoding="utf-8")
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        mock_k9_cli.chmod(0o755)
+        os.environ["MOCK_DRC_MODE"] = "pass"
+        rc_k9, out_k9 = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_k9_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["kicad9_cli_no_refill_zones_compat"] = (
+            rc_k9 == EXIT_PASS
+            and (out_k9.get("drc_truncation") or {}).get("enumeration_complete") is True
+        )
 
         all_ok = all(results.values())
         print(json.dumps({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, indent=2))
