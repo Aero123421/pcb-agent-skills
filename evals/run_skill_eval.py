@@ -7,8 +7,11 @@ per-case exception isolation and NEVER counts skipped/missing checks as `PASS`.
 
 Covers all OSS release blockers, real-copper physics gates, OCCT 3D MCAD, stencil CAM,
 v6.1.1 negative fail-closed guards, v6.2.0/v6.2.1 anti-cheat / relaxation / physics / verify
-regressions, and Phase 7A (`v7.0.0-alpha`) MIT core, `pcbx` dispatcher, datasheet L1-L6/fetch,
-multi-net DC-IR min-cut, parts_lock P0 hardware checks, and silkscreen Region medial-axis gates.
+regressions, Phase 7A (`v7.0.0-alpha`) MIT core, `pcbx` dispatcher, datasheet L1-L6/fetch,
+multi-net DC-IR min-cut, parts_lock P0 hardware checks, silkscreen Region medial-axis gates,
+and Phase 7B atomic transaction mirror, 3-stage CP-SAT/CEGAR/LNS placement, routing layer/flock
+contracts, coupled diff-pair chains + trombone + auto-lock, 2oz staggered fanout + via-bank,
+pure-MIT copper cleaner + polylabel stitcher, and global CP-SAT silkscreen placement.
 Exits 0 iff 100% of cases are `PASS` (0 FAIL, 0 NOT_RUN, 0 ERROR).
 """
 
@@ -381,6 +384,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     s_mcad = skills_root / "pcb-floorplan" / "scripts" / "mcad_fit_gate.py"
     s_silk = skills_root / "pcb-floorplan" / "scripts" / "silk_placer.py"
     s_route = skills_root / "pcb-route" / "scripts" / "staged_route.py"
+    s_route_algos = skills_root / "pcb-route" / "scripts" / "route_algorithms.py"
     s_ret = skills_root / "pcb-route" / "scripts" / "return_path_gate.py"
     s_emc = skills_root / "pcb-route" / "scripts" / "emc_si_gate.py"
     s_drc_adp = skills_root / "pcb-verify-sim" / "scripts" / "kicad_drc_adapter.py"
@@ -5047,6 +5051,1886 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             },
         )
     run_isolated("56_v7a_fab_geometry_real_height_and_region_medial_axis", c56)
+
+    # 57. Phase 7B transaction engine: core/pcbkit/transaction.py --self-test + pure-stdlib MIT AST check
+    #     + direct BoardTransaction clean promotion, .kicad_pro tamper (exit 5), concurrent edit (exit 4),
+    #     and reload failure rollback (exit 4)
+    def c57():
+        t0 = time.monotonic()
+        s_tx = pcbkit_dir / "transaction.py"
+        rc_st, out_st, _, _ = _run([py, str(s_tx), "--self-test"])
+        j_st = json.loads(out_st) if out_st.strip().startswith("{") else {}
+        st_cases = j_st.get("cases") or {}
+        st_ok = (
+            rc_st == 0
+            and j_st.get("self_test") == "PASS"
+            and all(bool(st_cases.get(k)) for k in (
+                "clean_promotion",
+                "tamper_pro_rejected_exit_5",
+                "tamper_dru_rejected_exit_5",
+                "tamper_sch_rejected_exit_5",
+                "concurrent_edit_rejected_exit_4",
+                "reload_fail_rollback_exit_4",
+                "mid_reload_tamper_rejected_exit_5",
+                "frozen_candidate_bytes_verified_and_promoted",
+            ))
+        )
+
+        # Pure-stdlib MIT AST check on transaction.py (plus negative AST guard)
+        stdlib_allowed = set(getattr(sys, "stdlib_module_names", set())) | {"__future__"}
+
+        def _non_stdlib_imports(src: str) -> list[str]:
+            tree = ast.parse(src)
+            bad: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top not in stdlib_allowed:
+                            bad.append(top)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    if top not in stdlib_allowed:
+                        bad.append(top)
+            return bad
+
+        tx_src = s_tx.read_text(encoding="utf-8")
+        non_stdlib_hits = _non_stdlib_imports(tx_src)
+        neg_ast_hits = _non_stdlib_imports(
+            "def _bad():\n    import pcbnew\n    from shapely.geometry import Polygon\n"
+        )
+        ast_ok = (
+            len(non_stdlib_hits) == 0
+            and not FORBIDDEN_HOST_PATH_PATTERN.search(tx_src)
+            and not FORBIDDEN_OVERFIT_PATTERN.search(tx_src)
+            and set(neg_ast_hits) == {"pcbnew", "shapely"}
+        )
+
+        # Direct BoardTransaction verification: clean promote, .kicad_pro tamper (exit 5),
+        # concurrent edit (exit 4), and reload failure rollback (exit 4)
+        harness = (
+            "import hashlib, json, stat, sys, tempfile\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(core_dir)!r})\n"
+            "from pcbkit.transaction import BoardTransaction\n"
+            "def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()\n"
+            "def mkproj(d):\n"
+            "    d.mkdir(parents=True, exist_ok=True)\n"
+            "    pcb = d / 'gen.kicad_pcb'\n"
+            "    pro = d / 'gen.kicad_pro'\n"
+            "    dru = d / 'gen.kicad_dru'\n"
+            "    sub_sch = d / 'sheets' / 'sub.kicad_sch'\n"
+            "    sub_sch.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    pcb.write_text('(kicad_pcb (version 20241229) (general (thickness 1.6)))\\n', encoding='utf-8')\n"
+            "    pro.write_text(json.dumps({'board': {'design_settings': {'rules': {'min_clearance': 0.15}}}}), encoding='utf-8')\n"
+            "    dru.write_text('(version 1)\\n(rule \"base\" (constraint clearance (min 0.15mm)))\\n', encoding='utf-8')\n"
+            "    (d / 'gen.kicad_sch').write_text('(kicad_sch (version 20231120))\\n', encoding='utf-8')\n"
+            "    sub_sch.write_text('(kicad_sch (version 20231120) (title_block (title \"SUB\")))\\n', encoding='utf-8')\n"
+            "    (d / 'fp-lib-table').write_text('(fp_lib_table (version 7))\\n', encoding='utf-8')\n"
+            "    return pcb, pro, dru, sub_sch\n"
+            "out = {}\n"
+            "with tempfile.TemporaryDirectory(prefix='eval_v7b_c57_') as td:\n"
+            "    r = Path(td)\n"
+            "    # 1. Clean promotion\n"
+            "    pcb1, pro1, _, _ = mkproj(r / 'p_clean')\n"
+            "    pcb1.chmod(0o640)\n"
+            "    m0 = stat.S_IMODE(pcb1.stat().st_mode)\n"
+            "    with BoardTransaction(r / 'p_clean', pcb1) as tx:\n"
+            "        mdir = tx.mirror_dir\n"
+            "        tx.mirror_pcb_path.write_text('(kicad_pcb (version 20241229) (net 1 \"SIG_OK\"))\\n', encoding='utf-8')\n"
+            "        res_ok = tx.promote(tx.mirror_pcb_path, reload_check_fn=lambda p: 'SIG_OK' in p.read_text(encoding='utf-8'))\n"
+            "    out['clean'] = {\n"
+            "        'ok': bool(res_ok.get('promoted') is True and res_ok.get('exit_code') == 0 and res_ok.get('pro_unchanged') is True\n"
+            "                   and res_ok.get('dru_unchanged') is True and res_ok.get('sch_unchanged') is True\n"
+            "                   and res_ok.get('before_sha256') != res_ok.get('after_sha256')\n"
+            "                   and not mdir.exists() and stat.S_IMODE(pcb1.stat().st_mode) == m0),\n"
+            "        'exit_code': res_ok.get('exit_code'),\n"
+            "    }\n"
+            "    # 2. .kicad_pro tamper -> exit 5\n"
+            "    pcb2, pro2, _, _ = mkproj(r / 'p_tamper')\n"
+            "    s2 = sha(pcb2)\n"
+            "    with BoardTransaction(r / 'p_tamper', pcb2) as tx:\n"
+            "        tx.mirror_pcb_path.write_text('(kicad_pcb (version 20241229) (net 1 \"NEW\"))\\n', encoding='utf-8')\n"
+            "        pro2.write_text('{\"tampered\": true}', encoding='utf-8')\n"
+            "        res_t = tx.promote(tx.mirror_pcb_path)\n"
+            "    out['tamper_pro'] = {\n"
+            "        'ok': bool(res_t.get('promoted') is False and res_t.get('exit_code') == 5 and res_t.get('code') == 'UNSOUND_TAMPER'\n"
+            "                   and res_t.get('pro_unchanged') is False and sha(pcb2) == s2),\n"
+            "        'exit_code': res_t.get('exit_code'),\n"
+            "    }\n"
+            "    # 3. Hierarchical .kicad_sch tamper -> exit 5\n"
+            "    pcb2s, _, _, sub_sch2 = mkproj(r / 'p_tamper_sch')\n"
+            "    s2s = sha(pcb2s)\n"
+            "    with BoardTransaction(r / 'p_tamper_sch', pcb2s) as tx:\n"
+            "        tx.mirror_pcb_path.write_text('(kicad_pcb (version 20241229) (net 1 \"NEW\"))\\n', encoding='utf-8')\n"
+            "        sub_sch2.write_text('(kicad_sch (version 20231120) (title_block (title \"TAMPERED\")))\\n', encoding='utf-8')\n"
+            "        res_ts = tx.promote(tx.mirror_pcb_path)\n"
+            "    out['tamper_sch'] = {\n"
+            "        'ok': bool(res_ts.get('promoted') is False and res_ts.get('exit_code') == 5 and res_ts.get('code') == 'UNSOUND_TAMPER'\n"
+            "                   and res_ts.get('sch_unchanged') is False and sha(pcb2s) == s2s),\n"
+            "        'exit_code': res_ts.get('exit_code'),\n"
+            "    }\n"
+            "    # 4. Concurrent edit -> exit 4\n"
+            "    pcb3, _, _, _ = mkproj(r / 'p_conc')\n"
+            "    with BoardTransaction(r / 'p_conc', pcb3) as tx:\n"
+            "        tx.mirror_pcb_path.write_text('(kicad_pcb (version 20241229) (net 1 \"WORKER\"))\\n', encoding='utf-8')\n"
+            "        pcb3.write_text('(kicad_pcb (version 20241229) (net 99 \"CONCURRENT\"))\\n', encoding='utf-8')\n"
+            "        ext_s3 = sha(pcb3)\n"
+            "        res_c = tx.promote(tx.mirror_pcb_path)\n"
+            "    out['concurrent'] = {\n"
+            "        'ok': bool(res_c.get('promoted') is False and res_c.get('exit_code') == 4 and res_c.get('code') == 'CONCURRENT_EDIT_CONFLICT'\n"
+            "                   and sha(pcb3) == ext_s3),\n"
+            "        'exit_code': res_c.get('exit_code'),\n"
+            "    }\n"
+            "    # 5. Reload failure rollback -> exit 4\n"
+            "    pcb4, _, _, _ = mkproj(r / 'p_reload')\n"
+            "    s4 = sha(pcb4)\n"
+            "    with BoardTransaction(r / 'p_reload', pcb4) as tx:\n"
+            "        tx.mirror_pcb_path.write_text('(kicad_pcb (broken))\\n', encoding='utf-8')\n"
+            "        res_r1 = tx.promote(tx.mirror_pcb_path, reload_check_fn=lambda _p: False)\n"
+            "        res_r2 = tx.promote(tx.mirror_pcb_path, reload_check_fn=lambda _p: (_ for _ in ()).throw(RuntimeError('reload fail')))\n"
+            "    out['reload_rollback'] = {\n"
+            "        'ok': bool(res_r1.get('promoted') is False and res_r1.get('exit_code') == 4 and res_r1.get('rolled_back') is True\n"
+            "                   and res_r2.get('promoted') is False and res_r2.get('exit_code') == 4 and sha(pcb4) == s4),\n"
+            "        'exit_codes': [res_r1.get('exit_code'), res_r2.get('exit_code')],\n"
+            "    }\n"
+            "    # 6. Frozen-bytes verification (candidate mutated during reload must NOT contaminate promoted PCB)\n"
+            "    pcb5, _, _, _ = mkproj(r / 'p_frozen')\n"
+            "    seen = []\n"
+            "    with BoardTransaction(r / 'p_frozen', pcb5) as tx:\n"
+            "        v1 = '(kicad_pcb (version 20241229) (net 1 \"FROZEN_V1\"))\\n'\n"
+            "        v2 = '(kicad_pcb (version 20241229) (net 2 \"MUTATED_V2\"))\\n'\n"
+            "        tx.mirror_pcb_path.write_text(v1, encoding='utf-8')\n"
+            "        def _chk(fp):\n"
+            "            tx.mirror_pcb_path.write_text(v2, encoding='utf-8')\n"
+            "            seen.append((str(fp), fp.read_bytes()))\n"
+            "            return True\n"
+            "        res_f = tx.promote(tx.mirror_pcb_path, reload_check_fn=_chk)\n"
+            "        mp = str(tx.mirror_pcb_path)\n"
+            "    out['frozen_bytes'] = {\n"
+            "        'ok': bool(res_f.get('promoted') is True and res_f.get('exit_code') == 0 and len(seen) == 1\n"
+            "                   and seen[0][0] != mp and seen[0][1] == v1.encode('utf-8') and pcb5.read_bytes() == v1.encode('utf-8')),\n"
+            "        'exit_code': res_f.get('exit_code'),\n"
+            "    }\n"
+            "print(json.dumps(out))\n"
+        )
+        rc_h, out_h, _, _ = _run([py, "-c", harness])
+        j_h = json.loads(out_h) if out_h.strip().startswith("{") else {}
+        direct_ok = (
+            rc_h == 0
+            and all(
+                bool((j_h.get(k) or {}).get("ok"))
+                for k in ("clean", "tamper_pro", "tamper_sch", "concurrent", "reload_rollback", "frozen_bytes")
+            )
+        )
+
+        ok = st_ok and ast_ok and direct_ok
+        return _case(
+            "57_v7b_transaction_mirror_tamper_concurrent_and_rollback",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "self_test_rc": rc_st,
+                "self_test_ok": st_ok,
+                "ast_pure_stdlib_ok": ast_ok,
+                "non_stdlib_imports": non_stdlib_hits,
+                "direct_harness_rc": rc_h,
+                "direct_results": j_h,
+            },
+        )
+    run_isolated("57_v7b_transaction_mirror_tamper_concurrent_and_rollback", c57)
+
+    # 58. Phase 7B placement: pcbx place solve --from-pcb --mode legalize on overlapping asymmetric
+    #     footprints within displacement cap (exit 0 vs tight cap exit 3) AND CEGAR circular mounting
+    #     hole SAT (corner outside circle, inside bounding square) + lazy cut legalization vs true overlap UNSAT (exit 3)
+    def c58():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v7b_c58_") as td:
+            tmp = Path(td)
+            # Synthetic PCB with asymmetric overlapping courtyards:
+            # U1 fixed at (15,15) with courtyard [-1.0..5.0, -2.0..2.0] -> world x=[14..20], y=[13..17]
+            # R1 free at (18.5,15) with courtyard [-1.5..1.5, -1.0..1.0] -> overlaps U1!
+            asym_pcb = tmp / "asym_overlap.kicad_pcb"
+            asym_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (net 0 "") (net 1 "SIG_NET")\n'
+                '  (gr_rect (start 0 0) (end 45 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Pkg:AsymIC" (layer "F.Cu") (at 15.0 15.0 0) (locked)\n'
+                '    (property "Reference" "U1")\n'
+                '    (fp_rect (start -1.0 -2.0) (end 5.0 2.0) (layer "F.CrtYd"))\n'
+                '    (pad "1" smd rect (at 4.5 0.0) (size 0.6 0.6) (layers "F.Cu") (net 1 "SIG_NET"))\n'
+                '  )\n'
+                '  (footprint "Pkg:Res" (layer "F.Cu") (at 18.5 15.0 0)\n'
+                '    (property "Reference" "R1")\n'
+                '    (fp_rect (start -1.5 -1.0) (end 1.5 1.0) (layer "F.CrtYd"))\n'
+                '    (pad "1" smd rect (at -1.0 0.0) (size 0.5 0.5) (layers "F.Cu") (net 1 "SIG_NET"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+
+            # Positive 1: pcbx place solve --from-pcb --mode legalize within 6.0 mm cap -> exit 0
+            rc_leg, out_leg, err_leg, _ = _run(
+                [
+                    py, str(pcbx_bin), "place", "solve",
+                    "--from-pcb", str(asym_pcb), "--mode", "legalize",
+                    "--max-displacement-mm", "6.0", "--time-budget-s", "8.0",
+                ],
+                env=pcbx_env,
+            )
+            j_leg, sent_leg = _parse_pcbx_output(out_leg, err_leg)
+            poses_leg = j_leg.get("poses") or {}
+            leg_disjoint = False
+            if rc_leg == 0 and "U1" in poses_leg and "R1" in poses_leg:
+                u1_p, r1_p = poses_leg["U1"], poses_leg["R1"]
+                u1_box = (u1_p["x_mm"] - 1.0, u1_p["y_mm"] - 2.0, u1_p["x_mm"] + 5.0, u1_p["y_mm"] + 2.0)
+                rot_r1 = int(round(float(r1_p.get("rotation_deg", 0.0)))) % 180
+                rx_half, ry_half = (1.5, 1.0) if rot_r1 == 0 else (1.0, 1.5)
+                r1_box = (r1_p["x_mm"] - rx_half, r1_p["y_mm"] - ry_half, r1_p["x_mm"] + rx_half, r1_p["y_mm"] + ry_half)
+                leg_disjoint = (
+                    u1_box[2] <= r1_box[0] + 1e-4 or r1_box[2] <= u1_box[0] + 1e-4
+                    or u1_box[3] <= r1_box[1] + 1e-4 or r1_box[3] <= u1_box[1] + 1e-4
+                )
+            leg_pos_ok = (
+                rc_leg == 0
+                and "PCBX_RESULT " not in out_leg
+                and isinstance(json.loads(out_leg), dict)
+                and "PCBX_RESULT verb=place-solve status=PASS exit=0" in sent_leg
+                and sent_leg in err_leg
+                and j_leg.get("solver_mode") == "legalize"
+                and float(j_leg.get("max_displacement_mm_actual", 999.0)) <= 6.01
+                and bool(j_leg.get("pcb_sha256"))
+                and leg_disjoint
+            )
+
+            # Negative 1: impossible displacement cap (0.1 mm) on overlapping footprints -> exit 3 UNSAT
+            rc_leg_bad, out_leg_bad, err_leg_bad, _ = _run(
+                [
+                    py, str(pcbx_bin), "place", "solve",
+                    "--from-pcb", str(asym_pcb), "--mode", "legalize",
+                    "--max-displacement-mm", "0.1", "--time-budget-s", "6.0",
+                ],
+                env=pcbx_env,
+            )
+            _, sent_leg_bad = _parse_pcbx_output(out_leg_bad, err_leg_bad)
+            leg_neg_ok = rc_leg_bad == 3 and "status=DESIGN_VIOLATION exit=3" in sent_leg_bad
+
+            # CEGAR circular mounting hole (R=2.0 mm at (10,10), bbox [8..12, 8..12]):
+            # Positive 2: fixed 2x2 passive at (12.6, 12.6) -> bbox [11.6..13.6] overlaps bounding square
+            #             by 0.4x0.4 mm, but corner distance sqrt(1.6^2 + 1.6^2) = 2.263 mm > 2.0 mm -> SAT (exit 0)!
+            sp_csat = tmp / "circ_corner_sat.json"
+            sp_csat.write_text(
+                json.dumps({
+                    "board": {"width_mm": 30.0, "height_mm": 30.0},
+                    "components": [
+                        {"ref": "H1", "width_mm": 4.0, "depth_mm": 4.0, "shape": "circle", "diameter_mm": 4.0, "fixed": True, "x_mm": 10.0, "y_mm": 10.0},
+                        {"ref": "R1", "width_mm": 2.0, "depth_mm": 2.0, "fixed": True, "x_mm": 12.6, "y_mm": 12.6},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_csat, _, err_csat, _ = _run(
+                [py, str(pcbx_bin), "place", "solve", "--input", str(sp_csat)],
+                env=pcbx_env,
+            )
+
+            # Positive 3: free 2x2 passive pulled to (12.6, 10.0) inside circle outer ring -> CEGAR injects >=1 cut & legalizes to SAT (exit 0)!
+            sp_ccut = tmp / "circ_cegar_cut.json"
+            sp_ccut.write_text(
+                json.dumps({
+                    "board": {"width_mm": 30.0, "height_mm": 30.0},
+                    "components": [
+                        {"ref": "H1", "width_mm": 4.0, "depth_mm": 4.0, "shape": "circle", "diameter_mm": 4.0, "fixed": True, "x_mm": 10.0, "y_mm": 10.0},
+                        {"ref": "R1", "width_mm": 2.0, "depth_mm": 2.0, "x_mm": 12.6, "y_mm": 10.0, "target_x_mm": 12.6, "target_y_mm": 10.0},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_ccut, out_ccut, err_ccut, _ = _run(
+                [py, str(pcbx_bin), "place", "solve", "--input", str(sp_ccut), "--mode", "legalize"],
+                env=pcbx_env,
+            )
+            j_ccut, _ = _parse_pcbx_output(out_ccut, err_ccut)
+            ccut_disjoint = False
+            if rc_ccut == 0 and "R1" in (j_ccut.get("poses") or {}):
+                pr1 = j_ccut["poses"]["R1"]
+                dx_c = max(abs(pr1["x_mm"] - 10.0) - 1.0, 0.0)
+                dy_c = max(abs(pr1["y_mm"] - 10.0) - 1.0, 0.0)
+                ccut_disjoint = math.hypot(dx_c, dy_c) >= 2.0 - 1e-3 and int(j_ccut.get("cegar_polygon_cuts", 0)) >= 1
+
+            # Negative 2: true circular overlap (fixed 2x2 passive at (12.2, 10.0), left edge 11.2 < 12.0) -> UNSAT (exit 3)
+            sp_cunsat = tmp / "circ_overlap_unsat.json"
+            sp_cunsat.write_text(
+                json.dumps({
+                    "board": {"width_mm": 30.0, "height_mm": 30.0},
+                    "components": [
+                        {"ref": "H1", "width_mm": 4.0, "depth_mm": 4.0, "shape": "circle", "diameter_mm": 4.0, "fixed": True, "x_mm": 10.0, "y_mm": 10.0},
+                        {"ref": "R1", "width_mm": 2.0, "depth_mm": 2.0, "fixed": True, "x_mm": 12.2, "y_mm": 10.0},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_cunsat, out_cunsat, err_cunsat, _ = _run(
+                [py, str(pcbx_bin), "place", "solve", "--input", str(sp_cunsat)],
+                env=pcbx_env,
+            )
+            _, sent_cunsat = _parse_pcbx_output(out_cunsat, err_cunsat)
+            cegar_ok = (
+                rc_csat == 0
+                and rc_ccut == 0
+                and ccut_disjoint
+                and rc_cunsat == 3
+                and "exit=3" in sent_cunsat
+            )
+
+            # Regression 1 (Astra #2): `(footprints allowed)` copper keepout does NOT block THT courtyard!
+            cu_ko_pcb = tmp / "copper_ko_tht.kicad_pcb"
+            cu_ko_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (zone (net 0) (net_name "") (layers "*.Cu")\n'
+                '    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))\n'
+                '    (polygon (pts (xy 10 8) (xy 22 8) (xy 22 22) (xy 10 22)))\n'
+                '  )\n'
+                '  (footprint "Conn:THT_2Pin" (layer "F.Cu") (at 16.0 15.0 0) (locked)\n'
+                '    (property "Reference" "J_THT")\n'
+                '    (fp_rect (start -2.5 -2.5) (end 2.5 2.5) (layer "F.CrtYd"))\n'
+                '    (pad "1" thru_hole circle (at -1.27 0) (size 1.7 1.7) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '    (pad "2" thru_hole circle (at 1.27 0) (size 1.7 1.7) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_tht, out_tht, err_tht, _ = _run(
+                [py, str(pcbx_bin), "place", "solve", "--from-pcb", str(cu_ko_pcb), "--mode", "verify"],
+                env=pcbx_env,
+            )
+            _, sent_tht = _parse_pcbx_output(out_tht, err_tht)
+            copper_ko_tht_ok = (
+                rc_tht == 0
+                and "PCBX_RESULT " not in out_tht
+                and sent_tht.startswith("PCBX_RESULT verb=place-solve status=PASS exit=0")
+                and sent_tht in err_tht
+            )
+
+            # Regression 2 (Astra #2): Rotated pad overhanging past Edge.Cuts MUST be rejected (exit 3)!
+            rot_ovh_pcb = tmp / "rotated_pad_overhang.kicad_pcb"
+            rot_ovh_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 45 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Conn:RotPad" (layer "F.Cu") (at 2.0 15.0 90) (locked)\n'
+                '    (property "Reference" "J_ROT")\n'
+                '    (fp_rect (start -1.5 -1.5) (end 1.5 1.5) (layer "F.CrtYd"))\n'
+                '    (pad "1" smd rect (at 0.0 -3.0) (size 0.8 0.8) (layers "F.Cu"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_rotp, out_rotp, err_rotp, _ = _run(
+                [py, str(pcbx_bin), "place", "solve", "--from-pcb", str(rot_ovh_pcb), "--mode", "verify"],
+                env=pcbx_env,
+            )
+            j_rotp, sent_rotp = _parse_pcbx_output(out_rotp, err_rotp)
+            rotp_codes = {
+                f.get("code") for f in (j_rotp.get("findings") or []) if isinstance(f, dict)
+            } | {
+                ev.get("code") for ev in (j_rotp.get("exact_fixed_violations") or []) if isinstance(ev, dict)
+            }
+            rot_pad_overhang_ok = (
+                rc_rotp == 3
+                and "PCBX_RESULT " not in out_rotp
+                and "status=DESIGN_VIOLATION exit=3" in sent_rotp
+                and sent_rotp in err_rotp
+                and "EXACT_FIXED_PADS_OUT_OF_BOUNDS" in rotp_codes
+            )
+
+        ok = leg_pos_ok and leg_neg_ok and cegar_ok and copper_ko_tht_ok and rot_pad_overhang_ok
+        return _case(
+            "58_v7b_place_from_pcb_legalize_and_cegar_circular_cuts",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "legalize_rc": rc_leg,
+                "legalize_pos_ok": leg_pos_ok,
+                "legalize_tight_cap_unsat_rc": rc_leg_bad,
+                "legalize_neg_ok": leg_neg_ok,
+                "cegar_corner_sat_rc": rc_csat,
+                "cegar_cut_rc": rc_ccut,
+                "cegar_cuts": j_ccut.get("cegar_polygon_cuts"),
+                "cegar_true_overlap_unsat_rc": rc_cunsat,
+                "cegar_ok": cegar_ok,
+                "copper_ko_tht_rc": rc_tht,
+                "copper_ko_tht_ok": copper_ko_tht_ok,
+                "rot_pad_overhang_rc": rc_rotp,
+                "rot_pad_overhang_codes": sorted(c for c in rotp_codes if c),
+                "rot_pad_overhang_ok": rot_pad_overhang_ok,
+            },
+        )
+    run_isolated("58_v7b_place_from_pcb_legalize_and_cegar_circular_cuts", c58)
+
+    # 59. Phase 7B placement: unsat_check.py --mode synthesize (pin-center HPWL reduction via rotation)
+    #     + LNS --mode refine, edge-overhanging connector + regions[] + routing_budget rules-only
+    #     (CUTLINE_SKIPPED_NO_NETS, exit 0), AND UNSAT relaxation_suggestions[] (exit 3)
+    def c59():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v7b_c59_") as td:
+            tmp = Path(td)
+
+            # 59a. --mode synthesize & --mode refine (LNS): U1 rotates 0->180 so pad 1 faces J1, C1 moves near U1
+            synth_spec_f = tmp / "synth_hpwl.json"
+            synth_spec_f.write_text(
+                json.dumps({
+                    "board": {"width_mm": 60.0, "height_mm": 30.0},
+                    "default_clearance_mm": 0.4,
+                    "components": [
+                        {
+                            "ref": "J1", "width_mm": 4.0, "depth_mm": 6.0, "fixed": True, "x_mm": 52.0, "y_mm": 15.0,
+                            "pads": [{"num": "1", "lx_mm": -1.5, "ly_mm": 0.0, "net": "SW_PWR"}],
+                        },
+                        {
+                            "ref": "U1", "width_mm": 6.0, "depth_mm": 6.0, "fixed": True, "x_mm": 30.0, "y_mm": 15.0,
+                            "rotation_deg": 0.0, "allowed_rotations": [0, 90, 180, 270], "power_w": 1.5,
+                            "pads": [
+                                {"num": "1", "lx_mm": -2.5, "ly_mm": 0.0, "net": "SW_PWR"},
+                                {"num": "2", "lx_mm": -2.5, "ly_mm": 1.5, "net": "VDD_DECAP"},
+                            ],
+                        },
+                        {
+                            "ref": "C1", "width_mm": 2.0, "depth_mm": 1.2, "x_mm": 6.0, "y_mm": 5.0, "rotation_deg": 0.0,
+                            "pads": [{"num": "1", "lx_mm": -0.7, "ly_mm": 0.0, "net": "VDD_DECAP"}],
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_syn, out_syn, _, _ = _run([
+                py, str(s_unsat), "--input", str(synth_spec_f), "--mode", "synthesize", "--time-budget-s", "8.0",
+            ])
+            j_syn = json.loads(out_syn) if out_syn.strip().startswith("{") else {}
+            rc_ref, out_ref, _, _ = _run([
+                py, str(s_unsat), "--input", str(synth_spec_f), "--mode", "refine", "--time-budget-s", "8.0",
+            ])
+            j_ref = json.loads(out_ref) if out_ref.strip().startswith("{") else {}
+            syn_ok = False
+            if rc_syn == 0 and "poses" in j_syn:
+                u1_p = j_syn["poses"]["U1"]
+                c1_p = j_syn["poses"]["C1"]
+                c1_close = math.hypot(c1_p["x_mm"] - u1_p["x_mm"], c1_p["y_mm"] - u1_p["y_mm"]) <= 8.0
+                hpwl_drop = (
+                    j_syn.get("hpwl_before_mm") is not None
+                    and j_syn.get("hpwl_after_mm") is not None
+                    and float(j_syn["hpwl_after_mm"]) < float(j_syn["hpwl_before_mm"]) - 5.0
+                )
+                syn_ok = (
+                    abs(float(u1_p.get("rotation_deg", 0.0)) - 180.0) < 1e-3
+                    and c1_close
+                    and hpwl_drop
+                    and rc_ref == 0
+                    and int(j_ref.get("lns_rounds", 0)) >= 1
+                    and float(j_ref.get("hpwl_after_mm", 999.0)) <= float(j_ref.get("hpwl_before_mm", 0.0)) + 1e-3
+                )
+
+            # 59b. Edge-overhanging connector + regions[] + routing_budget rules-only -> CUTLINE_SKIPPED_NO_NETS (exit 0)
+            ovh_pcb = tmp / "overhang_rules_only.kicad_pcb"
+            ovh_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Connector:EdgeConn" (layer "F.Cu") (at 2.0 15.0 0) (locked)\n'
+                '    (property "Reference" "J_EDGE")\n'
+                '    (fp_rect (start -3.5 -4.0) (end 3.0 4.0) (layer "F.CrtYd"))\n'
+                '    (pad "1" smd rect (at 1.0 -1.0) (size 1.0 0.8) (layers "F.Cu"))\n'
+                '    (pad "2" smd rect (at 1.0 1.0) (size 1.0 0.8) (layers "F.Cu"))\n'
+                '  )\n'
+                '  (footprint "Analog:OpAmp" (layer "F.Cu") (at 10.0 10.0 0)\n'
+                '    (property "Reference" "U_A1")\n'
+                '    (fp_rect (start -2.0 -2.0) (end 2.0 2.0) (layer "F.CrtYd"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            ovh_override = tmp / "ovh_override.json"
+            ovh_override.write_text(
+                json.dumps({
+                    "regions": [
+                        {"id": "ANALOG", "x_min_mm": 30.0, "y_min_mm": 5.0, "width_mm": 18.0, "height_mm": 20.0, "prefixes": ["U_A"]},
+                    ],
+                    "routing_budget": {
+                        "signal_layers": 2,
+                        "track_width_mm": 0.15,
+                        "clearance_mm": 0.15,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            rc_ovh, out_ovh, _, _ = _run([
+                py, str(s_unsat), "--from-pcb", str(ovh_pcb), "--input", str(ovh_override), "--mode", "legalize",
+            ])
+            j_ovh = json.loads(out_ovh) if out_ovh.strip().startswith("{") else {}
+            ovh_ok = False
+            if rc_ovh == 0 and "U_A1" in (j_ovh.get("poses") or {}):
+                ua = j_ovh["poses"]["U_A1"]
+                in_analog = (32.0 - 1e-3 <= ua["x_mm"] <= 46.0 + 1e-3) and (7.0 - 1e-3 <= ua["y_mm"] <= 23.0 + 1e-3)
+                notices = j_ovh.get("notices") or []
+                has_ovh = any(n.get("code") == "EDGE_OVERHANG_INFERRED" and n.get("ref") == "J_EDGE" for n in notices)
+                has_cut_skip = (
+                    (j_ovh.get("cutline_capacity") or {}).get("status") == "SKIPPED_NO_NETS"
+                    and any(n.get("code") == "CUTLINE_SKIPPED_NO_NETS" for n in notices)
+                )
+                ovh_ok = in_analog and has_ovh and has_cut_skip
+
+            # 59c. Negative: UNSAT tight window -> exit 3 with actionable relaxation_suggestions[]
+            unsat_spec_f = tmp / "unsat_relax.json"
+            unsat_spec_f.write_text(
+                json.dumps({
+                    "board": {"width_mm": 30.0, "height_mm": 30.0},
+                    "components": [
+                        {"ref": "U1", "width_mm": 6.0, "depth_mm": 6.0, "fixed": True, "x_mm": 15.0, "y_mm": 15.0},
+                        {"ref": "U2", "width_mm": 4.0, "depth_mm": 4.0, "target_x_mm": 16.0, "target_y_mm": 15.0, "window_mm": 0.5},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_un, out_un, _, _ = _run([py, str(s_unsat), "--input", str(unsat_spec_f)])
+            j_un = json.loads(out_un) if out_un.strip().startswith("{") else {}
+            sugs = j_un.get("relaxation_suggestions") or []
+            unsat_ok = (
+                rc_un == 3
+                and len(sugs) >= 1
+                and any("Expand window on U2" in str(s) for s in sugs)
+                and len(j_un.get("sufficient_conflict_core") or []) >= 1
+            )
+
+        ok = syn_ok and ovh_ok and unsat_ok
+        return _case(
+            "59_v7b_place_synthesize_hpwl_lns_overhang_and_rules_only",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "synthesize_rc": rc_syn,
+                "refine_rc": rc_ref,
+                "synthesize_hpwl_before": j_syn.get("hpwl_before_mm"),
+                "synthesize_hpwl_after": j_syn.get("hpwl_after_mm"),
+                "refine_lns_rounds": j_ref.get("lns_rounds"),
+                "synthesize_and_lns_ok": syn_ok,
+                "overhang_rc": rc_ovh,
+                "overhang_ok": ovh_ok,
+                "unsat_rc": rc_un,
+                "relaxation_suggestions": sugs,
+                "unsat_ok": unsat_ok,
+            },
+        )
+    run_isolated("59_v7b_place_synthesize_hpwl_lns_overhang_and_rules_only", c59)
+
+    # 60. Phase 7B routing contract: staged_route.py --layers auto|F.Cu,B.Cu, forbidden-layer candidate
+    #     rejection (FORBIDDEN_LAYER_TRACKS), DSN layer patching, and flock single-instance lock (exit 4 ROUTE_ALREADY_RUNNING)
+    def c60():
+        import fcntl
+
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v7b_c60_") as td:
+            tmp = Path(td)
+            bin_dir = tmp / "mock_bin"
+            bin_dir.mkdir()
+
+            def _mk_exec(p: Path, body: str) -> None:
+                p.write_text(body, encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            # Minimal deterministic mock kicad-cli (supports --version, pcb drc with --refill-zones --save-board)
+            mock_kcli = bin_dir / "mock_kicad_cli"
+            _mk_exec(
+                mock_kcli,
+                f"""#!{py}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--version" in args:
+    print("10.0.8")
+    sys.exit(0)
+if "drc" in args and "--help" in args:
+    print("usage: kicad-cli pcb drc [--refill-zones] [--save-board] [--output OUT] [--format json]")
+    sys.exit(0)
+if "drc" in args:
+    out_p = Path(args[args.index("--output") + 1])
+    pcb_p = Path(args[-1])
+    txt = pcb_p.read_text(encoding="utf-8")
+    if "--save-board" in args and "(filled_polygon" not in txt and "(zone " in txt:
+        txt = txt.replace('(polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))',
+                          '(polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))\\n    (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))')
+        pcb_p.write_text(txt, encoding="utf-8")
+    unconn = [] if "(segment " in txt else [{{"type": "unconnected_items", "severity": "error", "description": "Unconnected pad", "items": [{{"description": "Pad 1 of R1 on F.Cu", "pos": {{"x": 10.0, "y": 10.0}}}}]}}]
+    out_p.write_text(json.dumps({{"violations": [], "unconnected_items": unconn, "schematic_parity": []}}), encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+            mock_tm_ok = bin_dir / "mock_tm_ok"
+            _mk_exec(
+                mock_tm_ok,
+                f"""#!{py}
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if args and args[0] == "return-paths":
+    sys.exit(0)
+assert "--no-tracks-on" in args and "In1.Cu" in args, f"Expected --no-tracks-on In1.Cu: {{args}}"
+in_pcb = Path(args[1])
+out_pcb = Path(args[args.index("--output") + 1])
+txt = in_pcb.read_text(encoding="utf-8")
+txt = txt.replace('  (zone ', '  (segment (start 10 10) (end 20 10) (width 0.25) (layer "F.Cu") (net 2))\\n  (zone ')
+out_pcb.write_text(txt, encoding="utf-8")
+print("250 expansions")
+sys.exit(0)
+""",
+            )
+            mock_tm_bad = bin_dir / "mock_tm_forbidden"
+            _mk_exec(
+                mock_tm_bad,
+                f"""#!{py}
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if args and args[0] == "return-paths":
+    sys.exit(0)
+assert "--no-tracks-on" in args and "In1.Cu" in args, f"Expected --no-tracks-on In1.Cu: {{args}}"
+in_pcb = Path(args[1])
+out_pcb = Path(args[args.index("--output") + 1])
+txt = in_pcb.read_text(encoding="utf-8")
+txt = txt.replace('  (zone ', '  (segment (start 10 10) (end 20 10) (width 0.25) (layer "In1.Cu") (net 2))\\n  (zone ')
+out_pcb.write_text(txt, encoding="utf-8")
+print("400 expansions")
+sys.exit(0)
+""",
+            )
+
+            def _mk_4l_board(sub: Path) -> Path:
+                sub.mkdir(parents=True, exist_ok=True)
+                p = sub / "board.kicad_pcb"
+                p.write_text(
+                    '(kicad_pcb (version 20241229)\n'
+                    '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                    '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                    '  (net 0 "") (net 1 "GND") (net 2 "SIG_A")\n'
+                    '  (footprint "R:1" (layer "F.Cu") (at 10 10)\n'
+                    '    (property "Reference" "R1")\n'
+                    '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "SIG_A"))\n'
+                    '  )\n'
+                    '  (footprint "R:2" (layer "F.Cu") (at 20 10)\n'
+                    '    (property "Reference" "R2")\n'
+                    '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "SIG_A"))\n'
+                    '  )\n'
+                    '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+                    '    (polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))\n'
+                    '  )\n'
+                    ')\n',
+                    encoding="utf-8",
+                )
+                (sub / "board.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+                return p
+
+            # Positive 1: --layers auto detects In1.Cu plane, passes --no-tracks-on In1.Cu, routes cleanly on F.Cu -> exit 0
+            pcb_auto = _mk_4l_board(tmp / "p_auto")
+            rc_auto, out_auto, _, _ = _run(
+                [py, str(s_route), "--pcb", str(pcb_auto), "--layers", "auto", "--router", "tracemaker", "--max-passes", "1", "--timeout", "30"],
+                env={"PCB_KICAD_CLI": str(mock_kcli), "PCB_TRACEMAKER_CMD": str(mock_tm_ok)},
+            )
+            j_auto = json.loads(out_auto) if out_auto.strip().startswith("{") else {}
+            lp_auto = j_auto.get("layer_policy") or {}
+            p_auto = ((j_auto.get("stages") or {}).get("stage2_bulk_passes") or [{}])[0]
+            auto_ok = (
+                rc_auto == 0
+                and lp_auto.get("allowed_layers") == ["F.Cu", "B.Cu"]
+                and lp_auto.get("excluded_layers") == ["In1.Cu"]
+                and "--no-tracks-on" in (p_auto.get("cmd") or [])
+                and p_auto.get("accepted") is True
+                and '(layer "F.Cu")' in pcb_auto.read_text(encoding="utf-8")
+            )
+
+            # Negative 1: Forbidden-layer candidate rejection (FORBIDDEN_LAYER_TRACKS) under --layers F.Cu,B.Cu
+            pcb_forb = _mk_4l_board(tmp / "p_forb")
+            sha_forb_0 = _sha256(pcb_forb)
+            rc_forb, out_forb, _, _ = _run(
+                [py, str(s_route), "--pcb", str(pcb_forb), "--layers", "F.Cu,B.Cu", "--router", "tracemaker", "--max-passes", "1", "--timeout", "30"],
+                env={"PCB_KICAD_CLI": str(mock_kcli), "PCB_TRACEMAKER_CMD": str(mock_tm_bad)},
+            )
+            j_forb = json.loads(out_forb) if out_forb.strip().startswith("{") else {}
+            p_forb = ((j_forb.get("stages") or {}).get("stage2_bulk_passes") or [{}])[0]
+            forb_ok = (
+                rc_forb != 0
+                and (j_forb.get("layer_policy") or {}).get("allowed_layers") == ["F.Cu", "B.Cu"]
+                and (j_forb.get("layer_policy") or {}).get("excluded_layers") == ["In1.Cu"]
+                and p_forb.get("accepted") is False
+                and any("FORBIDDEN_LAYER_TRACKS" in str(r) for r in (p_forb.get("reject_reasons") or []))
+                and '(layer "In1.Cu") (net 2)' not in pcb_forb.read_text(encoding="utf-8")
+                and (_sha256(pcb_forb) == sha_forb_0 or '(segment ' not in pcb_forb.read_text(encoding="utf-8"))
+            )
+
+            # Positive 2: DSN layer patching converts forbidden signal layer to power while preserving allowed layers
+            dsn_f = tmp / "sample.dsn"
+            dsn_f.write_text('(pcb board (structure (layer "F.Cu" (type signal)) (layer "In1.Cu" (type signal)) (layer "B.Cu" (type signal))))\n', encoding="utf-8")
+            dsn_code = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(s_route_algos.parent)!r})\n"
+                "import route_algorithms as ra\n"
+                f"p = Path({str(dsn_f)!r})\n"
+                "r1 = ra.patch_dsn_forbidden_layers(p, ['In1.Cu'])\n"
+                "txt = p.read_text(encoding='utf-8')\n"
+                "r2 = ra.patch_dsn_forbidden_layers(p, ['In1.Cu'])\n"
+                "print(json.dumps({'r1': r1, 'r2': r2, 'txt': txt}))\n"
+            )
+            rc_dsn, out_dsn, _, _ = _run([py, "-c", dsn_code])
+            j_dsn = json.loads(out_dsn) if out_dsn.strip().startswith("{") else {}
+            dsn_ok = (
+                rc_dsn == 0
+                and (j_dsn.get("r1") or {}).get("patched") is True
+                and '(layer "In1.Cu" (type power))' in str(j_dsn.get("txt", ""))
+                and '(layer "F.Cu" (type signal))' in str(j_dsn.get("txt", ""))
+                and (j_dsn.get("r2") or {}).get("patched") is False
+            )
+
+            # Negative 2: flock single-instance lock -> exit 4 ROUTE_ALREADY_RUNNING, then succeeds after unlock
+            pcb_lk = _mk_4l_board(tmp / "p_flock")
+            lock_fh = (pcb_lk.parent / ".pcb-route.lock").open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                rc_lk, out_lk, _, _ = _run(
+                    [py, str(s_route), "--pcb", str(pcb_lk), "--layers", "F.Cu,B.Cu", "--router", "tracemaker", "--max-passes", "1", "--timeout", "30"],
+                    env={"PCB_KICAD_CLI": str(mock_kcli), "PCB_TRACEMAKER_CMD": str(mock_tm_ok)},
+                )
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            j_lk = json.loads(out_lk) if out_lk.strip().startswith("{") else {}
+            rc_lk_after, _, _, _ = _run(
+                [py, str(s_route), "--pcb", str(pcb_lk), "--layers", "F.Cu,B.Cu", "--router", "tracemaker", "--max-passes", "1", "--timeout", "30"],
+                env={"PCB_KICAD_CLI": str(mock_kcli), "PCB_TRACEMAKER_CMD": str(mock_tm_ok)},
+            )
+            flock_ok = (
+                rc_lk == 4
+                and j_lk.get("status") == "ROUTE_ALREADY_RUNNING"
+                and any(f.get("code") == "ROUTE_ALREADY_RUNNING" for f in (j_lk.get("findings") or []))
+                and rc_lk_after == 0
+            )
+
+        ok = auto_ok and forb_ok and dsn_ok and flock_ok
+        return _case(
+            "60_v7b_route_layers_contract_and_flock_exclusion",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "layers_auto_rc": rc_auto,
+                "layers_auto_ok": auto_ok,
+                "forbidden_reject_rc": rc_forb,
+                "forbidden_reject_ok": forb_ok,
+                "dsn_patch_ok": dsn_ok,
+                "flock_conflict_rc": rc_lk,
+                "flock_after_unlock_rc": rc_lk_after,
+                "flock_ok": flock_ok,
+            },
+        )
+    run_isolated("60_v7b_route_layers_contract_and_flock_exclusion", c60)
+
+    # 61. Phase 7B diff-pair routing: route_algorithms.py & staged_route.py multi-pad Connector->TVS->IC
+    #     octilinear coupled centerline A*, inline TVS feed-through, trombone skew compensation,
+    #     auto-locking ((locked yes) + lock_ledger), AND DIFF_CHAIN_ORDER_PLACEMENT_CONFLICT detection
+    def c61():
+        t0 = time.monotonic()
+        rc_ra, out_ra, _, _ = _run([py, str(s_route_algos), "--self-test"])
+        j_ra = json.loads(out_ra) if out_ra.strip().startswith("{") else {}
+        ra_st_ok = (
+            rc_ra == 0
+            and j_ra.get("status") == "PASS"
+            and j_ra.get("tests_passed") == j_ra.get("tests_total")
+            and int(j_ra.get("tests_total") or 0) >= 7
+        )
+
+        with tempfile.TemporaryDirectory(prefix="eval_v7b_c61_") as td:
+            tmp = Path(td)
+            bin_dir = tmp / "mock_bin"
+            bin_dir.mkdir()
+
+            def _mk_exec(p: Path, body: str) -> None:
+                p.write_text(body, encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            # Mock kicad-cli + noop KRT (defers diff pair to Stage 1.5!) + noop tracemaker
+            mock_kcli = bin_dir / "mock_kicad_cli"
+            _mk_exec(
+                mock_kcli,
+                f"""#!{py}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "--version" in args:
+    print("10.0.8")
+    sys.exit(0)
+if "drc" in args and "--help" in args:
+    print("usage: kicad-cli pcb drc [--refill-zones] [--save-board] [--output OUT] [--format json]")
+    sys.exit(0)
+if "drc" in args:
+    out_p = Path(args[args.index("--output") + 1])
+    pcb_p = Path(args[-1])
+    txt = pcb_p.read_text(encoding="utf-8")
+    if "--save-board" in args and "(filled_polygon" not in txt and "(zone " in txt:
+        txt = txt.replace('(polygon (pts (xy 1 1) (xy 47 1) (xy 47 29) (xy 1 29)))',
+                          '(polygon (pts (xy 1 1) (xy 47 1) (xy 47 29) (xy 1 29)))\\n    (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 47 1) (xy 47 29) (xy 1 29)))')
+        pcb_p.write_text(txt, encoding="utf-8")
+    has_p = '(segment ' in txt and '(net 1)' in txt
+    has_n = '(segment ' in txt and '(net 2)' in txt
+    unconn = [] if (has_p and has_n) else [{{"type": "unconnected_items", "severity": "error", "description": "Unconnected diff pair", "items": [{{"description": "Pad 1 of J1", "pos": {{"x": 6.0, "y": 12.0}}}}]}}]
+    out_p.write_text(json.dumps({{"violations": [], "unconnected_items": unconn, "schematic_parity": []}}), encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+            mock_krt = bin_dir / "mock_krt_noop"
+            _mk_exec(
+                mock_krt,
+                f"""#!{py}
+import shutil, sys
+args = sys.argv[1:]
+if "--help" in args:
+    print("usage: route.py [--output OUT] [--escalation {{off,board,fab}}] [--layers ...]")
+    sys.exit(0)
+shutil.copy2(args[0], args[args.index("--output") + 1])
+sys.exit(0)
+""",
+            )
+            mock_tm = bin_dir / "mock_tm_noop"
+            _mk_exec(
+                mock_tm,
+                f"""#!{py}
+import shutil, sys
+args = sys.argv[1:]
+if args and args[0] == "return-paths":
+    sys.exit(0)
+shutil.copy2(args[1], args[args.index("--output") + 1])
+sys.exit(0)
+""",
+            )
+
+            # Positive: 4-pad reversible Connector J1 -> inline TVS D1 -> asymmetric-pad IC U1 with obstacle R9
+            p_dir = tmp / "diff_ok"
+            p_dir.mkdir()
+            pcb_ok = p_dir / "diff_chain.kicad_pcb"
+            pcb_ok.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 48 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "DP_P") (net 2 "DP_N") (net 3 "GND") (net 4 "OBS_NET")\n'
+                '  (footprint "Conn:Reversible" (layer "F.Cu") (at 6 12)\n'
+                '    (property "Reference" "J1")\n'
+                '    (pad "A6" smd rect (at 0 0.35) (size 0.35 0.30) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "B6" smd rect (at 0.5 0.35) (size 0.35 0.30) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "A7" smd rect (at 0 -0.35) (size 0.35 0.30) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '    (pad "B7" smd rect (at 0.5 -0.35) (size 0.35 0.30) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (footprint "Prot:TVS" (layer "F.Cu") (at 18 12)\n'
+                '    (property "Reference" "D1")\n'
+                '    (pad "1" smd rect (at 0 0.35) (size 0.35 0.30) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "2" smd rect (at 0 -0.35) (size 0.35 0.30) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (footprint "Block:Obstacle" (layer "F.Cu") (at 27 14)\n'
+                '    (property "Reference" "R9")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.6 1.6) (layers "F.Cu") (net 4 "OBS_NET"))\n'
+                '  )\n'
+                '  (footprint "Pkg:IC" (layer "F.Cu") (at 38 12)\n'
+                '    (property "Reference" "U1")\n'
+                '    (pad "1" smd rect (at 1.4 0.35) (size 0.35 0.30) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "2" smd rect (at 0.0 -0.35) (size 0.35 0.30) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (zone (net 3) (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 1 1) (xy 47 1) (xy 47 29) (xy 1 29)))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (p_dir / "diff_chain.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            emc_spec_f = p_dir / "emc_spec.json"
+            emc_spec_f.write_text(
+                json.dumps({"diff_pairs": [{"p": "DP_P", "n": "DP_N", "target_gap_mm": 0.15, "min_coupling": 0.70, "max_skew_mm": 0.25}]}),
+                encoding="utf-8",
+            )
+            rc_dp, out_dp, _, _ = _run(
+                [
+                    py, str(s_route), "--pcb", str(pcb_ok),
+                    "--diff-pairs", "DP_P:DP_N", "--emc-spec", str(emc_spec_f),
+                    "--router", "tracemaker", "--max-passes", "1", "--timeout", "30",
+                ],
+                env={"PCB_KICAD_CLI": str(mock_kcli), "PCB_KRT_CMD": str(mock_krt), "PCB_TRACEMAKER_CMD": str(mock_tm)},
+            )
+            j_dp = json.loads(out_dp) if out_dp.strip().startswith("{") else {}
+            s15 = ((j_dp.get("stages") or {}).get("stage1_5_coupled_diff_pairs") or [{}])[0]
+            dp_pos_ok = (
+                rc_dp == 0
+                and s15.get("accepted") is True
+                and s15.get("waypoints") == ["J1", "D1", "U1"]
+                and float(s15.get("coupled_ratio", 0.0)) >= 0.70
+                and int(s15.get("trombone_bumps", 0)) >= 1
+                and float(s15.get("skew_before_mm", 0.0)) > 0.5
+                and float(s15.get("skew_mm", 9.9)) <= 0.25
+                and s15.get("locked") is True
+                and len(j_dp.get("lock_ledger") or []) == 1
+                and "(locked yes)" in pcb_ok.read_text(encoding="utf-8")
+            )
+
+            # Negative: ESD TVS D1 placed behind IC U1 -> DIFF_CHAIN_ORDER_PLACEMENT_CONFLICT
+            bad_dir = tmp / "diff_bad_esd"
+            bad_dir.mkdir()
+            pcb_bad = bad_dir / "bad_esd.kicad_pcb"
+            pcb_bad.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 48 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "DP_P") (net 2 "DP_N") (net 3 "GND")\n'
+                '  (footprint "Conn:C" (layer "F.Cu") (at 5 12)\n'
+                '    (property "Reference" "J1")\n'
+                '    (pad "1" smd rect (at 0 0.35) (size 0.35 0.30) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "2" smd rect (at 0 -0.35) (size 0.35 0.30) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (footprint "Pkg:IC" (layer "F.Cu") (at 20 12)\n'
+                '    (property "Reference" "U1")\n'
+                '    (pad "1" smd rect (at 0 0.35) (size 0.35 0.30) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "2" smd rect (at 0 -0.35) (size 0.35 0.30) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (footprint "Prot:TVS" (layer "F.Cu") (at 34 12)\n'
+                '    (property "Reference" "D1")\n'
+                '    (pad "1" smd rect (at 0 0.35) (size 0.35 0.30) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "2" smd rect (at 0 -0.35) (size 0.35 0.30) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (zone (net 3) (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 1 1) (xy 47 1) (xy 47 29) (xy 1 29)))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (bad_dir / "bad_esd.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            rc_bad, out_bad, _, _ = _run(
+                [
+                    py, str(s_route), "--pcb", str(pcb_bad),
+                    "--diff-pairs", "DP_P:DP_N", "--emc-spec", str(emc_spec_f),
+                    "--router", "tracemaker", "--max-passes", "1", "--timeout", "30",
+                ],
+                env={"PCB_KICAD_CLI": str(mock_kcli), "PCB_KRT_CMD": str(mock_krt), "PCB_TRACEMAKER_CMD": str(mock_tm)},
+            )
+            j_bad = json.loads(out_bad) if out_bad.strip().startswith("{") else {}
+            conf_findings = [
+                f for f in (j_bad.get("findings") or [])
+                if isinstance(f, dict) and f.get("code") == "DIFF_CHAIN_ORDER_PLACEMENT_CONFLICT" and f.get("component") == "D1"
+            ]
+            dp_neg_ok = len(conf_findings) >= 1
+
+        ok = ra_st_ok and dp_pos_ok and dp_neg_ok
+        return _case(
+            "61_v7b_route_diff_chain_coupled_astar_trombone_and_autolock",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "route_algorithms_selftest_ok": ra_st_ok,
+                "staged_diff_rc": rc_dp,
+                "waypoints": s15.get("waypoints"),
+                "coupled_ratio": s15.get("coupled_ratio"),
+                "skew_before_mm": s15.get("skew_before_mm"),
+                "skew_mm": s15.get("skew_mm"),
+                "trombone_bumps": s15.get("trombone_bumps"),
+                "locked": s15.get("locked"),
+                "lock_ledger_len": len(j_dp.get("lock_ledger") or []),
+                "diff_pos_ok": dp_pos_ok,
+                "esd_conflict_rc": rc_bad,
+                "esd_conflict_detected": dp_neg_ok,
+            },
+        )
+    run_isolated("61_v7b_route_diff_chain_coupled_astar_trombone_and_autolock", c61)
+
+    # 62. Phase 7B fanout & via-bank: pcbx route fanout on 0.50 mm pitch QFN under 2oz heavy-copper rules
+    #     (all pads fanned out, 0 VIPPO, 0 real KiCad DRC) AND pcbx route via-bank --net ... --target-a 6.0
+    #     placing DRC-clean parallel off-pad stitching vias (plus blocked/missing-net negative paths)
+    def c62():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v7b_c62_") as td:
+            tmp = Path(td)
+
+            # 62a. 0.50 mm pitch 16-pad QFN under 2oz heavy-copper rules (0.19 mm clr/track, 0.50/0.25 mm via)
+            q_dir = tmp / "qfn_2oz"
+            q_dir.mkdir()
+            qfn_pads = ['    (pad "17" smd rect (at 0 0) (size 2.0 2.0) (layers "F.Cu" "F.Mask") (net 1 "GND"))']
+            net_decls = ['  (net 0 "")', '  (net 1 "GND")']
+            nid, pnum = 2, 1
+            for k in range(4):
+                off = -0.75 + k * 0.50
+                for px, py_p, sx, sy in (
+                    (off, -2.0, 0.25, 0.65),
+                    (off, 2.0, 0.25, 0.65),
+                    (-2.0, off, 0.65, 0.25),
+                    (2.0, off, 0.65, 0.25),
+                ):
+                    net_decls.append(f'  (net {nid} "IO_{pnum}")')
+                    qfn_pads.append(
+                        f'    (pad "{pnum}" smd rect (at {px:.2f} {py_p:.2f}) (size {sx:.2f} {sy:.2f}) (layers "F.Cu" "F.Mask") (net {nid} "IO_{pnum}"))'
+                    )
+                    nid += 1
+                    pnum += 1
+            qfn_pcb = q_dir / "qfn2oz.kicad_pcb"
+            qfn_pcb_text = (
+                '(kicad_pcb (version 20241229)\n'
+                '  (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (39 "F.Mask" user))\n'
+                '  (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                + "\n".join(net_decls) + "\n"
+                '  (footprint "Pkg:QFN16_0.5mm" (layer "F.Cu") (at 20 20)\n'
+                '    (property "Reference" "U1")\n'
+                + "\n".join(qfn_pads) + "\n"
+                '  )\n'
+                '  (zone (net 1) (net_name "GND") (layer "In1.Cu") (min_thickness 0.25)\n'
+                '    (connect_pads (clearance 0.2)) (fill yes (thermal_gap 0.2) (thermal_bridge_width 0.3))\n'
+                '    (polygon (pts (xy 2 2) (xy 38 2) (xy 38 38) (xy 2 38)))\n'
+                '  )\n'
+                ')\n'
+            )
+            qfn_pcb.write_text(qfn_pcb_text, encoding="utf-8")
+            (q_dir / "qfn2oz.kicad_pro").write_text(
+                json.dumps({
+                    "board": {
+                        "design_settings": {
+                            "rules": {
+                                "min_clearance": 0.19,
+                                "min_track_width": 0.19,
+                                "min_via_diameter": 0.50,
+                                "min_through_hole_diameter": 0.25,
+                                "min_copper_edge_clearance": 0.30,
+                            }
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            rc_fo, out_fo, err_fo, _ = _run(
+                [py, str(pcbx_bin), "route", "fanout", "--pcb", str(qfn_pcb), "--fanout-refs", "U1", "--timeout", "60"],
+                env=pcbx_env,
+            )
+            j_fo, sent_fo = _parse_pcbx_output(out_fo, err_fo)
+            fo_stage = (j_fo.get("stages") or {}).get("stage0_5_staggered_fanout") or {}
+            fo_final_drc = ((j_fo.get("stages") or {}).get("stage4_audit") or {}).get("drc") or {}
+            fo_u1 = (fo_stage.get("refs") or [{}])[0]
+            qfn_via_cnt = len(re.findall(r"\(via(?:\s|$)", qfn_pcb.read_text(encoding="utf-8")))
+            fanout_pos_ok = (
+                rc_fo == 0
+                and "PCBX_RESULT " not in out_fo
+                and isinstance(json.loads(out_fo), dict)
+                and "PCBX_RESULT verb=route-fanout status=PASS exit=0" in sent_fo
+                and sent_fo in err_fo
+                and fo_stage.get("accepted") is True
+                and fo_stage.get("total_pads_fanned_out") == 16
+                and fo_stage.get("total_vias_added") == 16
+                and fo_u1.get("stagger_rows") == 2
+                and fo_stage.get("vippo_count") == 0
+                and fo_final_drc.get("drc_errors") == 0
+                and qfn_via_cnt == 16
+            )
+
+            # Negative 1: QFN enclosed in full via/track keepout -> synthesize_staggered_fanout blocks all 16 pads (0 vias added)
+            qfn_blk = tmp / "qfn_blocked.kicad_pcb"
+            qfn_blk.write_text(
+                qfn_pcb_text.replace(
+                    '  (zone (net 1)',
+                    '  (zone (net 0) (net_name "") (layers "*.Cu")\n'
+                    '    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed))\n'
+                    '    (polygon (pts (xy 5 5) (xy 35 5) (xy 35 35) (xy 5 35)))\n'
+                    '  )\n  (zone (net 1)',
+                ),
+                encoding="utf-8",
+            )
+            blk_code = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(s_route_algos.parent)!r})\n"
+                "import route_algorithms as ra\n"
+                f"res = ra.synthesize_staggered_fanout(Path({str(qfn_blk)!r}), refs=['U1'], via_dia_mm=0.50, via_drill_mm=0.25, clearance_mm=0.19, track_width_mm=0.19)\n"
+                "print(json.dumps(res))\n"
+            )
+            rc_blk, out_blk, _, _ = _run([py, "-c", blk_code])
+            j_blk = json.loads(out_blk) if out_blk.strip().startswith("{") else {}
+            fanout_neg_ok = (
+                rc_blk == 0
+                and j_blk.get("total_pads_blocked") == 16
+                and j_blk.get("total_vias_added") == 0
+            )
+
+            # 62b. Positive 2: pcbx route via-bank --net VBUS_20V --target-a 6.0 -> 8 off-pad DRC-clean vias (0 DRC)
+            vb_dir = tmp / "via_bank_6a"
+            vb_dir.mkdir()
+            vb_pcb = vb_dir / "viabank6a.kicad_pcb"
+            vb_pcb.write_text(
+                '(kicad_pcb (version 20260206)\n'
+                '  (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (39 "F.Mask" user))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (zone (net "VBUS_20V") (net_name "VBUS_20V") (layer "F.Cu") (min_thickness 0.25)\n'
+                '    (connect_pads (clearance 0.2)) (fill yes (thermal_gap 0.2) (thermal_bridge_width 0.3))\n'
+                '    (polygon (pts (xy 4 4) (xy 28 4) (xy 28 26) (xy 4 26)))\n'
+                '  )\n'
+                '  (zone (net "VBUS_20V") (net_name "VBUS_20V") (layer "B.Cu") (min_thickness 0.25)\n'
+                '    (connect_pads (clearance 0.2)) (fill yes (thermal_gap 0.2) (thermal_bridge_width 0.3))\n'
+                '    (polygon (pts (xy 4 4) (xy 28 4) (xy 28 26) (xy 4 26)))\n'
+                '  )\n'
+                '  (footprint "FET:Q1" (layer "F.Cu") (at 15 15)\n'
+                '    (property "Reference" "Q1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 2.0 2.0) (layers "F.Cu" "F.Mask") (net "VBUS_20V"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (vb_dir / "viabank6a.kicad_pro").write_text(
+                json.dumps({
+                    "board": {
+                        "design_settings": {
+                            "rules": {
+                                "min_clearance": 0.15,
+                                "min_track_width": 0.15,
+                                "min_via_diameter": 0.50,
+                                "min_through_hole_diameter": 0.25,
+                                "min_copper_edge_clearance": 0.30,
+                            }
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            rc_vb, out_vb, err_vb, _ = _run(
+                [
+                    py, str(pcbx_bin), "route", "via-bank",
+                    "--pcb", str(vb_pcb), "--net", "VBUS_20V", "--target-a", "6.0",
+                    "--near", "15,15", "--max-a", "1.0", "--timeout", "60",
+                ],
+                env=pcbx_env,
+            )
+            j_vb, sent_vb = _parse_pcbx_output(out_vb, err_vb)
+            vb_stage = (j_vb.get("stages") or {}).get("stage3_5_via_bank") or {}
+            vb_info = j_vb.get("via_bank") or {}
+            vb_final_drc = ((j_vb.get("stages") or {}).get("stage4_audit") or {}).get("drc") or {}
+            vb_final_sig = ((j_vb.get("stages") or {}).get("stage4_audit") or {}).get("structure") or {}
+            vb_via_cnt = len(re.findall(r"\(via(?:\s|$)", vb_pcb.read_text(encoding="utf-8")))
+            vb_pos_ok = (
+                rc_vb == 0
+                and "PCBX_RESULT " not in out_vb
+                and isinstance(json.loads(out_vb), dict)
+                and "PCBX_RESULT verb=route-via-bank status=PASS exit=0" in sent_vb
+                and sent_vb in err_vb
+                and vb_stage.get("accepted") is True
+                and vb_info.get("net") == "VBUS_20V"
+                and int(vb_info.get("vias_added") or 0) == 8
+                and float(vb_info.get("estimated_max_via_a") or 9.9) <= 0.85
+                and vb_final_drc.get("drc_errors") == 0
+                and vb_final_sig.get("vippo_count") == 0
+                and vb_via_cnt == 8
+            )
+
+            # Regression (Carbon #1): narrow bottleneck bridge -> reinforce_via_bank adds dual-layer copper straps!
+            vb_narrow = tmp / "viabank_narrow_strap.kicad_pcb"
+            vb_narrow_out = tmp / "viabank_narrow_strap_out.kicad_pcb"
+            vb_narrow.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "VBUS_BRIDGE")\n'
+                '  (segment (start 8 15) (end 12.6 15) (width 0.8) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 12.6 15) (end 20 15) (width 0.8) (layer "B.Cu") (net 1))\n'
+                '  (via (at 12.6 15.0) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net 1))\n'
+                '  (footprint "FET:Q2" (layer "F.Cu") (at 8 15)\n'
+                '    (property "Reference" "Q2")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.6 1.6) (layers "F.Cu") (net 1 "VBUS_BRIDGE"))\n'
+                '  )\n'
+                '  (footprint "IND:L2" (layer "B.Cu") (at 20 15)\n'
+                '    (property "Reference" "L2")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.6 1.6) (layers "B.Cu") (net 1 "VBUS_BRIDGE"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            strap_code = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(s_route_algos.parent)!r})\n"
+                "import route_algorithms as ra\n"
+                f"res = ra.reinforce_via_bank(Path({str(vb_narrow)!r}), net='VBUS_BRIDGE', target_a=3.0, near_xy=(12.6, 15.0), max_via_a=1.0, out_pcb=Path({str(vb_narrow_out)!r}))\n"
+                "print(json.dumps(res))\n"
+            )
+            rc_strp, out_strp, _, _ = _run([py, "-c", strap_code])
+            j_strp = json.loads(out_strp) if out_strp.strip().startswith("{") else {}
+            strap_txt = vb_narrow_out.read_text(encoding="utf-8") if vb_narrow_out.is_file() else ""
+            vb_strap_ok = (
+                rc_strp == 0
+                and j_strp.get("ok") is True
+                and int(j_strp.get("vias_added") or 0) >= 2
+                and int(j_strp.get("straps_added") or 0) >= 2
+                and '(layer "F.Cu")' in strap_txt
+                and '(layer "B.Cu")' in strap_txt
+                and float(j_strp.get("estimated_max_via_a") or 9.9) <= 0.85
+            )
+
+            # Negative 2: pcbx route via-bank with nonexistent net -> exit 4, PCB untouched
+            vb_sha_before_neg = _sha256(vb_pcb)
+            rc_vb_neg, _, err_vb_neg, _ = _run(
+                [
+                    py, str(pcbx_bin), "route", "via-bank",
+                    "--pcb", str(vb_pcb), "--net", "NONEXISTENT_RAIL", "--target-a", "6.0",
+                ],
+                env=pcbx_env,
+            )
+            vb_neg_ok = rc_vb_neg == 4 and _sha256(vb_pcb) == vb_sha_before_neg
+
+        ok = fanout_pos_ok and fanout_neg_ok and vb_pos_ok and vb_strap_ok and vb_neg_ok
+        return _case(
+            "62_v7b_route_2oz_staggered_fanout_and_via_bank_repair",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "fanout_rc": rc_fo,
+                "fanout_pads": fo_stage.get("total_pads_fanned_out"),
+                "fanout_vias": fo_stage.get("total_vias_added"),
+                "fanout_vippo": fo_stage.get("vippo_count"),
+                "fanout_drc_errors": fo_final_drc.get("drc_errors"),
+                "fanout_pos_ok": fanout_pos_ok,
+                "fanout_blocked_neg_ok": fanout_neg_ok,
+                "via_bank_rc": rc_vb,
+                "via_bank_vias": vb_info.get("vias_added"),
+                "via_bank_max_a": vb_info.get("estimated_max_via_a"),
+                "via_bank_drc_errors": vb_final_drc.get("drc_errors"),
+                "via_bank_pos_ok": vb_pos_ok,
+                "via_bank_strap_vias": j_strp.get("vias_added"),
+                "via_bank_straps_added": j_strp.get("straps_added"),
+                "via_bank_strap_ok": vb_strap_ok,
+                "via_bank_neg_rc": rc_vb_neg,
+                "via_bank_neg_ok": vb_neg_ok,
+            },
+        )
+    run_isolated("62_v7b_route_2oz_staggered_fanout_and_via_bank_repair", c62)
+
+    # 63. Phase 7B copper cleaner & polylabel stitcher: pure-MIT zero private KRT imports check,
+    #     pcbx route clean (collinear merge + dangling stub/via + redundant cycle removal while protecting
+    #     power parallel paths & locked tracks) AND pcbx route stitch (polylabel peak stitching into main
+    #     GND plane while strictly refusing to pierce galvanic isolation keepout moat)
+    def c63():
+        t0 = time.monotonic()
+
+        # Pure-MIT zero private KRT/GPL imports AST check on route_algorithms.py (plus negative AST guard)
+        forbidden_route_imports = {"krt", "kicad_routing_tools", "pcbnew", "OCP", "freerouting"}
+
+        def _find_forbidden_route_imports(src: str) -> list[str]:
+            tree = ast.parse(src)
+            hits: list[str] = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        if top in forbidden_route_imports:
+                            hits.append(top)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    if top in forbidden_route_imports:
+                        hits.append(top)
+            return hits
+
+        ra_src = s_route_algos.read_text(encoding="utf-8")
+        ra_bad_imports = _find_forbidden_route_imports(ra_src)
+        neg_krt_hits = _find_forbidden_route_imports(
+            "def _bad():\n    import kicad_routing_tools\n    from krt.clean import prune\n"
+        )
+        mit_ast_ok = (
+            len(ra_bad_imports) == 0
+            and not FORBIDDEN_HOST_PATH_PATTERN.search(ra_src)
+            and not FORBIDDEN_OVERFIT_PATTERN.search(ra_src)
+            and set(neg_krt_hits) == {"kicad_routing_tools", "krt"}
+        )
+
+        with tempfile.TemporaryDirectory(prefix="eval_v7b_c63_") as td:
+            tmp = Path(td)
+
+            # 63a. pcbx route clean: cleans SIG_LOOP (collinear + stub + dead via + 3-seg cycle),
+            #      PROTECTS VDD_5V parallel power loop AND PROTECTS locked (locked yes) tracks on SIG_LOCK!
+            cl_dir = tmp / "clean_proj"
+            cl_dir.mkdir()
+            cl_pcb = cl_dir / "clean.kicad_pcb"
+            cl_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (39 "F.Mask" user))\n'
+                '  (gr_rect (start 0 0) (end 40 35) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "SIG_LOOP") (net 2 "VDD_5V") (net 3 "SIG_LOCK")\n'
+                '  (footprint "R:1" (layer "F.Cu") (at 10 10)\n'
+                '    (property "Reference" "R1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (net 1 "SIG_LOOP"))\n'
+                '    (pad "2" smd rect (at 0 6) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (net 2 "VDD_5V"))\n'
+                '    (pad "3" smd rect (at 0 14) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (net 3 "SIG_LOCK"))\n'
+                '  )\n'
+                '  (footprint "R:2" (layer "F.Cu") (at 20 10)\n'
+                '    (property "Reference" "R2")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (net 1 "SIG_LOOP"))\n'
+                '    (pad "2" smd rect (at 0 6) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (net 2 "VDD_5V"))\n'
+                '    (pad "3" smd rect (at 0 14) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (net 3 "SIG_LOCK"))\n'
+                '  )\n'
+                '  (segment (start 10 10) (end 15 10) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 15 10) (end 20 10) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 10 10) (end 10 5) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 10 5) (end 20 5) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 20 5) (end 20 10) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 20 10) (end 24 10) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (via (at 24 10) (size 0.5) (drill 0.25) (layers "F.Cu" "B.Cu") (net 1))\n'
+                '  (segment (start 10 16) (end 20 16) (width 0.5) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 10 16) (end 10 20) (width 0.5) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 10 20) (end 20 20) (width 0.5) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 20 20) (end 20 16) (width 0.5) (layer "F.Cu") (net 2))\n'
+                '  (segment (start 10 24) (end 15 24) (width 0.2) (layer "F.Cu") (net 3) (locked yes))\n'
+                '  (segment (start 15 24) (end 20 24) (width 0.2) (layer "F.Cu") (net 3) (locked yes))\n'
+                '  (segment (start 20 24) (end 24 24) (width 0.2) (layer "F.Cu") (net 3) (locked yes))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (cl_dir / "clean.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+
+            rc_cl, out_cl, err_cl, _ = _run(
+                [py, str(pcbx_bin), "route", "clean", "--pcb", str(cl_pcb), "--timeout", "60"],
+                env=pcbx_env,
+            )
+            j_cl, sent_cl = _parse_pcbx_output(out_cl, err_cl)
+            cl_st = (j_cl.get("stages") or {}).get("stage2_5_clean_redundant_copper") or {}
+            cl_drc = ((j_cl.get("stages") or {}).get("stage4_audit") or {}).get("drc") or {}
+            cl_after_txt = cl_pcb.read_text(encoding="utf-8")
+            # Remaining segments: 1 merged SIG_LOOP + 4 protected VDD_5V + 3 protected locked SIG_LOCK = 8
+            # KiCad 10 saves inline `(net "VDD_5V")` while KiCad 9 saves `(net 2)`; accept either format!
+            vdd_refs = cl_after_txt.count('(net "VDD_5V")') + cl_after_txt.count("(net 2)")
+            lock_refs = cl_after_txt.count('(net "SIG_LOCK")') + cl_after_txt.count("(net 3)")
+            clean_pos_ok = (
+                rc_cl == 0
+                and "PCBX_RESULT " not in out_cl
+                and isinstance(json.loads(out_cl), dict)
+                and "PCBX_RESULT verb=route-clean status=PASS exit=0" in sent_cl
+                and sent_cl in err_cl
+                and cl_st.get("accepted") is True
+                and int(cl_st.get("collinear_merges") or 0) == 1
+                and int(cl_st.get("dangling_stubs_removed") or 0) == 1
+                and int(cl_st.get("dead_vias_removed") or 0) == 1
+                and int(cl_st.get("redundant_cycle_segments_removed") or 0) == 3
+                and {"VDD_5V", "SIG_LOCK"}.issubset(set(cl_st.get("protected_nets") or []))
+                and int(cl_st.get("segments_after") or 0) == 8
+                and vdd_refs >= 4
+                and lock_refs >= 3
+                and cl_drc.get("drc_errors") == 0
+            )
+
+            # Regression (Astra #2 / Carbon #1): clean_redundant_copper preserves a live segment passing through
+            # a midpoint pad (T-junction) while removing only the true dangling stub!
+            tj_pcb = tmp / "clean_midpoint_tjunc.kicad_pcb"
+            tj_out = tmp / "clean_midpoint_tjunc_out.kicad_pcb"
+            tj_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "SIG_T")\n'
+                '  (footprint "R:1" (layer "F.Cu") (at 10 10) (property "Reference" "R1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "SIG_T"))\n'
+                '  )\n'
+                '  (footprint "R:MID" (layer "F.Cu") (at 15 10) (property "Reference" "R_MID")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "SIG_T"))\n'
+                '  )\n'
+                '  (footprint "R:2" (layer "F.Cu") (at 20 10) (property "Reference" "R2")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "SIG_T"))\n'
+                '  )\n'
+                '  (footprint "R:3" (layer "F.Cu") (at 15 16) (property "Reference" "R3")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "SIG_T"))\n'
+                '  )\n'
+                '  (segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 15 10) (end 15 16) (width 0.2) (layer "F.Cu") (net 1))\n'
+                '  (segment (start 15 16) (end 15 21) (width 0.2) (layer "F.Cu") (net 1))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            tj_code = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(s_route_algos.parent)!r})\n"
+                "import route_algorithms as ra\n"
+                f"res = ra.clean_redundant_copper(Path({str(tj_pcb)!r}), out_pcb=Path({str(tj_out)!r}))\n"
+                "emir = ra._load_em_geometry_ir()\n"
+                f"ir_out = emir.extract_board_ir(Path({str(tj_out)!r}))\n"
+                "segs = [(round(s.x1,2), round(s.y1,2), round(s.x2,2), round(s.y2,2)) for s in ir_out.segments if s.net == 'SIG_T']\n"
+                "print(json.dumps({'res': res, 'segs': segs}))\n"
+            )
+            rc_tj, out_tj, _, _ = _run([py, "-c", tj_code])
+            j_tj = json.loads(out_tj) if out_tj.strip().startswith("{") else {}
+            r_tj = j_tj.get("res") or {}
+            clean_midpoint_ok = (
+                rc_tj == 0
+                and r_tj.get("ok") is True
+                and int(r_tj.get("dangling_stubs_removed") or 0) == 1
+                and int(r_tj.get("segments_after") or 0) == 2
+                and len(j_tj.get("segs") or []) == 2
+            )
+
+            # Negative 1: pcbx route clean on missing PCB -> exit 4
+            rc_cl_neg, _, _, _ = _run(
+                [py, str(pcbx_bin), "route", "clean", "--pcb", str(tmp / "no_such_board.kicad_pcb")],
+                env=pcbx_env,
+            )
+            clean_neg_ok = rc_cl_neg == 4
+
+            # 63b. pcbx route stitch: polylabel peak stitching into main In1.Cu GND plane while strictly
+            #      refusing to pierce galvanic isolation keepout moat!
+            st_dir = tmp / "stitch_proj"
+            st_dir.mkdir()
+            st_pcb = st_dir / "islands.kicad_pcb"
+            st_pcb.write_text(
+                '(kicad_pcb (version 20260206)\n'
+                '  (general (thickness 1.6))\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (39 "F.Mask" user))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (zone (net "GND") (net_name "GND") (layer "In1.Cu") (min_thickness 0.25)\n'
+                '    (connect_pads (clearance 0.2)) (fill yes (thermal_gap 0.2) (thermal_bridge_width 0.3))\n'
+                '    (polygon (pts (xy 1 1) (xy 39 1) (xy 39 29) (xy 1 29)))\n'
+                '  )\n'
+                '  (zone (net "GND") (net_name "GND") (layer "F.Cu") (min_thickness 0.25)\n'
+                '    (connect_pads (clearance 0.2)) (fill yes (thermal_gap 0.2) (thermal_bridge_width 0.3))\n'
+                '    (polygon (pts (xy 5 5) (xy 13 5) (xy 13 13) (xy 5 13)))\n'
+                '  )\n'
+                '  (zone (net "GND") (net_name "GND") (layer "F.Cu") (min_thickness 0.25)\n'
+                '    (connect_pads (clearance 0.2)) (fill yes (thermal_gap 0.2) (thermal_bridge_width 0.3))\n'
+                '    (polygon (pts (xy 25 5) (xy 33 5) (xy 33 13) (xy 25 13)))\n'
+                '  )\n'
+                '  (zone (net "") (net_name "") (layers "*.Cu")\n'
+                '    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed))\n'
+                '    (polygon (pts (xy 24 4) (xy 34 4) (xy 34 14) (xy 24 14)))\n'
+                '  )\n'
+                '  (footprint "C:1" (layer "F.Cu") (at 9 9)\n'
+                '    (property "Reference" "C1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu" "F.Mask") (net "GND"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (st_dir / "islands.kicad_pro").write_text(
+                json.dumps({
+                    "board": {
+                        "design_settings": {
+                            "rules": {
+                                "min_clearance": 0.15,
+                                "min_track_width": 0.15,
+                                "min_via_diameter": 0.50,
+                                "min_through_hole_diameter": 0.25,
+                                "min_copper_edge_clearance": 0.30,
+                            }
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            rc_st, out_st, err_st, _ = _run(
+                [py, str(pcbx_bin), "route", "stitch", "--pcb", str(st_pcb), "--stitch-nets", "GND", "--timeout", "60"],
+                env=pcbx_env,
+            )
+            j_st, sent_st = _parse_pcbx_output(out_st, err_st)
+            st_stage = (j_st.get("stages") or {}).get("stage3_5_stitch_islands") or {}
+            st_drc = ((j_st.get("stages") or {}).get("stage4_audit") or {}).get("drc") or {}
+            placed_vias = st_stage.get("placed_vias") or []
+            no_moat_pierce = all(
+                not (23.5 <= float(v.get("x_mm", 0.0)) <= 34.5 and 3.5 <= float(v.get("y_mm", 0.0)) <= 14.5)
+                for v in placed_vias
+            )
+            no_vippo_stitch = all(
+                math.hypot(float(v.get("x_mm", 0.0)) - 9.0, float(v.get("y_mm", 0.0)) - 9.0) > 0.75
+                for v in placed_vias
+            )
+            stitch_ok = (
+                rc_st == 0
+                and "PCBX_RESULT " not in out_st
+                and isinstance(json.loads(out_st), dict)
+                and "PCBX_RESULT verb=route-stitch status=PASS exit=0" in sent_st
+                and sent_st in err_st
+                and st_stage.get("accepted") is True
+                and int(st_stage.get("islands_stitched") or 0) == 1
+                and int(st_stage.get("islands_unbridgeable") or 0) == 1
+                and int(st_stage.get("islands_merged_confirmed") or 0) == 1
+                and int(st_stage.get("vias_added") or 0) >= 1
+                and no_moat_pierce
+                and no_vippo_stitch
+                and st_drc.get("drc_errors") == 0
+            )
+
+        ok = mit_ast_ok and clean_pos_ok and clean_midpoint_ok and clean_neg_ok and stitch_ok
+        return _case(
+            "63_v7b_route_pure_mit_copper_cleaner_and_polylabel_stitch",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "mit_ast_ok": mit_ast_ok,
+                "forbidden_route_imports": ra_bad_imports,
+                "clean_rc": rc_cl,
+                "clean_pos_ok": clean_pos_ok,
+                "clean_midpoint_tjunc_ok": clean_midpoint_ok,
+                "clean_neg_rc": rc_cl_neg,
+                "stitch_rc": rc_st,
+                "islands_stitched": st_stage.get("islands_stitched"),
+                "islands_unbridgeable": st_stage.get("islands_unbridgeable"),
+                "islands_merged_confirmed": st_stage.get("islands_merged_confirmed"),
+                "no_moat_pierce": no_moat_pierce,
+                "stitch_drc_errors": st_drc.get("drc_errors"),
+                "stitch_ok": stitch_ok,
+            },
+        )
+    run_isolated("63_v7b_route_pure_mit_copper_cleaner_and_polylabel_stitch", c63)
+
+    # 64. Phase 7B silkscreen: pcbx silk place CP-SAT solving 4/4 tight cluster (beating sequential greedy),
+    #     Carbon neighbor-ambiguity penalty, --normalize-font + --fix-graphic-stroke preserving Pin-1 dot,
+    #     AND --commit-feasible partial commit + --allow-proven-partial (SILK_PARTIAL_PROVEN_UNPLACEABLE vs IC blocked)
+    def c64():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v7b_c64_") as td:
+            tmp = Path(td)
+
+            # 64a. Tight 4-part cluster: CP-SAT solves 4/4 (exit 0) vs greedy fails (exit 3)
+            cluster_pcb = tmp / "cluster4.kicad_pcb"
+            cluster_fps = [
+                f'  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at {rx:.1f} 15.0 90)\n'
+                f'    (property "Reference" "{ref_c}" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                f'    (pad "1" smd rect (at -0.7 0) (size 0.7 0.7) (layers "F.Cu" "F.Mask"))\n'
+                f'    (pad "2" smd rect (at 0.7 0) (size 0.7 0.7) (layers "F.Cu" "F.Mask"))\n'
+                f'  )\n'
+                for ref_c, rx in (("R1", 16.0), ("R2", 14.3), ("R3", 17.5), ("R4", 20.0))
+            ]
+            cluster_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 12.1) (xy 0 12.1)))\n'
+                '  )\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 0 12.1) (xy 13.1 12.1) (xy 13.1 30) (xy 0 30)))\n'
+                '  )\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 21.2 12.1) (xy 40 12.1) (xy 40 30) (xy 21.2 30)))\n'
+                '  )\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 13.1 16.5) (xy 15.3 16.5) (xy 15.3 30) (xy 13.1 30)))\n'
+                '  )\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 16.7 16.5) (xy 21.2 16.5) (xy 21.2 30) (xy 16.7 30)))\n'
+                '  )\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 15.3 16.5) (xy 16.7 16.5) (xy 16.7 16.8) (xy 15.3 16.8)))\n'
+                '  )\n'
+                + "".join(cluster_fps)
+                + ')\n',
+                encoding="utf-8",
+            )
+            rep_gr = tmp / "cluster_greedy.json"
+            rc_gr, out_gr, err_gr, _ = _run(
+                [
+                    py, str(pcbx_bin), "silk", "place",
+                    "--pcb", str(cluster_pcb), "--apply", "--solver", "greedy",
+                    "--out", str(tmp / "cluster_gr.kicad_pcb"), "--report-out", str(rep_gr),
+                ],
+                env=pcbx_env,
+            )
+            _, sent_gr = _parse_pcbx_output(out_gr, err_gr)
+            j_gr = json.loads(rep_gr.read_text(encoding="utf-8")) if rep_gr.is_file() else {}
+
+            rep_cp = tmp / "cluster_cpsat.json"
+            rc_cp, out_cp, err_cp, _ = _run(
+                [
+                    py, str(pcbx_bin), "silk", "place",
+                    "--pcb", str(cluster_pcb), "--apply", "--solver", "cpsat",
+                    "--out", str(tmp / "cluster_cp.kicad_pcb"), "--report-out", str(rep_cp),
+                ],
+                env=pcbx_env,
+            )
+            _, sent_cp = _parse_pcbx_output(out_cp, err_cp)
+            j_cp = json.loads(rep_cp.read_text(encoding="utf-8")) if rep_cp.is_file() else {}
+            cpsat_vs_greedy_ok = (
+                rc_gr == 3
+                and "PCBX_RESULT " not in out_gr
+                and isinstance(json.loads(out_gr), dict)
+                and "status=DESIGN_VIOLATION exit=3" in sent_gr
+                and sent_gr in err_gr
+                and len(j_gr.get("unresolved_refs") or []) >= 1
+                and rc_cp == 0
+                and "PCBX_RESULT " not in out_cp
+                and isinstance(json.loads(out_cp), dict)
+                and "PCBX_RESULT verb=silk-place status=PASS exit=0" in sent_cp
+                and sent_cp in err_cp
+                and len(j_cp.get("committed_refs") or []) == 4
+                and len(j_cp.get("unresolved_refs") or []) == 0
+            )
+
+            # 64b. Carbon neighbor-ambiguity penalty: R1 @ (12,15) pushed West (<12), R2 @ (17.5,15) pushed East (>17.5)
+            ambig_pcb = tmp / "ambig.kicad_pcb"
+            ambig_out = tmp / "ambig_out.kicad_pcb"
+            ambig_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 14.0) (xy 0 14.0)))\n'
+                '  )\n'
+                '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                '    (polygon (pts (xy 0 16.0) (xy 40 16.0) (xy 40 30) (xy 0 30)))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 15)\n'
+                '    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 17.5 15)\n'
+                '    (property "Reference" "R2" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_amb, _, _, _ = _run(
+                [py, str(pcbx_bin), "silk", "place", "--pcb", str(ambig_pcb), "--apply", "--solver", "cpsat", "--out", str(ambig_out)],
+                env=pcbx_env,
+            )
+            amb_chk_code = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(s_silk.parent)!r})\n"
+                "import silk_placer as sp\n"
+                f"roots = sp.parse_sexpr_spans(Path({str(ambig_out)!r}).read_text(encoding='utf-8'))\n"
+                "pcb = next(r for r in roots if r.tag == 'kicad_pcb')\n"
+                "sc = sp._extract_board_scene(pcb)\n"
+                "by_ref = {it.fp_ref: it.wx for it in sc.silk_items}\n"
+                "print(json.dumps(by_ref))\n"
+            )
+            rc_ac, out_ac, _, _ = _run([py, "-c", amb_chk_code])
+            j_ac = json.loads(out_ac) if out_ac.strip().startswith("{") else {}
+            ambig_ok = rc_amb == 0 and rc_ac == 0 and float(j_ac.get("R1", 99.0)) < 12.0 and float(j_ac.get("R2", 0.0)) > 17.5
+
+            # 64c. --normalize-font + --fix-graphic-stroke preserving Pin-1 dot
+            norm_pcb = tmp / "norm.kicad_pcb"
+            norm_out = tmp / "norm_out.kicad_pcb"
+            norm_rep = tmp / "norm_rep.json"
+            norm_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Pkg:SOIC8" (layer "F.Cu") (at 20 15)\n'
+                '    (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS") (effects (font (size 0.6 0.6) (thickness 0.08))))\n'
+                '    (fp_line (start -2 -2) (end 2 -2) (layer "F.SilkS") (stroke (width 0.10) (type solid)))\n'
+                '    (fp_circle (center -2.5 -2.0) (end -2.2 -2.0) (layer "F.SilkS") (stroke (width 0)) (fill solid))\n'
+                '    (pad "1" smd rect (at -2 -1) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 2 1) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_nm, _, _, _ = _run(
+                [
+                    py, str(pcbx_bin), "silk", "place",
+                    "--pcb", str(norm_pcb), "--apply",
+                    "--normalize-font", "--min-height-mm", "1.05", "--min-stroke-mm", "0.16",
+                    "--fix-graphic-stroke", "--out", str(norm_out), "--report-out", str(norm_rep),
+                ],
+                env=pcbx_env,
+            )
+            j_nm = json.loads(norm_rep.read_text(encoding="utf-8")) if norm_rep.is_file() else {}
+            nm_txt = norm_out.read_text(encoding="utf-8") if norm_out.is_file() else ""
+            norm_ok = (
+                rc_nm == 0
+                and j_nm.get("fonts_normalized_count") == 1
+                and j_nm.get("graphic_strokes_widened") == 1
+                and j_nm.get("pin1_markers_preserved") == 1
+                and "(face " not in nm_txt
+                and "(fill solid)" in nm_txt
+                and "(width 0.16)" in nm_txt
+            )
+
+            # 64d. --commit-feasible partial commit + --allow-proven-partial (SILK_PARTIAL_PROVEN_UNPLACEABLE)
+            #      AND negative guard: blocked IC U1 is NOT eligible even with --allow-proven-partial (exit 3)!
+            def _write_partial_board(path: Path, blocked_ref: str, blocked_fp: str) -> None:
+                fps = []
+                for idx_p in range(1, 10):
+                    px = 6.0 + ((idx_p - 1) % 3) * 12.0
+                    py_p = 6.0 + ((idx_p - 1) // 3) * 8.0
+                    fps.append(
+                        f'  (footprint "Resistor_SMD:R_0402" (layer "F.Cu") (at {px:.1f} {py_p:.1f})\n'
+                        f'    (property "Reference" "R{idx_p}" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                        f'    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+                        f'    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+                        f'  )\n'
+                    )
+                fps.append(
+                    f'  (footprint "{blocked_fp}" (layer "F.Cu") (at 55.0 25.0)\n'
+                    f'    (property "Reference" "{blocked_ref}" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                    f'    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+                    f'    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+                    f'  )\n'
+                )
+                path.write_text(
+                    '(kicad_pcb (version 20241229)\n'
+                    '  (gr_rect (start 0 0) (end 65 35) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                    '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+                    '    (polygon (pts (xy 48 18) (xy 63 18) (xy 63 33) (xy 48 33)))\n'
+                    '  )\n'
+                    + "".join(fps)
+                    + ')\n',
+                    encoding="utf-8",
+                )
+
+            part_r_pcb = tmp / "partial_r10.kicad_pcb"
+            _write_partial_board(part_r_pcb, "R10", "Resistor_SMD:R_0402")
+            rep_pr = tmp / "partial_r10.json"
+            rc_pr, _, _, _ = _run(
+                [
+                    py, str(pcbx_bin), "silk", "place",
+                    "--pcb", str(part_r_pcb), "--apply", "--commit-feasible",
+                    "--out", str(tmp / "partial_r10_out.kicad_pcb"), "--report-out", str(rep_pr),
+                ],
+                env=pcbx_env,
+            )
+            j_pr = json.loads(rep_pr.read_text(encoding="utf-8")) if rep_pr.is_file() else {}
+
+            rep_pre = tmp / "partial_r10_exc.json"
+            rc_pre, _, _, _ = _run(
+                [
+                    py, str(pcbx_bin), "silk", "place",
+                    "--pcb", str(part_r_pcb), "--apply", "--commit-feasible", "--allow-proven-partial",
+                    "--out", str(tmp / "partial_r10_exc_out.kicad_pcb"), "--report-out", str(rep_pre),
+                ],
+                env=pcbx_env,
+            )
+            j_pre = json.loads(rep_pre.read_text(encoding="utf-8")) if rep_pre.is_file() else {}
+            exc_warns = {w.get("code") for w in ((j_pre.get("post_place_audit") or {}).get("warnings") or [])}
+
+            part_ic_pcb = tmp / "partial_ic.kicad_pcb"
+            _write_partial_board(part_ic_pcb, "U1", "Package_SO:SOIC-8")
+            rep_pic = tmp / "partial_ic.json"
+            rc_pic, _, _, _ = _run(
+                [
+                    py, str(pcbx_bin), "silk", "place",
+                    "--pcb", str(part_ic_pcb), "--apply", "--commit-feasible", "--allow-proven-partial",
+                    "--out", str(tmp / "partial_ic_out.kicad_pcb"), "--report-out", str(rep_pic),
+                ],
+                env=pcbx_env,
+            )
+            j_pic = json.loads(rep_pic.read_text(encoding="utf-8")) if rep_pic.is_file() else {}
+
+            p_cert = j_pr.get("proven_unplaceable_certificate") or {}
+            ic_cert = j_pic.get("proven_unplaceable_certificate") or {}
+            partial_ok = (
+                rc_pr == 3
+                and j_pr.get("committed") is True
+                and j_pr.get("rolled_back") is False
+                and len(j_pr.get("committed_refs") or []) == 9
+                and j_pr.get("unresolved_refs") == ["R10"]
+                and p_cert.get("eligible_for_partial_exception") is True
+                and rc_pre == 0
+                and "SILK_PARTIAL_PROVEN_UNPLACEABLE" in exc_warns
+                and rc_pic == 3
+                and ic_cert.get("contains_polarized_or_ic") is True
+                and ic_cert.get("eligible_for_partial_exception") is False
+            )
+
+            # 64e. Regressions (Astra #2 / Carbon #1): `(at x y unlocked)` safe parsing + top-level `(via ...)` avoidance
+            unlk_pcb = tmp / "silk_unlocked.kicad_pcb"
+            unlk_out = tmp / "silk_unlocked_out.kicad_pcb"
+            unlk_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 15 unlocked)\n'
+                '    (property "Reference" "R1" (at 0 -1.43 unlocked) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at -0.7 0 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.7 0 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 24 15 90 unlocked)\n'
+                '    (property "Reference" "R2" (at 0 0 90 unlocked) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at -0.7 0 90 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.7 0 90 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_unlk, out_unlk, err_unlk, _ = _run(
+                [py, str(pcbx_bin), "silk", "place", "--pcb", str(unlk_pcb), "--out", str(unlk_out)],
+                env=pcbx_env,
+            )
+            j_unlk, sent_unlk = _parse_pcbx_output(out_unlk, err_unlk)
+
+            via_obs_pcb = tmp / "silk_via_obs.kicad_pcb"
+            via_obs_out = tmp / "silk_via_obs_out.kicad_pcb"
+            via_obs_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (via (at 15.0 13.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 15 15)\n'
+                '    (property "Reference" "R1" (at 0 -1.6 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc_vaud, out_vaud, err_vaud, _ = _run(
+                [py, str(pcbx_bin), "check", "silk", "--pcb", str(via_obs_pcb)],
+                env=pcbx_env,
+            )
+            j_vaud, sent_vaud = _parse_pcbx_output(out_vaud, err_vaud)
+            rc_vplc, out_vplc, err_vplc, _ = _run(
+                [py, str(pcbx_bin), "silk", "place", "--pcb", str(via_obs_pcb), "--out", str(via_obs_out)],
+                env=pcbx_env,
+            )
+            j_vplc, sent_vplc = _parse_pcbx_output(out_vplc, err_vplc)
+            unlocked_and_via_ok = (
+                rc_unlk == 0
+                and "PCBX_RESULT " not in out_unlk
+                and isinstance(json.loads(out_unlk), dict)
+                and sent_unlk in err_unlk
+                and len(j_unlk.get("committed_refs") or []) == 2
+                and rc_vaud == 3
+                and "PCBX_RESULT " not in out_vaud
+                and any(
+                    v.get("code") == "SILK_ON_PAD_OR_MASK" and str(v.get("blocker", "")).startswith("via:")
+                    for v in (j_vaud.get("violations") or [])
+                )
+                and rc_vplc == 0
+                and "PCBX_RESULT " not in out_vplc
+                and isinstance(json.loads(out_vplc), dict)
+                and sent_vplc in err_vplc
+                and int(j_vplc.get("moved_count") or 0) == 1
+                and ((j_vplc.get("post_place_audit") or {}).get("violation_count") == 0)
+            )
+
+        ok = cpsat_vs_greedy_ok and ambig_ok and norm_ok and partial_ok and unlocked_and_via_ok
+        return _case(
+            "64_v7b_silk_cpsat_global_ambiguity_and_partial_commit",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "greedy_rc": rc_gr,
+                "cpsat_rc": rc_cp,
+                "cpsat_vs_greedy_ok": cpsat_vs_greedy_ok,
+                "ambig_rc": rc_amb,
+                "ambig_positions": j_ac,
+                "ambig_ok": ambig_ok,
+                "norm_rc": rc_nm,
+                "norm_ok": norm_ok,
+                "partial_strict_rc": rc_pr,
+                "partial_exc_rc": rc_pre,
+                "partial_ic_blocked_rc": rc_pic,
+                "partial_ok": partial_ok,
+                "unlocked_rc": rc_unlk,
+                "via_audit_rc": rc_vaud,
+                "via_place_rc": rc_vplc,
+                "unlocked_and_via_ok": unlocked_and_via_ok,
+            },
+        )
+    run_isolated("64_v7b_silk_cpsat_global_ambiguity_and_partial_commit", c64)
 
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)

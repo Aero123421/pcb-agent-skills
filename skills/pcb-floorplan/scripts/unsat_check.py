@@ -1,25 +1,29 @@
 #!/usr/bin/env python3
-"""Deterministic CP-SAT feasibility checker, pose exporter, atomic PCB applier & cutline congestion gate (v6.2.0).
+"""Deterministic 3-Stage EDA Placement Engine, CP-SAT Legalizer, CEGAR Polygon Verifier & Congestion Gate (v7.0.0).
 
-Key v5 capabilities (universal physics & EDA contracts; zero project hardcoding):
-1. Pure-feasibility OR-Tools CP-SAT (`num_search_workers=1`, conservative `ceil` bounds) with exact
-   `sufficient_conflict_core` on UNSAT (`SufficientAssumptionsForInfeasibility`) and optional Stage-2
-   deterministic pose polish on SAT.
-2. Physical body non-overlap ALWAYS enforced even inside the same `rigid_block` (`internal_clearance_mm >= 0`).
-3. Clipped union-merged single-sided courtyard utilization pre-gate (`>70%` warning, `>85%` exit 3).
-4. Structured pose export (`poses` dict in stdout JSON + atomic `--export-poses <poses.json>`).
-5. Lossless, atomic `.kicad_pcb` footprint `(at x y rot)` rewrite (`--apply-pcb <board.kicad_pcb>`)
-   with `kicad-cli`/`kicad10-cli` reload verification and automatic rollback on failure.
-6. Pre-routing Cutline Routing Channel Capacity Gate (`routing_budget` in `intent.json`):
-   evaluates net passable channel width across X/Y cutlines (subtracting keepouts, moats, and
-   obstructing fixed/THT bodies per layer), warns at >85% utilization, and exits 3
-   (`CONGESTION_CUTLINE_OVERFLOW`) at >100% with actionable stackup/geometry recommendations.
+Key v7.0.0 capabilities (universal physics & EDA contracts; zero project hardcoding):
+1. `--from-pcb <board.kicad_pcb>` direct extraction of `Edge.Cuts`, keepouts, asymmetric courtyards
+   across all 4 rotations `{0, 90, 180, 270}` (exact KiCad rotation + bottom-side mirror), exact
+   non-rectangular Shapely polygons, pad coordinates, net connectivity, and inferred `edge_overhang`
+   (`EDGE_OVERHANG_INFERRED`, never waiving pads/drills), cleanly merged with optional `--input` overrides.
+2. Stage 1 (`--mode synthesize`): Spectral / Quadratic Laplacian + damped Force-Directed + Thermal-Repulsion
+   continuous seed with role-weighted net hypergraph and fixed Dirichlet boundary anchors.
+3. Stage 2 (`--mode legalize|synthesize|refine`): Exact pin-offset-aware multi-objective OR-Tools CP-SAT
+   (`num_search_workers=1`, deterministic) with layer-aware `AddNoOverlap2D`, regions, windows, `near`
+   pin-proximity, displacement caps, and **CEGAR Lazy Exact-Polygon Cuts** (inscribed rectangles +
+   exact Shapely verification -> zero false UNSAT on circular holes AND zero false SAT!).
+4. Stage 3 (`--mode refine`): Deterministic Large Neighborhood Search (LNS) over worst-HPWL net clusters.
+5. Exact `sufficient_conflict_core` + soft-relaxed quantitative `relaxation_suggestions[]` on UNSAT.
+6. Pre-routing Cutline Routing Channel Capacity Gate (auto-ratsnest cutlines from PCB/spec nets,
+   `SKIPPED_NO_NETS` rules-only pre-flight), Escape-Ring Gate, Heavy-Copper Warning, Atomic Pose Export,
+   and Lossless `.kicad_pcb` Pose Application (`--apply-pcb`).
 
 Semantic exit codes:
-    0 = SAT (feasible placement coordinates returned & cutline routing capacity within budget)
+    0 = SAT (feasible placement coordinates returned & routing/escape capacity within budget)
     1 = TOOL_MISSING_FAIL_CLOSED (`ortools` unavailable, or `kicad-cli` missing for `--apply-pcb`)
-    3 = DESIGN_VIOLATION (UNSAT, courtyard area overflow >85%, or cutline routing congestion >100%)
+    3 = DESIGN_VIOLATION (UNSAT, courtyard area overflow >85%, or routing/escape congestion >100%)
     4 = VALIDATION_INCOMPLETE (invalid spec, unknown ref, solver timeout, or failed PCB reload/rollback)
+    5 = UNSOUND_TAMPER (rules file tamper detected during promotion)
 """
 
 from __future__ import annotations
@@ -34,6 +38,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +48,7 @@ EXIT_SAT = 0
 EXIT_TOOL_MISSING = 1
 EXIT_UNSAT = 3
 EXIT_INCOMPLETE = 4
+EXIT_TAMPER = 5
 
 
 def _mm_to_units_floor(val_mm: float, scale: float) -> int:
@@ -135,6 +142,938 @@ def _resolve_mount_height(component: dict[str, Any], *, ref: str, require_unambi
     return None
 
 
+def _kicad_rot_pt(lx: float, ly: float, rot_deg: float, mirror_y: bool = False) -> tuple[float, float]:
+    """Exact KiCad board-space rotation (CCW in Y-down screen frame) with optional bottom-side Y-mirror."""
+    if mirror_y:
+        ly = -ly
+    r = rot_deg % 360.0
+    if abs(r) < 1e-9 or abs(r - 360.0) < 1e-9:
+        return (lx, ly)
+    if abs(r - 90.0) < 1e-9:
+        return (ly, -lx)
+    if abs(r - 180.0) < 1e-9:
+        return (-lx, -ly)
+    if abs(r - 270.0) < 1e-9:
+        return (-ly, lx)
+    rad = math.radians(r)
+    c, s = math.cos(rad), math.sin(rad)
+    return (lx * c + ly * s, -lx * s + ly * c)
+
+
+def _comp_side_flipped(c: dict[str, Any]) -> bool:
+    pcb_side = c.get("_pcb_side")
+    if not pcb_side:
+        return False
+    cur_layer = str(c.get("layer", "F.Cu"))
+    cur_side = "bottom" if cur_layer.startswith("B.") else "top"
+    return cur_side != str(pcb_side)
+
+
+class _MissingShapelyError(RuntimeError):
+    """Raised when exact polygon/circle/region/board-outline validation is required but Shapely is missing."""
+
+
+def _import_shapely():
+    try:
+        from shapely.affinity import translate  # type: ignore
+        from shapely.geometry import LineString, MultiPoint, MultiPolygon, Point, Polygon, box as shapely_box  # type: ignore
+        from shapely.ops import polygonize, unary_union  # type: ignore
+
+        return {
+            "translate": translate,
+            "LineString": LineString,
+            "MultiPoint": MultiPoint,
+            "MultiPolygon": MultiPolygon,
+            "Point": Point,
+            "Polygon": Polygon,
+            "box": shapely_box,
+            "polygonize": polygonize,
+            "unary_union": unary_union,
+        }
+    except ImportError as exc:
+        raise _MissingShapelyError(
+            "Shapely is required for exact non-rectangular polygon, circle, polygonal region, "
+            "or concave Edge.Cuts validation (fail-closed)."
+        ) from exc
+
+
+class _ExactShape:
+    """Exact world/local 2D geometry combining analytic circles and Shapely polygons (with holes)."""
+
+    __slots__ = ("circles", "poly", "bounds")
+
+    def __init__(
+        self,
+        circles: list[tuple[float, float, float]],
+        poly: Any,
+        bounds: tuple[float, float, float, float],
+    ) -> None:
+        self.circles = circles
+        self.poly = poly
+        self.bounds = bounds
+
+
+def _combine_bounds(
+    circles: list[tuple[float, float, float]],
+    poly: Any,
+) -> tuple[float, float, float, float]:
+    xs_lo: list[float] = []
+    ys_lo: list[float] = []
+    xs_hi: list[float] = []
+    ys_hi: list[float] = []
+    for cx, cy, r in circles:
+        xs_lo.append(cx - r)
+        ys_lo.append(cy - r)
+        xs_hi.append(cx + r)
+        ys_hi.append(cy + r)
+    if poly is not None and not poly.is_empty:
+        b = poly.bounds
+        xs_lo.append(float(b[0]))
+        ys_lo.append(float(b[1]))
+        xs_hi.append(float(b[2]))
+        ys_hi.append(float(b[3]))
+    if not xs_lo:
+        return (0.0, 0.0, 0.0, 0.0)
+    return (min(xs_lo), min(ys_lo), max(xs_hi), max(ys_hi))
+
+
+def _circle_polygon_pts(cx: float, cy: float, radius: float, n_seg: int = 24) -> list[tuple[float, float]]:
+    return [
+        (cx + radius * math.cos(2.0 * math.pi * k / n_seg), cy + radius * math.sin(2.0 * math.pi * k / n_seg))
+        for k in range(n_seg)
+    ]
+
+
+def _component_local_circles_mm(c: dict[str, Any]) -> list[tuple[float, float, float]]:
+    """Return exact analytic local circles `[(cx, cy, r), ...]` for component `c`."""
+    out: list[tuple[float, float, float]] = []
+    raw_circs = c.get("local_circles_mm")
+    if isinstance(raw_circs, list):
+        for item in raw_circs:
+            if isinstance(item, (list, tuple)) and len(item) >= 3:
+                r = float(item[2])
+                if r > 1e-9:
+                    out.append((float(item[0]), float(item[1]), r))
+            elif isinstance(item, dict):
+                r = float(item.get("radius_mm", item.get("r", 0.0)))
+                if r > 1e-9:
+                    out.append((float(item.get("cx_mm", item.get("x_mm", 0.0))), float(item.get("cy_mm", item.get("y_mm", 0.0))), r))
+    if not out and str(c.get("shape", "")).lower() == "circle":
+        rad = c.get("radius_mm")
+        if rad is None and c.get("diameter_mm") is not None:
+            rad = float(c["diameter_mm"]) / 2.0
+        if rad is None:
+            rad = min(float(c["width_mm"]), float(_footprint_depth(c))) / 2.0
+        r = max(1e-6, float(rad))
+        out.append((0.0, 0.0, r))
+    return out
+
+
+def _component_local_polygons_struct(
+    c: dict[str, Any],
+) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]:
+    """Return list of `(exterior_ring, [hole_ring, ...])` local polygons preserving islands & holes."""
+    out: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
+    raw_multi = c.get("local_polygons_mm")
+    if isinstance(raw_multi, list) and raw_multi:
+        for item in raw_multi:
+            if isinstance(item, dict):
+                raw_ext = item.get("exterior") or []
+                ext = [(float(pt[0]), float(pt[1])) for pt in raw_ext if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                if len(ext) >= 3:
+                    holes: list[list[tuple[float, float]]] = []
+                    for h in item.get("holes") or []:
+                        hr = [(float(pt[0]), float(pt[1])) for pt in h if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                        if len(hr) >= 3:
+                            holes.append(hr)
+                    out.append((ext, holes))
+            elif isinstance(item, list) and len(item) >= 3:
+                ext = [(float(pt[0]), float(pt[1])) for pt in item if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                if len(ext) >= 3:
+                    out.append((ext, []))
+        if out:
+            return out
+    raw_poly = c.get("local_polygon_mm")
+    if isinstance(raw_poly, list) and len(raw_poly) >= 3:
+        pts: list[tuple[float, float]] = []
+        for pt in raw_poly:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                pts.append((float(pt[0]), float(pt[1])))
+        if len(pts) >= 3:
+            return [(pts, [])]
+    return []
+
+
+def _component_local_polygon_pts(c: dict[str, Any]) -> list[tuple[float, float]] | None:
+    """Backwards-compatible single exterior polygon accessor (never shrinks circles to 24-gons when analytic circles exist)."""
+    structs = _component_local_polygons_struct(c)
+    if structs:
+        return structs[0][0]
+    return None
+
+
+def _component_has_custom_geometry(c: dict[str, Any]) -> bool:
+    return bool(_component_local_circles_mm(c) or _component_local_polygons_struct(c))
+
+
+def _component_asym_offsets_mm(c: dict[str, Any], rot_deg: float) -> tuple[float, float, float, float]:
+    """Return exact asymmetric courtyard offsets `(dx_min, dy_min, dx_max, dy_max)` at `rot_deg`."""
+    mirror_y = _comp_side_flipped(c)
+    circs = _component_local_circles_mm(c)
+    pstructs = _component_local_polygons_struct(c)
+    if circs or pstructs:
+        xs_lo: list[float] = []
+        ys_lo: list[float] = []
+        xs_hi: list[float] = []
+        ys_hi: list[float] = []
+        for cx, cy, r in circs:
+            rcx, rcy = _kicad_rot_pt(cx, cy, rot_deg, mirror_y=mirror_y)
+            xs_lo.append(rcx - r)
+            ys_lo.append(rcy - r)
+            xs_hi.append(rcx + r)
+            ys_hi.append(rcy + r)
+        for ext, _ in pstructs:
+            for px, py in ext:
+                rx, ry = _kicad_rot_pt(px, py, rot_deg, mirror_y=mirror_y)
+                xs_lo.append(rx)
+                ys_lo.append(ry)
+                xs_hi.append(rx)
+                ys_hi.append(ry)
+        if xs_lo:
+            return (min(xs_lo), min(ys_lo), max(xs_hi), max(ys_hi))
+    asym_map = c.get("courtyard_asym_mm")
+    r_mod = rot_deg % 360.0
+    if isinstance(asym_map, dict) and not mirror_y:
+        for key in (str(int(round(r_mod))) if abs(r_mod - round(r_mod)) < 1e-6 else "", str(r_mod)):
+            if key and key in asym_map:
+                v = asym_map[key]
+                if isinstance(v, (list, tuple)) and len(v) == 4:
+                    return (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
+                if isinstance(v, dict) and {"min_x", "min_y", "max_x", "max_y"}.issubset(v.keys()):
+                    return (float(v["min_x"]), float(v["min_y"]), float(v["max_x"]), float(v["max_y"]))
+    eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(_footprint_depth(c)), rot_deg)
+    return (-eff_w / 2.0, -eff_h / 2.0, eff_w / 2.0, eff_h / 2.0)
+
+
+def _pad_world_rot_deg(pad: dict[str, Any], fp_rot_deg: float, mirror_y: bool = False) -> float:
+    lrot = float(pad.get("local_rot_deg", pad.get("rotation_deg", 0.0)) or 0.0)
+    return ((-lrot + fp_rot_deg) % 360.0) if mirror_y else ((lrot + fp_rot_deg) % 360.0)
+
+
+def _stadium_world_exact_shape(
+    wx: float,
+    wy: float,
+    sx: float,
+    sy: float,
+    wrot_deg: float,
+    sh: dict[str, Any] | None = None,
+) -> _ExactShape:
+    """Build exact stadium/oval (2 end analytic circles + center rect) or exact circle."""
+    if abs(sx - sy) <= 1e-7:
+        r = 0.5 * max(sx, sy)
+        return _ExactShape([(wx, wy, r)], None, (wx - r, wy - r, wx + r, wy + r))
+    if sx > sy:
+        r = 0.5 * sy
+        half_len = 0.5 * (sx - sy)
+        local_ends = [(-half_len, 0.0), (half_len, 0.0)]
+        local_rect = [(-half_len, -r), (half_len, -r), (half_len, r), (-half_len, r)]
+    else:
+        r = 0.5 * sx
+        half_len = 0.5 * (sy - sx)
+        local_ends = [(0.0, -half_len), (0.0, half_len)]
+        local_rect = [(-r, -half_len), (r, -half_len), (r, half_len), (-r, half_len)]
+    circles = []
+    for ex, ey in local_ends:
+        rx, ry = _kicad_rot_pt(ex, ey, wrot_deg, mirror_y=False)
+        circles.append((wx + rx, wy + ry, r))
+    poly = None
+    if sh is not None:
+        rpts = []
+        for px, py in local_rect:
+            rx, ry = _kicad_rot_pt(px, py, wrot_deg, mirror_y=False)
+            rpts.append((wx + rx, wy + ry))
+        poly = sh["Polygon"](rpts)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+    bounds = _combine_bounds(circles, poly)
+    if poly is None:
+        # Exact analytical bbox of rotated stadium = union of rotated end circles!
+        bounds = (
+            min(c[0] - c[2] for c in circles),
+            min(c[1] - c[2] for c in circles),
+            max(c[0] + c[2] for c in circles),
+            max(c[1] + c[2] for c in circles),
+        )
+    return _ExactShape(circles, poly, bounds)
+
+
+def _pad_and_drill_world_shapes(
+    pad: dict[str, Any],
+    fx: float,
+    fy: float,
+    fp_rot_deg: float,
+    mirror_y: bool = False,
+    need_shapely: bool = True,
+) -> list[_ExactShape]:
+    """Return exact world-space `_ExactShape` objects for a pad's copper shape and its drill hole."""
+    sh = _import_shapely() if need_shapely else None
+    lx = float(pad.get("lx_mm", pad.get("x_mm", 0.0)))
+    ly = float(pad.get("ly_mm", pad.get("y_mm", 0.0)))
+    rcx, rcy = _kicad_rot_pt(lx, ly, fp_rot_deg, mirror_y=mirror_y)
+    wx, wy = fx + rcx, fy + rcy
+    wrot = _pad_world_rot_deg(pad, fp_rot_deg, mirror_y=mirror_y)
+
+    sx = max(0.0, float(pad.get("size_x_mm", 0.0) or 0.0))
+    sy = max(0.0, float(pad.get("size_y_mm", 0.0) or 0.0))
+    pshape = str(pad.get("shape", "rect") or "rect").lower()
+    shapes: list[_ExactShape] = []
+
+    if sx > 1e-9 and sy > 1e-9:
+        if pshape == "circle" and abs(sx - sy) <= 1e-7:
+            r = 0.5 * sx
+            shapes.append(_ExactShape([(wx, wy, r)], None, (wx - r, wy - r, wx + r, wy + r)))
+        elif pshape in ("oval", "circle"):
+            shapes.append(_stadium_world_exact_shape(wx, wy, sx, sy, wrot, sh=sh))
+        else:
+            hx, hy = 0.5 * sx, 0.5 * sy
+            rdx = float(pad.get("rect_delta_x_mm", 0.0) or 0.0)
+            rdy = float(pad.get("rect_delta_y_mm", 0.0) or 0.0)
+            if pshape == "trapezoid" and (abs(rdx) > 1e-9 or abs(rdy) > 1e-9):
+                # KiCad pad.cpp trapezoid vertex deltas: dx modifies Y edges, dy modifies X edges
+                dx_half = 0.5 * rdx
+                dy_half = 0.5 * rdy
+                local_corners = [
+                    (-hx - dy_half, -hy - dx_half),
+                    (hx + dy_half, -hy + dx_half),
+                    (hx - dy_half, hy - dx_half),
+                    (-hx + dy_half, hy + dx_half),
+                ]
+            else:
+                local_corners = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+            wpts = []
+            for px, py in local_corners:
+                rx, ry = _kicad_rot_pt(px, py, wrot, mirror_y=False)
+                wpts.append((wx + rx, wy + ry))
+            bounds = (
+                min(p[0] for p in wpts),
+                min(p[1] for p in wpts),
+                max(p[0] for p in wpts),
+                max(p[1] for p in wpts),
+            )
+            poly = None
+            if sh is not None:
+                poly = sh["Polygon"](wpts)
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+            shapes.append(_ExactShape([], poly, bounds))
+
+    dr_x = float(pad.get("drill_x_mm", pad.get("drill_mm", 0.0)) or 0.0)
+    dr_y = float(pad.get("drill_y_mm", dr_x) or dr_x)
+    if dr_x > 1e-9 or dr_y > 1e-9:
+        if dr_y <= 1e-9:
+            dr_y = dr_x
+        if dr_x <= 1e-9:
+            dr_x = dr_y
+        dox = float(pad.get("drill_offset_x_mm", 0.0) or 0.0)
+        doy = float(pad.get("drill_offset_y_mm", 0.0) or 0.0)
+        rdox, rdoy = _kicad_rot_pt(dox, doy, wrot, mirror_y=False)
+        dwx, dwy = wx + rdox, wy + rdoy
+        shapes.append(_stadium_world_exact_shape(dwx, dwy, dr_x, dr_y, wrot, sh=sh))
+
+    return shapes
+
+
+def _pad_matches_copper_layers(pad: dict[str, Any], comp_layer: str, target_layers: list[str]) -> bool:
+    """Return True if this pad (or its through-hole drill) exists on any layer in `target_layers`."""
+    ptype = str(pad.get("type", "") or "").lower()
+    if ptype in ("thru_hole", "np_thru_hole"):
+        return True
+    raw_layers = pad.get("layers")
+    if isinstance(raw_layers, list) and raw_layers:
+        for pl in raw_layers:
+            pls = str(pl).strip()
+            if not pls:
+                continue
+            up = pls.upper()
+            if up in ("*.CU", "ALL", "ALL_COPPER"):
+                return True
+            if up == "F&B.CU" and any(l in ("F.Cu", "B.Cu") or l.upper() in ("*.CU", "F&B.CU", "ALL") for l in target_layers):
+                return True
+            if pls.endswith(".Cu") and _layer_matches_keepout(pls, target_layers):
+                return True
+        return False
+    return _layer_matches_keepout(comp_layer, target_layers)
+
+
+def _component_pad_asym_offsets_mm(
+    c: dict[str, Any],
+    rot_deg: float,
+    *,
+    target_layers: list[str] | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Return exact rotated bounding offsets `(px_min, py_min, px_max, py_max)` covering pads & drills."""
+    pads = c.get("pads")
+    if not isinstance(pads, list) or not pads:
+        return None
+    mirror_y = _comp_side_flipped(c)
+    comp_layer = str(c.get("layer", "F.Cu"))
+    xs_lo: list[float] = []
+    ys_lo: list[float] = []
+    xs_hi: list[float] = []
+    ys_hi: list[float] = []
+    for p in pads:
+        if not isinstance(p, dict):
+            continue
+        if target_layers is not None and not _pad_matches_copper_layers(p, comp_layer, target_layers):
+            continue
+        for shp in _pad_and_drill_world_shapes(p, 0.0, 0.0, rot_deg, mirror_y=mirror_y, need_shapely=False):
+            b = shp.bounds
+            xs_lo.append(b[0])
+            ys_lo.append(b[1])
+            xs_hi.append(b[2])
+            ys_hi.append(b[3])
+    if not xs_lo:
+        return None
+    return (min(xs_lo), min(ys_lo), max(xs_hi), max(ys_hi))
+
+
+def _build_world_exact_shape(c: dict[str, Any], x_mm: float, y_mm: float, rot_deg: float) -> _ExactShape:
+    """Build exact world-space `_ExactShape` (analytic circles + multi-polygons with holes)."""
+    sh = _import_shapely()
+    Polygon = sh["Polygon"]
+    shapely_box = sh["box"]
+    unary_union = sh["unary_union"]
+
+    mirror_y = _comp_side_flipped(c)
+    circles: list[tuple[float, float, float]] = []
+    for cx, cy, r in _component_local_circles_mm(c):
+        rcx, rcy = _kicad_rot_pt(cx, cy, rot_deg, mirror_y=mirror_y)
+        circles.append((x_mm + rcx, y_mm + rcy, r))
+
+    polys = []
+    for ext, holes in _component_local_polygons_struct(c):
+        w_ext = []
+        for lx, ly in ext:
+            rx, ry = _kicad_rot_pt(lx, ly, rot_deg, mirror_y=mirror_y)
+            w_ext.append((x_mm + rx, y_mm + ry))
+        w_holes = []
+        for hring in holes:
+            wh = []
+            for lx, ly in hring:
+                rx, ry = _kicad_rot_pt(lx, ly, rot_deg, mirror_y=mirror_y)
+                wh.append((x_mm + rx, y_mm + ry))
+            if len(wh) >= 3:
+                w_holes.append(wh)
+        p = Polygon(w_ext, w_holes)
+        if not p.is_valid:
+            p = p.buffer(0)
+        if not p.is_empty and p.area > 1e-12:
+            polys.append(p)
+
+    poly = unary_union(polys) if polys else None
+    if not circles and poly is None:
+        dx0, dy0, dx1, dy1 = _component_asym_offsets_mm(c, rot_deg)
+        poly = shapely_box(x_mm + dx0, y_mm + dy0, x_mm + dx1, y_mm + dy1)
+
+    return _ExactShape(circles, poly, _combine_bounds(circles, poly))
+
+
+def _build_world_shapely_polygon(c: dict[str, Any], x_mm: float, y_mm: float, rot_deg: float):
+    """Backwards-compatible wrapper returning Shapely geometry (exact polygon or buffered circle)."""
+    sh = _import_shapely()
+    shp = _build_world_exact_shape(c, x_mm, y_mm, rot_deg)
+    parts = []
+    if shp.poly is not None:
+        parts.append(shp.poly)
+    for cx, cy, r in shp.circles:
+        parts.append(sh["Point"](cx, cy).buffer(r, quad_segs=32))
+    if not parts:
+        dx0, dy0, dx1, dy1 = _component_asym_offsets_mm(c, rot_deg)
+        return sh["box"](x_mm + dx0, y_mm + dy0, x_mm + dx1, y_mm + dy1)
+    return sh["unary_union"](parts)
+
+
+def _translate_exact_shape(shp: _ExactShape, dx: float, dy: float) -> _ExactShape:
+    sh = _import_shapely()
+    circs = [(cx + dx, cy + dy, r) for cx, cy, r in shp.circles]
+    poly = sh["translate"](shp.poly, xoff=dx, yoff=dy) if shp.poly is not None else None
+    b = shp.bounds
+    return _ExactShape(circs, poly, (b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy))
+
+
+def _exact_shapes_violate(a: _ExactShape, b: _ExactShape, clr_mm: float) -> tuple[bool, float]:
+    """Exact analytic distance & overlap test between two `_ExactShape` instances.
+
+    - Uses exact analytic Euclidean distance for all circle-circle and circle-polygon pairs.
+    - At `clr_mm == 0`, NEVER discards positive polygon intersection area with a coarse threshold
+      (catches sub-micron overlaps down to `1e-12 mm^2`).
+    """
+    ba, bb = a.bounds, b.bounds
+    if (
+        ba[2] + clr_mm < bb[0] - 1e-9
+        or bb[2] + clr_mm < ba[0] - 1e-9
+        or ba[3] + clr_mm < bb[1] - 1e-9
+        or bb[3] + clr_mm < ba[1] - 1e-9
+    ):
+        return False, float("inf")
+
+    min_gap = float("inf")
+    violated = False
+    Point = None
+    if (a.circles and b.poly is not None) or (b.circles and a.poly is not None):
+        Point = _import_shapely()["Point"]
+
+    # 1. Circle vs Circle (exact analytic)
+    for cx1, cy1, r1 in a.circles:
+        for cx2, cy2, r2 in b.circles:
+            gap = math.hypot(cx1 - cx2, cy1 - cy2) - (r1 + r2)
+            if gap < min_gap:
+                min_gap = gap
+            if clr_mm > 0.0:
+                if gap < clr_mm - 1e-9:
+                    violated = True
+            else:
+                if gap < -1e-9:
+                    violated = True
+
+    # 2. Circle vs Polygon (exact analytic point-to-polygon Euclidean distance)
+    if a.circles and b.poly is not None and Point is not None:
+        for cx, cy, r in a.circles:
+            d_pt = float(b.poly.distance(Point(cx, cy)))
+            gap = d_pt - r
+            if gap < min_gap:
+                min_gap = gap
+            if clr_mm > 0.0:
+                if gap < clr_mm - 1e-9:
+                    violated = True
+            else:
+                if d_pt < r - 1e-9:
+                    violated = True
+
+    if b.circles and a.poly is not None and Point is not None:
+        for cx, cy, r in b.circles:
+            d_pt = float(a.poly.distance(Point(cx, cy)))
+            gap = d_pt - r
+            if gap < min_gap:
+                min_gap = gap
+            if clr_mm > 0.0:
+                if gap < clr_mm - 1e-9:
+                    violated = True
+            else:
+                if d_pt < r - 1e-9:
+                    violated = True
+
+    # 3. Polygon vs Polygon
+    if a.poly is not None and b.poly is not None:
+        dist = float(a.poly.distance(b.poly))
+        if dist < min_gap:
+            min_gap = dist
+        if clr_mm > 0.0:
+            if dist < clr_mm - 1e-9:
+                violated = True
+        else:
+            if dist <= 1e-9 and a.poly.intersects(b.poly):
+                inter_area = float(a.poly.intersection(b.poly).area)
+                if inter_area > 1e-12:
+                    violated = True
+                    min_gap = 0.0
+
+    return violated, min_gap
+
+
+def _is_exact_shape_convex(shp: _ExactShape) -> bool:
+    """Return True iff `shp` is mathematically convex (single disk or single hole-free convex polygon)."""
+    if shp.circles and shp.poly is None:
+        return len(shp.circles) == 1
+    if not shp.circles and shp.poly is not None:
+        p = shp.poly
+        if p.geom_type != "Polygon" or len(p.interiors) > 0:
+            return False
+        ch_area = float(p.convex_hull.area)
+        return abs(ch_area - float(p.area)) <= 1e-7 * max(1.0, ch_area)
+    return False
+
+
+def _build_keepout_exact_shape(ko: dict[str, Any]) -> _ExactShape:
+    """Build exact `_ExactShape` for a keepout or copper_keepout (polygon or rectangle)."""
+    sh = _import_shapely()
+    ppts = ko.get("polygon_mm")
+    if isinstance(ppts, list) and len(ppts) >= 3:
+        poly = sh["Polygon"]([(float(p[0]), float(p[1])) for p in ppts])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if not poly.is_empty and poly.area > 1e-12:
+            return _ExactShape([], poly, _combine_bounds([], poly))
+    kx0 = float(ko["x_min_mm"])
+    ky0 = float(ko["y_min_mm"])
+    kx1 = kx0 + float(ko["width_mm"])
+    ky1 = ky0 + float(ko["height_mm"])
+    return _ExactShape([], sh["box"](kx0, ky0, kx1, ky1), (kx0, ky0, kx1, ky1))
+
+
+def _build_board_exact_outline(
+    spec: dict[str, Any],
+    ox_mm: float,
+    oy_mm: float,
+    bw_mm: float,
+    bh_mm: float,
+) -> tuple[Any | None, list[tuple[float, float, float]], bool]:
+    """Build exact board outline `(board_poly, hole_circles, is_nonrect_board)` including concave notches & cutouts."""
+    board = spec.get("board") or {}
+    raw_ext = board.get("outline_polygon_mm")
+    raw_holes = board.get("outline_holes_mm") or []
+    raw_hcircs = board.get("outline_hole_circles_mm") or []
+    hole_circles: list[tuple[float, float, float]] = [
+        (float(hc[0]), float(hc[1]), float(hc[2]))
+        for hc in raw_hcircs
+        if isinstance(hc, (list, tuple)) and len(hc) >= 3 and float(hc[2]) > 1e-9
+    ]
+    has_explicit_poly = isinstance(raw_ext, list) and len(raw_ext) >= 3
+    has_holes = bool(raw_holes) or bool(hole_circles)
+
+    if not has_explicit_poly and not has_holes:
+        return None, [], False
+
+    # Quick check whether explicit polygon is simply the axis-aligned board rectangle (no Shapely needed if so!)
+    if has_explicit_poly and not has_holes and len(raw_ext) == 4:
+        pts = [(float(p[0]), float(p[1])) for p in raw_ext]
+        xs = sorted({round(p[0], 6) for p in pts})
+        ys = sorted({round(p[1], 6) for p in pts})
+        if (
+            len(xs) == 2
+            and len(ys) == 2
+            and abs(xs[0] - ox_mm) <= 1e-5
+            and abs(xs[1] - (ox_mm + bw_mm)) <= 1e-5
+            and abs(ys[0] - oy_mm) <= 1e-5
+            and abs(ys[1] - (oy_mm + bh_mm)) <= 1e-5
+        ):
+            return None, [], False
+
+    sh = _import_shapely()
+    if has_explicit_poly:
+        ext = [(float(p[0]), float(p[1])) for p in raw_ext]
+    else:
+        ext = [(ox_mm, oy_mm), (ox_mm + bw_mm, oy_mm), (ox_mm + bw_mm, oy_mm + bh_mm), (ox_mm, oy_mm + bh_mm)]
+    holes = [
+        [(float(pt[0]), float(pt[1])) for pt in hr if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+        for hr in raw_holes
+        if isinstance(hr, list) and len(hr) >= 3
+    ]
+    bpoly = sh["Polygon"](ext, holes)
+    if not bpoly.is_valid:
+        bpoly = bpoly.buffer(0)
+    bbox_area = max(1e-12, bw_mm * bh_mm)
+    is_nonrect = bool(holes) or bool(hole_circles) or abs(float(bpoly.area) - bbox_area) > 1e-5 * max(1.0, bbox_area)
+    if not is_nonrect:
+        return None, [], False
+    return bpoly, hole_circles, True
+
+
+def _exact_shape_contained_in_polygon(
+    shp: _ExactShape,
+    container_poly: Any,
+    hole_circles: list[tuple[float, float, float]] | None = None,
+    tol: float = 1e-6,
+) -> bool:
+    """Return True iff `_ExactShape` lies completely inside `container_poly` (and outside any circular holes)."""
+    sh = _import_shapely()
+    Point = sh["Point"]
+    hcircs = hole_circles or []
+
+    for cx, cy, r in shp.circles:
+        pt = Point(cx, cy)
+        if not container_poly.covers(pt):
+            return False
+        if r > 1e-9 and float(container_poly.boundary.distance(pt)) < r - tol:
+            return False
+        for hx, hy, hr in hcircs:
+            if math.hypot(cx - hx, cy - hy) < r + hr - tol:
+                return False
+
+    if shp.poly is not None:
+        if not container_poly.buffer(tol).covers(shp.poly):
+            return False
+        for hx, hy, hr in hcircs:
+            if float(shp.poly.distance(Point(hx, hy))) < hr - tol:
+                return False
+
+    return True
+
+
+def _exact_shape_contained_in_board(
+    shp: _ExactShape,
+    board_poly: Any | None,
+    hole_circles: list[tuple[float, float, float]],
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+    is_nonrect_board: bool,
+    tol: float = 1e-6,
+) -> bool:
+    b = shp.bounds
+    if b[0] < bx0 - tol or b[2] > bx1 + tol or b[1] < by0 - tol or b[3] > by1 + tol:
+        return False
+    if not is_nonrect_board or board_poly is None:
+        return True
+    return _exact_shape_contained_in_polygon(shp, board_poly, hole_circles=hole_circles, tol=tol)
+
+
+def _component_pads_contained_in_board(
+    c: dict[str, Any],
+    fx: float,
+    fy: float,
+    rot_deg: float,
+    board_poly: Any | None,
+    hole_circles: list[tuple[float, float, float]],
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+    is_nonrect_board: bool,
+    tol: float = 1e-4,
+) -> tuple[bool, str]:
+    """Verify ALL copper pads and drill holes of component `c` lie strictly inside exact `Edge.Cuts`."""
+    pads = c.get("pads")
+    if not isinstance(pads, list) or not pads:
+        return True, ""
+    mirror_y = _comp_side_flipped(c)
+    for p in pads:
+        if not isinstance(p, dict):
+            continue
+        pnum = str(p.get("num", ""))
+        for shp in _pad_and_drill_world_shapes(p, fx, fy, rot_deg, mirror_y=mirror_y, need_shapely=is_nonrect_board):
+            if not _exact_shape_contained_in_board(
+                shp, board_poly, hole_circles, bx0, by0, bx1, by1, is_nonrect_board, tol=tol
+            ):
+                b = shp.bounds
+                return False, f"pad/drill '{pnum}' bounds [{b[0]:.4f}, {b[1]:.4f}, {b[2]:.4f}, {b[3]:.4f}] protrude outside Edge.Cuts"
+    return True, ""
+
+
+def _exact_pin_world_xy(
+    c: dict[str, Any],
+    x_mm: float,
+    y_mm: float,
+    rot_deg: float,
+    pin_num: str | None,
+) -> tuple[float, float]:
+    """Return exact unrounded world `(x, y)` of pin `pin_num` (or component center if `pin_num` is None)."""
+    if pin_num is not None:
+        mirror_y = _comp_side_flipped(c)
+        for p in c.get("pads") or []:
+            if isinstance(p, dict) and str(p.get("num", "")) == str(pin_num):
+                lx = float(p.get("lx_mm", p.get("x_mm", 0.0)))
+                ly = float(p.get("ly_mm", p.get("y_mm", 0.0)))
+                rx, ry = _kicad_rot_pt(lx, ly, rot_deg, mirror_y=mirror_y)
+                return (x_mm + rx, y_mm + ry)
+    return (x_mm, y_mm)
+
+
+def _compute_inscribed_box_for_shape(
+    c: dict[str, Any],
+    rot_deg: float,
+    mirror_y: bool = False,
+) -> tuple[bool, float, tuple[float, float, float, float]]:
+    """Return `(is_nonrect_cegar, fill_ratio, inscribed_offsets)` for component `c` at `rot_deg`.
+
+    Removes the old 85% fill-ratio shortcut: ONLY exact axis-aligned rectangles (`fill_ratio >= 0.999999`,
+    single hole-free polygon, no analytic circles) are treated as rectangular. Every circular,
+    chamfered, L-shaped, U-shaped, holed, or multi-island footprint gets a strictly inscribed
+    rectangle for CP-SAT + exact CEGAR verification so there are ZERO false UNSATs AND ZERO false SATs!
+    """
+    circs = _component_local_circles_mm(c)
+    pstructs = _component_local_polygons_struct(c)
+    outer = _component_asym_offsets_mm(c, rot_deg)
+    if not circs and not pstructs:
+        return False, 1.0, outer
+
+    bbox_area = max(1e-12, (outer[2] - outer[0]) * (outer[3] - outer[1]))
+
+    # Fast exact analytic path for single pure circle!
+    if len(circs) == 1 and not pstructs:
+        cx, cy, r = circs[0]
+        rcx, rcy = _kicad_rot_pt(cx, cy, rot_deg, mirror_y=mirror_y)
+        hs = (r / math.sqrt(2.0)) * 0.995
+        fill_ratio = (math.pi * r * r) / bbox_area
+        return True, fill_ratio, (rcx - hs, rcy - hs, rcx + hs, rcy + hs)
+
+    sh = _import_shapely()
+    Point = sh["Point"]
+    shapely_box = sh["box"]
+    shp = _build_world_exact_shape(c, 0.0, 0.0, rot_deg)
+    outer = shp.bounds
+    bbox_area = max(1e-12, (outer[2] - outer[0]) * (outer[3] - outer[1]))
+
+    # Build combined Shapely polygon for inscribed-box search
+    parts = []
+    if shp.poly is not None:
+        parts.append(shp.poly)
+    for cx, cy, r in shp.circles:
+        # Shrink buffered circle slightly by inscribed polygon sagitta so any covered box is strictly inside true circle!
+        parts.append(Point(cx, cy).buffer(r * 0.998, quad_segs=32))
+    if not parts:
+        return False, 1.0, outer
+    geom = sh["unary_union"](parts)
+    if geom.is_empty or geom.area <= 1e-12:
+        return False, 1.0, outer
+
+    fill_ratio = float(geom.area) / bbox_area
+    # ONLY treat as pure axis-aligned rectangle if truly rectangular (no circles, no holes, single polygon, ~100% fill)
+    if (
+        not shp.circles
+        and shp.poly is not None
+        and shp.poly.geom_type == "Polygon"
+        and len(shp.poly.interiors) == 0
+        and fill_ratio >= 0.999999
+    ):
+        return False, fill_ratio, outer
+
+    # Collect interior candidate anchors across all component polygons (supports MultiPolygon & holes!)
+    sub_polys = list(geom.geoms) if geom.geom_type == "MultiPolygon" else [geom]
+    anchors: list[tuple[float, float]] = []
+    for sp in sub_polys:
+        if sp.is_empty or sp.area <= 1e-12:
+            continue
+        c_pt = sp.centroid
+        if sp.contains(c_pt):
+            anchors.append((float(c_pt.x), float(c_pt.y)))
+        rep_pt = sp.representative_point()
+        anchors.append((float(rep_pt.x), float(rep_pt.y)))
+        try:
+            from shapely.ops import polylabel  # type: ignore
+
+            pl_pt = polylabel(sp, tolerance=0.02)
+            anchors.append((float(pl_pt.x), float(pl_pt.y)))
+        except Exception:
+            pass
+
+    bw = outer[2] - outer[0]
+    bh = outer[3] - outer[1]
+    best_area = -1.0
+    best_box: tuple[float, float, float, float] | None = None
+    aspect_pairs = [(1.0, 1.0), (1.0, 0.5), (0.5, 1.0), (1.0, 0.25), (0.25, 1.0), (bw, bh)]
+
+    for ax, ay in anchors:
+        r_in = float(geom.boundary.distance(Point(ax, ay)))
+        if r_in > 1e-4:
+            hs = r_in / math.sqrt(2.0) * 0.99
+            cand = (ax - hs, ay - hs, ax + hs, ay + hs)
+            if geom.covers(shapely_box(*cand)):
+                area = 4.0 * hs * hs
+                if area > best_area:
+                    best_area = area
+                    best_box = cand
+        for rx_w, ry_w in aspect_pairs:
+            norm = max(rx_w, ry_w, 1e-9)
+            ux = (rx_w / norm) * max(bw, bh) * 0.5
+            uy = (ry_w / norm) * max(bw, bh) * 0.5
+            lo, hi = 0.0, 1.0
+            for _ in range(18):
+                mid = 0.5 * (lo + hi)
+                b = shapely_box(ax - mid * ux, ay - mid * uy, ax + mid * ux, ay + mid * uy)
+                if geom.covers(b):
+                    lo = mid
+                else:
+                    hi = mid
+            if lo > 1e-4:
+                t = lo * 0.99
+                cand = (ax - t * ux, ay - t * uy, ax + t * ux, ay + t * uy)
+                if geom.covers(shapely_box(*cand)):
+                    area = (cand[2] - cand[0]) * (cand[3] - cand[1])
+                    if area > best_area:
+                        best_area = area
+                        best_box = cand
+
+    if best_box is None:
+        ax, ay = anchors[0] if anchors else (0.5 * (outer[0] + outer[2]), 0.5 * (outer[1] + outer[3]))
+        best_box = (ax - 1e-4, ay - 1e-4, ax + 1e-4, ay + 1e-4)
+    return True, fill_ratio, best_box
+
+
+def _compute_inscribed_box_for_poly(
+    local_pts: list[tuple[float, float]],
+    rot_deg: float,
+    mirror_y: bool = False,
+) -> tuple[bool, float, tuple[float, float, float, float]]:
+    """Backwards-compatible wrapper around `_compute_inscribed_box_for_shape`."""
+    dummy = {"local_polygon_mm": local_pts, "width_mm": 1.0, "depth_mm": 1.0}
+    return _compute_inscribed_box_for_shape(dummy, rot_deg, mirror_y=mirror_y)
+
+
+def _check_region_membership(spec: dict[str, Any], comps: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Map each component ref to all assigned `regions[]` entries (by region_id, refs, or prefixes)."""
+    regions = spec.get("regions") or []
+    if not isinstance(regions, list) or not regions:
+        return {}
+    by_id: dict[str, dict[str, Any]] = {}
+    for idx, reg in enumerate(regions):
+        if isinstance(reg, dict):
+            rid = str(reg.get("id") or f"region_{idx}")
+            by_id[rid] = reg
+    ref_to_regions: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for c in comps:
+        ref = str(c["ref"])
+        seen_rids: set[str] = set()
+        cid_reg = c.get("region_id") or c.get("region")
+        if cid_reg and str(cid_reg) in by_id:
+            seen_rids.add(str(cid_reg))
+            ref_to_regions[ref].append(by_id[str(cid_reg)])
+        for idx, reg in enumerate(regions):
+            if not isinstance(reg, dict):
+                continue
+            rid = str(reg.get("id") or f"region_{idx}")
+            if rid in seen_rids:
+                continue
+            refs_list = [str(r) for r in (reg.get("refs") or [])]
+            prefixes = [str(p) for p in (reg.get("prefixes") or [])]
+            matched = ref in refs_list or any(ref.startswith(p) for p in prefixes if p)
+            if matched:
+                seen_rids.add(rid)
+                ref_to_regions[ref].append(reg)
+    return dict(ref_to_regions)
+
+
+def _region_bbox(reg: dict[str, Any]) -> tuple[float, float, float, float]:
+    poly_pts = reg.get("polygon_mm")
+    if isinstance(poly_pts, list) and len(poly_pts) >= 3:
+        xs = [float(p[0]) for p in poly_pts]
+        ys = [float(p[1]) for p in poly_pts]
+        return (min(xs), min(ys), max(xs), max(ys))
+    x0 = float(reg["x_min_mm"])
+    y0 = float(reg["y_min_mm"])
+    x1 = float(reg["x_max_mm"]) if "x_max_mm" in reg else x0 + float(reg["width_mm"])
+    y1 = float(reg["y_max_mm"]) if "y_max_mm" in reg else y0 + float(reg["height_mm"])
+    return (x0, y0, x1, y1)
+
+
+def _effective_board_bounds_for_comp(
+    c: dict[str, Any],
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+    edge_ko_mm: float,
+) -> tuple[float, float, float, float, dict[str, Any] | None]:
+    """Return `(min_x, min_y, max_x, max_y, overhang_dict)` for component courtyard bounds."""
+    eff_ko = 0.0 if (c.get("edge") or c.get("fixed") or c.get("allowed_edge_overhang")) else edge_ko_mm
+    lo_x, lo_y, hi_x, hi_y = bx0 + eff_ko, by0 + eff_ko, bx1 - eff_ko, by1 - eff_ko
+    ovh = c.get("allowed_edge_overhang")
+    if isinstance(ovh, dict) and ovh.get("edge"):
+        edge = str(ovh["edge"]).lower()
+        max_ov = max(0.0, float(ovh.get("max_overhang_mm", 0.0)))
+        if edge == "left":
+            lo_x = bx0 - max_ov
+        elif edge == "right":
+            hi_x = bx1 + max_ov
+        elif edge == "bottom":
+            lo_y = by0 - max_ov
+        elif edge == "top":
+            hi_y = by1 + max_ov
+        return lo_x, lo_y, hi_x, hi_y, ovh
+    return lo_x, lo_y, hi_x, hi_y, None
+
+
 def _check_fixed_components_exact(
     spec: dict[str, Any],
     comps: list[dict[str, Any]],
@@ -146,38 +1085,57 @@ def _check_fixed_components_exact(
     bw_mm: float,
     bh_mm: float,
     default_clr_mm: float,
+    mode: str | None = None,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
     """Exact unrounded floating-point feasibility check for fixed:true components.
 
-    Catches sub-grid overlaps (e.g. 0.04 mm rib overlap on a 0.1 mm grid) BEFORE CP-SAT
-    so grid rounding can NEVER mask a real geometric violation on fixed components.
+    Catches sub-grid overlaps, exact analytic circle/polygon overlaps, concave Edge.Cuts pad/drill
+    protrusions (NEVER waiving pads/drills even under `allowed_edge_overhang`), polygonal regions,
+    layer-specific `copper_keepouts` (`pads not_allowed`), and exact unrounded `near[]` pin distances
+    BEFORE CP-SAT so grid rounding can NEVER mask a real geometric violation on fixed components.
     """
     eps = 1e-9
     fixed_boxes: dict[str, dict[str, Any]] = {}
     for c in comps:
         if not c.get("fixed"):
             continue
+        # In non-verify modes, if fixed position explicitly allows multiple rotations, defer to CP-SAT
+        if mode != "verify":
+            raw_ar = c.get("allowed_rotations") or c.get("allowed_rotations_deg")
+            if isinstance(raw_ar, list) and len(raw_ar) > 1:
+                continue
         ref = str(c["ref"])
         fx = float(c["x_mm"])
         fy = float(c["y_mm"])
         rot_deg = float(c.get("rotation_deg", 0.0))
-        eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(_footprint_depth(c)), rot_deg)
+        dx0, dy0, dx1, dy1 = _component_asym_offsets_mm(c, rot_deg)
+        is_nonrect = False
+        if _component_has_custom_geometry(c):
+            is_nonrect, _, _ = _compute_inscribed_box_for_shape(c, rot_deg, mirror_y=_comp_side_flipped(c))
         fixed_boxes[ref] = {
             "comp": c,
             "ref": ref,
             "fx": fx,
             "fy": fy,
-            "x0": fx - eff_w / 2.0,
-            "y0": fy - eff_h / 2.0,
-            "x1": fx + eff_w / 2.0,
-            "y1": fy + eff_h / 2.0,
+            "rot_deg": rot_deg,
+            "x0": fx + dx0,
+            "y0": fy + dy0,
+            "x1": fx + dx1,
+            "y1": fy + dy1,
             "layer": str(c.get("layer", "F.Cu")),
             "tht": bool(c.get("through_hole", False)),
             "mount_h": mount_heights.get(ref),
+            "is_nonrect": is_nonrect,
+            "_shape": None,
         }
 
     if not fixed_boxes:
         return [], []
+
+    def _get_fb_shape(fb: dict[str, Any]) -> _ExactShape:
+        if fb["_shape"] is None:
+            fb["_shape"] = _build_world_exact_shape(fb["comp"], fb["fx"], fb["fy"], fb["rot_deg"])
+        return fb["_shape"]
 
     core_map: dict[str, str] = {}
     violations: list[dict[str, Any]] = []
@@ -186,18 +1144,64 @@ def _check_fixed_components_exact(
         core_map.setdefault(cid, reason)
 
     bx0, by0, bx1, by1 = ox_mm, oy_mm, ox_mm + bw_mm, oy_mm + bh_mm
+    board_poly, board_hole_circles, is_nonrect_board = _build_board_exact_outline(spec, ox_mm, oy_mm, bw_mm, bh_mm)
+    ref_regions = _check_region_membership(spec, comps)
 
-    # 1. Board bounds & edge constraints
+    # 1. Board bounds (with allowed_edge_overhang + ALWAYS strict exact pad/drill Edge.Cuts containment!) & edges & regions
     for ref, fb in fixed_boxes.items():
         c = fb["comp"]
-        if fb["x0"] < bx0 - eps or fb["x1"] > bx1 + eps or fb["y0"] < by0 - eps or fb["y1"] > by1 + eps:
+        lo_x, lo_y, hi_x, hi_y, ovh = _effective_board_bounds_for_comp(c, bx0, by0, bx1, by1, 0.0)
+        if fb["x0"] < lo_x - eps or fb["x1"] > hi_x + eps or fb["y0"] < lo_y - eps or fb["y1"] > hi_y + eps:
             add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
             add_core(f"bounds:{ref}", f"{ref} ({c['width_mm']}x{_footprint_depth(c)}mm) must lie inside board outline")
             violations.append({
                 "code": "EXACT_FIXED_OUT_OF_BOUNDS",
                 "ref": ref,
-                "detail": f"Fixed {ref} exact rect [{fb['x0']:.4f}, {fb['y0']:.4f}, {fb['x1']:.4f}, {fb['y1']:.4f}] exceeds board [{bx0:.4f}, {by0:.4f}, {bx1:.4f}, {by1:.4f}].",
+                "detail": f"Fixed {ref} exact rect [{fb['x0']:.4f}, {fb['y0']:.4f}, {fb['x1']:.4f}, {fb['y1']:.4f}] exceeds board [{lo_x:.4f}, {lo_y:.4f}, {hi_x:.4f}, {hi_y:.4f}].",
             })
+        elif is_nonrect_board and ovh is None:
+            if not _exact_shape_contained_in_board(
+                _get_fb_shape(fb), board_poly, board_hole_circles, bx0, by0, bx1, by1, True
+            ):
+                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"bounds:{ref}", f"{ref} must lie strictly inside concave Edge.Cuts outline")
+                violations.append({
+                    "code": "EXACT_FIXED_CONCAVE_OUT_OF_BOUNDS",
+                    "ref": ref,
+                    "detail": f"Fixed {ref} courtyard extends outside concave/holed Edge.Cuts board polygon.",
+                })
+
+        if ovh is not None:
+            edge_o = str(ovh.get("edge", "")).lower()
+            min_inb = max(0.0, float(ovh.get("min_inboard_anchor_mm", 0.0)))
+            inb_ok = (
+                (edge_o == "left" and fb["x1"] >= bx0 + min_inb - eps)
+                or (edge_o == "right" and fb["x0"] <= bx1 - min_inb + eps)
+                or (edge_o == "bottom" and fb["y1"] >= by0 + min_inb - eps)
+                or (edge_o == "top" and fb["y0"] <= by1 - min_inb + eps)
+            )
+            if not inb_ok:
+                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"bounds:{ref}", f"{ref} fails min_inboard_anchor_mm ({min_inb} mm) on {edge_o} edge")
+                violations.append({
+                    "code": "EXACT_FIXED_OVERHANG_ANCHOR_INSUFFICIENT",
+                    "ref": ref,
+                    "detail": f"Fixed {ref} has insufficient inboard anchor (< {min_inb} mm) on '{edge_o}' edge.",
+                })
+
+        # ALWAYS enforce strict exact pad & drill containment inside Edge.Cuts (even with edge_overhang or concave Edge.Cuts!)
+        pads_ok, pads_msg = _component_pads_contained_in_board(
+            c, fb["fx"], fb["fy"], fb["rot_deg"], board_poly, board_hole_circles, bx0, by0, bx1, by1, is_nonrect_board
+        )
+        if not pads_ok:
+            add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+            add_core(f"pad_bounds:{ref}", f"{ref} pads/drills must lie strictly inside Edge.Cuts")
+            violations.append({
+                "code": "EXACT_FIXED_PADS_OUT_OF_BOUNDS",
+                "ref": ref,
+                "detail": f"Fixed {ref} {pads_msg}.",
+            })
+
         edge = c.get("edge")
         if edge:
             em = float(c.get("edge_margin_mm", 0.0))
@@ -216,7 +1220,29 @@ def _check_fixed_components_exact(
                     "detail": f"Fixed {ref} does not sit on requested '{edge}' edge (margin {em} mm).",
                 })
 
-    # 2. Ordinary keepouts
+        # Regions check on fixed components (both bbox AND exact polygonal region containment!)
+        for reg in ref_regions.get(ref, []):
+            rid = str(reg.get("id", "region"))
+            rx0, ry0, rx1, ry1 = _region_bbox(reg)
+            out_of_reg = fb["x0"] < rx0 - eps or fb["x1"] > rx1 + eps or fb["y0"] < ry0 - eps or fb["y1"] > ry1 + eps
+            if not out_of_reg and isinstance(reg.get("polygon_mm"), list) and len(reg["polygon_mm"]) >= 3:
+                sh = _import_shapely()
+                rpoly = sh["Polygon"]([(float(p[0]), float(p[1])) for p in reg["polygon_mm"]])
+                if not rpoly.is_valid:
+                    rpoly = rpoly.buffer(0)
+                if not _exact_shape_contained_in_polygon(_get_fb_shape(fb), rpoly, tol=1e-6):
+                    out_of_reg = True
+            if out_of_reg:
+                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"region:{ref}:{rid}", f"{ref} must lie inside region '{rid}'")
+                violations.append({
+                    "code": "EXACT_FIXED_REGION_VIOLATION",
+                    "ref": ref,
+                    "region_id": rid,
+                    "detail": f"Fixed {ref} rect [{fb['x0']:.4f}, {fb['y0']:.4f}, {fb['x1']:.4f}, {fb['y1']:.4f}] lies outside region '{rid}'.",
+                })
+
+    # 2. Ordinary footprint keepouts (exact contour distance for non-rectangular footprints & polygonal keepouts!)
     for ko in spec.get("keepouts", []):
         kid = str(ko["id"])
         kx0 = float(ko["x_min_mm"])
@@ -227,23 +1253,82 @@ def _check_fixed_components_exact(
             continue
         ko_layers = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
         ko_all = bool(ko.get("all_layers", False))
+        ko_is_poly = isinstance(ko.get("polygon_mm"), list) and len(ko["polygon_mm"]) >= 3
+        ko_shape: _ExactShape | None = None
         for ref, fb in fixed_boxes.items():
             if not (ko_all or fb["tht"] or _layer_matches_keepout(fb["layer"], ko_layers)):
                 continue
-            if fb["x1"] > kx0 + eps and fb["x0"] < kx1 - eps and fb["y1"] > ky0 + eps and fb["y0"] < ky1 - eps:
-                ox_ov = min(fb["x1"], kx1) - max(fb["x0"], kx0)
-                oy_ov = min(fb["y1"], ky1) - max(fb["y0"], ky0)
+            if not (fb["x1"] > kx0 + eps and fb["x0"] < kx1 - eps and fb["y1"] > ky0 + eps and fb["y0"] < ky1 - eps):
+                continue
+            if fb["is_nonrect"] or ko_is_poly:
+                if ko_shape is None:
+                    ko_shape = _build_keepout_exact_shape(ko)
+                viol, _ = _exact_shapes_violate(_get_fb_shape(fb), ko_shape, 0.0)
+                if not viol:
+                    continue
+            ox_ov = min(fb["x1"], kx1) - max(fb["x0"], kx0)
+            oy_ov = min(fb["y1"], ky1) - max(fb["y0"], ky0)
+            add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+            add_core(f"keepout:{ref}:{kid}", f"{ref} ({fb['layer']}) must not enter keepout {kid}")
+            violations.append({
+                "code": "EXACT_FIXED_KEEPOUT_OVERLAP",
+                "ref": ref,
+                "keepout_id": kid,
+                "overlap_mm": [round(ox_ov, 6), round(oy_ov, 6)],
+                "detail": f"Fixed {ref} overlaps keepout '{kid}' by ({ox_ov:.4f}, {oy_ov:.4f}) mm.",
+            })
+
+    # 2b. Copper keepouts with `(pads not_allowed)`: check ONLY layer-matching pads/drills (NEVER full THT courtyard!)
+    for cko in spec.get("copper_keepouts", []) or []:
+        if not isinstance(cko, dict) or not cko.get("pads_not_allowed"):
+            continue
+        kid = str(cko.get("id", "copper_ko"))
+        kx0 = float(cko["x_min_mm"])
+        ky0 = float(cko["y_min_mm"])
+        kx1 = kx0 + float(cko["width_mm"])
+        ky1 = ky0 + float(cko["height_mm"])
+        if kx1 <= kx0 or ky1 <= ky0:
+            continue
+        cko_layers = _normalize_layer_list(cko.get("layers"), ["F.Cu", "B.Cu"])
+        cko_shape: _ExactShape | None = None
+        for ref, fb in fixed_boxes.items():
+            c = fb["comp"]
+            pads = c.get("pads")
+            if not isinstance(pads, list) or not pads:
+                continue
+            # Quick bbox reject against component pads on matching layers
+            poff = _component_pad_asym_offsets_mm(c, fb["rot_deg"], target_layers=cko_layers)
+            if poff is None:
+                continue
+            px0, py0, px1, py1 = fb["fx"] + poff[0], fb["fy"] + poff[1], fb["fx"] + poff[2], fb["fy"] + poff[3]
+            if not (px1 > kx0 + eps and px0 < kx1 - eps and py1 > ky0 + eps and py0 < ky1 - eps):
+                continue
+            if cko_shape is None:
+                cko_shape = _build_keepout_exact_shape(cko)
+            mirror_y = _comp_side_flipped(c)
+            hit_pad = None
+            for p in pads:
+                if not isinstance(p, dict) or not _pad_matches_copper_layers(p, fb["layer"], cko_layers):
+                    continue
+                for pshp in _pad_and_drill_world_shapes(p, fb["fx"], fb["fy"], fb["rot_deg"], mirror_y=mirror_y, need_shapely=True):
+                    viol, _ = _exact_shapes_violate(pshp, cko_shape, 0.0)
+                    if viol:
+                        hit_pad = str(p.get("num", ""))
+                        break
+                if hit_pad is not None:
+                    break
+            if hit_pad is not None:
                 add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
-                add_core(f"keepout:{ref}:{kid}", f"{ref} ({fb['layer']}) must not enter keepout {kid}")
+                add_core(f"pad_keepout:{ref}:{kid}", f"{ref} pad '{hit_pad}' enters pads-not-allowed copper keepout {kid}")
                 violations.append({
-                    "code": "EXACT_FIXED_KEEPOUT_OVERLAP",
+                    "code": "EXACT_FIXED_PAD_KEEPOUT_OVERLAP",
                     "ref": ref,
+                    "pad": hit_pad,
                     "keepout_id": kid,
-                    "overlap_mm": [round(ox_ov, 6), round(oy_ov, 6)],
-                    "detail": f"Fixed {ref} overlaps keepout '{kid}' by ({ox_ov:.4f}, {oy_ov:.4f}) mm.",
+                    "detail": f"Fixed {ref} pad '{hit_pad}' overlaps pads-not-allowed copper keepout '{kid}'.",
                 })
 
-    # 3. Height keepouts
+    # 3. Height keepouts (exact contour check for non-rectangular footprints!)
     for ko in height_keepouts:
         kid = str(ko["id"])
         kx0 = float(ko["x_min_mm"])
@@ -251,26 +1336,34 @@ def _check_fixed_components_exact(
         kx1 = kx0 + float(ko["width_mm"])
         ky1 = ky0 + float(ko["height_mm"])
         max_h = float(ko["max_height_mm"])
+        hk_shape: _ExactShape | None = None
         for ref, fb in fixed_boxes.items():
             mh = fb["mount_h"]
             if fb["layer"] not in ko["layers"] or mh is None or mh <= max_h + eps:
                 continue
-            if fb["x1"] > kx0 + eps and fb["x0"] < kx1 - eps and fb["y1"] > ky0 + eps and fb["y0"] < ky1 - eps:
-                ox_ov = min(fb["x1"], kx1) - max(fb["x0"], kx0)
-                oy_ov = min(fb["y1"], ky1) - max(fb["y0"], ky0)
-                add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
-                add_core(f"height_keepout:{ref}:{kid}", f"{ref} ({mh:g} mm) exceeds {kid}'s {max_h:g} mm limit")
-                violations.append({
-                    "code": "EXACT_FIXED_HEIGHT_KEEPOUT_OVERLAP",
-                    "ref": ref,
-                    "keepout_id": kid,
-                    "mount_height_mm": mh,
-                    "max_height_mm": max_h,
-                    "overlap_mm": [round(ox_ov, 6), round(oy_ov, 6)],
-                    "detail": f"Fixed {ref} (height {mh:g} mm > {max_h:g} mm) overlaps height keepout '{kid}' by ({ox_ov:.4f}, {oy_ov:.4f}) mm.",
-                })
+            if not (fb["x1"] > kx0 + eps and fb["x0"] < kx1 - eps and fb["y1"] > ky0 + eps and fb["y0"] < ky1 - eps):
+                continue
+            if fb["is_nonrect"]:
+                if hk_shape is None:
+                    hk_shape = _build_keepout_exact_shape(ko)
+                viol, _ = _exact_shapes_violate(_get_fb_shape(fb), hk_shape, 0.0)
+                if not viol:
+                    continue
+            ox_ov = min(fb["x1"], kx1) - max(fb["x0"], kx0)
+            oy_ov = min(fb["y1"], ky1) - max(fb["y0"], ky0)
+            add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
+            add_core(f"height_keepout:{ref}:{kid}", f"{ref} ({mh:g} mm) exceeds {kid}'s {max_h:g} mm limit")
+            violations.append({
+                "code": "EXACT_FIXED_HEIGHT_KEEPOUT_OVERLAP",
+                "ref": ref,
+                "keepout_id": kid,
+                "mount_height_mm": mh,
+                "max_height_mm": max_h,
+                "overlap_mm": [round(ox_ov, 6), round(oy_ov, 6)],
+                "detail": f"Fixed {ref} (height {mh:g} mm > {max_h:g} mm) overlaps height keepout '{kid}' by ({ox_ov:.4f}, {oy_ov:.4f}) mm.",
+            })
 
-    # 4. Fixed-vs-fixed pairwise overlap
+    # 4. Fixed-vs-fixed pairwise overlap (exact analytic circles + zero-threshold polygon intersection!)
     intra_block_clr: dict[tuple[str, str], float] = {}
     for blk in spec.get("rigid_blocks", []):
         int_clr = max(0.0, float(blk.get("internal_clearance_mm", 0.0)))
@@ -296,12 +1389,18 @@ def _check_fixed_components_exact(
                     float(fa["comp"].get("clearance_mm", default_clr_mm)),
                     float(fb["comp"].get("clearance_mm", default_clr_mm)),
                 )
-            if (
+            bbox_overlaps = (
                 fa["x1"] + clr_mm > fb["x0"] + eps
                 and fb["x1"] + clr_mm > fa["x0"] + eps
                 and fa["y1"] + clr_mm > fb["y0"] + eps
                 and fb["y1"] + clr_mm > fa["y0"] + eps
-            ):
+            )
+            if not bbox_overlaps:
+                continue
+            real_overlap = True
+            if fa["is_nonrect"] or fb["is_nonrect"]:
+                real_overlap, _ = _exact_shapes_violate(_get_fb_shape(fa), _get_fb_shape(fb), clr_mm)
+            if real_overlap:
                 add_core(f"fixed:{r1}", f"{r1} locked at ({fa['fx']}, {fa['fy']}) mm")
                 add_core(f"fixed:{r2}", f"{r2} locked at ({fb['fx']}, {fb['fy']}) mm")
                 add_core(f"overlap:{r1}:{r2}", f"{r1} and {r2} on {fa['layer']} must not physically overlap (clearance {clr_mm} mm)")
@@ -312,7 +1411,7 @@ def _check_fixed_components_exact(
                     "detail": f"Fixed {r1} and {r2} violate exact non-overlap (clearance {clr_mm} mm).",
                 })
 
-    # 5. Fixed-vs-fixed group L1 & rigid-block offsets
+    # 5. Fixed-vs-fixed group L1, near pin-proximity L1, & rigid-block offsets
     for grp in spec.get("groups", []):
         gid = str(grp["id"])
         members = [str(m) for m in grp.get("members", [])]
@@ -335,6 +1434,33 @@ def _check_fixed_components_exact(
                             "max_l1_dist_mm": max_d_mm,
                             "detail": f"Fixed {r1} and {r2} have Manhattan distance {l1:.4f} mm > {max_d_mm} mm.",
                         })
+
+    for nidx, nr in enumerate(spec.get("near", []) or []):
+        if not isinstance(nr, dict):
+            continue
+        r1 = str(nr.get("ref") or (nr.get("refs")[0] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        r2 = str(nr.get("target") or (nr.get("refs")[1] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        if r1 in fixed_boxes and r2 in fixed_boxes:
+            fa, fb = fixed_boxes[r1], fixed_boxes[r2]
+            max_d_mm = float(nr.get("max_l1_mm", nr.get("max_dist_mm", 5.0)))
+            p1_num = str(nr["pin"]) if nr.get("pin") is not None else None
+            p2_num = str(nr["target_pin"]) if nr.get("target_pin") is not None else None
+            px1, py1 = _exact_pin_world_xy(fa["comp"], fa["fx"], fa["fy"], fa["rot_deg"], p1_num)
+            px2, py2 = _exact_pin_world_xy(fb["comp"], fb["fx"], fb["fy"], fb["rot_deg"], p2_num)
+            l1 = abs(px1 - px2) + abs(py1 - py2)
+            if l1 > max_d_mm + 1e-9:
+                add_core(f"fixed:{r1}", f"{r1} locked at ({fa['fx']}, {fa['fy']}) mm")
+                add_core(f"fixed:{r2}", f"{r2} locked at ({fb['fx']}, {fb['fy']}) mm")
+                add_core(f"near:{r1}:{r2}:{nidx}", f"Near constraint: pin L1 distance({r1}, {r2}) <= {max_d_mm} mm")
+                violations.append({
+                    "code": "EXACT_FIXED_NEAR_DIST_EXCEEDED",
+                    "refs": [r1, r2],
+                    "pin": p1_num,
+                    "target_pin": p2_num,
+                    "l1_dist_mm": round(l1, 6),
+                    "max_l1_mm": max_d_mm,
+                    "detail": f"Fixed {r1} and {r2} exact pin L1 distance {l1:.6f} mm > {max_d_mm} mm.",
+                })
 
     for blk in spec.get("rigid_blocks", []):
         bid = str(blk["id"])
@@ -374,6 +1500,1226 @@ def _rotated_bbox_wh(w: float, h: float, rot_deg: float) -> tuple[float, float]:
     rad = math.radians(r)
     c, s = abs(math.cos(rad)), abs(math.sin(rad))
     return w * c + h * s, w * s + h * c
+
+
+# ---------------------------------------------------------------------------
+# v7.0.0 Pure-Python KiCad S-Expression PCB Extractor & Override Merger
+# ---------------------------------------------------------------------------
+
+class _QuotedAtom(str):
+    """Distinguishes quoted S-expression strings from bare atoms."""
+
+
+_SEXPR_TOK_RE = re.compile(
+    r"""
+      (?P<ws>[ \t\r\n]+)
+    | (?P<comment>;[^\n]*)
+    | (?P<paren>[()])
+    | (?P<str>"(?:\\.|[^"\\])*")
+    | (?P<atom>[^\s()";]+)
+    """,
+    re.VERBOSE,
+)
+
+
+def _parse_sexpr_fast(text: str) -> list[Any]:
+    stack: list[list[Any]] = [[]]
+    for m in _SEXPR_TOK_RE.finditer(text):
+        k = m.lastgroup
+        if k in ("ws", "comment"):
+            continue
+        if k == "paren":
+            if m.group(0) == "(":
+                node: list[Any] = []
+                stack[-1].append(node)
+                stack.append(node)
+            elif len(stack) > 1:
+                stack.pop()
+        elif k == "str":
+            inner = m.group(0)[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+            stack[-1].append(_QuotedAtom(inner))
+        elif k == "atom":
+            stack[-1].append(m.group(0))
+    if len(stack) != 1 or not stack[0]:
+        raise ValueError("Unbalanced or empty KiCad S-expression")
+    return stack[0][0]
+
+
+def _sx_find(node: list[Any], tag: str) -> list[Any] | None:
+    for item in node[1:]:
+        if isinstance(item, list) and item and item[0] == tag:
+            return item
+    return None
+
+
+def _sx_find_all(node: list[Any], tag: str) -> list[list[Any]]:
+    return [item for item in node[1:] if isinstance(item, list) and item and item[0] == tag]
+
+
+def _sx_str(val: Any, default: str = "") -> str:
+    if val is None or isinstance(val, list):
+        return default
+    return str(val)
+
+
+def _sx_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, list):
+        return default
+    try:
+        return float(str(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sx_at(node: list[Any] | None) -> tuple[float, float, float]:
+    if not node or len(node) < 3:
+        return 0.0, 0.0, 0.0
+    x = _sx_float(node[1])
+    y = _sx_float(node[2])
+    a = 0.0
+    if len(node) >= 4 and not isinstance(node[3], list) and str(node[3]) not in ("unlocked", "locked"):
+        a = _sx_float(node[3])
+    return x, y, a
+
+
+def _sx_net(node: list[Any] | None) -> tuple[int | None, str]:
+    if not node or len(node) < 2:
+        return None, ""
+    if len(node) >= 3:
+        if not isinstance(node[1], _QuotedAtom):
+            try:
+                return int(str(node[1])), _sx_str(node[2])
+            except ValueError:
+                pass
+        return None, _sx_str(node[2]) or _sx_str(node[1])
+    arg = node[1]
+    if isinstance(arg, _QuotedAtom):
+        return None, str(arg)
+    try:
+        return int(str(arg)), ""
+    except ValueError:
+        return None, str(arg)
+
+
+def _sample_arc_points(
+    sx: float, sy: float, mx: float, my: float, ex: float, ey: float, steps: int = 8
+) -> list[tuple[float, float]]:
+    d = 2.0 * (sx * (my - ey) + mx * (ey - sy) + ex * (sy - my))
+    if abs(d) < 1e-9:
+        return [(sx, sy), (mx, my), (ex, ey)]
+    ux = ((sx * sx + sy * sy) * (my - ey) + (mx * mx + my * my) * (ey - sy) + (ex * ex + ey * ey) * (sy - my)) / d
+    uy = ((sx * sx + sy * sy) * (ex - mx) + (mx * mx + my * my) * (sx - ex) + (ex * ex + ey * ey) * (mx - sx)) / d
+    r = math.hypot(sx - ux, sy - uy)
+    a0 = math.atan2(sy - uy, sx - ux)
+    am = math.atan2(my - uy, mx - ux)
+    a1 = math.atan2(ey - uy, ex - ux)
+    # Determine sweep direction through mid angle
+    def _ccw_delta(b: float, e: float) -> float:
+        return (e - b) % (2.0 * math.pi)
+    if _ccw_delta(a0, am) <= _ccw_delta(a0, a1):
+        sweep = _ccw_delta(a0, a1)
+    else:
+        sweep = -_ccw_delta(a1, a0)
+    return [
+        (ux + r * math.cos(a0 + sweep * k / steps), uy + r * math.sin(a0 + sweep * k / steps))
+        for k in range(steps + 1)
+    ]
+
+
+def _extract_exact_local_geometry_from_nodes(
+    nodes: list[list[Any]],
+) -> tuple[list[dict[str, Any]], list[tuple[float, float, float]], list[tuple[float, float]]]:
+    """Extract exact local geometry preserving ALL multi-polygon islands, interior holes, and analytic circles.
+
+    Returns `(polygons_struct, circles_list, all_pts)` where:
+    - `polygons_struct` is `[{'exterior': [[x, y], ...], 'holes': [[[x, y], ...], ...]}, ...]`
+    - `circles_list` is `[(cx, cy, r), ...]` (exact analytic circles, NEVER shrunk 24-gons!)
+    - `all_pts` is sample/extreme points for bounding-box computation.
+    """
+    all_pts: list[tuple[float, float]] = []
+    poly_candidates: list[list[tuple[float, float]]] = []
+    circles: list[tuple[float, float, float]] = []
+    line_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+
+    for g in nodes:
+        tag = _sx_str(g[0])
+        if tag in ("fp_rect", "gr_rect"):
+            st, en = _sx_find(g, "start"), _sx_find(g, "end")
+            if st and en and len(st) >= 3 and len(en) >= 3:
+                x1, y1 = _sx_float(st[1]), _sx_float(st[2])
+                x2, y2 = _sx_float(en[1]), _sx_float(en[2])
+                ring = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+                poly_candidates.append(ring)
+                all_pts.extend(ring)
+        elif tag in ("fp_poly", "gr_poly", "polygon"):
+            pts_n = _sx_find(g, "pts")
+            if pts_n:
+                ring = [(_sx_float(xy[1]), _sx_float(xy[2])) for xy in _sx_find_all(pts_n, "xy") if len(xy) >= 3]
+                if len(ring) >= 3:
+                    poly_candidates.append(ring)
+                all_pts.extend(ring)
+        elif tag in ("fp_circle", "gr_circle"):
+            ctr, end = _sx_find(g, "center"), _sx_find(g, "end")
+            if ctr and end and len(ctr) >= 3 and len(end) >= 3:
+                cx, cy = _sx_float(ctr[1]), _sx_float(ctr[2])
+                ex, ey = _sx_float(end[1]), _sx_float(end[2])
+                r = math.hypot(ex - cx, ey - cy)
+                if r > 1e-7:
+                    circles.append((cx, cy, r))
+                    all_pts.extend([(cx - r, cy), (cx + r, cy), (cx, cy - r), (cx, cy + r)])
+        elif tag in ("fp_line", "gr_line"):
+            st, en = _sx_find(g, "start"), _sx_find(g, "end")
+            if st and en and len(st) >= 3 and len(en) >= 3:
+                p0 = (_sx_float(st[1]), _sx_float(st[2]))
+                p1 = (_sx_float(en[1]), _sx_float(en[2]))
+                line_segments.append((p0, p1))
+                all_pts.extend([p0, p1])
+        elif tag in ("fp_arc", "gr_arc"):
+            st, md, en = _sx_find(g, "start"), _sx_find(g, "mid"), _sx_find(g, "end")
+            if st and md and en and len(st) >= 3 and len(md) >= 3 and len(en) >= 3:
+                apts = _sample_arc_points(
+                    _sx_float(st[1]), _sx_float(st[2]),
+                    _sx_float(md[1]), _sx_float(md[2]),
+                    _sx_float(en[1]), _sx_float(en[2]),
+                    steps=16,
+                )
+                for k in range(len(apts) - 1):
+                    line_segments.append((apts[k], apts[k + 1]))
+                all_pts.extend(apts)
+
+    if not all_pts:
+        return [], [], []
+
+    polys_struct: list[dict[str, Any]] = []
+    if poly_candidates or line_segments:
+        try:
+            sh = _import_shapely()
+            Polygon = sh["Polygon"]
+            LineString = sh["LineString"]
+            MultiPoint = sh["MultiPoint"]
+            polygonize = sh["polygonize"]
+            unary_union = sh["unary_union"]
+
+            polys = []
+            for ring in poly_candidates:
+                p = Polygon(ring)
+                if not p.is_valid:
+                    p = p.buffer(0)
+                if not p.is_empty and p.area > 1e-12:
+                    polys.append(p)
+            if line_segments:
+                ls = [LineString([a, b]) for a, b in line_segments if math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-8]
+                for p in polygonize(ls):
+                    if not p.is_empty and p.area > 1e-12:
+                        polys.append(p)
+            if polys:
+                merged = unary_union(polys)
+                geom_list = list(merged.geoms) if merged.geom_type == "MultiPolygon" else (
+                    [merged] if merged.geom_type == "Polygon" else [g for g in getattr(merged, "geoms", []) if g.geom_type == "Polygon"]
+                )
+                for pg in geom_list:
+                    if pg.is_empty or pg.area <= 1e-12:
+                        continue
+                    ext = [[round(float(x), 7), round(float(y), 7)] for x, y in list(pg.exterior.coords)[:-1]]
+                    if len(ext) < 3:
+                        continue
+                    holes = []
+                    for interior in pg.interiors:
+                        hr = [[round(float(x), 7), round(float(y), 7)] for x, y in list(interior.coords)[:-1]]
+                        if len(hr) >= 3:
+                            holes.append(hr)
+                    polys_struct.append({"exterior": ext, "holes": holes})
+            elif not circles:
+                # Fallback to convex hull of unclosed polyline points when segments didn't close cleanly
+                hull = MultiPoint(all_pts).convex_hull
+                if hull.geom_type == "Polygon" and hull.area > 1e-12:
+                    ext = [[round(float(x), 7), round(float(y), 7)] for x, y in list(hull.exterior.coords)[:-1]]
+                    if len(ext) >= 3:
+                        polys_struct.append({"exterior": ext, "holes": []})
+        except _MissingShapelyError:
+            for ring in poly_candidates:
+                if len(ring) >= 3:
+                    polys_struct.append({"exterior": [[round(float(x), 7), round(float(y), 7)] for x, y in ring], "holes": []})
+
+    return polys_struct, circles, all_pts
+
+
+def _extract_local_geometry_from_nodes(
+    nodes: list[list[Any]],
+) -> tuple[list[tuple[float, float]] | None, list[tuple[float, float]]]:
+    """Backwards-compatible single exterior polygon extractor."""
+    pstructs, circles, all_pts = _extract_exact_local_geometry_from_nodes(nodes)
+    if pstructs:
+        return [(float(p[0]), float(p[1])) for p in pstructs[0]["exterior"]], all_pts
+    if len(circles) == 1:
+        cx, cy, r = circles[0]
+        return _circle_polygon_pts(cx, cy, r, 24), all_pts
+    return None, all_pts
+
+
+def _estimate_pad_pitch_mm(pads: list[dict[str, Any]]) -> float | None:
+    copper_pts = [(p["lx_mm"], p["ly_mm"]) for p in pads if p.get("type") != "np_thru_hole"]
+    if len(copper_pts) < 8:
+        return None
+    nns: list[float] = []
+    for i in range(len(copper_pts)):
+        x1, y1 = copper_pts[i]
+        best = float("inf")
+        for j in range(len(copper_pts)):
+            if i == j:
+                continue
+            d = math.hypot(copper_pts[j][0] - x1, copper_pts[j][1] - y1)
+            if d > 0.05 and d < best:
+                best = d
+        if math.isfinite(best):
+            nns.append(best)
+    if not nns:
+        return None
+    nns.sort()
+    return round(nns[len(nns) // 4], 3)
+
+
+def extract_spec_from_pcb(pcb_path: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+    """Extract board outline (incl. concave notches & cutouts), keepouts (separating footprint keepouts
+    from copper keepouts), footprints (with exact multi-polygon/hole courtyards, analytic circles,
+    exact rotated pad/drill shapes, nets, and strict inferred edge overhang) directly from a KiCad 9/10 `.kicad_pcb`.
+
+    Returns `(spec_dict, pcb_sha256, inferred_notices)`.
+    """
+    raw_bytes = pcb_path.read_bytes()
+    pcb_sha = hashlib.sha256(raw_bytes).hexdigest()
+    tree = _parse_sexpr_fast(raw_bytes.decode("utf-8", errors="replace"))
+    if not isinstance(tree, list) or not tree or _sx_str(tree[0]) != "kicad_pcb":
+        raise ValueError(f"File is not a valid KiCad PCB S-expression: {pcb_path}")
+
+    # 1. Edge.Cuts outline (preserving concave contours, interior polygon cutouts, and circular cutouts!)
+    edge_nodes: list[list[Any]] = []
+    for tag in ("gr_line", "gr_rect", "gr_poly", "gr_circle", "gr_arc"):
+        for g in _sx_find_all(tree, tag):
+            ln = _sx_find(g, "layer")
+            if ln and len(ln) >= 2 and _sx_str(ln[1]) == "Edge.Cuts":
+                edge_nodes.append(g)
+    edge_polys_struct, edge_circles, edge_pts = _extract_exact_local_geometry_from_nodes(edge_nodes)
+    if not edge_pts:
+        raise ValueError(f"No Edge.Cuts geometry found in {pcb_path}")
+    ox_mm = round(min(p[0] for p in edge_pts), 7)
+    oy_mm = round(min(p[1] for p in edge_pts), 7)
+    bx1_mm = round(max(p[0] for p in edge_pts), 7)
+    by1_mm = round(max(p[1] for p in edge_pts), 7)
+    bw_mm = round(bx1_mm - ox_mm, 7)
+    bh_mm = round(by1_mm - oy_mm, 7)
+    if bw_mm <= 0.0 or bh_mm <= 0.0:
+        raise ValueError(f"Degenerate Edge.Cuts bounding box ({bw_mm} x {bh_mm} mm) in {pcb_path}")
+
+    edge_ext_ring: list[list[float]] | None = None
+    edge_holes_rings: list[list[list[float]]] = []
+    edge_hole_circles: list[list[float]] = []
+
+    if edge_polys_struct:
+        try:
+            sh = _import_shapely()
+            Polygon = sh["Polygon"]
+            Point = sh["Point"]
+            raw_sh_polys = []
+            for ps in edge_polys_struct:
+                p = Polygon([(pt[0], pt[1]) for pt in ps["exterior"]], [[(pt[0], pt[1]) for pt in hr] for hr in ps.get("holes", [])])
+                if not p.is_valid:
+                    p = p.buffer(0)
+                if not p.is_empty and p.area > 1e-12:
+                    raw_sh_polys.append(p)
+            if raw_sh_polys:
+                raw_sh_polys.sort(key=lambda g: g.area, reverse=True)
+                outer_p = raw_sh_polys[0]
+                for sub_p in raw_sh_polys[1:]:
+                    if outer_p.contains(sub_p.representative_point()):
+                        outer_p = outer_p.difference(sub_p)
+                if outer_p.geom_type == "MultiPolygon":
+                    outer_p = max(outer_p.geoms, key=lambda g: g.area)
+                if outer_p.geom_type == "Polygon" and not outer_p.is_empty:
+                    edge_ext_ring = [[round(float(x), 7), round(float(y), 7)] for x, y in list(outer_p.exterior.coords)[:-1]]
+                    for intr in outer_p.interiors:
+                        hr = [[round(float(x), 7), round(float(y), 7)] for x, y in list(intr.coords)[:-1]]
+                        if len(hr) >= 3:
+                            edge_holes_rings.append(hr)
+                    for cx, cy, r in edge_circles:
+                        if outer_p.covers(Point(cx, cy)):
+                            edge_hole_circles.append([round(cx, 7), round(cy, 7), round(r, 7)])
+        except _MissingShapelyError:
+            edge_ext_ring = edge_polys_struct[0]["exterior"]
+            edge_holes_rings = list(edge_polys_struct[0].get("holes", []))
+    elif len(edge_circles) == 1:
+        cx, cy, r = edge_circles[0]
+        edge_ext_ring = [[round(x, 7), round(y, 7)] for x, y in _circle_polygon_pts(cx, cy, r, 64)]
+
+    # 2. Copper layers count (for default routing_budget signal_layers inference)
+    copper_layers: list[str] = []
+    layers_node = _sx_find(tree, "layers")
+    if layers_node:
+        for entry in layers_node[1:]:
+            if isinstance(entry, list) and len(entry) >= 3:
+                lname = _sx_str(entry[1])
+                if lname.endswith(".Cu"):
+                    copper_layers.append(lname)
+
+    # 3. Board net table
+    net_id_to_name: dict[int, str] = {}
+    for nnode in _sx_find_all(tree, "net"):
+        nid, nname = _sx_net(nnode)
+        if nid is not None:
+            net_id_to_name[nid] = nname
+
+    # 4. Keepout zones: STRICTLY separate footprint keepouts (`footprints not_allowed`) from copper keepouts (`footprints allowed`)!
+    keepouts: list[dict[str, Any]] = []
+    copper_keepouts: list[dict[str, Any]] = []
+    for zidx, znode in enumerate(_sx_find_all(tree, "zone")):
+        ko_n = _sx_find(znode, "keepout")
+        if ko_n is None:
+            continue
+        fp_rule = _sx_str((_sx_find(ko_n, "footprints") or [None, ""])[1]).lower()
+        tr_rule = _sx_str((_sx_find(ko_n, "tracks") or [None, ""])[1]).lower()
+        vi_rule = _sx_str((_sx_find(ko_n, "vias") or [None, ""])[1]).lower()
+        pd_rule = _sx_str((_sx_find(ko_n, "pads") or [None, ""])[1]).lower()
+        pr_rule = _sx_str((_sx_find(ko_n, "copperpour") or [None, ""])[1]).lower()
+        is_fp_ko = fp_rule == "not_allowed"
+        has_any_cu_ko = "not_allowed" in (tr_rule, vi_rule, pd_rule, pr_rule)
+        if not (is_fp_ko or has_any_cu_ko):
+            continue
+        zlayers: list[str] = []
+        l1 = _sx_find(znode, "layer")
+        if l1 and len(l1) >= 2:
+            zlayers.append(_sx_str(l1[1]))
+        lm = _sx_find(znode, "layers")
+        if lm:
+            zlayers.extend(_sx_str(x) for x in lm[1:])
+        if not zlayers:
+            zlayers = ["F.Cu", "B.Cu"]
+        poly_n = _sx_find(znode, "polygon")
+        if not poly_n:
+            continue
+        zpolys, _, zpts = _extract_exact_local_geometry_from_nodes([poly_n])
+        if not zpts:
+            continue
+        zx0, zy0 = min(p[0] for p in zpts), min(p[1] for p in zpts)
+        zx1, zy1 = max(p[0] for p in zpts), max(p[1] for p in zpts)
+        if zx1 <= zx0 or zy1 <= zy0:
+            continue
+        ko_obj: dict[str, Any] = {
+            "id": f"pcb_ko_{zidx}" if is_fp_ko else f"pcb_cko_{zidx}",
+            "x_min_mm": round(zx0, 7),
+            "y_min_mm": round(zy0, 7),
+            "width_mm": round(zx1 - zx0, 7),
+            "height_mm": round(zy1 - zy0, 7),
+            "layers": zlayers,
+        }
+        if zpolys and len(zpolys[0]["exterior"]) >= 3:
+            ext_z = zpolys[0]["exterior"]
+            # Preserve exact polygon when non-rectangular
+            if len(ext_z) != 4:
+                ko_obj["polygon_mm"] = ext_z
+        if is_fp_ko:
+            keepouts.append(ko_obj)
+        else:
+            ko_obj["pads_not_allowed"] = pd_rule == "not_allowed"
+            ko_obj["tracks_not_allowed"] = tr_rule == "not_allowed"
+            ko_obj["vias_not_allowed"] = vi_rule == "not_allowed"
+            ko_obj["copperpour_not_allowed"] = pr_rule == "not_allowed"
+            copper_keepouts.append(ko_obj)
+
+    # Pre-build exact board outline for strict pad/drill containment checks during EDGE_OVERHANG_INFERRED
+    board_spec_preview: dict[str, Any] = {
+        "board": {
+            "origin_x_mm": ox_mm,
+            "origin_y_mm": oy_mm,
+            "width_mm": bw_mm,
+            "height_mm": bh_mm,
+        }
+    }
+    if edge_ext_ring is not None:
+        board_spec_preview["board"]["outline_polygon_mm"] = edge_ext_ring
+    if edge_holes_rings:
+        board_spec_preview["board"]["outline_holes_mm"] = edge_holes_rings
+    if edge_hole_circles:
+        board_spec_preview["board"]["outline_hole_circles_mm"] = edge_hole_circles
+    try:
+        board_poly_ext, board_hole_circs_ext, is_nonrect_board_ext = _build_board_exact_outline(
+            board_spec_preview, ox_mm, oy_mm, bw_mm, bh_mm
+        )
+    except _MissingShapelyError:
+        board_poly_ext, board_hole_circs_ext, is_nonrect_board_ext = None, [], False
+
+    # 5. Footprints
+    components: list[dict[str, Any]] = []
+    pcb_nets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    inferred_notices: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
+
+    fp_nodes = _sx_find_all(tree, "footprint") + _sx_find_all(tree, "module")
+    for fp_idx, fp in enumerate(fp_nodes):
+        fp_lib = _sx_str(fp[1]) if len(fp) >= 2 else ""
+        layer = _sx_str((_sx_find(fp, "layer") or [None, "F.Cu"])[1], "F.Cu")
+        side = "bottom" if layer.startswith("B.") else "top"
+        fx, fy, frot = _sx_at(_sx_find(fp, "at"))
+        locked = (_sx_find(fp, "locked") is not None) or any(
+            not isinstance(x, list) and _sx_str(x) == "locked" for x in fp[1:]
+        )
+
+        # Reference & Value
+        ref = ""
+        val = ""
+        for prop in _sx_find_all(fp, "property"):
+            if len(prop) >= 3:
+                pname = _sx_str(prop[1])
+                if pname == "Reference" and not ref:
+                    ref = _sx_str(prop[2])
+                elif pname == "Value" and not val:
+                    val = _sx_str(prop[2])
+        if not ref:
+            for fpt in _sx_find_all(fp, "fp_text"):
+                if len(fpt) >= 3 and _sx_str(fpt[1]) == "reference":
+                    ref = _sx_str(fpt[2])
+                    break
+        if not ref:
+            ref = f"FP_{fp_idx}"
+        if ref in seen_refs:
+            ref = f"{ref}_{fp_idx}"
+        seen_refs.add(ref)
+
+        # Pads (preserving pad absolute/local angle, oval/offset drills, rect_delta, and copper layers!)
+        pads: list[dict[str, Any]] = []
+        pad_pts: list[tuple[float, float]] = []
+        is_tht = False
+        for attr_n in _sx_find_all(fp, "attr"):
+            for atom in attr_n[1:]:
+                if _sx_str(atom).lower() == "through_hole":
+                    is_tht = True
+        for pnode in _sx_find_all(fp, "pad"):
+            pnum = _sx_str(pnode[1]) if len(pnode) >= 2 else ""
+            ptype = _sx_str(pnode[2]) if len(pnode) >= 3 else ""
+            pshape = _sx_str(pnode[3]) if len(pnode) >= 4 else ""
+            if ptype in ("thru_hole", "np_thru_hole"):
+                is_tht = True
+            plx, ply, pad_abs_rot = _sx_at(_sx_find(pnode, "at"))
+            pad_local_rot = round((pad_abs_rot - frot) % 360.0, 6)
+            if abs(pad_local_rot - 360.0) < 1e-6:
+                pad_local_rot = 0.0
+            sz_n = _sx_find(pnode, "size")
+            sx = _sx_float(sz_n[1]) if sz_n and len(sz_n) >= 2 else 0.0
+            sy = _sx_float(sz_n[2]) if sz_n and len(sz_n) >= 3 else sx
+            rd_n = _sx_find(pnode, "rect_delta")
+            rdx = _sx_float(rd_n[1]) if rd_n and len(rd_n) >= 2 else 0.0
+            rdy = _sx_float(rd_n[2]) if rd_n and len(rd_n) >= 3 else 0.0
+
+            dr_n = _sx_find(pnode, "drill")
+            drill_x = 0.0
+            drill_y = 0.0
+            drill_off_x = 0.0
+            drill_off_y = 0.0
+            if dr_n and len(dr_n) >= 2:
+                off_n = _sx_find(dr_n, "offset")
+                if off_n and len(off_n) >= 3:
+                    drill_off_x = _sx_float(off_n[1])
+                    drill_off_y = _sx_float(off_n[2])
+                if _sx_str(dr_n[1]) == "oval":
+                    num_args = [
+                        _sx_float(tok) for tok in dr_n[2:]
+                        if not isinstance(tok, list)
+                    ]
+                    if len(num_args) >= 2:
+                        drill_x, drill_y = num_args[0], num_args[1]
+                    elif len(num_args) == 1:
+                        drill_x = drill_y = num_args[0]
+                elif not isinstance(dr_n[1], list):
+                    drill_x = drill_y = _sx_float(dr_n[1])
+            drill_mm = max(drill_x, drill_y)
+
+            pl_n = _sx_find(pnode, "layers")
+            pad_layers = [_sx_str(x) for x in pl_n[1:] if not isinstance(x, list)] if pl_n else []
+
+            pnid, pnname = _sx_net(_sx_find(pnode, "net"))
+            if not pnname and pnid is not None:
+                pnname = net_id_to_name.get(pnid, "")
+
+            pad_dict: dict[str, Any] = {
+                "num": pnum,
+                "type": ptype,
+                "shape": pshape,
+                "lx_mm": round(plx, 7),
+                "ly_mm": round(ply, 7),
+                "local_rot_deg": pad_local_rot,
+                "size_x_mm": round(sx, 7),
+                "size_y_mm": round(sy, 7),
+                "drill_mm": round(drill_mm, 7),
+                "drill_x_mm": round(drill_x, 7),
+                "drill_y_mm": round(drill_y, 7),
+                "net": pnname,
+            }
+            if abs(drill_off_x) > 1e-9 or abs(drill_off_y) > 1e-9:
+                pad_dict["drill_offset_x_mm"] = round(drill_off_x, 7)
+                pad_dict["drill_offset_y_mm"] = round(drill_off_y, 7)
+            if abs(rdx) > 1e-9 or abs(rdy) > 1e-9:
+                pad_dict["rect_delta_x_mm"] = round(rdx, 7)
+                pad_dict["rect_delta_y_mm"] = round(rdy, 7)
+            if pad_layers:
+                pad_dict["layers"] = pad_layers
+
+            for pshp in _pad_and_drill_world_shapes(pad_dict, 0.0, 0.0, 0.0, mirror_y=False, need_shapely=False):
+                pb = pshp.bounds
+                pad_pts.extend([(pb[0], pb[1]), (pb[2], pb[1]), (pb[2], pb[3]), (pb[0], pb[3])])
+
+            pads.append(pad_dict)
+            if pnname and not pnname.startswith("unconnected-"):
+                pcb_nets[pnname].append({
+                    "ref": ref,
+                    "pad": pnum,
+                    "lx_mm": round(plx, 7),
+                    "ly_mm": round(ply, 7),
+                })
+
+        # Courtyard geometry (F.CrtYd / B.CrtYd -> fallback F.Fab / B.Fab -> fallback pads)
+        crtyd_nodes: list[list[Any]] = []
+        fab_nodes: list[list[Any]] = []
+        for gtag in ("fp_line", "fp_rect", "fp_poly", "fp_circle", "fp_arc"):
+            for g in _sx_find_all(fp, gtag):
+                gl = _sx_str((_sx_find(g, "layer") or [None, ""])[1])
+                if gl in ("F.CrtYd", "B.CrtYd"):
+                    crtyd_nodes.append(g)
+                elif gl in ("F.Fab", "B.Fab"):
+                    fab_nodes.append(g)
+
+        local_polys_struct, local_circles, geom_pts = _extract_exact_local_geometry_from_nodes(crtyd_nodes)
+        if not geom_pts:
+            local_polys_struct, local_circles, geom_pts = _extract_exact_local_geometry_from_nodes(fab_nodes)
+        if not geom_pts:
+            geom_pts = pad_pts
+            if pad_pts:
+                # If a single circular NPTH/PTH mounting hole has no courtyard, preserve EXACT analytic circle!
+                if (
+                    len(pads) == 1
+                    and pads[0]["shape"] in ("circle", "oval")
+                    and abs(pads[0]["size_x_mm"] - pads[0]["size_y_mm"]) < 1e-5
+                    and abs(pads[0].get("drill_x_mm", 0.0) - pads[0].get("drill_y_mm", 0.0)) < 1e-5
+                    and abs(pads[0].get("drill_offset_x_mm", 0.0)) < 1e-7
+                    and abs(pads[0].get("drill_offset_y_mm", 0.0)) < 1e-7
+                ):
+                    r_pad = max(pads[0]["size_x_mm"], pads[0]["drill_mm"]) / 2.0
+                    if r_pad > 1e-6:
+                        local_circles = [(pads[0]["lx_mm"], pads[0]["ly_mm"], r_pad)]
+        if not geom_pts:
+            geom_pts = [(-0.5, -0.5), (0.5, 0.5)]
+
+        # True asymmetric courtyard offsets for all 4 rotations {0, 90, 180, 270}
+        asym_map: dict[str, list[float]] = {}
+        for deg in (0, 90, 180, 270):
+            xs_d: list[float] = []
+            ys_d: list[float] = []
+            if local_circles or local_polys_struct:
+                for cx, cy, r in local_circles:
+                    rcx, rcy = _kicad_rot_pt(cx, cy, float(deg), mirror_y=False)
+                    xs_d.extend([rcx - r, rcx + r])
+                    ys_d.extend([rcy - r, rcy + r])
+                for ps in local_polys_struct:
+                    for pt in ps["exterior"]:
+                        rx, ry = _kicad_rot_pt(float(pt[0]), float(pt[1]), float(deg), mirror_y=False)
+                        xs_d.append(rx)
+                        ys_d.append(ry)
+            else:
+                for px, py in geom_pts:
+                    rx, ry = _kicad_rot_pt(px, py, float(deg), mirror_y=False)
+                    xs_d.append(rx)
+                    ys_d.append(ry)
+            asym_map[str(deg)] = [
+                round(min(xs_d), 7),
+                round(min(ys_d), 7),
+                round(max(xs_d), 7),
+                round(max(ys_d), 7),
+            ]
+        w0 = max(0.05, round(asym_map["0"][2] - asym_map["0"][0], 7))
+        h0 = max(0.05, round(asym_map["0"][3] - asym_map["0"][1], 7))
+
+        copper_pad_nums = {p["num"] for p in pads if p["type"] != "np_thru_hole" and p["num"]}
+        pin_count = len(copper_pad_nums)
+        est_pitch = _estimate_pad_pitch_mm(pads)
+
+        comp_entry: dict[str, Any] = {
+            "ref": ref,
+            "value": val,
+            "footprint": fp_lib,
+            "layer": layer,
+            "side": side,
+            "_pcb_side": side,
+            "x_mm": round(fx, 7),
+            "y_mm": round(fy, 7),
+            "rotation_deg": round(frot % 360.0, 4),
+            "fixed": bool(locked),
+            "locked": bool(locked),
+            "through_hole": is_tht,
+            "width_mm": w0,
+            "depth_mm": h0,
+            "courtyard_width_mm": w0,
+            "courtyard_height_mm": h0,
+            "courtyard_asym_mm": asym_map,
+            "pads": pads,
+            "pin_count": pin_count,
+        }
+        if est_pitch is not None:
+            comp_entry["pitch_mm"] = est_pitch
+        if local_circles:
+            comp_entry["local_circles_mm"] = [[round(cx, 7), round(cy, 7), round(r, 7)] for cx, cy, r in local_circles]
+        if local_polys_struct:
+            comp_entry["local_polygons_mm"] = local_polys_struct
+            if len(local_polys_struct) == 1 and not local_polys_struct[0].get("holes"):
+                comp_entry["local_polygon_mm"] = local_polys_struct[0]["exterior"]
+
+        # Infer edge_overhang ONLY when courtyard overhangs Edge.Cuts while ALL rotated pads & drills remain STRICTLY inside exact Edge.Cuts!
+        cdx0, cdy0, cdx1, cdy1 = _component_asym_offsets_mm(comp_entry, frot)
+        wx0, wy0, wx1, wy1 = fx + cdx0, fy + cdy0, fx + cdx1, fy + cdy1
+        overhangs: list[tuple[str, float, float]] = []
+        if wx0 < ox_mm - 1e-3 and wx1 > ox_mm + 0.1:
+            overhangs.append(("left", ox_mm - wx0, wx1 - ox_mm))
+        if wx1 > bx1_mm + 1e-3 and wx0 < bx1_mm - 0.1:
+            overhangs.append(("right", wx1 - bx1_mm, bx1_mm - wx0))
+        if wy0 < oy_mm - 1e-3 and wy1 > oy_mm + 0.1:
+            overhangs.append(("bottom", oy_mm - wy0, wy1 - oy_mm))
+        if wy1 > by1_mm + 1e-3 and wy0 < by1_mm - 0.1:
+            overhangs.append(("top", wy1 - by1_mm, by1_mm - wy0))
+
+        if len(overhangs) == 1:
+            ov_edge, ov_mm, inb_mm = overhangs[0]
+            pads_inboard, _ = _component_pads_contained_in_board(
+                comp_entry,
+                fx,
+                fy,
+                frot,
+                board_poly_ext,
+                board_hole_circs_ext,
+                ox_mm,
+                oy_mm,
+                bx1_mm,
+                by1_mm,
+                is_nonrect_board_ext,
+                tol=1e-4,
+            )
+            if pads_inboard:
+                comp_entry["allowed_edge_overhang"] = {
+                    "edge": ov_edge,
+                    "max_overhang_mm": round(ov_mm + 0.05, 4),
+                    "min_inboard_anchor_mm": round(min(inb_mm, 1.0), 4),
+                    "inferred": True,
+                }
+                inferred_notices.append({
+                    "code": "EDGE_OVERHANG_INFERRED",
+                    "severity": "info",
+                    "ref": ref,
+                    "edge": ov_edge,
+                    "overhang_mm": round(ov_mm, 4),
+                    "message": (
+                        f"Inferred allowed_edge_overhang ({ov_mm:.2f} mm on {ov_edge} edge) for {ref} "
+                        "(all copper pads/drills remain strictly inside Edge.Cuts)."
+                    ),
+                })
+
+        components.append(comp_entry)
+
+    spec: dict[str, Any] = {
+        "board": {
+            "origin_x_mm": ox_mm,
+            "origin_y_mm": oy_mm,
+            "width_mm": bw_mm,
+            "height_mm": bh_mm,
+            "copper_layers": len(copper_layers) if copper_layers else 2,
+        },
+        "components": components,
+        "keepouts": keepouts,
+        "copper_keepouts": copper_keepouts,
+        "_pcb_nets": {k: v for k, v in sorted(pcb_nets.items()) if len({p["ref"] for p in v}) >= 2},
+    }
+    if edge_ext_ring is not None:
+        spec["board"]["outline_polygon_mm"] = edge_ext_ring
+    if edge_holes_rings:
+        spec["board"]["outline_holes_mm"] = edge_holes_rings
+    if edge_hole_circles:
+        spec["board"]["outline_hole_circles_mm"] = edge_hole_circles
+    return spec, pcb_sha, inferred_notices
+
+
+def merge_pcb_and_intent_specs(pcb_spec: dict[str, Any], override_spec: dict[str, Any]) -> dict[str, Any]:
+    """Merge optional `--input` constraints/regions/overrides onto a `--from-pcb` extracted spec."""
+    if not isinstance(override_spec, dict):
+        raise ValueError("Override --input spec must be a JSON object.")
+    merged = dict(pcb_spec)
+
+    # Merge board overrides
+    if isinstance(override_spec.get("board"), dict):
+        merged["board"] = {**pcb_spec.get("board", {}), **override_spec["board"]}
+
+    # Merge component overrides (matched by ref, refs[], or ref_prefix)
+    comps = [dict(c) for c in pcb_spec.get("components", [])]
+    by_ref = {str(c["ref"]): idx for idx, c in enumerate(comps)}
+    for ov in override_spec.get("components", []) or []:
+        if not isinstance(ov, dict):
+            continue
+        ref = ov.get("ref")
+        if ref and str(ref) in by_ref:
+            idx = by_ref[str(ref)]
+            comps[idx] = {**comps[idx], **ov}
+            # Synchronize layer/side if override specified one
+            if "side" in ov and "layer" not in ov:
+                s = str(ov["side"])
+                comps[idx]["layer"] = "B.Cu" if s in ("bottom", "B.Cu") else "F.Cu"
+            elif "layer" in ov and "side" not in ov:
+                comps[idx]["side"] = "bottom" if str(ov["layer"]).startswith("B.") else "top"
+        elif ov.get("refs") or ov.get("ref_prefix"):
+            target_refs = set(str(r) for r in (ov.get("refs") or []))
+            pref = str(ov.get("ref_prefix") or "")
+            patch = {k: v for k, v in ov.items() if k not in ("refs", "ref_prefix")}
+            for idx, c in enumerate(comps):
+                r = str(c["ref"])
+                if r in target_refs or (pref and r.startswith(pref)):
+                    comps[idx] = {**comps[idx], **patch}
+        elif ref:
+            by_ref[str(ref)] = len(comps)
+            comps.append(dict(ov))
+    merged["components"] = comps
+
+    # Append keepouts, copper_keepouts, groups, rigid_blocks, regions, near, nets
+    if override_spec.get("keepouts"):
+        merged["keepouts"] = list(pcb_spec.get("keepouts", [])) + list(override_spec["keepouts"])
+    if override_spec.get("copper_keepouts"):
+        merged["copper_keepouts"] = list(pcb_spec.get("copper_keepouts", [])) + list(override_spec["copper_keepouts"])
+    for key in (
+        "groups", "rigid_blocks", "regions", "near", "nets", "routing_budget",
+        "design_rules", "default_clearance_mm", "max_displacement_mm",
+        "allow_high_density_override", "allow_rotate", "outer_copper_oz", "_example_template",
+    ):
+        if key in override_spec:
+            merged[key] = override_spec[key]
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# v7.0.0 Netlist Hypergraph, Role Weighting, Pin-Center HPWL & Stage-1 Seed
+# ---------------------------------------------------------------------------
+
+_HIGH_PRIO_NET_RE = re.compile(
+    r"(^|[/_-])(clk|clock|sclk|mclk|xtal|osc|sw|switch|lx|ph|phase|boot|fb|feedback|vsns|isns|sense)([/_-]|$|\d)|"
+    r"(_[pn]|_dp|_dm|_tx[pn]|_rx[pn]|d\+|d-|[+-])$",
+    re.IGNORECASE,
+)
+_GND_NET_NAME_RE = re.compile(
+    r"(^|[/_-])(gnd|gnda|agnd|dgnd|pgnd|vss|vssa|vssd|com|rtn)([/_-]|$|\d)",
+    re.IGNORECASE,
+)
+_PWR_NET_NAME_RE = re.compile(
+    r"(^|[/_-])(vcc|vdd|avdd|dvdd|pvdd|vbus|vin|vout|vbat|vsys|vref|vcore|pwr|\d+v\d+)([/_-]|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_cap_ref(ref: str) -> bool:
+    return bool(re.match(r"^C\d+", ref, re.IGNORECASE))
+
+
+def _is_ic_ref(ref: str) -> bool:
+    return bool(re.match(r"^(U|IC)\d+", ref, re.IGNORECASE))
+
+
+def _extract_placement_nets(
+    spec: dict[str, Any],
+    comps: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract weighted pin-level nets (`2 <= degree <= 12`) for Stage-1/2/3 optimization & HPWL.
+
+    Combines `--from-pcb` extracted `_pcb_nets`, component `pads[]` nets, explicit `spec["nets"]`,
+    and `routing_budget["nets"]`.
+    Role weights:
+      - Diff-pairs / clocks / SW-loops / feedback: 8.0
+      - Decoupling caps to IC power pins: 6.0
+      - Normal signals: 1.0
+    """
+    comp_by_ref = {str(c["ref"]): c for c in comps}
+    raw_nets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    # 1. From component pads (works for both --from-pcb and JSON specs with pads!)
+    for c in comps:
+        ref = str(c["ref"])
+        for p in c.get("pads") or []:
+            if not isinstance(p, dict):
+                continue
+            nname = str(p.get("net") or p.get("net_name") or "").strip()
+            if not nname or nname.startswith("unconnected-"):
+                continue
+            raw_nets[nname].append({
+                "ref": ref,
+                "pad": str(p.get("num", "")),
+                "lx_mm": float(p.get("lx_mm", p.get("x_mm", 0.0))),
+                "ly_mm": float(p.get("ly_mm", p.get("y_mm", 0.0))),
+            })
+
+    # 2. From _pcb_nets if pads weren't populated
+    if not raw_nets and isinstance(spec.get("_pcb_nets"), dict):
+        for nname, pins in spec["_pcb_nets"].items():
+            for p in pins:
+                if str(p.get("ref")) in comp_by_ref:
+                    raw_nets[str(nname)].append({
+                        "ref": str(p["ref"]),
+                        "pad": str(p.get("pad", "")),
+                        "lx_mm": float(p.get("lx_mm", 0.0)),
+                        "ly_mm": float(p.get("ly_mm", 0.0)),
+                    })
+
+    # 3. Explicit spec["nets"] (pin-level or ref-level)
+    for idx, entry in enumerate(spec.get("nets") or []):
+        if isinstance(entry, dict):
+            nname = str(entry.get("name") or f"spec_net_{idx}")
+            if nname in raw_nets:
+                continue
+            pins_list = entry.get("pins")
+            if isinstance(pins_list, list) and pins_list:
+                for p in pins_list:
+                    if isinstance(p, dict) and str(p.get("ref")) in comp_by_ref:
+                        raw_nets[nname].append({
+                            "ref": str(p["ref"]),
+                            "pad": str(p.get("pad", "")),
+                            "lx_mm": float(p.get("lx_mm", p.get("x_mm", 0.0))),
+                            "ly_mm": float(p.get("ly_mm", p.get("y_mm", 0.0))),
+                        })
+            else:
+                eps = entry.get("endpoints") or entry.get("refs") or []
+                for r in eps:
+                    if str(r) in comp_by_ref:
+                        raw_nets[nname].append({"ref": str(r), "pad": "", "lx_mm": 0.0, "ly_mm": 0.0})
+
+    # 4. Also fold routing_budget.nets if no other nets exist
+    rb = spec.get("routing_budget")
+    if isinstance(rb, dict) and not raw_nets:
+        for idx, entry in enumerate(rb.get("nets") or []):
+            eps = entry if isinstance(entry, (list, tuple)) else (entry.get("endpoints") or entry.get("refs") or [] if isinstance(entry, dict) else [])
+            nname = entry.get("name", f"rb_net_{idx}") if isinstance(entry, dict) else f"rb_net_{idx}"
+            for r in eps:
+                if str(r) in comp_by_ref:
+                    raw_nets[str(nname)].append({"ref": str(r), "pad": "", "lx_mm": 0.0, "ly_mm": 0.0})
+
+    weighted_nets: list[dict[str, Any]] = []
+    for nname in sorted(raw_nets.keys()):
+        pins = raw_nets[nname]
+        unique_refs = sorted({p["ref"] for p in pins})
+        deg = len(unique_refs)
+        if deg < 2 or deg > 12:
+            continue
+        is_gnd = bool(_GND_NET_NAME_RE.search(nname))
+        is_pwr = bool(_PWR_NET_NAME_RE.search(nname))
+        # Exclude wide GND/power planes (>6 pins on GND); keep small decoupling/local power nets
+        if is_gnd and deg > 4:
+            continue
+        has_cap = any(_is_cap_ref(r) for r in unique_refs)
+        has_ic = any(_is_ic_ref(r) for r in unique_refs)
+        if _HIGH_PRIO_NET_RE.search(nname):
+            w = 8.0
+            role = "critical"
+        elif (is_pwr or is_gnd) and has_cap and has_ic:
+            w = 6.0
+            role = "decoupling"
+        elif has_cap and has_ic and deg == 2:
+            w = 6.0
+            role = "decoupling"
+        elif is_gnd:
+            continue
+        else:
+            w = 1.0
+            role = "signal"
+        weighted_nets.append({
+            "name": nname,
+            "weight": w,
+            "role": role,
+            "refs": unique_refs,
+            "pins": pins,
+        })
+    return weighted_nets
+
+
+def _compute_pin_center_hpwl(
+    nets: list[dict[str, Any]],
+    poses: dict[str, tuple[float, float, float]],
+    comp_by_ref: dict[str, dict[str, Any]],
+) -> tuple[float, dict[str, float]]:
+    """Compute exact rotated pin-center HPWL (mm) across all placement nets."""
+    total = 0.0
+    per_net: dict[str, float] = {}
+    for net in nets:
+        xs: list[float] = []
+        ys: list[float] = []
+        for p in net["pins"]:
+            ref = p["ref"]
+            if ref not in poses:
+                continue
+            cx, cy, rot = poses[ref]
+            mirror_y = _comp_side_flipped(comp_by_ref[ref]) if ref in comp_by_ref else False
+            rx, ry = _kicad_rot_pt(p["lx_mm"], p["ly_mm"], rot, mirror_y=mirror_y)
+            xs.append(cx + rx)
+            ys.append(cy + ry)
+        if len(xs) >= 2:
+            h = (max(xs) - min(xs)) + (max(ys) - min(ys))
+            per_net[net["name"]] = h
+            total += h
+    return round(total, 4), per_net
+
+
+def _run_stage1_force_directed_seed(
+    spec: dict[str, Any],
+    comps: list[dict[str, Any]],
+    nets: list[dict[str, Any]],
+    ref_regions: dict[str, list[dict[str, Any]]],
+    *,
+    ox_mm: float,
+    oy_mm: float,
+    bw_mm: float,
+    bh_mm: float,
+) -> dict[str, tuple[float, float]]:
+    """Stage 1: Spectral / Quadratic Laplacian + Damped Force-Directed + Thermal-Repulsion continuous seed.
+
+    Anchors `fixed: true` components as exact Dirichlet boundary conditions, solves the exact
+    weighted quadratic wirelength Laplacian in pure NumPy, and runs damped force-directed iterations
+    with pairwise thermal repulsion (`power_w`) and region-centroid attraction (< 0.2s).
+    """
+    n = len(comps)
+    if n == 0:
+        return {}
+    ref_to_idx = {str(c["ref"]): i for i, c in enumerate(comps)}
+    fixed_mask = [bool(c.get("fixed", False)) for c in comps]
+
+    # Per-component feasible domain [lo_x, lo_y, hi_x, hi_y] for clean projection
+    doms: list[tuple[float, float, float, float]] = []
+    pos_x = [0.0] * n
+    pos_y = [0.0] * n
+    reg_cx: list[float | None] = [None] * n
+    reg_cy: list[float | None] = [None] * n
+    powers = [0.0] * n
+    radii = [1.0] * n
+
+    for i, c in enumerate(comps):
+        ref = str(c["ref"])
+        rot0 = float(c.get("rotation_deg", 0.0))
+        dx0, dy0, dx1, dy1 = _component_asym_offsets_mm(c, rot0)
+        w_eff = max(0.2, dx1 - dx0)
+        h_eff = max(0.2, dy1 - dy0)
+        radii[i] = 0.5 * math.hypot(w_eff, h_eff)
+        powers[i] = max(0.0, float(c.get("power_w", 0.0) or 0.0))
+
+        lo_x = ox_mm - dx0
+        hi_x = ox_mm + bw_mm - dx1
+        lo_y = oy_mm - dy0
+        hi_y = oy_mm + bh_mm - dy1
+        for reg in ref_regions.get(ref, []):
+            rx0, ry0, rx1, ry1 = _region_bbox(reg)
+            lo_x = max(lo_x, rx0 - dx0)
+            hi_x = min(hi_x, rx1 - dx1)
+            lo_y = max(lo_y, ry0 - dy0)
+            hi_y = min(hi_y, ry1 - dy1)
+            reg_cx[i] = 0.5 * (rx0 + rx1)
+            reg_cy[i] = 0.5 * (ry0 + ry1)
+        if c.get("target_x_mm") is not None and c.get("window_mm") is not None:
+            tx, win = float(c["target_x_mm"]), float(c["window_mm"])
+            lo_x, hi_x = max(lo_x, tx - win), min(hi_x, tx + win)
+        if c.get("target_y_mm") is not None and c.get("window_mm") is not None:
+            ty, win = float(c["target_y_mm"]), float(c["window_mm"])
+            lo_y, hi_y = max(lo_y, ty - win), min(hi_y, ty + win)
+        if lo_x > hi_x:
+            mid = 0.5 * (lo_x + hi_x)
+            lo_x = hi_x = mid
+        if lo_y > hi_y:
+            mid = 0.5 * (lo_y + hi_y)
+            lo_y = hi_y = mid
+        doms.append((lo_x, lo_y, hi_x, hi_y))
+
+        if fixed_mask[i]:
+            pos_x[i] = float(c["x_mm"])
+            pos_y[i] = float(c["y_mm"])
+        elif c.get("target_x_mm") is not None and c.get("target_y_mm") is not None:
+            pos_x[i] = min(hi_x, max(lo_x, float(c["target_x_mm"])))
+            pos_y[i] = min(hi_y, max(lo_y, float(c["target_y_mm"])))
+        elif reg_cx[i] is not None and reg_cy[i] is not None:
+            pos_x[i] = min(hi_x, max(lo_x, reg_cx[i]))
+            pos_y[i] = min(hi_y, max(lo_y, reg_cy[i]))
+        elif c.get("x_mm") is not None and c.get("y_mm") is not None:
+            pos_x[i] = min(hi_x, max(lo_x, float(c["x_mm"])))
+            pos_y[i] = min(hi_y, max(lo_y, float(c["y_mm"])))
+        else:
+            # Deterministic spiral spread around domain center
+            ang = 2.399963229728653 * (i + 1)
+            r_j = 0.05 * min(bw_mm, bh_mm) * ((i % 7) + 1) / 7.0
+            pos_x[i] = min(hi_x, max(lo_x, 0.5 * (lo_x + hi_x) + r_j * math.cos(ang)))
+            pos_y[i] = min(hi_y, max(lo_y, 0.5 * (lo_y + hi_y) + r_j * math.sin(ang)))
+
+    free_indices = [i for i in range(n) if not fixed_mask[i]]
+    if not free_indices:
+        return {str(comps[i]["ref"]): (pos_x[i], pos_y[i]) for i in range(n)}
+
+    # Build weighted adjacency edges from star-expanded netlist + groups + near
+    edges: dict[tuple[int, int], float] = defaultdict(float)
+    for net in nets:
+        u_refs = [ref_to_idx[r] for r in net["refs"] if r in ref_to_idx]
+        d = len(u_refs)
+        if d < 2:
+            continue
+        w_pair = float(net["weight"]) / float(d - 1)
+        for a in range(d):
+            for b in range(a + 1, d):
+                u, v = (u_refs[a], u_refs[b]) if u_refs[a] < u_refs[b] else (u_refs[b], u_refs[a])
+                edges[(u, v)] += w_pair
+
+    for grp in spec.get("groups", []) or []:
+        mems = [ref_to_idx[str(m)] for m in grp.get("members", []) if str(m) in ref_to_idx]
+        for a in range(len(mems)):
+            for b in range(a + 1, len(mems)):
+                u, v = (mems[a], mems[b]) if mems[a] < mems[b] else (mems[b], mems[a])
+                edges[(u, v)] += 4.0
+
+    for nr in spec.get("near", []) or []:
+        if not isinstance(nr, dict):
+            continue
+        r1 = str(nr.get("ref") or (nr.get("refs")[0] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        r2 = str(nr.get("target") or (nr.get("refs")[1] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        if r1 in ref_to_idx and r2 in ref_to_idx and r1 != r2:
+            u, v = sorted((ref_to_idx[r1], ref_to_idx[r2]))
+            edges[(u, v)] += 6.0
+
+    # Step 1: Exact Quadratic Laplacian solve with Dirichlet anchors (pure NumPy!)
+    try:
+        import numpy as np  # type: ignore
+
+        nf = len(free_indices)
+        fpos = {gi: fi for fi, gi in enumerate(free_indices)}
+        L_ff = np.zeros((nf, nf), dtype=np.float64)
+        rhs_x = np.zeros(nf, dtype=np.float64)
+        rhs_y = np.zeros(nf, dtype=np.float64)
+
+        for (u, v), w in edges.items():
+            u_free = not fixed_mask[u]
+            v_free = not fixed_mask[v]
+            if u_free and v_free:
+                fu, fv = fpos[u], fpos[v]
+                L_ff[fu, fu] += w
+                L_ff[fv, fv] += w
+                L_ff[fu, fv] -= w
+                L_ff[fv, fu] -= w
+            elif u_free and not v_free:
+                fu = fpos[u]
+                L_ff[fu, fu] += w
+                rhs_x[fu] += w * pos_x[v]
+                rhs_y[fu] += w * pos_y[v]
+            elif v_free and not u_free:
+                fv = fpos[v]
+                L_ff[fv, fv] += w
+                rhs_x[fv] += w * pos_x[u]
+                rhs_y[fv] += w * pos_y[u]
+
+        # Region centroid attraction + tiny Tikhonov regularization for numerical conditioning
+        for fi, gi in enumerate(free_indices):
+            reg_w = 0.5 if reg_cx[gi] is not None else 1e-3
+            ax = reg_cx[gi] if reg_cx[gi] is not None else pos_x[gi]
+            ay = reg_cy[gi] if reg_cy[gi] is not None else pos_y[gi]
+            L_ff[fi, fi] += reg_w
+            rhs_x[fi] += reg_w * ax
+            rhs_y[fi] += reg_w * ay
+
+        sol_x = np.linalg.solve(L_ff, rhs_x)
+        sol_y = np.linalg.solve(L_ff, rhs_y)
+        for fi, gi in enumerate(free_indices):
+            lo_x, lo_y, hi_x, hi_y = doms[gi]
+            pos_x[gi] = float(min(hi_x, max(lo_x, sol_x[fi])))
+            pos_y[gi] = float(min(hi_y, max(lo_y, sol_y[fi])))
+    except Exception:
+        pass
+
+    # Step 2: Damped Force-Directed Refinement with Thermal Repulsion & Overlap Spreading
+    has_thermal = sum(1 for p in powers if p > 0.0) >= 2
+    n_iters = 45 if (has_thermal or len(free_indices) >= 2) else 0
+    edge_list = list(edges.items())
+    hot_indices = [i for i in range(n) if powers[i] > 0.0]
+
+    for it in range(n_iters):
+        step = 0.14 * (1.0 - 0.85 * (it / max(1, n_iters)))
+        fx_arr = [0.0] * n
+        fy_arr = [0.0] * n
+
+        # Attractive spring forces
+        for (u, v), w in edge_list:
+            dx = pos_x[v] - pos_x[u]
+            dy = pos_y[v] - pos_y[u]
+            fx_arr[u] += w * dx
+            fy_arr[u] += w * dy
+            fx_arr[v] -= w * dx
+            fy_arr[v] -= w * dy
+
+        # Region-centroid gentle attraction
+        for gi in free_indices:
+            if reg_cx[gi] is not None and reg_cy[gi] is not None:
+                fx_arr[gi] += 0.35 * (reg_cx[gi] - pos_x[gi])
+                fy_arr[gi] += 0.35 * (reg_cy[gi] - pos_y[gi])
+
+        # Pairwise thermal repulsion between high-power sources
+        if has_thermal:
+            k_th = 25.0
+            for a_idx in range(len(hot_indices)):
+                u = hot_indices[a_idx]
+                for b_idx in range(a_idx + 1, len(hot_indices)):
+                    v = hot_indices[b_idx]
+                    dx = pos_x[u] - pos_x[v]
+                    dy = pos_y[u] - pos_y[v]
+                    d_raw = math.hypot(dx, dy)
+                    d2 = d_raw * d_raw + 1.0
+                    mag = k_th * math.sqrt(powers[u] * powers[v]) / d2
+                    if d_raw > 1e-6:
+                        ux, uy = dx / d_raw, dy / d_raw
+                    else:
+                        # Deterministic equal-and-opposite symmetry breaking for exact-coincident hotspots!
+                        lo_i, hi_i = (u, v) if u < v else (v, u)
+                        ang = 2.399963229728653 * (lo_i * n + hi_i + 1)
+                        sgn = 1.0 if u < v else -1.0
+                        ux, uy = sgn * math.cos(ang), sgn * math.sin(ang)
+                    fx_arr[u] += mag * ux
+                    fy_arr[u] += mag * uy
+                    fx_arr[v] -= mag * ux
+                    fy_arr[v] -= mag * uy
+
+        # Short-range overlap spreading (keeps free parts separated near optimal seed!)
+        if n <= 150:
+            for a_i in range(len(free_indices)):
+                u = free_indices[a_i]
+                for v in range(n):
+                    if u == v:
+                        continue
+                    dx = pos_x[u] - pos_x[v]
+                    dy = pos_y[u] - pos_y[v]
+                    min_sep = 0.75 * (radii[u] + radii[v])
+                    d = math.hypot(dx, dy)
+                    if d < min_sep:
+                        if d < 1e-4:
+                            # Anti-symmetric equal-and-opposite push so coincident pairs always separate!
+                            lo_i, hi_i = (u, v) if u < v else (v, u)
+                            ang = 2.399963229728653 * (lo_i * n + hi_i + 1)
+                            sgn = 1.0 if u < v else -1.0
+                            ux, uy = sgn * math.cos(ang), sgn * math.sin(ang)
+                        else:
+                            ux, uy = dx / d, dy / d
+                        push = 2.5 * (min_sep - d)
+                        fx_arr[u] += push * ux
+                        fy_arr[u] += push * uy
+
+        # Apply damped displacement capped per iteration & project cleanly inside bounds
+        max_step_mm = max(1.0, 0.12 * min(bw_mm, bh_mm))
+        for gi in free_indices:
+            dx = step * fx_arr[gi]
+            dy = step * fy_arr[gi]
+            norm = math.hypot(dx, dy)
+            if norm > max_step_mm:
+                dx = dx * (max_step_mm / norm)
+                dy = dy * (max_step_mm / norm)
+            lo_x, lo_y, hi_x, hi_y = doms[gi]
+            pos_x[gi] = min(hi_x, max(lo_x, pos_x[gi] + dx))
+            pos_y[gi] = min(hi_y, max(lo_y, pos_y[gi] + dy))
+
+    return {str(comps[i]["ref"]): (round(pos_x[i], 4), round(pos_y[i], 4)) for i in range(n)}
 
 
 def _normalize_layer_list(raw: Any, default_layers: list[str]) -> list[str]:
@@ -665,15 +3011,30 @@ def evaluate_cutline_capacity(
     if not isinstance(raw_crossings, list):
         return EXIT_INCOMPLETE, {"error": "routing_budget.net_crossings must be a list."}
 
+    # Auto-build nets from PCB/component ratsnest when routing_budget supplies rules without explicit nets/crossings
+    auto_ratsnest_nets = False
+    if not nets and not raw_crossings:
+        extracted_nets = _extract_placement_nets(spec, spec.get("components", []))
+        for enet in extracted_nets:
+            eps = [r for r in enet["refs"] if r in comp_refs]
+            if len(eps) >= 2:
+                nets.append({"name": enet["name"], "endpoints": eps, "tracks": 1})
+        if nets:
+            auto_ratsnest_nets = True
+
     board = spec["board"]
     ox = float(board.get("origin_x_mm", 0.0))
     oy = float(board.get("origin_y_mm", 0.0))
     bw = float(board["width_mm"])
     bh = float(board["height_mm"])
 
-    # Pre-collect keepout boxes and obstructing fixed/THT/large components
+    # Pre-collect keepout boxes (including copper_keepouts that forbid tracks!) and obstructing fixed/THT/large components
     keepouts = []
-    for ko in spec.get("keepouts", []):
+    routing_ko_sources = list(spec.get("keepouts", [])) + [
+        cko for cko in (spec.get("copper_keepouts", []) or [])
+        if isinstance(cko, dict) and cko.get("tracks_not_allowed", True)
+    ]
+    for ko in routing_ko_sources:
         kx0 = float(ko["x_min_mm"])
         ky0 = float(ko["y_min_mm"])
         kw = float(ko["width_mm"])
@@ -816,8 +3177,27 @@ def evaluate_cutline_capacity(
             evaluated.append(_eval_one_cutline("y", yp, None, f"auto_y_{idx}"))
 
     if not evaluated:
-        return EXIT_INCOMPLETE, {
-            "error": "routing_budget declared but neither 'nets' nor 'net_crossings' produced any cutlines to evaluate (NO_CUTLINES_EVALUATED).",
+        # Rules-only pre-flight (no nets/crossings declared and no PCB ratsnest nets): do NOT fail exit 4!
+        # Escape-ring and heavy-copper checks still run cleanly on exit 0.
+        return EXIT_SAT, {
+            "status": "SKIPPED_NO_NETS",
+            "signal_layers": sig_layers,
+            "signal_layer_names": sig_layer_names,
+            "min_pitch_mm": round(pitch_mm, 4),
+            "via_blocking_factor": via_eff,
+            "cutlines_evaluated": 0,
+            "overflow_count": 0,
+            "warning_count": 0,
+            "warnings": [],
+            "recommendations": [],
+            "notice": {
+                "code": "CUTLINE_SKIPPED_NO_NETS",
+                "severity": "info",
+                "message": (
+                    "routing_budget supplied copper rules without explicit nets/net_crossings or PCB ratsnest nets; "
+                    "cutline evaluation skipped (SKIPPED_NO_NETS) while escape-ring & heavy-copper checks continue."
+                ),
+            },
         }
 
     overflows = [c for c in evaluated if c["overflow"]]
@@ -910,9 +3290,13 @@ def evaluate_escape_ring_capacity(
     bx0, by0 = ox + edge_clr, oy + edge_clr
     bx1, by1 = ox + bw - edge_clr, oy + bh - edge_clr
 
-    # Collect obstacles per layer (keepouts + other placed components)
+    # Collect obstacles per layer (keepouts + track-forbidding copper_keepouts + other placed components)
     keepout_obs: list[tuple[float, float, float, float, set[str]]] = []
-    for ko in spec.get("keepouts", []):
+    esc_ko_sources = list(spec.get("keepouts", [])) + [
+        cko for cko in (spec.get("copper_keepouts", []) or [])
+        if isinstance(cko, dict) and cko.get("tracks_not_allowed", True)
+    ]
+    for ko in esc_ko_sources:
         kx0 = float(ko["x_min_mm"])
         ky0 = float(ko["y_min_mm"])
         kw = float(ko["width_mm"])
@@ -1203,8 +3587,842 @@ def _evaluate_heavy_copper_fine_pitch_warnings(spec: dict[str, Any]) -> list[dic
 
 
 # ---------------------------------------------------------------------------
-# CP-SAT Feasibility Solver + Stage-2 Deterministic Pose Polish
+# v7.0.0 3-Stage Deterministic EDA Placement Engine (CP-SAT + CEGAR + LNS)
 # ---------------------------------------------------------------------------
+
+def _resolve_allowed_rotations(
+    c: dict[str, Any],
+    mode: str | None,
+    *,
+    allow_rotate: bool = False,
+) -> list[float]:
+    """Determine allowed rotation set for component `c` under `mode`.
+
+    - In `verify` mode, ALWAYS lock to exact `[rot0]` (never rotate a fixed component during verify!).
+    - Explicit per-component `allowed_rotations` or `allowed_rotations_deg` is honored in non-verify modes.
+    - In `legalize` mode, default free components to `[rot0]` unless `allow_rotate=True` or explicit per-component list.
+    """
+    rot0 = round(float(c.get("rotation_deg", 0.0)) % 360.0, 4)
+    if abs(rot0 - 360.0) < 1e-6:
+        rot0 = 0.0
+    if mode == "verify":
+        return [rot0]
+    raw = c.get("allowed_rotations")
+    if raw is None:
+        raw = c.get("allowed_rotations_deg")
+    if isinstance(raw, list) and raw:
+        out: list[float] = []
+        for v in raw:
+            r = round(_finite_float(v, name=f"{c.get('ref')}.allowed_rotations") % 360.0, 4)
+            if abs(r - 360.0) < 1e-6:
+                r = 0.0
+            if r not in out:
+                out.append(r)
+        if out:
+            return out
+    if c.get("fixed") or c.get("lock_rotation") or c.get("edge") or c.get("allowed_edge_overhang"):
+        return [rot0]
+    if mode in ("synthesize", "refine") or (mode == "legalize" and allow_rotate):
+        base = [0.0, 90.0, 180.0, 270.0]
+        if rot0 not in base:
+            base.insert(0, rot0)
+        return base
+    return [rot0]
+
+
+def _build_comp_rot_geometry(
+    c: dict[str, Any],
+    allowed_rots: list[float],
+    scale: float,
+) -> dict[str, Any]:
+    """Precompute outer bounds, inscribed CEGAR bounds, and rotated pad offsets for every allowed rotation."""
+    mirror_y = _comp_side_flipped(c)
+    has_custom_geom = _component_has_custom_geometry(c)
+    outer_u: list[tuple[int, int, int, int]] = []
+    inner_u: list[tuple[int, int, int, int]] = []
+    outer_mm: list[tuple[float, float, float, float]] = []
+    is_cegar_nonrect = False
+    min_fill_ratio = 1.0
+    pad_bounds_u: list[tuple[int, int, int, int] | None] = []
+
+    for r_deg in allowed_rots:
+        dx0, dy0, dx1, dy1 = _component_asym_offsets_mm(c, r_deg)
+        outer_mm.append((dx0, dy0, dx1, dy1))
+        if c.get("fixed") and len(allowed_rots) == 1:
+            fx_mm = float(c["x_mm"])
+            fy_mm = float(c["y_mm"])
+            fx = _mm_to_units_round(fx_mm, scale)
+            fy = _mm_to_units_round(fy_mm, scale)
+            o_l = max(0, fx - _mm_to_units_floor(fx_mm + dx0, scale))
+            o_r = max(0, _mm_to_units_ceil(fx_mm + dx1, scale) - fx)
+            o_b = max(0, fy - _mm_to_units_floor(fy_mm + dy0, scale))
+            o_t = max(0, _mm_to_units_ceil(fy_mm + dy1, scale) - fy)
+            outer_u.append((o_l, o_r, o_b, o_t))
+        else:
+            o_l = _mm_to_units_ceil(-dx0, scale)
+            o_r = _mm_to_units_ceil(dx1, scale)
+            o_b = _mm_to_units_ceil(-dy0, scale)
+            o_t = _mm_to_units_ceil(dy1, scale)
+            outer_u.append((o_l, o_r, o_b, o_t))
+
+        if has_custom_geom:
+            nr, fr, ins = _compute_inscribed_box_for_shape(c, r_deg, mirror_y=mirror_y)
+            if nr:
+                is_cegar_nonrect = True
+                min_fill_ratio = min(min_fill_ratio, fr)
+                # Use floor inward so inscribed box stays strictly inside the true shape on grid!
+                i_l = _mm_to_units_floor(-ins[0], scale)
+                i_r = _mm_to_units_floor(ins[2], scale)
+                i_b = _mm_to_units_floor(-ins[1], scale)
+                i_t = _mm_to_units_floor(ins[3], scale)
+                if i_l + i_r < 0:
+                    mid_x = _mm_to_units_round(0.5 * (ins[0] + ins[2]), scale)
+                    i_l, i_r = -mid_x, mid_x
+                if i_b + i_t < 0:
+                    mid_y = _mm_to_units_round(0.5 * (ins[1] + ins[3]), scale)
+                    i_b, i_t = -mid_y, mid_y
+                inner_u.append((i_l, i_r, i_b, i_t))
+            else:
+                inner_u.append(outer_u[-1])
+        else:
+            inner_u.append(outer_u[-1])
+
+        poff = _component_pad_asym_offsets_mm(c, r_deg)
+        if poff is not None:
+            pad_bounds_u.append((
+                _mm_to_units_ceil(-poff[0], scale),
+                _mm_to_units_ceil(poff[2], scale),
+                _mm_to_units_ceil(-poff[1], scale),
+                _mm_to_units_ceil(poff[3], scale),
+            ))
+        else:
+            pad_bounds_u.append(None)
+
+    # Precompute rotated pad center offsets for every pad
+    pads_by_num: dict[str, list[tuple[int, int]]] = {}
+    for p in c.get("pads") or []:
+        if not isinstance(p, dict):
+            continue
+        pnum = str(p.get("num", ""))
+        lx = float(p.get("lx_mm", p.get("x_mm", 0.0)))
+        ly = float(p.get("ly_mm", p.get("y_mm", 0.0)))
+        if pnum and pnum not in pads_by_num:
+            pads_by_num[pnum] = [
+                tuple(_mm_to_units_round(v, scale) for v in _kicad_rot_pt(lx, ly, r_deg, mirror_y=mirror_y))
+                for r_deg in allowed_rots
+            ]
+
+    return {
+        "allowed_rots": allowed_rots,
+        "outer_u": outer_u,
+        "inner_u": inner_u,
+        "outer_mm": outer_mm,
+        "pad_bounds_u": pad_bounds_u,
+        "is_cegar_nonrect": is_cegar_nonrect,
+        "fill_ratio": round(min_fill_ratio, 4),
+        "pads_by_num": pads_by_num,
+        "mirror_y": mirror_y,
+    }
+
+
+def _find_cegar_polygon_overlaps(
+    spec: dict[str, Any],
+    comps: list[dict[str, Any]],
+    comp_geom: dict[str, dict[str, Any]],
+    solved_xyr: dict[str, tuple[int, int, int]],
+    intra_block_clr: dict[tuple[str, str], float],
+    default_clr_mm: float,
+    scale: float,
+    ref_regions: dict[str, list[dict[str, Any]]],
+    *,
+    height_keepouts: list[dict[str, Any]] | None = None,
+    mount_heights: dict[str, float | None] | None = None,
+    ox_mm: float = 0.0,
+    oy_mm: float = 0.0,
+    bw_mm: float = 0.0,
+    bh_mm: float = 0.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Exact analytic-circle + Shapely polygon + unrounded-near + pad-containment CEGAR verifier.
+
+    Returns `(pair_cuts, single_cuts)` where EVERY cut is 100% mathematically sound:
+    - For pairs of convex shapes (e.g. circle vs rect), a discrete box cut is emitted ONLY when
+      all 4 corners strictly violate clearance (convexity proves 100% of interior collides).
+    - For non-convex shapes (e.g. U-shape, L-shape, multi-polygon), a box cut is emitted ONLY
+      when a witness interior point's swept rectangle is strictly covered by the solid interior;
+      otherwise ONLY the exact proven colliding relative displacement `(dx0_u, dy0_u)` is banned!
+    - Fails closed (`_MissingShapelyError`) if Shapely is missing when exact geometry is needed.
+    """
+    pair_cuts: list[dict[str, Any]] = []
+    single_cuts: list[dict[str, Any]] = []
+
+    bx0, by0, bx1, by1 = ox_mm, oy_mm, ox_mm + bw_mm, oy_mm + bh_mm
+    has_board_dims = bw_mm > 0.0 and bh_mm > 0.0
+    board_poly: Any | None = None
+    board_hole_circles: list[tuple[float, float, float]] = []
+    is_nonrect_board = False
+    if has_board_dims:
+        board_poly, board_hole_circles, is_nonrect_board = _build_board_exact_outline(spec, ox_mm, oy_mm, bw_mm, bh_mm)
+
+    has_any_nonrect = any(comp_geom[str(c["ref"])]["is_cegar_nonrect"] for c in comps)
+    has_any_poly_region = any(
+        isinstance(reg.get("polygon_mm"), list) and len(reg.get("polygon_mm", [])) >= 3
+        for regs in ref_regions.values()
+        for reg in regs
+    )
+    has_any_poly_ko = any(
+        isinstance(ko.get("polygon_mm"), list) and len(ko.get("polygon_mm", [])) >= 3
+        for ko in (spec.get("keepouts") or [])
+    )
+    pad_kos = [
+        cko for cko in (spec.get("copper_keepouts") or [])
+        if isinstance(cko, dict) and cko.get("pads_not_allowed")
+    ]
+    near_list = [nr for nr in (spec.get("near") or []) if isinstance(nr, dict)]
+    has_any_pads = any(isinstance(c.get("pads"), list) and bool(c.get("pads")) for c in comps)
+
+    need_shapely = has_any_nonrect or has_any_poly_region or has_any_poly_ko or bool(pad_kos) or is_nonrect_board
+    sh = _import_shapely() if need_shapely else None
+
+    comp_by_ref = {str(c["ref"]): c for c in comps}
+    world_pos: dict[str, tuple[float, float, float]] = {}
+    local_shapes: dict[str, _ExactShape] = {}
+    world_shapes: dict[str, _ExactShape] = {}
+
+    for c in comps:
+        ref = str(c["ref"])
+        xu, yu, r_idx = solved_xyr[ref]
+        r_deg = comp_geom[ref]["allowed_rots"][r_idx]
+        xm = float(c["x_mm"]) if c.get("fixed") else _units_to_mm(xu, scale)
+        ym = float(c["y_mm"]) if c.get("fixed") else _units_to_mm(yu, scale)
+        world_pos[ref] = (xm, ym, r_deg)
+        if need_shapely:
+            ls = _build_world_exact_shape(c, 0.0, 0.0, r_deg)
+            local_shapes[ref] = ls
+            world_shapes[ref] = _translate_exact_shape(ls, xm, ym)
+
+    # 1. Exact pairwise non-overlap checks (pairs involving >= 1 non-rectangular CEGAR component)
+    if has_any_nonrect and sh is not None:
+        n = len(comps)
+        Point = sh["Point"]
+        shapely_box = sh["box"]
+        for i in range(n):
+            r1 = str(comps[i]["ref"])
+            l1 = str(comps[i].get("layer", "F.Cu"))
+            tht1 = bool(comps[i].get("through_hole", False))
+            nr1 = comp_geom[r1]["is_cegar_nonrect"]
+            for j in range(i + 1, n):
+                r2 = str(comps[j]["ref"])
+                nr2 = comp_geom[r2]["is_cegar_nonrect"]
+                if not (nr1 or nr2):
+                    continue
+                l2 = str(comps[j].get("layer", "F.Cu"))
+                tht2 = bool(comps[j].get("through_hole", False))
+                if l1 != l2 and not (tht1 or tht2):
+                    continue
+
+                pair_key = (r1, r2) if r1 < r2 else (r2, r1)
+                if pair_key in intra_block_clr:
+                    clr_mm = intra_block_clr[pair_key]
+                else:
+                    clr_mm = max(
+                        float(comps[i].get("clearance_mm", default_clr_mm)),
+                        float(comps[j].get("clearance_mm", default_clr_mm)),
+                    )
+
+                s1_w, s2_w = world_shapes[r1], world_shapes[r2]
+                is_ov, dist = _exact_shapes_violate(s1_w, s2_w, clr_mm)
+                if not is_ov:
+                    continue
+
+                x1_u, y1_u, k1 = solved_xyr[r1]
+                x2_u, y2_u, k2 = solved_xyr[r2]
+                dx0_u, dy0_u = x2_u - x1_u, y2_u - y1_u
+                dx0_mm = world_pos[r2][0] - world_pos[r1][0]
+                dy0_mm = world_pos[r2][1] - world_pos[r1][1]
+                s1_loc, s2_loc = local_shapes[r1], local_shapes[r2]
+
+                # Default to 100% sound exact relative displacement point cut
+                lo_x_u = hi_x_u = dx0_u
+                lo_y_u = hi_y_u = dy0_u
+
+                both_convex = _is_exact_shape_convex(s1_loc) and _is_exact_shape_convex(s2_loc)
+
+                def _overlaps_at(dx: float, dy: float) -> bool:
+                    ov_flag, _ = _exact_shapes_violate(s1_loc, _translate_exact_shape(s2_loc, dx, dy), clr_mm)
+                    return ov_flag
+
+                if both_convex:
+                    # Convex Minkowski collision set: a box is 100% colliding iff ALL 4 corners strictly collide!
+                    b1, b2 = s1_w.bounds, s2_w.bounds
+                    max_span = (b1[2] - b1[0]) + (b2[2] - b2[0]) + (b1[3] - b1[1]) + (b2[3] - b2[1]) + clr_mm + 1.0
+
+                    def _ray_extent(sx: float, sy: float) -> float:
+                        lo, hi = 0.0, max_span
+                        for _ in range(14):
+                            mid = 0.5 * (lo + hi)
+                            if _overlaps_at(dx0_mm + sx * mid, dy0_mm + sy * mid):
+                                lo = mid
+                            else:
+                                hi = mid
+                        return lo
+
+                    rx_p = _ray_extent(1.0, 0.0)
+                    rx_n = _ray_extent(-1.0, 0.0)
+                    ry_p = _ray_extent(0.0, 1.0)
+                    ry_n = _ray_extent(0.0, -1.0)
+
+                    cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - rx_n, scale))
+                    cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + rx_p, scale))
+                    cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - ry_n, scale))
+                    cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + ry_p, scale))
+
+                    for _ in range(16):
+                        corners = [(cand_lx, cand_ly), (cand_hx, cand_ly), (cand_hx, cand_hy), (cand_lx, cand_hy)]
+                        if all(_overlaps_at(cx / scale, cy / scale) for cx, cy in corners):
+                            lo_x_u, hi_x_u, lo_y_u, hi_y_u = cand_lx, cand_hx, cand_ly, cand_hy
+                            break
+                        if cand_lx == dx0_u and cand_hx == dx0_u and cand_ly == dy0_u and cand_hy == dy0_u:
+                            break
+                        cand_lx = dx0_u - (dx0_u - cand_lx) // 2
+                        cand_hx = dx0_u + (cand_hx - dx0_u) // 2
+                        cand_ly = dy0_u - (dy0_u - cand_ly) // 2
+                        cand_hy = dy0_u + (cand_hy - dy0_u) // 2
+                elif clr_mm == 0.0 and s1_loc.poly is not None and s2_loc.poly is not None:
+                    # Non-convex proven witness-sweep box cut: NEVER over-prunes notches or concavities!
+                    s2_shifted_poly = sh["translate"](s2_loc.poly, xoff=dx0_mm, yoff=dy0_mm)
+                    inter = s1_loc.poly.intersection(s2_shifted_poly)
+                    if not inter.is_empty and float(inter.area) > 1e-12:
+                        w_pt = inter.representative_point()
+                        wx2 = float(w_pt.x) - dx0_mm
+                        wy2 = float(w_pt.y) - dy0_mm
+                        s2_in = s2_loc.poly.buffer(-1e-6)
+                        s1_in = s1_loc.poly.buffer(-1e-6)
+                        if not s2_in.is_empty and not s1_in.is_empty and s2_in.covers(Point(wx2, wy2)):
+                            # Expand only while the ENTIRE swept rectangle stays strictly inside s1_in!
+                            b1 = s1_loc.bounds
+                            max_span = (b1[2] - b1[0]) + (b1[3] - b1[1]) + 1.0
+
+                            def _ray_in_s1(sx: float, sy: float) -> float:
+                                lo, hi = 0.0, max_span
+                                for _ in range(14):
+                                    mid = 0.5 * (lo + hi)
+                                    if s1_in.covers(Point(float(w_pt.x) + sx * mid, float(w_pt.y) + sy * mid)):
+                                        lo = mid
+                                    else:
+                                        hi = mid
+                                return lo
+
+                            cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - _ray_in_s1(-1.0, 0.0), scale))
+                            cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + _ray_in_s1(1.0, 0.0), scale))
+                            cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - _ray_in_s1(0.0, -1.0), scale))
+                            cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + _ray_in_s1(0.0, 1.0), scale))
+                            for _ in range(16):
+                                if cand_lx == dx0_u and cand_hx == dx0_u and cand_ly == dy0_u and cand_hy == dy0_u:
+                                    break
+                                r_sweep = shapely_box(
+                                    wx2 + cand_lx / scale,
+                                    wy2 + cand_ly / scale,
+                                    wx2 + cand_hx / scale,
+                                    wy2 + cand_hy / scale,
+                                )
+                                if s1_in.covers(r_sweep):
+                                    lo_x_u, hi_x_u, lo_y_u, hi_y_u = cand_lx, cand_hx, cand_ly, cand_hy
+                                    break
+                                cand_lx = dx0_u - (dx0_u - cand_lx) // 2
+                                cand_hx = dx0_u + (cand_hx - dx0_u) // 2
+                                cand_ly = dy0_u - (dy0_u - cand_ly) // 2
+                                cand_hy = dy0_u + (cand_hy - dy0_u) // 2
+
+                pair_cuts.append({
+                    "r1": r1,
+                    "k1": k1,
+                    "r2": r2,
+                    "k2": k2,
+                    "lo_x_u": lo_x_u,
+                    "hi_x_u": hi_x_u,
+                    "lo_y_u": lo_y_u,
+                    "hi_y_u": hi_y_u,
+                    "clr_mm": clr_mm,
+                    "dist_mm": round(dist, 6) if math.isfinite(dist) else 0.0,
+                    "kind": "cegar_overlap",
+                })
+
+    # 2. Exact non-rectangular component vs keepouts & height_keepouts
+    if (has_any_nonrect or has_any_poly_ko) and sh is not None:
+        for ko in spec.get("keepouts", []) or []:
+            kid = str(ko["id"])
+            ko_layers = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
+            ko_all = bool(ko.get("all_layers", False))
+            ko_is_poly = isinstance(ko.get("polygon_mm"), list) and len(ko["polygon_mm"]) >= 3
+            ko_shp = _build_keepout_exact_shape(ko)
+            for c in comps:
+                ref = str(c["ref"])
+                if not (comp_geom[ref]["is_cegar_nonrect"] or ko_is_poly):
+                    continue
+                layer = str(c.get("layer", "F.Cu"))
+                is_tht_c = bool(c.get("through_hole", False))
+                if not (ko_all or is_tht_c or _layer_matches_keepout(layer, ko_layers)):
+                    continue
+                viol, _ = _exact_shapes_violate(world_shapes[ref], ko_shp, 0.0)
+                if viol:
+                    xu, yu, k_rot = solved_xyr[ref]
+                    single_cuts.append({
+                        "ref": ref,
+                        "k_rot": k_rot,
+                        "lo_x_u": xu,
+                        "hi_x_u": xu,
+                        "lo_y_u": yu,
+                        "hi_y_u": yu,
+                        "x_u": xu,
+                        "y_u": yu,
+                        "region_id": f"keepout:{kid}",
+                        "kind": "cegar_keepout",
+                    })
+        if height_keepouts and mount_heights is not None:
+            for ko in height_keepouts:
+                kid = str(ko["id"])
+                hk_shp = _build_keepout_exact_shape(ko)
+                for c in comps:
+                    ref = str(c["ref"])
+                    if not comp_geom[ref]["is_cegar_nonrect"]:
+                        continue
+                    mh = mount_heights.get(ref)
+                    if c.get("layer", "F.Cu") not in ko["layers"] or mh is None or mh <= ko["max_height_mm"]:
+                        continue
+                    viol, _ = _exact_shapes_violate(world_shapes[ref], hk_shp, 0.0)
+                    if viol:
+                        xu, yu, k_rot = solved_xyr[ref]
+                        single_cuts.append({
+                            "ref": ref,
+                            "k_rot": k_rot,
+                            "lo_x_u": xu,
+                            "hi_x_u": xu,
+                            "lo_y_u": yu,
+                            "hi_y_u": yu,
+                            "x_u": xu,
+                            "y_u": yu,
+                            "region_id": f"height_keepout:{kid}",
+                            "kind": "cegar_height_keepout",
+                        })
+
+    # 3. Exact `copper_keepouts` with `pads_not_allowed` (ONLY layer-matching pads/drills!)
+    if pad_kos and sh is not None:
+        for cko in pad_kos:
+            kid = str(cko.get("id", "copper_ko"))
+            cko_layers = _normalize_layer_list(cko.get("layers"), ["F.Cu", "B.Cu"])
+            cko_shp = _build_keepout_exact_shape(cko)
+            for c in comps:
+                pads = c.get("pads")
+                if not isinstance(pads, list) or not pads:
+                    continue
+                ref = str(c["ref"])
+                xm, ym, r_deg = world_pos[ref]
+                comp_layer = str(c.get("layer", "F.Cu"))
+                mirror_y = _comp_side_flipped(c)
+                hit = False
+                for p in pads:
+                    if not isinstance(p, dict) or not _pad_matches_copper_layers(p, comp_layer, cko_layers):
+                        continue
+                    for pshp in _pad_and_drill_world_shapes(p, xm, ym, r_deg, mirror_y=mirror_y, need_shapely=True):
+                        viol, _ = _exact_shapes_violate(pshp, cko_shp, 0.0)
+                        if viol:
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if hit:
+                    xu, yu, k_rot = solved_xyr[ref]
+                    single_cuts.append({
+                        "ref": ref,
+                        "k_rot": k_rot,
+                        "lo_x_u": xu,
+                        "hi_x_u": xu,
+                        "lo_y_u": yu,
+                        "hi_y_u": yu,
+                        "x_u": xu,
+                        "y_u": yu,
+                        "region_id": f"pad_keepout:{kid}",
+                        "kind": "cegar_pad_keepout",
+                    })
+
+    # 4. Exact pad/drill & concave board Edge.Cuts containment (NEVER waive pads/drills!)
+    if has_board_dims and (has_any_pads or is_nonrect_board):
+        for c in comps:
+            ref = str(c["ref"])
+            xm, ym, r_deg = world_pos[ref]
+            xu, yu, k_rot = solved_xyr[ref]
+            pads_ok, _ = _component_pads_contained_in_board(
+                c, xm, ym, r_deg, board_poly, board_hole_circles, bx0, by0, bx1, by1, is_nonrect_board
+            )
+            if not pads_ok:
+                single_cuts.append({
+                    "ref": ref,
+                    "k_rot": k_rot,
+                    "lo_x_u": xu,
+                    "hi_x_u": xu,
+                    "lo_y_u": yu,
+                    "hi_y_u": yu,
+                    "x_u": xu,
+                    "y_u": yu,
+                    "region_id": "board_pad_bounds",
+                    "kind": "cegar_pad_bounds",
+                })
+                continue
+            if is_nonrect_board and not c.get("allowed_edge_overhang") and ref in world_shapes:
+                if not _exact_shape_contained_in_board(
+                    world_shapes[ref], board_poly, board_hole_circles, bx0, by0, bx1, by1, True
+                ):
+                    single_cuts.append({
+                        "ref": ref,
+                        "k_rot": k_rot,
+                        "lo_x_u": xu,
+                        "hi_x_u": xu,
+                        "lo_y_u": yu,
+                        "hi_y_u": yu,
+                        "x_u": xu,
+                        "y_u": yu,
+                        "region_id": "board_outline",
+                        "kind": "cegar_board_outline",
+                    })
+
+    # 5. Polygonal region exact containment check (with sound witness-outside box pruning!)
+    if has_any_poly_region and sh is not None:
+        Polygon = sh["Polygon"]
+        Point = sh["Point"]
+        shapely_box = sh["box"]
+        for c in comps:
+            ref = str(c["ref"])
+            xu, yu, k_rot = solved_xyr[ref]
+            xm, ym, _ = world_pos[ref]
+            for reg in ref_regions.get(ref, []):
+                ppts = reg.get("polygon_mm")
+                if not isinstance(ppts, list) or len(ppts) < 3:
+                    continue
+                rpoly = Polygon([(float(p[0]), float(p[1])) for p in ppts])
+                if not rpoly.is_valid:
+                    rpoly = rpoly.buffer(0)
+                if _exact_shape_contained_in_polygon(world_shapes[ref], rpoly, tol=1e-6):
+                    continue
+                lo_x_u = hi_x_u = xu
+                lo_y_u = hi_y_u = yu
+                # Find an exact witness point of world_shapes[ref] strictly outside rpoly for a sound box cut
+                w_out: tuple[float, float] | None = None
+                wshp = world_shapes[ref]
+                if wshp.poly is not None:
+                    diff = wshp.poly.difference(rpoly)
+                    if not diff.is_empty:
+                        rp = diff.representative_point()
+                        if not rpoly.covers(rp):
+                            w_out = (float(rp.x) - xm, float(rp.y) - ym)
+                if w_out is None and wshp.circles:
+                    for cx, cy, r in wshp.circles:
+                        if not rpoly.covers(Point(cx, cy)):
+                            w_out = (cx - xm, cy - ym)
+                            break
+                if w_out is not None:
+                    wlx, wly = w_out
+                    rb = rpoly.bounds
+                    r_buf = rpoly.buffer(1e-6)
+                    max_sp = max(rb[2] - rb[0], rb[3] - rb[1], 1.0)
+
+                    def _ray_outside(sx: float, sy: float) -> float:
+                        lo, hi = 0.0, max_sp
+                        for _ in range(14):
+                            mid = 0.5 * (lo + hi)
+                            if not r_buf.covers(Point(xm + wlx + sx * mid, ym + wly + sy * mid)):
+                                lo = mid
+                            else:
+                                hi = mid
+                        return lo
+
+                    cand_lx = min(xu, _mm_to_units_ceil(xm - _ray_outside(-1.0, 0.0), scale))
+                    cand_hx = max(xu, _mm_to_units_floor(xm + _ray_outside(1.0, 0.0), scale))
+                    cand_ly = min(yu, _mm_to_units_ceil(ym - _ray_outside(0.0, -1.0), scale))
+                    cand_hy = max(yu, _mm_to_units_floor(ym + _ray_outside(0.0, 1.0), scale))
+                    for _ in range(16):
+                        if cand_lx == xu and cand_hx == xu and cand_ly == yu and cand_hy == yu:
+                            break
+                        r_sweep = shapely_box(
+                            wlx + cand_lx / scale,
+                            wly + cand_ly / scale,
+                            wlx + cand_hx / scale,
+                            wly + cand_hy / scale,
+                        )
+                        if not r_buf.intersects(r_sweep):
+                            lo_x_u, hi_x_u, lo_y_u, hi_y_u = cand_lx, cand_hx, cand_ly, cand_hy
+                            break
+                        cand_lx = xu - (xu - cand_lx) // 2
+                        cand_hx = xu + (cand_hx - xu) // 2
+                        cand_ly = yu - (yu - cand_ly) // 2
+                        cand_hy = yu + (cand_hy - yu) // 2
+
+                single_cuts.append({
+                    "ref": ref,
+                    "k_rot": k_rot,
+                    "lo_x_u": lo_x_u,
+                    "hi_x_u": hi_x_u,
+                    "lo_y_u": lo_y_u,
+                    "hi_y_u": hi_y_u,
+                    "x_u": xu,
+                    "y_u": yu,
+                    "region_id": str(reg.get("id", "region")),
+                    "kind": "cegar_region",
+                })
+
+    # 6. Exact unrounded floating-point `near[]` pin-to-pin L1 distance verification!
+    for nidx, nr in enumerate(near_list):
+        r1 = str(nr.get("ref") or (nr.get("refs")[0] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        r2 = str(nr.get("target") or (nr.get("refs")[1] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        if r1 not in world_pos or r2 not in world_pos:
+            continue
+        max_d_mm = float(nr.get("max_l1_mm", nr.get("max_dist_mm", 5.0)))
+        p1_num = str(nr["pin"]) if nr.get("pin") is not None else None
+        p2_num = str(nr["target_pin"]) if nr.get("target_pin") is not None else None
+        x1m, y1m, rot1 = world_pos[r1]
+        x2m, y2m, rot2 = world_pos[r2]
+        px1, py1 = _exact_pin_world_xy(comp_by_ref[r1], x1m, y1m, rot1, p1_num)
+        px2, py2 = _exact_pin_world_xy(comp_by_ref[r2], x2m, y2m, rot2, p2_num)
+        l1_exact = abs(px1 - px2) + abs(py1 - py2)
+        if l1_exact > max_d_mm + 1e-9:
+            x1_u, y1_u, k1 = solved_xyr[r1]
+            x2_u, y2_u, k2 = solved_xyr[r2]
+            dx0_u, dy0_u = x2_u - x1_u, y2_u - y1_u
+            pair_cuts.append({
+                "r1": r1,
+                "k1": k1,
+                "r2": r2,
+                "k2": k2,
+                "lo_x_u": dx0_u,
+                "hi_x_u": dx0_u,
+                "lo_y_u": dy0_u,
+                "hi_y_u": dy0_u,
+                "clr_mm": max_d_mm,
+                "dist_mm": round(l1_exact, 6),
+                "kind": f"near_exact:{nidx}",
+            })
+
+    return pair_cuts, single_cuts
+
+
+def _compute_unsat_relaxation_suggestions(
+    spec: dict[str, Any],
+    comps: list[dict[str, Any]],
+    comp_geom: dict[str, dict[str, Any]],
+    ref_regions: dict[str, list[dict[str, Any]]],
+    core: list[dict[str, str]],
+    *,
+    ox_mm: float,
+    oy_mm: float,
+    bw_mm: float,
+    bh_mm: float,
+    edge_ko_mm: float,
+    default_clr_mm: float,
+    scale: float,
+    max_disp_global_mm: float | None,
+    cp_model: Any,
+) -> list[str]:
+    """Fast soft-relaxed CP-SAT + occupancy diagnostic emitting actionable quantitative relaxation suggestions."""
+    suggestions: list[str] = []
+
+    # 1. Region courtyard capacity check
+    reg_used: dict[str, float] = defaultdict(float)
+    reg_meta: dict[str, dict[str, Any]] = {}
+    for c in comps:
+        ref = str(c["ref"])
+        cw = float(c.get("courtyard_width_mm", c["width_mm"]))
+        ch = float(c.get("courtyard_height_mm", _footprint_depth(c)))
+        for reg in ref_regions.get(ref, []):
+            rid = str(reg.get("id", "region"))
+            reg_used[rid] += cw * ch
+            reg_meta[rid] = reg
+    for rid, used_area in reg_used.items():
+        rx0, ry0, rx1, ry1 = _region_bbox(reg_meta[rid])
+        reg_area = max(1e-6, (rx1 - rx0) * (ry1 - ry0))
+        occ = used_area / reg_area
+        if occ > 0.85:
+            suggestions.append(
+                f"Region {rid} courtyard occupancy {occ * 100:.0f}% exceeds capacity "
+                f"({used_area:.1f} mm^2 / {reg_area:.1f} mm^2); expand region '{rid}' or move components out."
+            )
+
+    # 2. Fast soft-relaxed CP-SAT diagnostic (relaxes windows, max_displacement, regions, groups, near)
+    if cp_model is not None and len(comps) <= 80:
+        try:
+            rm = cp_model.CpModel()
+            ox = _mm_to_units_round(ox_mm, scale)
+            oy = _mm_to_units_round(oy_mm, scale)
+            bw = _mm_to_units_floor(bw_mm, scale)
+            bh = _mm_to_units_floor(bh_mm, scale)
+            edge_ko = _mm_to_units_ceil(edge_ko_mm, scale)
+            margin = max(bw, bh, _mm_to_units_ceil(50.0, scale))
+            min_x, max_x = ox - margin, ox + bw + margin
+            min_y, max_y = oy - margin, oy + bh + margin
+            max_slack = max(bw, bh, _mm_to_units_ceil(50.0, scale))
+
+            rx: dict[str, Any] = {}
+            ry: dict[str, Any] = {}
+            slacks: list[tuple[str, Any]] = []
+
+            f_ix: list[Any] = []
+            f_iy: list[Any] = []
+            b_ix: list[Any] = []
+            b_iy: list[Any] = []
+
+            for c in comps:
+                ref = str(c["ref"])
+                g = comp_geom[ref]
+                o_l, o_r, o_b, o_t = g["outer_u"][0]
+                i_l, i_r, i_b, i_t = g["inner_u"][0]
+                rx[ref] = rm.NewIntVar(min_x, max_x, f"rx_{ref}")
+                ry[ref] = rm.NewIntVar(min_y, max_y, f"ry_{ref}")
+
+                if c.get("fixed"):
+                    rm.Add(rx[ref] == _mm_to_units_round(float(c["x_mm"]), scale))
+                    rm.Add(ry[ref] == _mm_to_units_round(float(c["y_mm"]), scale))
+                else:
+                    lo_x, lo_y, hi_x, hi_y, _ = _effective_board_bounds_for_comp(c, ox_mm, oy_mm, ox_mm + bw_mm, oy_mm + bh_mm, edge_ko_mm)
+                    rm.Add(rx[ref] - o_l >= _mm_to_units_round(lo_x, scale))
+                    rm.Add(rx[ref] + o_r <= _mm_to_units_round(hi_x, scale))
+                    rm.Add(ry[ref] - o_b >= _mm_to_units_round(lo_y, scale))
+                    rm.Add(ry[ref] + o_t <= _mm_to_units_round(hi_y, scale))
+
+                    # Soft window slack
+                    if c.get("window_mm") is not None and (c.get("target_x_mm") is not None or c.get("x_mm") is not None):
+                        tx_u = _mm_to_units_round(float(c.get("target_x_mm", c.get("x_mm"))), scale)
+                        ty_u = _mm_to_units_round(float(c.get("target_y_mm", c.get("y_mm"))), scale)
+                        win_u = _mm_to_units_floor(float(c["window_mm"]), scale)
+                        s_w = rm.NewIntVar(0, max_slack, f"sw_{ref}")
+                        rm.Add(rx[ref] - tx_u <= win_u + s_w)
+                        rm.Add(tx_u - rx[ref] <= win_u + s_w)
+                        rm.Add(ry[ref] - ty_u <= win_u + s_w)
+                        rm.Add(ty_u - ry[ref] <= win_u + s_w)
+                        slacks.append((f"Expand window on {ref} by >= {{mm:.2f}} mm", s_w))
+
+                    # Soft max_displacement slack
+                    cap_mm = c.get("max_displacement_mm", max_disp_global_mm)
+                    if cap_mm is not None and c.get("x_mm") is not None and c.get("y_mm") is not None:
+                        x0_u = _mm_to_units_round(float(c["x_mm"]), scale)
+                        y0_u = _mm_to_units_round(float(c["y_mm"]), scale)
+                        cap_u = _mm_to_units_floor(float(cap_mm), scale)
+                        dx_v = rm.NewIntVar(0, max_x - min_x, f"sdx_{ref}")
+                        dy_v = rm.NewIntVar(0, max_y - min_y, f"sdy_{ref}")
+                        rm.AddAbsEquality(dx_v, rx[ref] - x0_u)
+                        rm.AddAbsEquality(dy_v, ry[ref] - y0_u)
+                        s_d = rm.NewIntVar(0, max_slack, f"sd_{ref}")
+                        rm.Add(dx_v + dy_v <= cap_u + s_d)
+                        slacks.append((f"Increase max_displacement_mm on {ref} by >= {{mm:.2f}} mm", s_d))
+
+                    # Soft region slack
+                    for reg in ref_regions.get(ref, []):
+                        rid = str(reg.get("id", "region"))
+                        x0r, y0r, x1r, y1r = _region_bbox(reg)
+                        s_r = rm.NewIntVar(0, max_slack, f"sr_{ref}_{rid}")
+                        rm.Add(rx[ref] - o_l >= _mm_to_units_round(x0r, scale) - s_r)
+                        rm.Add(rx[ref] + o_r <= _mm_to_units_round(x1r, scale) + s_r)
+                        rm.Add(ry[ref] - o_b >= _mm_to_units_round(y0r, scale) - s_r)
+                        rm.Add(ry[ref] + o_t <= _mm_to_units_round(y1r, scale) + s_r)
+                        slacks.append((f"Expand region '{rid}' boundary for {ref} by >= {{mm:.2f}} mm", s_r))
+
+                lay = str(c.get("layer", "F.Cu"))
+                is_tht = bool(c.get("through_hole", False))
+                iv_x = rm.new_fixed_size_interval_var(rx[ref] - i_l, max(1, i_l + i_r), f"rix_{ref}")
+                iv_y = rm.new_fixed_size_interval_var(ry[ref] - i_b, max(1, i_b + i_t), f"riy_{ref}")
+                if lay == "F.Cu" or is_tht:
+                    f_ix.append(iv_x)
+                    f_iy.append(iv_y)
+                if lay == "B.Cu" or is_tht:
+                    b_ix.append(iv_x)
+                    b_iy.append(iv_y)
+
+            if len(f_ix) >= 2:
+                rm.AddNoOverlap2D(f_ix, f_iy)
+            if len(b_ix) >= 2:
+                rm.AddNoOverlap2D(b_ix, b_iy)
+
+            # Soft group & near slacks
+            for grp in spec.get("groups", []) or []:
+                gid = str(grp["id"])
+                mems = [str(m) for m in grp.get("members", [])]
+                md_u = _mm_to_units_floor(float(grp.get("max_l1_dist_mm", grp.get("max_center_dist_mm", 10.0))), scale)
+                for i in range(len(mems)):
+                    for j in range(i + 1, len(mems)):
+                        r1, r2 = mems[i], mems[j]
+                        if r1 in rx and r2 in rx:
+                            dx_v = rm.NewIntVar(0, max_x - min_x, f"sgx_{gid}_{r1}_{r2}")
+                            dy_v = rm.NewIntVar(0, max_y - min_y, f"sgy_{gid}_{r1}_{r2}")
+                            rm.AddAbsEquality(dx_v, rx[r1] - rx[r2])
+                            rm.AddAbsEquality(dy_v, ry[r1] - ry[r2])
+                            s_g = rm.NewIntVar(0, max_slack, f"sg_{gid}_{r1}_{r2}")
+                            rm.Add(dx_v + dy_v <= md_u + s_g)
+                            slacks.append((f"Relax group '{gid}' distance({r1}, {r2}) by >= {{mm:.2f}} mm", s_g))
+
+            for nr in spec.get("near", []) or []:
+                if not isinstance(nr, dict):
+                    continue
+                r1 = str(nr.get("ref") or (nr.get("refs")[0] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+                r2 = str(nr.get("target") or (nr.get("refs")[1] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+                if r1 in rx and r2 in rx:
+                    md_u = _mm_to_units_floor(float(nr.get("max_l1_mm", nr.get("max_dist_mm", 5.0))), scale)
+                    dx_v = rm.NewIntVar(0, max_x - min_x, f"snx_{r1}_{r2}")
+                    dy_v = rm.NewIntVar(0, max_y - min_y, f"sny_{r1}_{r2}")
+                    rm.AddAbsEquality(dx_v, rx[r1] - rx[r2])
+                    rm.AddAbsEquality(dy_v, ry[r1] - ry[r2])
+                    s_n = rm.NewIntVar(0, max_slack, f"sn_{r1}_{r2}")
+                    rm.Add(dx_v + dy_v <= md_u + s_n)
+                    slacks.append((f"Relax near distance({r1}, {r2}) by >= {{mm:.2f}} mm", s_n))
+
+            if slacks:
+                rm.Minimize(sum(sv for _, sv in slacks))
+                rs = cp_model.CpSolver()
+                rs.parameters.num_search_workers = 1
+                rs.parameters.random_seed = 42
+                rs.parameters.max_deterministic_time = 0.8
+                if rs.Solve(rm) in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    for tmpl, sv in slacks:
+                        val_u = rs.Value(sv)
+                        if val_u > 0:
+                            suggestions.append(tmpl.format(mm=val_u / scale))
+        except Exception:
+            pass
+
+    # 3. Concrete fallback hints derived from sufficient_conflict_core
+    if not suggestions and core:
+        core_ids = [c.get("id", "") for c in core]
+        fixed_refs = [cid.split(":", 1)[1] for cid in core_ids if cid.startswith("fixed:")]
+        ov_pairs = [cid.split(":", 1)[1] for cid in core_ids if cid.startswith("overlap:") or cid.startswith("cegar_overlap:")]
+        hk_hits = [cid for cid in core_ids if cid.startswith("height_keepout:")]
+        if ov_pairs and fixed_refs:
+            suggestions.append(f"Unfix or reposition conflicting fixed component(s) {', '.join(sorted(set(fixed_refs))[:4])} to resolve overlap ({', '.join(ov_pairs[:3])}).")
+        elif hk_hits:
+            suggestions.append(f"Relocate tall component(s) outside enclosure height keepout(s) ({', '.join(hk_hits[:3])}) or select a lower-profile package.")
+        elif core_ids:
+            suggestions.append(f"Relax one or more constraints in sufficient_conflict_core: {', '.join(core_ids[:6])}.")
+
+    # Deduplicate preserving order
+    dedup: list[str] = []
+    for s in suggestions:
+        if s not in dedup:
+            dedup.append(s)
+    return dedup[:10]
+
+
+def _blocking_scope_for_result(rc: int, core: list[dict[str, str]] | None = None) -> str:
+    if rc == EXIT_SAT:
+        return "none"
+    if rc == EXIT_UNSAT and core:
+        refs = set()
+        for entry in core:
+            cid = str(entry.get("id", ""))
+            parts = cid.split(":")
+            if len(parts) >= 2 and parts[0] in ("fixed", "bounds", "window", "max_disp", "edge", "region", "keepout", "height_keepout", "pad_keepout", "pad_bounds"):
+                refs.add(parts[1])
+            elif len(parts) >= 3 and parts[0] in ("overlap", "cegar_overlap", "near"):
+                refs.add(parts[1])
+                refs.add(parts[2])
+        if 0 < len(refs) <= 4:
+            return "block"
+    return "board"
+
 
 def solve_feasibility(
     spec: dict[str, Any],
@@ -1215,14 +4433,23 @@ def solve_feasibility(
     auto_refine_grid: bool | None = None,
     height_keepouts: list[dict[str, Any]] | None = None,
     height_keepouts_meta: dict[str, Any] | None = None,
+    mode: str | None = None,
+    max_displacement_mm: float | None = None,
+    allow_rotate: bool = False,
+    pcb_sha256: str | None = None,
+    inferred_notices: list[dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     try:
         initial = _finite_float(0.1 if grid_mm is None else grid_mm, name="grid_mm", lo=0, strict_lo=True)
         minimum = _finite_float(0.02 if min_grid_mm is None else min_grid_mm, name="min_grid_mm", lo=0, strict_lo=True)
         if min_grid_mm is not None and minimum > initial:
             raise ValueError("min_grid_mm exceeds the initial grid.")
+        if max_displacement_mm is not None:
+            _finite_float(max_displacement_mm, name="max_displacement_mm", lo=0.0)
     except ValueError as exc:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "blocking_scope": "board", "error": str(exc)}
+    if mode is not None and mode not in ("verify", "legalize", "synthesize", "refine"):
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "blocking_scope": "board", "error": f"Unknown --mode '{mode}'."}
     if auto_refine_grid is None:
         auto_refine_grid = grid_mm is None or min_grid_mm is not None
     grids = [initial]
@@ -1231,14 +4458,921 @@ def solve_feasibility(
     hk_list = height_keepouts or []
     attempts = []
     for grid in grids:
-        rc, result = _solve_on_grid(spec, grid, timeout_s, hk_list, height_keepouts_meta=height_keepouts_meta)
+        rc, result = _solve_on_grid(
+            spec,
+            grid,
+            timeout_s,
+            hk_list,
+            height_keepouts_meta=height_keepouts_meta,
+            mode=mode,
+            max_displacement_mm=max_displacement_mm,
+            allow_rotate=allow_rotate,
+            pcb_sha256=pcb_sha256,
+            inferred_notices=inferred_notices,
+        )
         attempts.append({"grid_mm": grid, "status": result["status"]})
         if result["status"] != "UNSAT" or result.get("solver") == "exact_fixed_precheck":
             break
     result["grid_mm_used"] = 0.0 if result.get("solver") == "exact_fixed_precheck" else grid
     result["grid_refinement_attempts"] = attempts
     result["exit_code"] = rc
+    if "pcb_sha256" not in result:
+        result["pcb_sha256"] = pcb_sha256
+    if "blocking_scope" not in result:
+        result["blocking_scope"] = _blocking_scope_for_result(rc, result.get("sufficient_conflict_core"))
     return rc, result
+
+
+def _build_and_solve_cpsat_stage(
+    cp_model: Any,
+    spec: dict[str, Any],
+    comps: list[dict[str, Any]],
+    comp_geom: dict[str, dict[str, Any]],
+    ref_regions: dict[str, list[dict[str, Any]]],
+    placement_nets: list[dict[str, Any]],
+    height_keepouts: list[dict[str, Any]],
+    mount_heights: dict[str, float | None],
+    intra_block_clr: dict[tuple[str, str], float],
+    target_xy: dict[str, tuple[float, float]],
+    initial_rot: dict[str, float],
+    locked_override: dict[str, tuple[int, int, int]] | None,
+    *,
+    ox_mm: float,
+    oy_mm: float,
+    bw_mm: float,
+    bh_mm: float,
+    edge_ko_mm: float,
+    default_clr_mm: float,
+    scale: float,
+    mode: str | None,
+    max_disp_global_mm: float | None,
+    budget_s: float,
+    cegar_pair_cuts: list[dict[str, Any]],
+    cegar_region_cuts: list[dict[str, Any]],
+    warm_start: dict[str, tuple[int, int, int]] | None = None,
+    use_no_overlap_2d: bool = True,
+    use_assumptions: bool = False,
+    use_outer_boxes: bool = False,
+    optimize: bool = True,
+    skip_phase_a: bool = False,
+) -> tuple[str, dict[str, tuple[int, int, int]] | None, list[dict[str, str]], float]:
+    """Build and deterministically solve one CP-SAT instance (presolve-friendly Phase A + multi-objective Phase B).
+
+    - Runs WITHOUT `AddAssumption` literals by default (`use_assumptions=False`) so CP-SAT presolve
+      operates at full strength on 76-150+ part boards; assumptions are only instantiated lazily on UNSAT!
+    - Uses pure `max_deterministic_time` budgets (not wall-clock seconds!) for 100% reproducible results.
+    - Tightens variable domains to board bbox + overhang/extent margin (not ±200 mm!).
+    """
+    ox = _mm_to_units_round(ox_mm, scale)
+    oy = _mm_to_units_round(oy_mm, scale)
+    bw = _mm_to_units_floor(bw_mm, scale)
+    bh = _mm_to_units_floor(bh_mm, scale)
+    edge_ko = _mm_to_units_ceil(edge_ko_mm, scale)
+    bx0, by0, bx1, by1 = ox_mm, oy_mm, ox_mm + bw_mm, oy_mm + bh_mm
+
+    # Tight variable domain bounds: board bbox + overhang + max component extent + small slack
+    max_ovh_mm = 0.0
+    max_ext_mm = 2.0
+    extra_xs: list[int] = [ox, ox + bw]
+    extra_ys: list[int] = [oy, oy + bh]
+    for c in comps:
+        ref = str(c["ref"])
+        ovh = c.get("allowed_edge_overhang")
+        if isinstance(ovh, dict):
+            max_ovh_mm = max(max_ovh_mm, float(ovh.get("max_overhang_mm", 0.0) or 0.0))
+        g = comp_geom[ref]
+        for dx0, dy0, dx1, dy1 in g["outer_mm"]:
+            max_ext_mm = max(max_ext_mm, abs(dx0), abs(dx1), abs(dy0), abs(dy1))
+        if c.get("x_mm") is not None:
+            extra_xs.append(_mm_to_units_round(float(c["x_mm"]), scale))
+        if c.get("y_mm") is not None:
+            extra_ys.append(_mm_to_units_round(float(c["y_mm"]), scale))
+        if c.get("target_x_mm") is not None:
+            extra_xs.append(_mm_to_units_round(float(c["target_x_mm"]), scale))
+        if c.get("target_y_mm") is not None:
+            extra_ys.append(_mm_to_units_round(float(c["target_y_mm"]), scale))
+    pad_margin_u = _mm_to_units_ceil(max_ovh_mm + max_ext_mm + 5.0, scale)
+    min_x = min(min(extra_xs), ox) - pad_margin_u
+    max_x = max(max(extra_xs), ox + bw) + pad_margin_u
+    min_y = min(min(extra_ys), oy) - pad_margin_u
+    max_y = max(max(extra_ys), oy + bh) + pad_margin_u
+
+    model = cp_model.CpModel()
+    assumption_meta: dict[int, dict[str, str]] = {}
+    assumption_lits: list[Any] = []
+
+    def new_assumption(cid: str, reason: str):
+        if not use_assumptions:
+            return None
+        lit = model.NewBoolVar(f"a__{cid}")
+        model.AddAssumption(lit)
+        assumption_lits.append(lit)
+        assumption_meta[lit.Index()] = {"id": cid, "reason": reason}
+        return lit
+
+    def enforce(ct: Any, a_lit: Any) -> None:
+        if a_lit is not None:
+            ct.OnlyEnforceIf(a_lit)
+
+    x_vars: dict[str, Any] = {}
+    y_vars: dict[str, Any] = {}
+    rot_b: dict[str, list[Any]] = {}
+    o_left: dict[str, Any] = {}
+    o_right: dict[str, Any] = {}
+    o_bot: dict[str, Any] = {}
+    o_top: dict[str, Any] = {}
+    i_left: dict[str, Any] = {}
+    i_right: dict[str, Any] = {}
+    i_bot: dict[str, Any] = {}
+    i_top: dict[str, Any] = {}
+
+    f_iv_x: list[Any] = []
+    f_iv_y: list[Any] = []
+    b_iv_x: list[Any] = []
+    b_iv_y: list[Any] = []
+
+    def _lin_off(vals: list[int], bvars: list[Any]):
+        if len(vals) == 1 or len(set(vals)) == 1:
+            return vals[0]
+        return sum(v * b for v, b in zip(vals, bvars))
+
+    for c in comps:
+        ref = str(c["ref"])
+        g = comp_geom[ref]
+        k_cnt = len(g["allowed_rots"])
+
+        # Tighten variable domain directly when assumption-free
+        v_lo_x, v_hi_x, v_lo_y, v_hi_y = min_x, max_x, min_y, max_y
+        if not use_assumptions:
+            lo_x_mm, lo_y_mm, hi_x_mm, hi_y_mm, ovh_d = _effective_board_bounds_for_comp(c, bx0, by0, bx1, by1, edge_ko_mm)
+            if ovh_d is None:
+                eff_ko_d = 0 if (c.get("edge") or c.get("fixed")) else edge_ko
+                b_lx, b_hx = ox + eff_ko_d, ox + bw - eff_ko_d
+                b_ly, b_hy = oy + eff_ko_d, oy + bh - eff_ko_d
+            else:
+                b_lx = _mm_to_units_ceil(lo_x_mm, scale) if lo_x_mm > bx0 else _mm_to_units_floor(lo_x_mm, scale)
+                b_ly = _mm_to_units_ceil(lo_y_mm, scale) if lo_y_mm > by0 else _mm_to_units_floor(lo_y_mm, scale)
+                b_hx = _mm_to_units_floor(hi_x_mm, scale) if hi_x_mm < bx1 else _mm_to_units_ceil(hi_x_mm, scale)
+                b_hy = _mm_to_units_floor(hi_y_mm, scale) if hi_y_mm < by1 else _mm_to_units_ceil(hi_y_mm, scale)
+            min_ol = min(t[0] for t in g["outer_u"])
+            min_or = min(t[1] for t in g["outer_u"])
+            min_ob = min(t[2] for t in g["outer_u"])
+            min_ot = min(t[3] for t in g["outer_u"])
+            cand_lx = b_lx + min_ol
+            cand_hx = b_hx - min_or
+            cand_ly = b_ly + min_ob
+            cand_hy = b_hy - min_ot
+            if cand_lx <= cand_hx and cand_ly <= cand_hy:
+                v_lo_x, v_hi_x = max(min_x, cand_lx), min(max_x, cand_hx)
+                v_lo_y, v_hi_y = max(min_y, cand_ly), min(max_y, cand_hy)
+            if locked_override and ref in locked_override:
+                lx_u, ly_u, _ = locked_override[ref]
+                v_lo_x = min(v_lo_x, lx_u)
+                v_hi_x = max(v_hi_x, lx_u)
+                v_lo_y = min(v_lo_y, ly_u)
+                v_hi_y = max(v_hi_y, ly_u)
+            elif c.get("fixed"):
+                fx_d = _mm_to_units_round(float(c["x_mm"]), scale)
+                fy_d = _mm_to_units_round(float(c["y_mm"]), scale)
+                v_lo_x = min(v_lo_x, fx_d)
+                v_hi_x = max(v_hi_x, fx_d)
+                v_lo_y = min(v_lo_y, fy_d)
+                v_hi_y = max(v_hi_y, fy_d)
+
+        x_vars[ref] = model.NewIntVar(v_lo_x, v_hi_x, f"x_{ref}")
+        y_vars[ref] = model.NewIntVar(v_lo_y, v_hi_y, f"y_{ref}")
+
+        if k_cnt > 1:
+            bvars = [model.NewBoolVar(f"rot_{ref}_{k}") for k in range(k_cnt)]
+            model.AddExactlyOne(bvars)
+            rot_b[ref] = bvars
+        else:
+            rot_b[ref] = []
+
+        o_left[ref] = _lin_off([t[0] for t in g["outer_u"]], rot_b[ref])
+        o_right[ref] = _lin_off([t[1] for t in g["outer_u"]], rot_b[ref])
+        o_bot[ref] = _lin_off([t[2] for t in g["outer_u"]], rot_b[ref])
+        o_top[ref] = _lin_off([t[3] for t in g["outer_u"]], rot_b[ref])
+        box_src = g["outer_u"] if use_outer_boxes else g["inner_u"]
+        i_left[ref] = _lin_off([t[0] for t in box_src], rot_b[ref])
+        i_right[ref] = _lin_off([t[1] for t in box_src], rot_b[ref])
+        i_bot[ref] = _lin_off([t[2] for t in box_src], rot_b[ref])
+        i_top[ref] = _lin_off([t[3] for t in box_src], rot_b[ref])
+
+        # Fixed position (either spec fixed:true or LNS locked_override)
+        if locked_override and ref in locked_override:
+            lx_u, ly_u, lk = locked_override[ref]
+            model.Add(x_vars[ref] == lx_u)
+            model.Add(y_vars[ref] == ly_u)
+            if k_cnt > 1:
+                model.Add(rot_b[ref][lk] == 1)
+        elif c.get("fixed"):
+            fx = _mm_to_units_round(float(c["x_mm"]), scale)
+            fy = _mm_to_units_round(float(c["y_mm"]), scale)
+            a_fix = new_assumption(f"fixed:{ref}", f"{ref} locked at ({c['x_mm']}, {c['y_mm']}) mm")
+            enforce(model.Add(x_vars[ref] == fx), a_fix)
+            enforce(model.Add(y_vars[ref] == fy), a_fix)
+
+        # Board outline bounds (with per-edge allowed_edge_overhang & ALWAYS strict inboard pad bounds!)
+        a_bounds = new_assumption(
+            f"bounds:{ref}",
+            f"{ref} ({c['width_mm']}x{_footprint_depth(c)}mm) must lie inside board outline",
+        )
+        lo_x_mm, lo_y_mm, hi_x_mm, hi_y_mm, ovh = _effective_board_bounds_for_comp(c, bx0, by0, bx1, by1, edge_ko_mm)
+        lo_x_u = _mm_to_units_ceil(lo_x_mm, scale) if lo_x_mm > bx0 else _mm_to_units_floor(lo_x_mm, scale)
+        lo_y_u = _mm_to_units_ceil(lo_y_mm, scale) if lo_y_mm > by0 else _mm_to_units_floor(lo_y_mm, scale)
+        hi_x_u = _mm_to_units_floor(hi_x_mm, scale) if hi_x_mm < bx1 else _mm_to_units_ceil(hi_x_mm, scale)
+        hi_y_u = _mm_to_units_floor(hi_y_mm, scale) if hi_y_mm < by1 else _mm_to_units_ceil(hi_y_mm, scale)
+        if ovh is None:
+            eff_ko = 0 if (c.get("edge") or c.get("fixed")) else edge_ko
+            lo_x_u, hi_x_u = ox + eff_ko, ox + bw - eff_ko
+            lo_y_u, hi_y_u = oy + eff_ko, oy + bh - eff_ko
+        enforce(model.Add(x_vars[ref] - o_left[ref] >= lo_x_u), a_bounds)
+        enforce(model.Add(x_vars[ref] + o_right[ref] <= hi_x_u), a_bounds)
+        enforce(model.Add(y_vars[ref] - o_bot[ref] >= lo_y_u), a_bounds)
+        enforce(model.Add(y_vars[ref] + o_top[ref] <= hi_y_u), a_bounds)
+
+        if ovh is not None:
+            edge_o = str(ovh.get("edge", "")).lower()
+            min_inb_u = _mm_to_units_ceil(max(0.0, float(ovh.get("min_inboard_anchor_mm", 0.0))), scale)
+            if edge_o == "left":
+                enforce(model.Add(x_vars[ref] + o_right[ref] >= ox + min_inb_u), a_bounds)
+            elif edge_o == "right":
+                enforce(model.Add(x_vars[ref] - o_left[ref] <= ox + bw - min_inb_u), a_bounds)
+            elif edge_o == "bottom":
+                enforce(model.Add(y_vars[ref] + o_top[ref] >= oy + min_inb_u), a_bounds)
+            elif edge_o == "top":
+                enforce(model.Add(y_vars[ref] - o_bot[ref] <= oy + bh - min_inb_u), a_bounds)
+
+        # Pads/drills MUST ALWAYS remain strictly inside Edge.Cuts (never waived by edge_overhang!)
+        if any(pb is not None for pb in g["pad_bounds_u"]):
+            p_l = _lin_off([pb[0] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
+            p_r = _lin_off([pb[1] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
+            p_b = _lin_off([pb[2] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
+            p_t = _lin_off([pb[3] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
+            a_pb = new_assumption(f"pad_bounds:{ref}", f"{ref} pads/drills must remain strictly inside Edge.Cuts")
+            enforce(model.Add(x_vars[ref] - p_l >= ox), a_pb)
+            enforce(model.Add(x_vars[ref] + p_r <= ox + bw), a_pb)
+            enforce(model.Add(y_vars[ref] - p_b >= oy), a_pb)
+            enforce(model.Add(y_vars[ref] + p_t <= oy + bh), a_pb)
+
+        edge = c.get("edge")
+        if edge:
+            em = _mm_to_units_ceil(float(c.get("edge_margin_mm", 0.0)), scale)
+            a_edge = new_assumption(f"edge:{ref}:{edge}", f"{ref} must sit on {edge} edge")
+            if edge == "left":
+                enforce(model.Add(x_vars[ref] - o_left[ref] == ox + em), a_edge)
+            elif edge == "right":
+                enforce(model.Add(x_vars[ref] + o_right[ref] == ox + bw - em), a_edge)
+            elif edge == "bottom":
+                enforce(model.Add(y_vars[ref] - o_bot[ref] == oy + em), a_edge)
+            elif edge == "top":
+                enforce(model.Add(y_vars[ref] + o_top[ref] == oy + bh - em), a_edge)
+
+        # Regions containment
+        for reg in ref_regions.get(ref, []):
+            rid = str(reg.get("id", "region"))
+            rx0, ry0, rx1, ry1 = _region_bbox(reg)
+            a_reg = new_assumption(f"region:{ref}:{rid}", f"{ref} must lie inside region '{rid}'")
+            enforce(model.Add(x_vars[ref] - o_left[ref] >= _mm_to_units_ceil(rx0, scale)), a_reg)
+            enforce(model.Add(x_vars[ref] + o_right[ref] <= _mm_to_units_floor(rx1, scale)), a_reg)
+            enforce(model.Add(y_vars[ref] - o_bot[ref] >= _mm_to_units_ceil(ry0, scale)), a_reg)
+            enforce(model.Add(y_vars[ref] + o_top[ref] <= _mm_to_units_floor(ry1, scale)), a_reg)
+
+        # Target window constraint
+        if not c.get("fixed") and c.get("window_mm") is not None:
+            win_u = _mm_to_units_floor(float(c["window_mm"]), scale)
+            tx_raw = c.get("target_x_mm", c.get("x_mm"))
+            ty_raw = c.get("target_y_mm", c.get("y_mm"))
+            if tx_raw is not None or ty_raw is not None:
+                a_win = new_assumption(f"window:{ref}", f"{ref} must stay within ±{c['window_mm']} mm of target")
+                if tx_raw is not None:
+                    tx_u = _mm_to_units_round(float(tx_raw), scale)
+                    enforce(model.Add(x_vars[ref] >= tx_u - win_u), a_win)
+                    enforce(model.Add(x_vars[ref] <= tx_u + win_u), a_win)
+                if ty_raw is not None:
+                    ty_u = _mm_to_units_round(float(ty_raw), scale)
+                    enforce(model.Add(y_vars[ref] >= ty_u - win_u), a_win)
+                    enforce(model.Add(y_vars[ref] <= ty_u + win_u), a_win)
+
+        # Max displacement cap (legalize mode or explicit per-component/spec cap)
+        cap_mm = c.get("max_displacement_mm")
+        if cap_mm is None and (mode == "legalize" or max_disp_global_mm is not None):
+            cap_mm = max_disp_global_mm if max_disp_global_mm is not None else spec.get("max_displacement_mm")
+        if not c.get("fixed") and not (locked_override and ref in locked_override) and cap_mm is not None:
+            if c.get("x_mm") is not None and c.get("y_mm") is not None:
+                x0_u = _mm_to_units_round(float(c["x_mm"]), scale)
+                y0_u = _mm_to_units_round(float(c["y_mm"]), scale)
+                cap_u = _mm_to_units_floor(float(cap_mm), scale)
+                a_disp = new_assumption(f"max_disp:{ref}", f"{ref} displacement must be <= {cap_mm} mm")
+                dx_d = model.NewIntVar(0, max_x - min_x, f"md_dx_{ref}")
+                dy_d = model.NewIntVar(0, max_y - min_y, f"md_dy_{ref}")
+                model.AddAbsEquality(dx_d, x_vars[ref] - x0_u)
+                model.AddAbsEquality(dy_d, y_vars[ref] - y0_u)
+                enforce(model.Add(dx_d + dy_d <= cap_u), a_disp)
+
+        # Layer-aware AddNoOverlap2D intervals (THT projects onto BOTH F.Cu and B.Cu!)
+        if use_no_overlap_2d:
+            lay = str(c.get("layer", "F.Cu"))
+            is_tht = bool(c.get("through_hole", False))
+            box_src_iv = g["outer_u"] if use_outer_boxes else g["inner_u"]
+            for k in range(k_cnt):
+                il, ir, ib, it = box_src_iv[k]
+                sx_sz = max(0, il + ir)
+                sy_sz = max(0, ib + it)
+                if sx_sz == 0 or sy_sz == 0:
+                    continue
+                if k_cnt == 1:
+                    ivx = model.new_fixed_size_interval_var(x_vars[ref] - il, sx_sz, f"no2d_x_{ref}")
+                    ivy = model.new_fixed_size_interval_var(y_vars[ref] - ib, sy_sz, f"no2d_y_{ref}")
+                else:
+                    ivx = model.new_optional_fixed_size_interval_var(x_vars[ref] - il, sx_sz, rot_b[ref][k], f"no2d_x_{ref}_{k}")
+                    ivy = model.new_optional_fixed_size_interval_var(y_vars[ref] - ib, sy_sz, rot_b[ref][k], f"no2d_y_{ref}_{k}")
+                if lay == "F.Cu" or is_tht:
+                    f_iv_x.append(ivx)
+                    f_iv_y.append(ivy)
+                if lay == "B.Cu" or is_tht:
+                    b_iv_x.append(ivx)
+                    b_iv_y.append(ivy)
+
+    if use_no_overlap_2d:
+        if len(f_iv_x) >= 2:
+            model.AddNoOverlap2D(f_iv_x, f_iv_y)
+        if len(b_iv_x) >= 2:
+            model.AddNoOverlap2D(b_iv_x, b_iv_y)
+
+    # Footprint keepout constraints (use inscribed box for non-rectangular parts so CEGAR avoids bbox false UNSAT!)
+    for ko in spec.get("keepouts", []):
+        kid = str(ko["id"])
+        kx0 = _mm_to_units_floor(float(ko["x_min_mm"]), scale)
+        ky0 = _mm_to_units_floor(float(ko["y_min_mm"]), scale)
+        kx1 = _mm_to_units_ceil(float(ko["x_min_mm"]) + float(ko["width_mm"]), scale)
+        ky1 = _mm_to_units_ceil(float(ko["y_min_mm"]) + float(ko["height_mm"]), scale)
+        ko_layers = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
+        ko_all = bool(ko.get("all_layers", False))
+        ko_is_poly = isinstance(ko.get("polygon_mm"), list) and len(ko["polygon_mm"]) >= 3
+        if ko_is_poly:
+            continue  # Non-rectangular keepout enforced exactly via CEGAR so bbox never false-UNSATs
+        for c in comps:
+            ref = str(c["ref"])
+            layer = str(c.get("layer", "F.Cu"))
+            is_tht_c = bool(c.get("through_hole", False))
+            if not (ko_all or is_tht_c or _layer_matches_keepout(layer, ko_layers)):
+                continue
+            a_ko = new_assumption(f"keepout:{ref}:{kid}", f"{ref} ({layer}) must not enter keepout {kid}")
+            left = model.NewBoolVar(f"ko_l_{ref}_{kid}")
+            right = model.NewBoolVar(f"ko_r_{ref}_{kid}")
+            below = model.NewBoolVar(f"ko_b_{ref}_{kid}")
+            above = model.NewBoolVar(f"ko_a_{ref}_{kid}")
+            use_in = comp_geom[ref]["is_cegar_nonrect"]
+            rl = i_left[ref] if use_in else o_left[ref]
+            rr = i_right[ref] if use_in else o_right[ref]
+            rb_o = i_bot[ref] if use_in else o_bot[ref]
+            rt = i_top[ref] if use_in else o_top[ref]
+            model.Add(x_vars[ref] + rr <= kx0).OnlyEnforceIf(left)
+            model.Add(x_vars[ref] - rl >= kx1).OnlyEnforceIf(right)
+            model.Add(y_vars[ref] + rt <= ky0).OnlyEnforceIf(below)
+            model.Add(y_vars[ref] - rb_o >= ky1).OnlyEnforceIf(above)
+            enforce(model.AddBoolOr([left, right, below, above]), a_ko)
+
+    # 3D Height keepouts (use inscribed box for non-rectangular parts!)
+    for ko in height_keepouts:
+        kx0 = _mm_to_units_floor(ko["x_min_mm"], scale)
+        ky0 = _mm_to_units_floor(ko["y_min_mm"], scale)
+        kx1 = _mm_to_units_ceil(ko["x_min_mm"] + ko["width_mm"], scale)
+        ky1 = _mm_to_units_ceil(ko["y_min_mm"] + ko["height_mm"], scale)
+        kid = ko["id"]
+        for c in comps:
+            ref = str(c["ref"])
+            mh = mount_heights.get(ref)
+            if c.get("layer", "F.Cu") not in ko["layers"] or mh is None or mh <= ko["max_height_mm"]:
+                continue
+            active = new_assumption(f"height_keepout:{ref}:{kid}", f"{ref} ({mh:g} mm) exceeds {kid}'s {ko['max_height_mm']:g} mm limit")
+            hl = model.NewBoolVar(f"hk_l_{ref}_{kid}")
+            hr = model.NewBoolVar(f"hk_r_{ref}_{kid}")
+            hb = model.NewBoolVar(f"hk_b_{ref}_{kid}")
+            ha = model.NewBoolVar(f"hk_a_{ref}_{kid}")
+            use_in = comp_geom[ref]["is_cegar_nonrect"]
+            rl = i_left[ref] if use_in else o_left[ref]
+            rr = i_right[ref] if use_in else o_right[ref]
+            rb_o = i_bot[ref] if use_in else o_bot[ref]
+            rt = i_top[ref] if use_in else o_top[ref]
+            model.Add(x_vars[ref] + rr <= kx0).OnlyEnforceIf(hl)
+            model.Add(x_vars[ref] - rl >= kx1).OnlyEnforceIf(hr)
+            model.Add(y_vars[ref] + rt <= ky0).OnlyEnforceIf(hb)
+            model.Add(y_vars[ref] - rb_o >= ky1).OnlyEnforceIf(ha)
+            enforce(model.AddBoolOr([hl, hr, hb, ha]), active)
+
+    # Pairwise non-overlap with exact max(clr_i, clr_j) / intra_block_clr (uses inscribed CEGAR boxes!)
+    n = len(comps)
+    for i in range(n):
+        r1 = str(comps[i]["ref"])
+        l1 = str(comps[i].get("layer", "F.Cu"))
+        tht1 = bool(comps[i].get("through_hole", False))
+        for j in range(i + 1, n):
+            r2 = str(comps[j]["ref"])
+            l2 = str(comps[j].get("layer", "F.Cu"))
+            tht2 = bool(comps[j].get("through_hole", False))
+            if l1 != l2 and not (tht1 or tht2):
+                continue
+            pair_key = (r1, r2) if r1 < r2 else (r2, r1)
+            if pair_key in intra_block_clr:
+                clr_mm = intra_block_clr[pair_key]
+            else:
+                clr_mm = max(
+                    float(comps[i].get("clearance_mm", default_clr_mm)),
+                    float(comps[j].get("clearance_mm", default_clr_mm)),
+                )
+            # When AddNoOverlap2D already enforces zero-clearance non-overlap (and no assumptions needed), skip redundant 0-clr clauses!
+            if use_no_overlap_2d and not use_assumptions and (clr_mm <= 0.0 or comp_geom[r1]["is_cegar_nonrect"] or comp_geom[r2]["is_cegar_nonrect"]):
+                continue
+            if use_no_overlap_2d and n > 60 and clr_mm <= 0.0:
+                continue
+            if comp_geom[r1]["is_cegar_nonrect"] or comp_geom[r2]["is_cegar_nonrect"]:
+                clr = 0
+            else:
+                clr = _mm_to_units_ceil(clr_mm, scale)
+            a_ov = new_assumption(
+                f"overlap:{r1}:{r2}",
+                f"{r1} and {r2} on {l1} must not physically overlap (clearance {clr_mm} mm)",
+            )
+            left = model.NewBoolVar(f"ov_l_{r1}_{r2}")
+            right = model.NewBoolVar(f"ov_r_{r1}_{r2}")
+            below = model.NewBoolVar(f"ov_b_{r1}_{r2}")
+            above = model.NewBoolVar(f"ov_a_{r1}_{r2}")
+            model.Add(x_vars[r1] + i_right[r1] + clr <= x_vars[r2] - i_left[r2]).OnlyEnforceIf(left)
+            model.Add(x_vars[r2] + i_right[r2] + clr <= x_vars[r1] - i_left[r1]).OnlyEnforceIf(right)
+            model.Add(y_vars[r1] + i_top[r1] + clr <= y_vars[r2] - i_bot[r2]).OnlyEnforceIf(below)
+            model.Add(y_vars[r2] + i_top[r2] + clr <= y_vars[r1] - i_bot[r1]).OnlyEnforceIf(above)
+            enforce(model.AddBoolOr([left, right, below, above]), a_ov)
+
+    # CEGAR Lazy Exact-Geometry & Unrounded-Near Exclusion Cuts
+    for cidx, cut in enumerate(cegar_pair_cuts):
+        r1, k1 = cut["r1"], cut["k1"]
+        r2, k2 = cut["r2"], cut["k2"]
+        ckind = str(cut.get("kind", "cegar_overlap"))
+        a_cg = new_assumption(
+            f"{ckind}:{r1}:{r2}:{cidx}",
+            f"Exact geometric constraint ({ckind}) between {r1} and {r2}",
+        )
+        cl = model.NewBoolVar(f"cg_l_{cidx}")
+        cr = model.NewBoolVar(f"cg_r_{cidx}")
+        cb = model.NewBoolVar(f"cg_b_{cidx}")
+        ca = model.NewBoolVar(f"cg_a_{cidx}")
+        model.Add(x_vars[r2] - x_vars[r1] <= cut["lo_x_u"] - 1).OnlyEnforceIf(cl)
+        model.Add(x_vars[r2] - x_vars[r1] >= cut["hi_x_u"] + 1).OnlyEnforceIf(cr)
+        model.Add(y_vars[r2] - y_vars[r1] <= cut["lo_y_u"] - 1).OnlyEnforceIf(cb)
+        model.Add(y_vars[r2] - y_vars[r1] >= cut["hi_y_u"] + 1).OnlyEnforceIf(ca)
+        conds = []
+        if a_cg is not None:
+            conds.append(a_cg)
+        if rot_b[r1]:
+            conds.append(rot_b[r1][k1])
+        if rot_b[r2]:
+            conds.append(rot_b[r2][k2])
+        ct_or = model.AddBoolOr([cl, cr, cb, ca])
+        if conds:
+            ct_or.OnlyEnforceIf(conds)
+
+    for ridx, rcut in enumerate(cegar_region_cuts):
+        ref = rcut["ref"]
+        rkind = str(rcut.get("kind", "cegar_region"))
+        a_rc = new_assumption(f"{rkind}:{ref}:{rcut['region_id']}:{ridx}", f"Exact geometry constraint ({rkind}) for {ref}")
+        lx_u = int(rcut.get("lo_x_u", rcut["x_u"]))
+        hx_u = int(rcut.get("hi_x_u", rcut["x_u"]))
+        ly_u = int(rcut.get("lo_y_u", rcut["y_u"]))
+        hy_u = int(rcut.get("hi_y_u", rcut["y_u"]))
+        conds = []
+        if a_rc is not None:
+            conds.append(a_rc)
+        if rot_b[ref]:
+            conds.append(rot_b[ref][rcut["k_rot"]])
+        if lx_u == hx_u and ly_u == hy_u:
+            neq_x = model.NewBoolVar(f"cgr_x_{ridx}")
+            neq_y = model.NewBoolVar(f"cgr_y_{ridx}")
+            model.Add(x_vars[ref] != lx_u).OnlyEnforceIf(neq_x)
+            model.Add(y_vars[ref] != ly_u).OnlyEnforceIf(neq_y)
+            ct_or = model.AddBoolOr([neq_x, neq_y])
+        else:
+            rl_b = model.NewBoolVar(f"cgr_l_{ridx}")
+            rr_b = model.NewBoolVar(f"cgr_r_{ridx}")
+            rb_b = model.NewBoolVar(f"cgr_b_{ridx}")
+            rt_b = model.NewBoolVar(f"cgr_t_{ridx}")
+            model.Add(x_vars[ref] <= lx_u - 1).OnlyEnforceIf(rl_b)
+            model.Add(x_vars[ref] >= hx_u + 1).OnlyEnforceIf(rr_b)
+            model.Add(y_vars[ref] <= ly_u - 1).OnlyEnforceIf(rb_b)
+            model.Add(y_vars[ref] >= hy_u + 1).OnlyEnforceIf(rt_b)
+            ct_or = model.AddBoolOr([rl_b, rr_b, rb_b, rt_b])
+        if conds:
+            ct_or.OnlyEnforceIf(conds)
+
+    # Groups L1 proximity
+    group_dist_terms: list[Any] = []
+    for grp in spec.get("groups", []):
+        gid = str(grp["id"])
+        members = [str(m) for m in grp.get("members", [])]
+        max_d_mm = float(grp.get("max_l1_dist_mm", grp.get("max_center_dist_mm", 10.0)))
+        max_d = _mm_to_units_floor(max_d_mm, scale)
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                r1, r2 = members[i], members[j]
+                a_grp = new_assumption(
+                    f"group_max_l1:{gid}:{r1}:{r2}",
+                    f"Group {gid}: Manhattan center distance({r1}, {r2}) <= {max_d_mm} mm",
+                )
+                dx = model.NewIntVar(0, max_x - min_x, f"dx_{gid}_{r1}_{r2}")
+                dy = model.NewIntVar(0, max_y - min_y, f"dy_{gid}_{r1}_{r2}")
+                model.AddAbsEquality(dx, x_vars[r1] - x_vars[r2])
+                model.AddAbsEquality(dy, y_vars[r1] - y_vars[r2])
+                enforce(model.Add(dx + dy <= max_d), a_grp)
+                group_dist_terms.append(dx + dy)
+
+    # Near pin-proximity constraints
+    def _pin_coord_expr(ref: str, pin_num: str | None) -> tuple[Any, Any]:
+        if pin_num is not None:
+            offs = comp_geom[ref]["pads_by_num"][pin_num]
+            dx_e = _lin_off([o[0] for o in offs], rot_b[ref])
+            dy_e = _lin_off([o[1] for o in offs], rot_b[ref])
+            return x_vars[ref] + dx_e, y_vars[ref] + dy_e
+        return x_vars[ref], y_vars[ref]
+
+    near_dist_terms: list[Any] = []
+    for nidx, nr in enumerate(spec.get("near", []) or []):
+        if not isinstance(nr, dict):
+            continue
+        r1 = str(nr.get("ref") or (nr.get("refs")[0] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        r2 = str(nr.get("target") or (nr.get("refs")[1] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        max_d_mm = float(nr.get("max_l1_mm", nr.get("max_dist_mm", 5.0)))
+        max_d = _mm_to_units_floor(max_d_mm, scale)
+        p1_x, p1_y = _pin_coord_expr(r1, str(nr["pin"]) if nr.get("pin") is not None else None)
+        p2_x, p2_y = _pin_coord_expr(r2, str(nr["target_pin"]) if nr.get("target_pin") is not None else None)
+        a_nr = new_assumption(f"near:{r1}:{r2}:{nidx}", f"Near constraint: pin L1 distance({r1}, {r2}) <= {max_d_mm} mm")
+        dx = model.NewIntVar(0, max_x - min_x, f"nr_dx_{nidx}")
+        dy = model.NewIntVar(0, max_y - min_y, f"nr_dy_{nidx}")
+        model.AddAbsEquality(dx, p1_x - p2_x)
+        model.AddAbsEquality(dy, p1_y - p2_y)
+        enforce(model.Add(dx + dy <= max_d), a_nr)
+        near_dist_terms.append(dx + dy)
+
+    # Rigid blocks
+    for blk in spec.get("rigid_blocks", []):
+        bid = str(blk["id"])
+        anchor = str(blk["anchor"])
+        for m in blk.get("members", []):
+            ref = str(m["ref"])
+            dx_u = _mm_to_units_round(float(m["dx_mm"]), scale)
+            dy_u = _mm_to_units_round(float(m["dy_mm"]), scale)
+            a_rig = new_assumption(
+                f"rigid_offset:{bid}:{anchor}:{ref}",
+                f"Rigid block {bid}: {ref} locked at ({m['dx_mm']}, {m['dy_mm']}) mm from {anchor}",
+            )
+            enforce(model.Add(x_vars[ref] == x_vars[anchor] + dx_u), a_rig)
+            enforce(model.Add(y_vars[ref] == y_vars[anchor] + dy_u), a_rig)
+
+    # Phase A: Pure deterministic feasibility solve (full presolve when use_assumptions=False!)
+    # Calibrated so 1.0 budget_s ≈ 0.65 deterministic time units (keeps wall time cleanly <= budget_s!)
+    det_total = max(0.20, float(budget_s) * 0.65)
+    feas_det = det_total * 0.45 if optimize else det_total
+    opt_det = min(det_total * 0.50, 1.5 if mode is None else (min(2.5, det_total * 0.45) if mode == "legalize" else det_total * 0.50))
+
+    def _extract_sol(slv: Any) -> dict[str, tuple[int, int, int]]:
+        sol: dict[str, tuple[int, int, int]] = {}
+        for c in comps:
+            ref = str(c["ref"])
+            k_sel = 0
+            if rot_b[ref]:
+                for k, bv in enumerate(rot_b[ref]):
+                    if slv.Value(bv) == 1:
+                        k_sel = k
+                        break
+            sol[ref] = (slv.Value(x_vars[ref]), slv.Value(y_vars[ref]), k_sel)
+        return sol
+
+    wall_s = 0.0
+    solved_xyr: dict[str, tuple[int, int, int]] | None = None
+
+    if not skip_phase_a:
+        solver = cp_model.CpSolver()
+        solver.parameters.num_search_workers = 1
+        solver.parameters.max_deterministic_time = float(feas_det)
+        solver.parameters.max_time_in_seconds = max(60.0, float(budget_s) * 10.0)
+        solver.parameters.random_seed = 42
+
+        if warm_start:
+            for ref, (wx, wy, wk) in warm_start.items():
+                if ref in x_vars:
+                    model.AddHint(x_vars[ref], wx)
+                    model.AddHint(y_vars[ref], wy)
+                    if rot_b[ref] and 0 <= wk < len(rot_b[ref]):
+                        model.AddHint(rot_b[ref][wk], 1)
+
+        status = solver.Solve(model)
+        wall_s = float(solver.WallTime())
+
+        if status == cp_model.INFEASIBLE:
+            core: list[dict[str, str]] = []
+            if use_assumptions:
+                core_indices = list(solver.SufficientAssumptionsForInfeasibility())
+                core = [
+                    assumption_meta.get(idx, {"id": f"unknown:{idx}", "reason": "unknown assumption"})
+                    for idx in core_indices
+                ]
+            return "INFEASIBLE", None, core, wall_s
+
+        if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+            return solver.StatusName(status), None, [], wall_s
+
+        solved_xyr = _extract_sol(solver)
+    else:
+        solved_xyr = dict(warm_start) if warm_start else None
+
+    # Phase B: Deterministic Multi-Objective Optimization (Pin-Center HPWL + Displacement + Rotation-Stability)
+    if optimize and opt_det >= 0.1 and len(comps) <= 150:
+        if use_assumptions:
+            model.ClearAssumptions()
+            for lit in assumption_lits:
+                model.Add(lit == 1)
+
+        obj_terms: list[Any] = []
+        if mode == "legalize":
+            w_d, w_h, w_r = 25, 4, 10
+        elif mode == "synthesize":
+            w_d, w_h, w_r = 2, 12, 1
+        elif mode == "refine":
+            w_d, w_h, w_r = 1, 20, 1
+        else:
+            w_d, w_h, w_r = 1, 4, 2
+
+        # 1. Pin-center HPWL terms (uses exact rotated pad coordinates!)
+        for nidx, net in enumerate(placement_nets):
+            px_exprs: list[Any] = []
+            py_exprs: list[Any] = []
+            for p in net["pins"]:
+                ref = p["ref"]
+                if ref not in x_vars:
+                    continue
+                g = comp_geom[ref]
+                offs = [
+                    tuple(_mm_to_units_round(v, scale) for v in _kicad_rot_pt(p["lx_mm"], p["ly_mm"], r_deg, mirror_y=g["mirror_y"]))
+                    for r_deg in g["allowed_rots"]
+                ]
+                px_exprs.append(x_vars[ref] + _lin_off([o[0] for o in offs], rot_b[ref]))
+                py_exprs.append(y_vars[ref] + _lin_off([o[1] for o in offs], rot_b[ref]))
+            if len(px_exprs) >= 2:
+                nxmin = model.NewIntVar(min_x, max_x, f"nxmin_{nidx}")
+                nxmax = model.NewIntVar(min_x, max_x, f"nxmax_{nidx}")
+                nymin = model.NewIntVar(min_y, max_y, f"nymin_{nidx}")
+                nymax = model.NewIntVar(min_y, max_y, f"nymax_{nidx}")
+                for px_e in px_exprs:
+                    model.Add(nxmin <= px_e)
+                    model.Add(px_e <= nxmax)
+                for py_e in py_exprs:
+                    model.Add(nymin <= py_e)
+                    model.Add(py_e <= nymax)
+                w_net_int = max(1, int(round(float(net["weight"]))))
+                obj_terms.append((w_h * w_net_int) * ((nxmax - nxmin) + (nymax - nymin)))
+
+        # 2. Group & near proximity polish
+        for t in group_dist_terms:
+            obj_terms.append(4 * t)
+        for t in near_dist_terms:
+            obj_terms.append(8 * t)
+
+        # 3. Weighted displacement to target_xy (Stage-1 seed or initial PCB pose or board center)
+        cx_board = ox + bw // 2
+        cy_board = oy + bh // 2
+        for c in comps:
+            ref = str(c["ref"])
+            if locked_override and ref in locked_override:
+                continue
+            if c.get("fixed"):
+                continue
+            if ref in target_xy:
+                tx_u = _mm_to_units_round(target_xy[ref][0], scale)
+                ty_u = _mm_to_units_round(target_xy[ref][1], scale)
+            elif not c.get("edge"):
+                tx_u, ty_u = cx_board, cy_board
+            else:
+                continue
+            dx_c = model.NewIntVar(0, max_x - min_x, f"obj_dx_{ref}")
+            dy_c = model.NewIntVar(0, max_y - min_y, f"obj_dy_{ref}")
+            model.AddAbsEquality(dx_c, x_vars[ref] - tx_u)
+            model.AddAbsEquality(dy_c, y_vars[ref] - ty_u)
+            w_i = max(1, int(round(float(c.get("displacement_weight", 1.0)))))
+            obj_terms.append((w_d * w_i) * (dx_c + dy_c))
+
+        # 4. Rotation stability penalty
+        rot_unit = max(1, _mm_to_units_round(0.5, scale))
+        for c in comps:
+            ref = str(c["ref"])
+            if not rot_b[ref] or (locked_override and ref in locked_override):
+                continue
+            r0 = initial_rot.get(ref, 0.0)
+            arots = comp_geom[ref]["allowed_rots"]
+            match_k = next((k for k, r in enumerate(arots) if abs((r - r0) % 360.0) < 1e-4), None)
+            if match_k is not None:
+                obj_terms.append((w_r * rot_unit) * (1 - rot_b[ref][match_k]))
+
+        if obj_terms:
+            model.ClearHints()
+            hint_map = solved_xyr or warm_start
+            if hint_map:
+                for ref, (sx, sy, sk) in hint_map.items():
+                    if ref in x_vars:
+                        model.AddHint(x_vars[ref], sx)
+                        model.AddHint(y_vars[ref], sy)
+                        if rot_b[ref] and 0 <= sk < len(rot_b[ref]):
+                            model.AddHint(rot_b[ref][sk], 1)
+            model.Minimize(sum(obj_terms))
+            pol_solver = cp_model.CpSolver()
+            pol_solver.parameters.num_search_workers = 1
+            pol_solver.parameters.max_deterministic_time = float(opt_det)
+            pol_solver.parameters.max_time_in_seconds = max(60.0, float(budget_s) * 10.0)
+            pol_solver.parameters.random_seed = 42
+            pol_status = pol_solver.Solve(model)
+            wall_s += float(pol_solver.WallTime())
+            if pol_status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                solved_xyr = _extract_sol(pol_solver)
+            elif skip_phase_a:
+                return pol_solver.StatusName(pol_status), None, [], wall_s
+
+    if solved_xyr is None:
+        return "UNKNOWN", None, [], wall_s
+    return "SAT", solved_xyr, [], wall_s
+
+
+def _run_stage3_lns_refine(
+    cp_model: Any,
+    spec: dict[str, Any],
+    comps: list[dict[str, Any]],
+    comp_geom: dict[str, dict[str, Any]],
+    ref_regions: dict[str, list[dict[str, Any]]],
+    placement_nets: list[dict[str, Any]],
+    height_keepouts: list[dict[str, Any]],
+    mount_heights: dict[str, float | None],
+    intra_block_clr: dict[tuple[str, str], float],
+    target_xy: dict[str, tuple[float, float]],
+    initial_rot: dict[str, float],
+    best_xyr: dict[str, tuple[int, int, int]],
+    *,
+    ox_mm: float,
+    oy_mm: float,
+    bw_mm: float,
+    bh_mm: float,
+    edge_ko_mm: float,
+    default_clr_mm: float,
+    scale: float,
+    max_disp_global_mm: float | None,
+    cegar_pair_cuts: list[dict[str, Any]],
+    cegar_region_cuts: list[dict[str, Any]],
+    lns_budget_s: float,
+) -> tuple[dict[str, tuple[int, int, int]], int, float, int]:
+    """Stage 3: 100% Deterministic Large Neighborhood Search (fixed deterministic budget per round, zero wall-clock branching)."""
+    comp_by_ref = {str(c["ref"]): c for c in comps}
+    free_refs = [str(c["ref"]) for c in comps if not c.get("fixed")]
+    if not placement_nets or not free_refs or lns_budget_s < 0.25:
+        return best_xyr, 0, 0.0, 0
+
+    def _xyr_to_poses(xyr: dict[str, tuple[int, int, int]]) -> dict[str, tuple[float, float, float]]:
+        out: dict[str, tuple[float, float, float]] = {}
+        for c in comps:
+            ref = str(c["ref"])
+            xu, yu, kr = xyr[ref]
+            r_deg = comp_geom[ref]["allowed_rots"][kr]
+            xm = float(c["x_mm"]) if c.get("fixed") else _units_to_mm(xu, scale)
+            ym = float(c["y_mm"]) if c.get("fixed") else _units_to_mm(yu, scale)
+            out[ref] = (xm, ym, r_deg)
+        return out
+
+    adj: dict[str, set[str]] = defaultdict(set)
+    for net in placement_nets:
+        refs_n = net["refs"]
+        for r1 in refs_n:
+            for r2 in refs_n:
+                if r1 != r2:
+                    adj[r1].add(r2)
+
+    cur_xyr = dict(best_xyr)
+    cur_poses = _xyr_to_poses(cur_xyr)
+    best_hpwl, per_net_hpwl = _compute_pin_center_hpwl(placement_nets, cur_poses, comp_by_ref)
+    total_wall = 0.0
+    lns_rounds = 0
+    extra_cuts = 0
+    used_seed_nets: set[str] = set()
+    n_rounds = 3
+    round_budget = max(0.3, float(lns_budget_s) / float(n_rounds))
+
+    for _rnd in range(n_rounds):
+        ranked = sorted(
+            [
+                (float(net["weight"]) * per_net_hpwl.get(net["name"], 0.0), net["name"], net)
+                for net in placement_nets
+                if net["name"] not in used_seed_nets and any(r in free_refs for r in net["refs"])
+            ],
+            key=lambda x: (-x[0], x[1]),
+        )
+        if not ranked or ranked[0][0] <= 1e-4:
+            break
+        _, seed_name, seed_net = ranked[0]
+        used_seed_nets.add(seed_name)
+
+        cluster: list[str] = []
+        queue = [r for r in sorted(seed_net["refs"]) if r in free_refs]
+        for r in queue:
+            if r not in cluster and len(cluster) < 12:
+                cluster.append(r)
+        q_idx = 0
+        while q_idx < len(cluster) and len(cluster) < 10:
+            u = cluster[q_idx]
+            q_idx += 1
+            for v in sorted(adj.get(u, ())):
+                if v in free_refs and v not in cluster and len(cluster) < 12:
+                    cluster.append(v)
+        if len(cluster) < min(10, len(free_refs)) and cluster:
+            cx = sum(cur_poses[r][0] for r in cluster) / len(cluster)
+            cy = sum(cur_poses[r][1] for r in cluster) / len(cluster)
+            rem_free = sorted(
+                [r for r in free_refs if r not in cluster],
+                key=lambda r: (math.hypot(cur_poses[r][0] - cx, cur_poses[r][1] - cy), r),
+            )
+            for r in rem_free:
+                if len(cluster) >= 10:
+                    break
+                cluster.append(r)
+
+        if not cluster:
+            break
+
+        cluster_set = set(cluster)
+        locked_ov = {ref: cur_xyr[ref] for ref in cur_xyr if ref not in cluster_set}
+
+        lns_rounds += 1
+        st, cand_xyr, _, dt = _build_and_solve_cpsat_stage(
+            cp_model,
+            spec,
+            comps,
+            comp_geom,
+            ref_regions,
+            placement_nets,
+            height_keepouts,
+            mount_heights,
+            intra_block_clr,
+            target_xy,
+            initial_rot,
+            locked_ov,
+            ox_mm=ox_mm,
+            oy_mm=oy_mm,
+            bw_mm=bw_mm,
+            bh_mm=bh_mm,
+            edge_ko_mm=edge_ko_mm,
+            default_clr_mm=default_clr_mm,
+            scale=scale,
+            mode="refine",
+            max_disp_global_mm=max_disp_global_mm,
+            budget_s=round_budget,
+            cegar_pair_cuts=cegar_pair_cuts,
+            cegar_region_cuts=cegar_region_cuts,
+            warm_start=cur_xyr,
+            use_no_overlap_2d=True,
+            use_assumptions=False,
+            optimize=True,
+        )
+        total_wall += dt
+        if st != "SAT" or cand_xyr is None:
+            continue
+
+        # Verify exact CEGAR geometry & unrounded near legality before accepting!
+        pcuts, rcuts = _find_cegar_polygon_overlaps(
+            spec,
+            comps,
+            comp_geom,
+            cand_xyr,
+            intra_block_clr,
+            default_clr_mm,
+            scale,
+            ref_regions,
+            height_keepouts=height_keepouts,
+            mount_heights=mount_heights,
+            ox_mm=ox_mm,
+            oy_mm=oy_mm,
+            bw_mm=bw_mm,
+            bh_mm=bh_mm,
+        )
+        if pcuts or rcuts:
+            cegar_pair_cuts.extend(pcuts)
+            cegar_region_cuts.extend(rcuts)
+            extra_cuts += len(pcuts) + len(rcuts)
+            continue
+
+        cand_poses = _xyr_to_poses(cand_xyr)
+        cand_hpwl, cand_per_net = _compute_pin_center_hpwl(placement_nets, cand_poses, comp_by_ref)
+        if cand_hpwl < best_hpwl - 1e-4:
+            cur_xyr = cand_xyr
+            cur_poses = cand_poses
+            best_hpwl = cand_hpwl
+            per_net_hpwl = cand_per_net
+
+    return cur_xyr, lns_rounds, total_wall, extra_cuts
 
 
 def _solve_on_grid(
@@ -1248,6 +5382,11 @@ def _solve_on_grid(
     height_keepouts: list[dict[str, Any]],
     *,
     height_keepouts_meta: dict[str, Any] | None = None,
+    mode: str | None = None,
+    max_displacement_mm: float | None = None,
+    allow_rotate: bool = False,
+    pcb_sha256: str | None = None,
+    inferred_notices: list[dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if not isinstance(spec, dict):
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Input spec must be a JSON object."}
@@ -1311,7 +5450,20 @@ def _solve_on_grid(
     if not isinstance(comps, list) or not comps:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "components list is empty."}
 
-    comps = list(comps)
+    comps = [dict(c) if isinstance(c, dict) else c for c in comps]
+    # In explicit `verify` mode, strictly lock EVERY component's exact (x, y, rotation_deg)!
+    if mode == "verify":
+        for idx, c in enumerate(comps):
+            if isinstance(c, dict):
+                if c.get("x_mm") is None or c.get("y_mm") is None:
+                    return EXIT_INCOMPLETE, {
+                        "status": "VALIDATION_INCOMPLETE",
+                        "exit_code": EXIT_INCOMPLETE,
+                        "code": "VERIFY_MISSING_COORDINATES",
+                        "error": f"Component '{c.get('ref')}' lacks x_mm/y_mm coordinates in --mode verify.",
+                    }
+                rot_exact = round(float(c.get("rotation_deg", 0.0)) % 360.0, 4)
+                comps[idx] = {**c, "fixed": True, "allowed_rotations": [rot_exact], "allowed_rotations_deg": [rot_exact]}
     spec = {**spec, "components": comps}
     side_layers = {"top": "F.Cu", "bottom": "B.Cu", "F.Cu": "F.Cu", "B.Cu": "B.Cu"}
     seen_refs: set[str] = set()
@@ -1319,6 +5471,8 @@ def _solve_on_grid(
     height_unchecked_refs: list[str] = []
     try:
         default_clr_val = _finite_float(spec.get("default_clearance_mm", 0.0), name="default_clearance_mm", lo=0.0)
+        if spec.get("max_displacement_mm") is not None:
+            _finite_float(spec.get("max_displacement_mm"), name="max_displacement_mm", lo=0.0)
     except ValueError as exc:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
 
@@ -1355,6 +5509,16 @@ def _solve_on_grid(
                 _finite_float(c.get("y_mm"), name=f"{ref}.y_mm")
             if c.get("edge_margin_mm") is not None:
                 _finite_float(c.get("edge_margin_mm"), name=f"{ref}.edge_margin_mm", lo=0.0)
+            if c.get("window_mm") is not None:
+                _finite_float(c.get("window_mm"), name=f"{ref}.window_mm", lo=0.0)
+            if c.get("max_displacement_mm") is not None:
+                _finite_float(c.get("max_displacement_mm"), name=f"{ref}.max_displacement_mm", lo=0.0)
+            if c.get("allowed_edge_overhang") is not None:
+                ov = c["allowed_edge_overhang"]
+                if not isinstance(ov, dict) or str(ov.get("edge", "")).lower() not in ("left", "right", "top", "bottom"):
+                    raise ValueError(f"{ref}.allowed_edge_overhang must specify edge in left/right/top/bottom")
+                _finite_float(ov.get("max_overhang_mm", 0.0), name=f"{ref}.allowed_edge_overhang.max_overhang_mm", lo=0.0)
+                _finite_float(ov.get("min_inboard_anchor_mm", 0.0), name=f"{ref}.allowed_edge_overhang.min_inboard_anchor_mm", lo=0.0)
         except _AmbiguousLegacyHeightError as exc:
             return EXIT_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
@@ -1369,6 +5533,7 @@ def _solve_on_grid(
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Unknown edge '{edge_v}' on {ref}."}
 
     comp_refs = seen_refs
+    comp_by_ref = {str(c["ref"]): c for c in comps}
     for idx, ko in enumerate(spec.get("keepouts", [])):
         if not isinstance(ko, dict) or not str(ko.get("id") or "").strip():
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"keepouts[{idx}] missing 'id'."}
@@ -1380,6 +5545,15 @@ def _solve_on_grid(
             _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
         except ValueError as exc:
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
+    for idx, reg in enumerate(spec.get("regions", []) or []):
+        if not isinstance(reg, dict) or not str(reg.get("id") or "").strip():
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"regions[{idx}] missing 'id'."}
+        try:
+            rx0, ry0, rx1, ry1 = _region_bbox(reg)
+            if rx1 <= rx0 or ry1 <= ry0:
+                raise ValueError(f"regions[{idx}] ('{reg.get('id')}') must have positive area.")
+        except Exception as exc:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
     for idx, grp in enumerate(spec.get("groups", [])):
         if not isinstance(grp, dict) or not str(grp.get("id") or "").strip():
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"groups[{idx}] missing 'id'."}
@@ -1390,6 +5564,38 @@ def _solve_on_grid(
                     "exit_code": EXIT_INCOMPLETE,
                     "error": f"Group '{grp.get('id')}' references unknown component '{m}'.",
                 }
+    for idx, nr in enumerate(spec.get("near", []) or []):
+        if not isinstance(nr, dict):
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"near[{idx}] must be an object."}
+        r1 = str(nr.get("ref") or (nr.get("refs")[0] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        r2 = str(nr.get("target") or (nr.get("refs")[1] if isinstance(nr.get("refs"), list) and len(nr.get("refs")) >= 2 else ""))
+        if r1 not in comp_refs or r2 not in comp_refs:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"near[{idx}] references unknown component '{r1}' or '{r2}'."}
+        # Strictly validate that every referenced pin in `near[]` actually exists on the component!
+        if nr.get("pin") is not None:
+            p1_req = str(nr["pin"])
+            p1_avail = {str(p.get("num", "")) for p in (comp_by_ref[r1].get("pads") or []) if isinstance(p, dict)}
+            if p1_req not in p1_avail:
+                return EXIT_INCOMPLETE, {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "exit_code": EXIT_INCOMPLETE,
+                    "code": "UNKNOWN_NEAR_PIN",
+                    "error": f"near[{idx}] references nonexistent pin '{p1_req}' on component '{r1}'.",
+                }
+        if nr.get("target_pin") is not None:
+            p2_req = str(nr["target_pin"])
+            p2_avail = {str(p.get("num", "")) for p in (comp_by_ref[r2].get("pads") or []) if isinstance(p, dict)}
+            if p2_req not in p2_avail:
+                return EXIT_INCOMPLETE, {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "exit_code": EXIT_INCOMPLETE,
+                    "code": "UNKNOWN_NEAR_PIN",
+                    "error": f"near[{idx}] references nonexistent target_pin '{p2_req}' on component '{r2}'.",
+                }
+        try:
+            _finite_float(nr.get("max_l1_mm", nr.get("max_dist_mm", 5.0)), name=f"near[{idx}].max_l1_mm", lo=0.0)
+        except ValueError as exc:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
     for idx, blk in enumerate(spec.get("rigid_blocks", [])):
         if not isinstance(blk, dict) or not str(blk.get("id") or "").strip():
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"rigid_blocks[{idx}] missing 'id'."}
@@ -1424,21 +5630,68 @@ def _solve_on_grid(
             "solver": "courtyard_pregate",
             "density": density_info,
             "height_unchecked_refs": sorted(height_unchecked_refs),
+            "blocking_scope": "board",
+            "relaxation_suggestions": [
+                "Move low-profile passives to B.Cu, enlarge the board outline, or shrink keepouts to bring single-side courtyard utilization <= 85%."
+            ],
         }
 
-    # Exact unrounded floating-point pre-check on fixed:true components BEFORE CP-SAT
-    exact_core, exact_viols = _check_fixed_components_exact(
-        spec,
-        comps,
-        mount_heights,
-        height_keepouts,
-        ox_mm=ox_mm,
-        oy_mm=oy_mm,
-        bw_mm=bw_mm,
-        bh_mm=bh_mm,
-        default_clr_mm=default_clr_val,
-    )
+    ref_regions = _check_region_membership(spec, comps)
+    scale = 1.0 / grid_mm
+    default_clr_mm = default_clr_val
+    eff_allow_rotate = bool(allow_rotate or spec.get("allow_rotate", False))
+
+    # Build per-component rotation geometry (fail closed EXIT_INCOMPLETE if Shapely missing for exact geometry!)
+    comp_geom: dict[str, dict[str, Any]] = {}
+    initial_rot: dict[str, float] = {}
+    try:
+        # Upfront fail-closed check if ANY exact polygon/circle/region/non-rect-keepout/non-rect-board feature is used
+        needs_exact_sh = (
+            any(_component_has_custom_geometry(c) for c in comps)
+            or any(isinstance(reg.get("polygon_mm"), list) and len(reg.get("polygon_mm", [])) >= 3 for regs in ref_regions.values() for reg in regs)
+            or any(isinstance(ko.get("polygon_mm"), list) and len(ko.get("polygon_mm", [])) >= 3 for ko in (spec.get("keepouts") or []))
+            or any(isinstance(cko, dict) and cko.get("pads_not_allowed") for cko in (spec.get("copper_keepouts") or []))
+        )
+        if needs_exact_sh:
+            _import_shapely()
+        _build_board_exact_outline(spec, ox_mm, oy_mm, bw_mm, bh_mm)
+        for c in comps:
+            ref = str(c["ref"])
+            arots = _resolve_allowed_rotations(c, mode, allow_rotate=eff_allow_rotate)
+            comp_geom[ref] = _build_comp_rot_geometry(c, arots, scale)
+            initial_rot[ref] = round(float(c.get("rotation_deg", 0.0)) % 360.0, 4)
+
+        # Exact unrounded floating-point pre-check on fixed:true components BEFORE CP-SAT
+        exact_core, exact_viols = _check_fixed_components_exact(
+            spec,
+            comps,
+            mount_heights,
+            height_keepouts,
+            ox_mm=ox_mm,
+            oy_mm=oy_mm,
+            bw_mm=bw_mm,
+            bh_mm=bh_mm,
+            default_clr_mm=default_clr_val,
+            mode=mode,
+        )
+    except _MissingShapelyError as exc:
+        return EXIT_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
+            "code": "SHAPELY_MISSING_EXACT_GEOMETRY",
+            "error": str(exc),
+            "blocking_scope": "board",
+        }
+    except ValueError as exc:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}
+
     if exact_viols:
+        relax_sug = _compute_unsat_relaxation_suggestions(
+            spec, comps, comp_geom, ref_regions, exact_core,
+            ox_mm=ox_mm, oy_mm=oy_mm, bw_mm=bw_mm, bh_mm=bh_mm,
+            edge_ko_mm=edge_ko_mm, default_clr_mm=default_clr_mm,
+            scale=scale, max_disp_global_mm=max_displacement_mm, cp_model=None,
+        )
         return EXIT_UNSAT, {
             "status": "UNSAT",
             "exit_code": EXIT_UNSAT,
@@ -1450,143 +5703,26 @@ def _solve_on_grid(
             "exact_fixed_violations": exact_viols,
             "sufficient_conflict_core": exact_core,
             "conflict_core": exact_core,
+            "relaxation_suggestions": relax_sug,
+            "cegar_polygon_cuts": 0,
+            "lns_rounds": 0,
+            "pcb_sha256": pcb_sha256,
+            "blocking_scope": _blocking_scope_for_result(EXIT_UNSAT, exact_core),
         }
 
-    scale = 1.0 / grid_mm
-    ox = _mm_to_units_round(ox_mm, scale)
-    oy = _mm_to_units_round(oy_mm, scale)
-    bw = _mm_to_units_floor(bw_mm, scale)
-    bh = _mm_to_units_floor(bh_mm, scale)
-    edge_ko = _mm_to_units_ceil(edge_ko_mm, scale)
-    default_clr_mm = default_clr_val
-
-    margin = max(bw, bh, _mm_to_units_ceil(100.0, scale)) * 2
-    min_x, max_x = ox - margin, ox + bw + margin
-    min_y, max_y = oy - margin, oy + bh + margin
-
-    model = cp_model.CpModel()
-    assumption_meta: dict[int, dict[str, str]] = {}
-    assumption_lits: list[Any] = []
-
-    def new_assumption(cid: str, reason: str):
-        lit = model.NewBoolVar(f"a__{cid}")
-        model.AddAssumption(lit)
-        assumption_lits.append(lit)
-        assumption_meta[lit.Index()] = {"id": cid, "reason": reason}
-        return lit
-
-    x_vars: dict[str, Any] = {}
-    y_vars: dict[str, Any] = {}
-    left_w: dict[str, int] = {}
-    right_w: dict[str, int] = {}
-    bot_h: dict[str, int] = {}
-    top_h: dict[str, int] = {}
-
+    # Extract netlist & compute initial pin-center HPWL (hpwl_before_mm)
+    placement_nets = _extract_placement_nets(spec, comps)
+    init_poses_for_hpwl: dict[str, tuple[float, float, float]] = {}
     for c in comps:
         ref = str(c["ref"])
-        rot_deg = float(c.get("rotation_deg", 0.0))
-        eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(_footprint_depth(c)), rot_deg)
-        hw = _mm_to_units_ceil(eff_w / 2.0, scale)
-        hh = _mm_to_units_ceil(eff_h / 2.0, scale)
-        x_vars[ref] = model.NewIntVar(min_x, max_x, f"x_{ref}")
-        y_vars[ref] = model.NewIntVar(min_y, max_y, f"y_{ref}")
+        ix = c.get("x_mm", c.get("target_x_mm", ox_mm + bw_mm / 2.0))
+        iy = c.get("y_mm", c.get("target_y_mm", oy_mm + bh_mm / 2.0))
+        init_poses_for_hpwl[ref] = (float(ix), float(iy), initial_rot[ref])
+    hpwl_before_mm: float | None = None
+    if placement_nets:
+        hpwl_before_mm, _ = _compute_pin_center_hpwl(placement_nets, init_poses_for_hpwl, comp_by_ref)
 
-        if c.get("fixed"):
-            fx_mm = float(c["x_mm"])
-            fy_mm = float(c["y_mm"])
-            fx = _mm_to_units_round(fx_mm, scale)
-            fy = _mm_to_units_round(fy_mm, scale)
-            # Conservatively expand fixed component quantized bounds outward (floor/ceil)
-            fx0_u = _mm_to_units_floor(fx_mm - eff_w / 2.0, scale)
-            fx1_u = _mm_to_units_ceil(fx_mm + eff_w / 2.0, scale)
-            fy0_u = _mm_to_units_floor(fy_mm - eff_h / 2.0, scale)
-            fy1_u = _mm_to_units_ceil(fy_mm + eff_h / 2.0, scale)
-            left_w[ref] = max(0, fx - fx0_u)
-            right_w[ref] = max(0, fx1_u - fx)
-            bot_h[ref] = max(0, fy - fy0_u)
-            top_h[ref] = max(0, fy1_u - fy)
-            a_fix = new_assumption(f"fixed:{ref}", f"{ref} locked at ({c['x_mm']}, {c['y_mm']}) mm")
-            model.Add(x_vars[ref] == fx).OnlyEnforceIf(a_fix)
-            model.Add(y_vars[ref] == fy).OnlyEnforceIf(a_fix)
-        else:
-            left_w[ref] = hw
-            right_w[ref] = hw
-            bot_h[ref] = hh
-            top_h[ref] = hh
-
-        a_bounds = new_assumption(
-            f"bounds:{ref}",
-            f"{ref} ({c['width_mm']}x{_footprint_depth(c)}mm) must lie inside board outline",
-        )
-        eff_ko = 0 if (c.get("edge") or c.get("fixed")) else edge_ko
-        model.Add(x_vars[ref] - left_w[ref] >= ox + eff_ko).OnlyEnforceIf(a_bounds)
-        model.Add(x_vars[ref] + right_w[ref] <= ox + bw - eff_ko).OnlyEnforceIf(a_bounds)
-        model.Add(y_vars[ref] - bot_h[ref] >= oy + eff_ko).OnlyEnforceIf(a_bounds)
-        model.Add(y_vars[ref] + top_h[ref] <= oy + bh - eff_ko).OnlyEnforceIf(a_bounds)
-
-        edge = c.get("edge")
-        if edge:
-            em = _mm_to_units_ceil(float(c.get("edge_margin_mm", 0.0)), scale)
-            a_edge = new_assumption(f"edge:{ref}:{edge}", f"{ref} must sit on {edge} edge")
-            if edge == "left":
-                model.Add(x_vars[ref] - left_w[ref] == ox + em).OnlyEnforceIf(a_edge)
-            elif edge == "right":
-                model.Add(x_vars[ref] + right_w[ref] == ox + bw - em).OnlyEnforceIf(a_edge)
-            elif edge == "bottom":
-                model.Add(y_vars[ref] - bot_h[ref] == oy + em).OnlyEnforceIf(a_edge)
-            elif edge == "top":
-                model.Add(y_vars[ref] + top_h[ref] == oy + bh - em).OnlyEnforceIf(a_edge)
-
-    # Keepout constraints
-    for ko in spec.get("keepouts", []):
-        kid = str(ko["id"])
-        kx0 = _mm_to_units_floor(float(ko["x_min_mm"]), scale)
-        ky0 = _mm_to_units_floor(float(ko["y_min_mm"]), scale)
-        kx1 = _mm_to_units_ceil(float(ko["x_min_mm"]) + float(ko["width_mm"]), scale)
-        ky1 = _mm_to_units_ceil(float(ko["y_min_mm"]) + float(ko["height_mm"]), scale)
-        ko_layers = _normalize_layer_list(ko.get("layers"), ["F.Cu", "B.Cu"])
-        ko_all = bool(ko.get("all_layers", False))
-        for c in comps:
-            ref = str(c["ref"])
-            layer = str(c.get("layer", "F.Cu"))
-            is_tht_c = bool(c.get("through_hole", False))
-            if not (ko_all or is_tht_c or _layer_matches_keepout(layer, ko_layers)):
-                continue
-            a_ko = new_assumption(f"keepout:{ref}:{kid}", f"{ref} ({layer}) must not enter keepout {kid}")
-            left = model.NewBoolVar(f"ko_l_{ref}_{kid}")
-            right = model.NewBoolVar(f"ko_r_{ref}_{kid}")
-            below = model.NewBoolVar(f"ko_b_{ref}_{kid}")
-            above = model.NewBoolVar(f"ko_a_{ref}_{kid}")
-            model.Add(x_vars[ref] + right_w[ref] <= kx0).OnlyEnforceIf(left)
-            model.Add(x_vars[ref] - left_w[ref] >= kx1).OnlyEnforceIf(right)
-            model.Add(y_vars[ref] + top_h[ref] <= ky0).OnlyEnforceIf(below)
-            model.Add(y_vars[ref] - bot_h[ref] >= ky1).OnlyEnforceIf(above)
-            model.AddBoolOr([left, right, below, above]).OnlyEnforceIf(a_ko)
-
-    # Rectangles may overlap each other and low parts may occupy the entire region.
-    # Each independent two-box constraint applies to one over-height part on one side.
-    for ko in height_keepouts:
-        kx = _mm_to_units_floor(ko["x_min_mm"], scale)
-        ky = _mm_to_units_floor(ko["y_min_mm"], scale)
-        kw = _mm_to_units_ceil(ko["x_min_mm"] + ko["width_mm"], scale) - kx
-        kh = _mm_to_units_ceil(ko["y_min_mm"] + ko["height_mm"], scale) - ky
-        kid = ko["id"]
-        rib_x = model.new_fixed_size_interval_var(kx, kw, f"rib_x_{kid}")
-        rib_y = model.new_fixed_size_interval_var(ky, kh, f"rib_y_{kid}")
-        for c in comps:
-            ref = str(c["ref"])
-            mh = mount_heights.get(ref)
-            if c.get("layer", "F.Cu") not in ko["layers"] or mh is None:
-                continue
-            if mh <= ko["max_height_mm"]:
-                continue
-            active = new_assumption(f"height_keepout:{ref}:{kid}", f"{ref} ({mh:g} mm) exceeds {kid}'s {ko['max_height_mm']:g} mm limit")
-            part_x = model.new_optional_fixed_size_interval_var(
-                x_vars[ref] - left_w[ref], left_w[ref] + right_w[ref], active, f"height_x_{ref}_{kid}")
-            part_y = model.new_optional_fixed_size_interval_var(
-                y_vars[ref] - bot_h[ref], bot_h[ref] + top_h[ref], active, f"height_y_{ref}_{kid}")
-            model.AddNoOverlap2D([part_x, rib_x], [part_y, rib_y])
-
+    # Intra-rigid-block clearance map
     intra_block_clr: dict[tuple[str, str], float] = {}
     for blk in spec.get("rigid_blocks", []):
         int_clr = max(0.0, float(blk.get("internal_clearance_mm", 0.0)))
@@ -1596,180 +5732,347 @@ def _solve_on_grid(
                 a, b = sorted((block_refs[i], block_refs[j]))
                 intra_block_clr[(a, b)] = int_clr
 
-    n = len(comps)
-    for i in range(n):
-        r1 = str(comps[i]["ref"])
-        l1 = str(comps[i].get("layer", "F.Cu"))
-        tht1 = bool(comps[i].get("through_hole", False))
-        for j in range(i + 1, n):
-            r2 = str(comps[j]["ref"])
-            l2 = str(comps[j].get("layer", "F.Cu"))
-            tht2 = bool(comps[j].get("through_hole", False))
-            if l1 != l2 and not (tht1 or tht2):
-                continue
-            pair_key = (r1, r2) if r1 < r2 else (r2, r1)
-            if pair_key in intra_block_clr:
-                clr_mm = intra_block_clr[pair_key]
+    # Stage 1: Compute target_xy (Force-Directed + Thermal-Repulsion seed in synthesize mode, else initial/target poses)
+    target_xy: dict[str, tuple[float, float]] = {}
+    need_stage1 = mode == "synthesize" or (
+        mode == "refine" and any(not c.get("fixed") and (c.get("x_mm") is None or c.get("y_mm") is None) for c in comps)
+    )
+    if need_stage1:
+        target_xy = _run_stage1_force_directed_seed(
+            spec, comps, placement_nets, ref_regions,
+            ox_mm=ox_mm, oy_mm=oy_mm, bw_mm=bw_mm, bh_mm=bh_mm,
+        )
+    else:
+        for c in comps:
+            ref = str(c["ref"])
+            if c.get("target_x_mm") is not None and c.get("target_y_mm") is not None:
+                target_xy[ref] = (float(c["target_x_mm"]), float(c["target_y_mm"]))
+            elif c.get("x_mm") is not None and c.get("y_mm") is not None:
+                target_xy[ref] = (float(c["x_mm"]), float(c["y_mm"]))
+
+    # Build initial warm-start from initial PCB/spec (x_mm, y_mm, rotation_deg) for cegar_iter == 0!
+    initial_warm_start: dict[str, tuple[int, int, int]] = {}
+    for c in comps:
+        ref = str(c["ref"])
+        wx_raw = c.get("x_mm")
+        wy_raw = c.get("y_mm")
+        if wx_raw is None or wy_raw is None:
+            if ref in target_xy:
+                wx_raw, wy_raw = target_xy[ref]
+        if wx_raw is not None and wy_raw is not None:
+            r0 = initial_rot[ref]
+            arots = comp_geom[ref]["allowed_rots"]
+            k0 = next((k for k, r in enumerate(arots) if abs((r - r0) % 360.0) < 1e-4), 0)
+            initial_warm_start[ref] = (_mm_to_units_round(float(wx_raw), scale), _mm_to_units_round(float(wy_raw), scale), k0)
+
+    # Stage 2: Presolve-enabled Deterministic CP-SAT + Sound CEGAR Lazy Exact-Geometry Cuts
+    stage2_budget = float(timeout_s) * (0.65 if mode == "refine" else 1.0)
+    cegar_pair_cuts: list[dict[str, Any]] = []
+    cegar_region_cuts: list[dict[str, Any]] = []
+    total_cegar_cuts = 0
+    wall_s = 0.0
+    solved_xyr: dict[str, tuple[int, int, int]] | None = None
+    best_verified_xyr: dict[str, tuple[int, int, int]] | None = None
+    unsat_core: list[dict[str, str]] = []
+    last_status = "UNKNOWN"
+    last_code: str | None = None
+    max_cegar_iters = 12
+
+    def _is_outer_bbox_disjoint(xyr: dict[str, tuple[int, int, int]]) -> bool:
+        """Check whether candidate `xyr` has zero outer-bbox overlaps on grid (safe for outer-box Phase B polish)."""
+        boxes: list[tuple[int, int, int, int, str, bool]] = []
+        for c_i in comps:
+            rf = str(c_i["ref"])
+            xu, yu, kr = xyr[rf]
+            ol, or_, ob, ot = comp_geom[rf]["outer_u"][kr]
+            boxes.append((xu - ol, yu - ob, xu + or_, yu + ot, str(c_i.get("layer", "F.Cu")), bool(c_i.get("through_hole", False))))
+        nb = len(boxes)
+        for a_i in range(nb):
+            ax0, ay0, ax1, ay1, al, atht = boxes[a_i]
+            for b_i in range(a_i + 1, nb):
+                bx0_i, by0_i, bx1_i, by1_i, bl, btht = boxes[b_i]
+                if al != bl and not (atht or btht):
+                    continue
+                if ax1 > bx0_i and bx1_i > ax0 and ay1 > by0_i and by1_i > ay0:
+                    return False
+        return True
+
+    has_any_nonrect = any(comp_geom[str(c["ref"])]["is_cegar_nonrect"] for c in comps)
+
+    for cegar_iter in range(max_cegar_iters + 1):
+        # Pure deterministic per-iteration budget (no wall-clock branching!)
+        iter_budget = stage2_budget if cegar_iter == 0 else max(0.6, stage2_budget * 0.35)
+        cur_warm = initial_warm_start if (cegar_iter == 0 and initial_warm_start) else (best_verified_xyr or solved_xyr)
+        # When non-rectangular parts exist, first obtain a CEGAR-verified feasible solution (or polish with outer_u when outer-bbox-disjoint!)
+        run_opt_now = (not has_any_nonrect) or (cegar_iter == 0 and not initial_warm_start)
+        last_status, cand_xyr, core_out, dt = _build_and_solve_cpsat_stage(
+            cp_model,
+            spec,
+            comps,
+            comp_geom,
+            ref_regions,
+            placement_nets,
+            height_keepouts,
+            mount_heights,
+            intra_block_clr,
+            target_xy,
+            initial_rot,
+            locked_override=None,
+            ox_mm=ox_mm,
+            oy_mm=oy_mm,
+            bw_mm=bw_mm,
+            bh_mm=bh_mm,
+            edge_ko_mm=edge_ko_mm,
+            default_clr_mm=default_clr_mm,
+            scale=scale,
+            mode=mode,
+            max_disp_global_mm=max_displacement_mm,
+            budget_s=iter_budget,
+            cegar_pair_cuts=cegar_pair_cuts,
+            cegar_region_cuts=cegar_region_cuts,
+            warm_start=cur_warm,
+            use_no_overlap_2d=True,
+            use_assumptions=False,
+            use_outer_boxes=False,
+            optimize=run_opt_now,
+        )
+        wall_s += dt
+        if last_status == "INFEASIBLE":
+            # Lazily build assumption-instrumented model ONLY on INFEASIBLE to extract exact sufficient_conflict_core!
+            unsat_core = core_out
+            st_attr, _, core_attr, dt_attr = _build_and_solve_cpsat_stage(
+                cp_model, spec, comps, comp_geom, ref_regions, placement_nets,
+                height_keepouts, mount_heights, intra_block_clr, target_xy, initial_rot,
+                locked_override=None, ox_mm=ox_mm, oy_mm=oy_mm, bw_mm=bw_mm, bh_mm=bh_mm,
+                edge_ko_mm=edge_ko_mm, default_clr_mm=default_clr_mm, scale=scale, mode=mode,
+                max_disp_global_mm=max_displacement_mm, budget_s=min(2.0, max(0.5, float(timeout_s) * 0.25)),
+                cegar_pair_cuts=cegar_pair_cuts, cegar_region_cuts=cegar_region_cuts,
+                use_no_overlap_2d=False, use_assumptions=True, optimize=False,
+            )
+            wall_s += dt_attr
+            if st_attr == "INFEASIBLE" and core_attr:
+                unsat_core = core_attr
+            solved_xyr = None
+            break
+
+        if last_status != "SAT" or cand_xyr is None:
+            if best_verified_xyr is not None:
+                solved_xyr = best_verified_xyr
+                last_status = "SAT"
             else:
-                clr_mm = max(
-                    float(comps[i].get("clearance_mm", default_clr_mm)),
-                    float(comps[j].get("clearance_mm", default_clr_mm)),
-                )
-            clr = _mm_to_units_ceil(clr_mm, scale)
-            a_ov = new_assumption(
-                f"overlap:{r1}:{r2}",
-                f"{r1} and {r2} on {l1} must not physically overlap (clearance {clr_mm} mm)",
+                solved_xyr = None
+            break
+
+        solved_xyr = cand_xyr
+        # Exact analytic-circle + Shapely polygon + unrounded-near + pad-containment CEGAR verification
+        try:
+            new_pcuts, new_rcuts = _find_cegar_polygon_overlaps(
+                spec,
+                comps,
+                comp_geom,
+                solved_xyr,
+                intra_block_clr,
+                default_clr_mm,
+                scale,
+                ref_regions,
+                height_keepouts=height_keepouts,
+                mount_heights=mount_heights,
+                ox_mm=ox_mm,
+                oy_mm=oy_mm,
+                bw_mm=bw_mm,
+                bh_mm=bh_mm,
             )
-            left = model.NewBoolVar(f"ov_l_{r1}_{r2}")
-            right = model.NewBoolVar(f"ov_r_{r1}_{r2}")
-            below = model.NewBoolVar(f"ov_b_{r1}_{r2}")
-            above = model.NewBoolVar(f"ov_a_{r1}_{r2}")
-            model.Add(x_vars[r1] + right_w[r1] + clr <= x_vars[r2] - left_w[r2]).OnlyEnforceIf(left)
-            model.Add(x_vars[r2] + right_w[r2] + clr <= x_vars[r1] - left_w[r1]).OnlyEnforceIf(right)
-            model.Add(y_vars[r1] + top_h[r1] + clr <= y_vars[r2] - bot_h[r2]).OnlyEnforceIf(below)
-            model.Add(y_vars[r2] + top_h[r2] + clr <= y_vars[r1] - bot_h[r1]).OnlyEnforceIf(above)
-            model.AddBoolOr([left, right, below, above]).OnlyEnforceIf(a_ov)
+        except _MissingShapelyError as exc:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "code": "SHAPELY_MISSING_EXACT_GEOMETRY",
+                "error": str(exc),
+                "blocking_scope": "board",
+            }
 
-    group_dist_terms: list[Any] = []
-    for grp in spec.get("groups", []):
-        gid = str(grp["id"])
-        members = [str(m) for m in grp.get("members", [])]
-        max_d_mm = float(grp.get("max_l1_dist_mm", grp.get("max_center_dist_mm", 10.0)))
-        max_d = _mm_to_units_floor(max_d_mm, scale)
-        for i in range(len(members)):
-            for j in range(i + 1, len(members)):
-                r1, r2 = members[i], members[j]
-                a_grp = new_assumption(
-                    f"group_max_l1:{gid}:{r1}:{r2}",
-                    f"Group {gid}: Manhattan center distance({r1}, {r2}) <= {max_d_mm} mm",
+        if not new_pcuts and not new_rcuts:
+            best_verified_xyr = solved_xyr
+            # If we ran feasibility-only pass (due to non-rect parts), now run safe deterministic Phase B polish!
+            if not run_opt_now:
+                use_ob = _is_outer_bbox_disjoint(best_verified_xyr)
+                pol_warm = initial_warm_start if (cegar_iter == 0 and mode == "legalize" and initial_warm_start) else best_verified_xyr
+                pol_st, pol_xyr, _, pol_dt = _build_and_solve_cpsat_stage(
+                    cp_model,
+                    spec,
+                    comps,
+                    comp_geom,
+                    ref_regions,
+                    placement_nets,
+                    height_keepouts,
+                    mount_heights,
+                    intra_block_clr,
+                    target_xy,
+                    initial_rot,
+                    locked_override=None,
+                    ox_mm=ox_mm,
+                    oy_mm=oy_mm,
+                    bw_mm=bw_mm,
+                    bh_mm=bh_mm,
+                    edge_ko_mm=edge_ko_mm,
+                    default_clr_mm=default_clr_mm,
+                    scale=scale,
+                    mode=mode,
+                    max_disp_global_mm=max_displacement_mm,
+                    budget_s=stage2_budget * 0.65,
+                    cegar_pair_cuts=cegar_pair_cuts,
+                    cegar_region_cuts=cegar_region_cuts,
+                    warm_start=pol_warm,
+                    use_no_overlap_2d=True,
+                    use_assumptions=False,
+                    use_outer_boxes=use_ob,
+                    optimize=True,
+                    skip_phase_a=True,
                 )
-                dx = model.NewIntVar(0, max_x - min_x, f"dx_{gid}_{r1}_{r2}")
-                dy = model.NewIntVar(0, max_y - min_y, f"dy_{gid}_{r1}_{r2}")
-                model.AddAbsEquality(dx, x_vars[r1] - x_vars[r2])
-                model.AddAbsEquality(dy, y_vars[r1] - y_vars[r2])
-                model.Add(dx + dy <= max_d).OnlyEnforceIf(a_grp)
-                group_dist_terms.append(dx + dy)
+                wall_s += pol_dt
+                if pol_st == "SAT" and pol_xyr is not None:
+                    pol_pc, pol_rc = _find_cegar_polygon_overlaps(
+                        spec,
+                        comps,
+                        comp_geom,
+                        pol_xyr,
+                        intra_block_clr,
+                        default_clr_mm,
+                        scale,
+                        ref_regions,
+                        height_keepouts=height_keepouts,
+                        mount_heights=mount_heights,
+                        ox_mm=ox_mm,
+                        oy_mm=oy_mm,
+                        bw_mm=bw_mm,
+                        bh_mm=bh_mm,
+                    )
+                    if not pol_pc and not pol_rc:
+                        best_verified_xyr = pol_xyr
+                        solved_xyr = pol_xyr
+                    else:
+                        # Polish violated exact geometry; keep 100%-verified feasible solution!
+                        solved_xyr = best_verified_xyr
+            break  # 100% exact-geometry & unrounded-constraint legal!
+        if cegar_iter >= max_cegar_iters:
+            if best_verified_xyr is not None:
+                solved_xyr = best_verified_xyr
+                last_status = "SAT"
+            else:
+                # Soundness rule: NEVER convert CEGAR iteration cap into fake INFEASIBLE (exit 3)!
+                last_status = "CEGAR_ITERATION_LIMIT_EXCEEDED"
+                last_code = "CEGAR_ITERATION_LIMIT_EXCEEDED"
+                solved_xyr = None
+            break
+        cegar_pair_cuts.extend(new_pcuts)
+        cegar_region_cuts.extend(new_rcuts)
+        total_cegar_cuts += len(new_pcuts) + len(new_rcuts)
 
-    for blk in spec.get("rigid_blocks", []):
-        bid = str(blk["id"])
-        anchor = str(blk["anchor"])
-        for m in blk.get("members", []):
-            ref = str(m["ref"])
-            dx_u = _mm_to_units_round(float(m["dx_mm"]), scale)
-            dy_u = _mm_to_units_round(float(m["dy_mm"]), scale)
-            a_rig = new_assumption(
-                f"rigid_offset:{bid}:{anchor}:{ref}",
-                f"Rigid block {bid}: {ref} locked at ({m['dx_mm']}, {m['dy_mm']}) mm from {anchor}",
-            )
-            model.Add(x_vars[ref] == x_vars[anchor] + dx_u).OnlyEnforceIf(a_rig)
-            model.Add(y_vars[ref] == y_vars[anchor] + dy_u).OnlyEnforceIf(a_rig)
-
-    # Stage 1: Pure feasibility solve (NO objective -> exact sufficient UNSAT conflict core!)
-    solver = cp_model.CpSolver()
-    solver.parameters.num_search_workers = 1
-    solver.parameters.max_time_in_seconds = float(timeout_s)
-    solver.parameters.random_seed = 42
-
-    status = solver.Solve(model)
-    wall_s = float(solver.WallTime())
-
-    if status == cp_model.INFEASIBLE:
-        core_indices = list(solver.SufficientAssumptionsForInfeasibility())
-        core = [
-            assumption_meta.get(idx, {"id": f"unknown:{idx}", "reason": "unknown assumption"})
-            for idx in core_indices
-        ]
+    if last_status == "INFEASIBLE":
+        relax_sug = _compute_unsat_relaxation_suggestions(
+            spec, comps, comp_geom, ref_regions, unsat_core,
+            ox_mm=ox_mm, oy_mm=oy_mm, bw_mm=bw_mm, bh_mm=bh_mm,
+            edge_ko_mm=edge_ko_mm, default_clr_mm=default_clr_mm,
+            scale=scale, max_disp_global_mm=max_displacement_mm, cp_model=cp_model,
+        )
         return EXIT_UNSAT, {
             "status": "UNSAT",
             "exit_code": EXIT_UNSAT,
             "solver": "ortools_cpsat",
+            "solver_mode": mode or "solve",
             "grid_mm": grid_mm,
             "wall_time_s": round(wall_s, 4),
             "density": density_info,
             "height_unchecked_refs": sorted(height_unchecked_refs),
-            "sufficient_conflict_core": core,
-            "conflict_core": core,
+            "sufficient_conflict_core": unsat_core,
+            "conflict_core": unsat_core,
+            "relaxation_suggestions": relax_sug,
+            "hpwl_before_mm": hpwl_before_mm,
+            "hpwl_after_mm": None,
+            "max_displacement_mm_actual": 0.0,
+            "cegar_polygon_cuts": total_cegar_cuts,
+            "lns_rounds": 0,
+            "pcb_sha256": pcb_sha256,
+            "blocking_scope": _blocking_scope_for_result(EXIT_UNSAT, unsat_core),
         }
 
-    if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
-        return EXIT_INCOMPLETE, {
+    if last_status != "SAT" or solved_xyr is None:
+        inc_payload: dict[str, Any] = {
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_INCOMPLETE,
             "solver": "ortools_cpsat",
-            "solver_status": solver.StatusName(status),
+            "solver_status": last_status,
             "height_unchecked_refs": sorted(height_unchecked_refs),
+            "cegar_polygon_cuts": total_cegar_cuts,
+            "lns_rounds": 0,
+            "pcb_sha256": pcb_sha256,
+            "blocking_scope": "board",
         }
+        if last_code:
+            inc_payload["code"] = last_code
+        return EXIT_INCOMPLETE, inc_payload
 
-    # Capture Stage-1 guaranteed feasible solution
-    solved_xy: dict[str, tuple[int, int]] = {
-        str(c["ref"]): (solver.Value(x_vars[str(c["ref"])]), solver.Value(y_vars[str(c["ref"])]))
-        for c in comps
-    }
+    # Stage 3: 100% Deterministic Large Neighborhood Search (`--mode refine`)
+    lns_rounds = 0
+    if mode == "refine" and placement_nets:
+        lns_det_budget = float(timeout_s) * 0.35
+        solved_xyr, lns_rounds, lns_wall, lns_cuts = _run_stage3_lns_refine(
+            cp_model, spec, comps, comp_geom, ref_regions, placement_nets,
+            height_keepouts, mount_heights, intra_block_clr, target_xy, initial_rot,
+            solved_xyr,
+            ox_mm=ox_mm, oy_mm=oy_mm, bw_mm=bw_mm, bh_mm=bh_mm,
+            edge_ko_mm=edge_ko_mm, default_clr_mm=default_clr_mm, scale=scale,
+            max_disp_global_mm=max_displacement_mm,
+            cegar_pair_cuts=cegar_pair_cuts, cegar_region_cuts=cegar_region_cuts,
+            lns_budget_s=lns_det_budget,
+        )
+        wall_s += lns_wall
+        total_cegar_cuts += lns_cuts
 
-    # Stage 2 (post-SAT polish): tighten group/anchor proximity & center unconstrained parts deterministically
-    polish_budget = min(2.0, max(0.25, float(timeout_s) - wall_s))
-    if polish_budget >= 0.25 and len(comps) <= 120:
-        model.ClearAssumptions()
-        for lit in assumption_lits:
-            model.Add(lit == 1)
-        obj_terms: list[Any] = [4 * t for t in group_dist_terms]
-        cx_board = ox + bw // 2
-        cy_board = oy + bh // 2
-        for c in comps:
-            if c.get("fixed") or c.get("edge"):
-                continue
-            ref = str(c["ref"])
-            dx_c = model.NewIntVar(0, max_x - min_x, f"pol_dx_{ref}")
-            dy_c = model.NewIntVar(0, max_y - min_y, f"pol_dy_{ref}")
-            model.AddAbsEquality(dx_c, x_vars[ref] - cx_board)
-            model.AddAbsEquality(dy_c, y_vars[ref] - cy_board)
-            obj_terms.append(dx_c + dy_c)
-        if obj_terms:
-            for ref, (sx, sy) in solved_xy.items():
-                model.AddHint(x_vars[ref], sx)
-                model.AddHint(y_vars[ref], sy)
-            model.Minimize(sum(obj_terms))
-            pol_solver = cp_model.CpSolver()
-            pol_solver.parameters.num_search_workers = 1
-            pol_solver.parameters.max_time_in_seconds = polish_budget
-            pol_solver.parameters.random_seed = 42
-            pol_status = pol_solver.Solve(model)
-            wall_s += float(pol_solver.WallTime())
-            if pol_status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
-                solved_xy = {
-                    str(c["ref"]): (pol_solver.Value(x_vars[str(c["ref"])]), pol_solver.Value(y_vars[str(c["ref"])]))
-                    for c in comps
-                }
-
+    # Build final placements, poses, HPWL after, and actual max displacement
     placements: list[dict[str, Any]] = []
     poses: dict[str, dict[str, Any]] = {}
+    solved_poses_for_hpwl: dict[str, tuple[float, float, float]] = {}
+    max_disp_actual = 0.0
+
     for c in comps:
         ref = str(c["ref"])
         layer = str(c.get("layer", "F.Cu"))
         side = "bottom" if layer.startswith("B.") else "top"
-        rot_deg = float(c.get("rotation_deg", 0.0))
+        xu, yu, k_rot = solved_xyr[ref]
+        rot_deg = float(comp_geom[ref]["allowed_rots"][k_rot])
         is_fixed = bool(c.get("fixed", False))
+        pos_fixed_only = is_fixed and len(comp_geom[ref]["allowed_rots"]) > 1
         # Preserve exact unrounded coordinates for fixed components!
-        xm = float(c["x_mm"]) if is_fixed else _units_to_mm(solved_xy[ref][0], scale)
-        ym = float(c["y_mm"]) if is_fixed else _units_to_mm(solved_xy[ref][1], scale)
-        placements.append(
-            {
-                "ref": ref,
-                "layer": layer,
-                "side": side,
-                "x_mm": xm,
-                "y_mm": ym,
-                "rotation_deg": rot_deg,
-                "fixed": is_fixed,
-            }
-        )
+        xm = float(c["x_mm"]) if is_fixed else _units_to_mm(xu, scale)
+        ym = float(c["y_mm"]) if is_fixed else _units_to_mm(yu, scale)
+        if not is_fixed and c.get("x_mm") is not None and c.get("y_mm") is not None:
+            disp = math.hypot(xm - float(c["x_mm"]), ym - float(c["y_mm"]))
+            if disp > max_disp_actual:
+                max_disp_actual = disp
+        solved_poses_for_hpwl[ref] = (xm, ym, rot_deg)
+        placements.append({
+            "ref": ref,
+            "layer": layer,
+            "side": side,
+            "x_mm": xm,
+            "y_mm": ym,
+            "rotation_deg": rot_deg,
+            "fixed": is_fixed and not pos_fixed_only,
+            "position_fixed_only": pos_fixed_only,
+        })
         poses[ref] = {
             "x_mm": xm,
             "y_mm": ym,
             "rotation_deg": rot_deg,
             "side": side,
-            "fixed": is_fixed,
+            "fixed": is_fixed and not pos_fixed_only,
+            "position_fixed_only": pos_fixed_only,
         }
+
+    hpwl_after_mm: float | None = None
+    if placement_nets:
+        hpwl_after_mm, _ = _compute_pin_center_hpwl(placement_nets, solved_poses_for_hpwl, comp_by_ref)
 
     # Pre-routing Cutline Routing Channel Capacity Gate (when routing_budget is provided)
     cut_rc, cut_report = evaluate_cutline_capacity(spec, poses)
@@ -1780,6 +6083,7 @@ def _solve_on_grid(
             "solver": "cutline_capacity_gate",
             "height_unchecked_refs": sorted(height_unchecked_refs),
             "error": (cut_report or {}).get("error", "Invalid routing_budget"),
+            "blocking_scope": "board",
         }
 
     if cut_rc == EXIT_UNSAT:
@@ -1795,6 +6099,13 @@ def _solve_on_grid(
             "escape_ring_capacity": {"status": "NOT_RUN", "checked_count": 0, "reason": "stopped_after_cutline_overflow"},
             "placements": placements,
             "poses": poses,
+            "hpwl_before_mm": hpwl_before_mm,
+            "hpwl_after_mm": hpwl_after_mm,
+            "max_displacement_mm_actual": round(max_disp_actual, 4),
+            "cegar_polygon_cuts": total_cegar_cuts,
+            "lns_rounds": lns_rounds,
+            "pcb_sha256": pcb_sha256,
+            "blocking_scope": "board",
         }
 
     # Fine-pitch IC local escape-ring capacity gate (ESCAPE_RING_OVERFLOW)
@@ -1806,6 +6117,7 @@ def _solve_on_grid(
             "solver": "escape_ring_gate",
             "height_unchecked_refs": sorted(height_unchecked_refs),
             "error": (esc_report or {}).get("error", "Invalid escape-ring metadata"),
+            "blocking_scope": "board",
         }
     if esc_report is None:
         esc_report = {
@@ -1827,6 +6139,13 @@ def _solve_on_grid(
             "escape_ring_capacity": esc_report,
             "placements": placements,
             "poses": poses,
+            "hpwl_before_mm": hpwl_before_mm,
+            "hpwl_after_mm": hpwl_after_mm,
+            "max_displacement_mm_actual": round(max_disp_actual, 4),
+            "cegar_polygon_cuts": total_cegar_cuts,
+            "lns_rounds": lns_rounds,
+            "pcb_sha256": pcb_sha256,
+            "blocking_scope": "board",
         }
         if cut_report is not None:
             res_esc["cutline_capacity"] = cut_report
@@ -1834,8 +6153,8 @@ def _solve_on_grid(
 
     heavy_cu_warnings = _evaluate_heavy_copper_fine_pitch_warnings(spec)
     all_fixed_verify_only = len(comps) >= 5 and all(bool(c.get("fixed", False)) for c in comps)
-    notices: list[dict[str, Any]] = []
-    if all_fixed_verify_only:
+    notices: list[dict[str, Any]] = list(inferred_notices or [])
+    if all_fixed_verify_only and mode is None:
         notices.append({
             "code": "SOLVER_VERIFY_ONLY_ALL_FIXED",
             "severity": "info",
@@ -1845,12 +6164,15 @@ def _solve_on_grid(
                 "(no movable placement degrees of freedom)."
             ),
         })
+    if isinstance(cut_report, dict) and isinstance(cut_report.get("notice"), dict):
+        notices.append(cut_report["notice"])
 
+    effective_solver_mode = mode if mode is not None else ("verify_only_all_fixed" if all_fixed_verify_only else "solve")
     res: dict[str, Any] = {
         "status": "SAT",
         "exit_code": EXIT_SAT,
         "solver": "ortools_cpsat",
-        "solver_mode": "verify_only_all_fixed" if all_fixed_verify_only else "solve",
+        "solver_mode": effective_solver_mode,
         "grid_mm": grid_mm,
         "wall_time_s": round(wall_s, 4),
         "density": density_info,
@@ -1858,6 +6180,13 @@ def _solve_on_grid(
         "escape_ring_capacity": esc_report,
         "heavy_copper_escape_warnings": heavy_cu_warnings,
         "notices": notices,
+        "hpwl_before_mm": hpwl_before_mm,
+        "hpwl_after_mm": hpwl_after_mm,
+        "max_displacement_mm_actual": round(max_disp_actual, 4),
+        "cegar_polygon_cuts": total_cegar_cuts,
+        "lns_rounds": lns_rounds,
+        "pcb_sha256": pcb_sha256,
+        "blocking_scope": "none",
         "placements": placements,
         "poses": poses,
     }
@@ -1974,14 +6303,56 @@ def _find_direct_child_at_span(block: str) -> tuple[int, int] | None:
     return None
 
 
+def _pcb_has_copper_segments(text: str) -> bool:
+    """Return True if the KiCad PCB contains any top-level `(segment ...)` routing tracks."""
+    n = len(text)
+    depth = 0
+    in_str = False
+    esc = False
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+                if depth == 2 and text.startswith("(segment", i):
+                    if i + 8 < n and text[i + 8] in " \t\r\n":
+                        return True
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+        i += 1
+    return False
+
+
+_JUSTIFY_CLAUSE_RE = re.compile(r'\(\s*justify\b([^()]*)\)')
+
+
+def _flip_justify_clause(match: re.Match[str]) -> str:
+    tokens = match.group(1).split()
+    flip_map = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
+    new_toks = [flip_map.get(t, t) for t in tokens]
+    return "(justify " + " ".join(new_toks) + ")" if new_toks else match.group(0)
+
+
 def _parse_footprint_header_fields(
     fp_text: str,
-) -> tuple[str, tuple[int, int] | None, str, float, list[tuple[int, int]]]:
-    """Return (ref, direct_child_at_span, layer_str, old_rot_deg, child_elem_at_spans_relative).
+) -> tuple[str, tuple[int, int] | None, str, float, float, float, list[tuple[int, int, str]]]:
+    """Return (ref, direct_child_at_span, layer_str, old_x, old_y, old_rot_deg, child_blocks).
 
-    `child_elem_at_spans_relative` collects `(start, end)` byte spans of `(at ...)` inside every
-    direct child `(pad ...)`, `(property ...)`, and `(fp_text ...)` so board-absolute KiCad 9/10
-    child angles can be rotated cleanly by `(new_rot - old_rot) % 360` when parent rotation changes.
+    `child_blocks` collects `(start, end, tag)` byte spans of every direct child `(pad ...)`,
+    `(property ...)`, and `(fp_text ...)` so KiCad 9/10 child angles AND `KeepUpright` text
+    angle normalization + justification flips can be updated cleanly on parent rotation.
     """
     n = len(fp_text)
     depth = 0
@@ -1991,8 +6362,10 @@ def _parse_footprint_header_fields(
     ref = ""
     at_span: tuple[int, int] | None = None
     layer_str = "F.Cu"
+    old_x = 0.0
+    old_y = 0.0
     old_rot_deg = 0.0
-    child_at_spans: list[tuple[int, int]] = []
+    child_blocks: list[tuple[int, int, str]] = []
 
     i = 0
     while i < n:
@@ -2017,8 +6390,11 @@ def _parse_footprint_header_fields(
                     if re.match(r'^\(at\s', sub):
                         at_span = (child_start, i + 1)
                         m_at = _AT_CLAUSE_RE.match(sub)
-                        if m_at and m_at.group(3) is not None:
-                            old_rot_deg = float(m_at.group(3))
+                        if m_at:
+                            old_x = float(m_at.group(1))
+                            old_y = float(m_at.group(2))
+                            if m_at.group(3) is not None:
+                                old_rot_deg = float(m_at.group(3))
                     elif re.match(r'^\(layer\s', sub):
                         m_l = re.match(r'\(layer\s+"?([^"\s\)]+)"?\)', sub)
                         if m_l:
@@ -2027,39 +6403,90 @@ def _parse_footprint_header_fields(
                         m_r = re.match(r'\(property\s+"Reference"\s+"([^"]*)"', sub, re.DOTALL)
                         if m_r:
                             ref = m_r.group(1)
-                        c_at = _find_direct_child_at_span(sub)
-                        if c_at is not None:
-                            child_at_spans.append((child_start + c_at[0], child_start + c_at[1]))
+                        child_blocks.append((child_start, i + 1, "property"))
                     elif re.match(r'^\(fp_text\s', sub):
                         if not ref:
                             m_r = re.match(r'\(fp_text\s+reference\s+"?([^"\s\)]+)"?', sub, re.DOTALL)
                             if m_r:
                                 ref = m_r.group(1)
-                        c_at = _find_direct_child_at_span(sub)
-                        if c_at is not None:
-                            child_at_spans.append((child_start + c_at[0], child_start + c_at[1]))
+                        child_blocks.append((child_start, i + 1, "fp_text"))
                     elif re.match(r'^\(pad\s', sub):
-                        c_at = _find_direct_child_at_span(sub)
-                        if c_at is not None:
-                            child_at_spans.append((child_start + c_at[0], child_start + c_at[1]))
+                        child_blocks.append((child_start, i + 1, "pad"))
                     child_start = None
                 depth -= 1
         i += 1
-    return ref, at_span, layer_str, old_rot_deg, child_at_spans
+    return ref, at_span, layer_str, old_x, old_y, old_rot_deg, child_blocks
 
 
-def _rewrite_child_at_angle(at_clause: str, delta_deg: float) -> str | None:
-    """Update board-absolute angle of a child (at x y [angle] [unlocked]) clause by delta_deg."""
+def _rewrite_child_at_angle(
+    at_clause: str,
+    delta_deg: float,
+    *,
+    keep_upright: bool = False,
+) -> tuple[str | None, bool]:
+    """Update board-absolute angle of a child `(at x y [angle] [unlocked])` clause by `delta_deg`.
+
+    Returns `(rewritten_clause, upright_flipped)` where `upright_flipped` is True iff KiCad
+    `KeepUpright` normalized an upside-down angle `(90°, 270°]` by `+180°` (requiring justification flip).
+    """
     m = _AT_CLAUSE_RE.match(at_clause)
     if not m:
-        return None
+        return None, False
     x_s, y_s = m.group(1), m.group(2)
     old_a = float(m.group(3)) if m.group(3) is not None else 0.0
     unlocked = m.group(4) or ""
     new_a = (old_a + delta_deg) % 360.0
     if abs(new_a - 360.0) < 1e-6 or abs(new_a) < 1e-6:
         new_a = 0.0
-    return f"(at {x_s} {y_s} {_fmt_num(new_a)}{unlocked})"
+    flipped = False
+    if keep_upright and not unlocked and (90.0 + 1e-6 < new_a <= 270.0 + 1e-6):
+        new_a = (new_a + 180.0) % 360.0
+        if abs(new_a - 360.0) < 1e-6 or abs(new_a) < 1e-6:
+            new_a = 0.0
+        flipped = True
+    return f"(at {x_s} {y_s} {_fmt_num(new_a)}{unlocked})", flipped
+
+
+def _rewrite_child_block_for_rotation(block: str, tag: str, delta_deg: float) -> tuple[str, bool]:
+    """Rewrite a child `(pad ...)`, `(property ...)`, or `(fp_text ...)` block for parent rotation `delta_deg`."""
+    c_at = _find_direct_child_at_span(block)
+    if c_at is None:
+        return block, False
+    old_clause = block[c_at[0] : c_at[1]]
+    is_text = tag in ("property", "fp_text")
+    has_unlocked_child = is_text and bool(re.search(r'\(\s*unlocked\s+yes\s*\)', block))
+    keep_upright = is_text and not has_unlocked_child
+    rewritten_at, flipped = _rewrite_child_at_angle(old_clause, delta_deg, keep_upright=keep_upright)
+    if rewritten_at is None:
+        return block, False
+    new_block = block[: c_at[0]] + rewritten_at + block[c_at[1] :]
+    if flipped:
+        new_block = _JUSTIFY_CLAUSE_RE.sub(_flip_justify_clause, new_block)
+    return new_block, (new_block != block)
+
+
+def _load_board_transaction_cls():
+    try:
+        from pcbkit.transaction import BoardTransaction  # type: ignore
+
+        return BoardTransaction
+    except ImportError:
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+        candidates = [
+            Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None,
+            Path(__file__).resolve().parents[3] / "core",
+            xdg_home / "pcb-agent-skills" / "core",
+        ]
+        for core_dir in candidates:
+            if core_dir and (core_dir / "pcbkit" / "transaction.py").is_file():
+                s_core = str(core_dir.resolve())
+                if s_core not in sys.path:
+                    sys.path.insert(0, s_core)
+                break
+        from pcbkit.transaction import BoardTransaction  # type: ignore
+
+        return BoardTransaction
 
 
 def apply_poses_to_pcb(
@@ -2069,11 +6496,17 @@ def apply_poses_to_pcb(
     verify_reload: bool = True,
     allow_side_mismatch: bool = False,
     allow_missing_refs: bool = False,
+    allow_ripup_routed: bool = False,
     fixed_refs: set[str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Atomically rewrite movable target footprint (at x y rot) coordinates AND child absolute angles in pcb_path.
+    """Atomically rewrite movable target footprint `(at x y rot)` coordinates, child absolute angles,
+    and KeepUpright text justification in `pcb_path` using `BoardTransaction`.
 
-    Components marked `fixed: true` (in `poses[ref]` or `fixed_refs`) are NEVER moved during `--apply-pcb`.
+    Fail-closed guards:
+    - Refuses to move footprints on a routed PCB (containing `(segment ...)`) unless `allow_ripup_routed=True` (`exit 4`).
+    - Strictly fixed components (`fixed: true` without `position_fixed_only`) are NEVER moved.
+    - Promotes through `BoardTransaction` (isolated mirror, frozen-file reload check, persistent `.pcbx-tx.lock`,
+      `.kicad_pro`/`.kicad_dru`/`.kicad_sch` tamper guard `exit 5`, concurrent-edit conflict guard `exit 4`, atomic `os.replace` + dir `fsync`).
     """
     if not pcb_path.is_file():
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB file not found: {pcb_path}"}
@@ -2085,113 +6518,137 @@ def apply_poses_to_pcb(
             "error": "kicad-cli / kicad10-cli not found for --apply-pcb reload verification (pass --skip-kicad-reload to bypass).",
         }
 
-    orig_bytes = pcb_path.read_bytes()
-    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
-    orig_mode = pcb_path.stat().st_mode
-    text = orig_bytes.decode("utf-8", errors="replace")
+    BoardTransaction = _load_board_transaction_cls()
+    with BoardTransaction(pcb_path.parent, pcb_path, mirror_prefix="unsat_apply_tx_") as tx:
+        orig_bytes = pcb_path.read_bytes()
+        orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+        text = orig_bytes.decode("utf-8", errors="replace")
 
-    if "(kicad_pcb" not in text:
-        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"File is not a valid KiCad PCB: {pcb_path}"}
+        if "(kicad_pcb" not in text:
+            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"File is not a valid KiCad PCB: {pcb_path}"}
 
-    fp_spans, balanced = _find_top_level_footprint_spans(text)
-    if not balanced:
-        return EXIT_INCOMPLETE, {
-            "status": "VALIDATION_INCOMPLETE",
-            "error": f"Unbalanced S-expression parentheses or unterminated string in PCB file: {pcb_path}",
+        fp_spans, balanced = _find_top_level_footprint_spans(text)
+        if not balanced:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "error": f"Unbalanced S-expression parentheses or unterminated string in PCB file: {pcb_path}",
+            }
+
+        has_copper_segments = _pcb_has_copper_segments(text)
+        fixed_set = set(fixed_refs or ()) | {
+            r for r, p in poses.items()
+            if isinstance(p, dict) and p.get("fixed") and not p.get("position_fixed_only")
         }
+        replacements: list[tuple[int, int, str]] = []
+        applied_refs: list[str] = []
+        moved_refs: list[str] = []
+        skipped_fixed_refs: list[str] = []
+        side_mismatches: list[str] = []
+        child_angles_updated = 0
 
-    fixed_set = set(fixed_refs or ()) | {r for r, p in poses.items() if isinstance(p, dict) and p.get("fixed")}
-    replacements: list[tuple[int, int, str]] = []
-    applied_refs: list[str] = []
-    skipped_fixed_refs: list[str] = []
-    side_mismatches: list[str] = []
-    child_angles_updated = 0
+        for fp_s, fp_e in fp_spans:
+            fp_chunk = text[fp_s:fp_e]
+            ref, rel_at, cur_layer, old_x, old_y, old_rot, child_blocks = _parse_footprint_header_fields(fp_chunk)
+            if not ref or ref not in poses or rel_at is None:
+                continue
+            p = poses[ref]
+            pos_fixed_only = bool(isinstance(p, dict) and p.get("position_fixed_only"))
+            if ref in fixed_set and not pos_fixed_only:
+                skipped_fixed_refs.append(ref)
+                continue
+            px = old_x if pos_fixed_only else _finite_float(p.get("x_mm"), name=f"poses.{ref}.x_mm")
+            py = old_y if pos_fixed_only else _finite_float(p.get("y_mm"), name=f"poses.{ref}.y_mm")
+            new_rot = _finite_float(p.get("rotation_deg", 0.0), name=f"poses.{ref}.rotation_deg") % 360.0
+            if abs(new_rot - 360.0) < 1e-6 or abs(new_rot) < 1e-6:
+                new_rot = 0.0
 
-    for fp_s, fp_e in fp_spans:
-        fp_chunk = text[fp_s:fp_e]
-        ref, rel_at, cur_layer, old_rot, child_at_spans = _parse_footprint_header_fields(fp_chunk)
-        if not ref or ref not in poses or rel_at is None:
-            continue
-        if ref in fixed_set:
-            skipped_fixed_refs.append(ref)
-            continue
-        p = poses[ref]
-        px = _finite_float(p.get("x_mm"), name=f"poses.{ref}.x_mm")
-        py = _finite_float(p.get("y_mm"), name=f"poses.{ref}.y_mm")
-        new_rot = _finite_float(p.get("rotation_deg", 0.0), name=f"poses.{ref}.rotation_deg") % 360.0
-        if abs(new_rot - 360.0) < 1e-6 or abs(new_rot) < 1e-6:
-            new_rot = 0.0
+            cur_side = "bottom" if cur_layer.startswith("B.") else "top"
+            want_side = str(p.get("side", "top")).lower()
+            if cur_side != want_side:
+                side_mismatches.append(
+                    f"Footprint {ref} is on {cur_side} ({cur_layer}) while pose requested {want_side}."
+                )
 
-        cur_side = "bottom" if cur_layer.startswith("B.") else "top"
-        want_side = str(p.get("side", "top")).lower()
-        if cur_side != want_side:
-            side_mismatches.append(
-                f"Footprint {ref} is on {cur_side} ({cur_layer}) while pose requested {want_side}."
-            )
+            delta = (new_rot - (old_rot % 360.0)) % 360.0
+            rot_changed = abs(delta) > 1e-4 and abs(delta - 360.0) > 1e-4
+            pos_changed = abs(px - old_x) > 1e-4 or abs(py - old_y) > 1e-4
+            if pos_changed or rot_changed:
+                moved_refs.append(ref)
 
-        new_at = f"(at {_fmt_num(px)} {_fmt_num(py)} {_fmt_num(new_rot)})"
-        replacements.append((fp_s + rel_at[0], fp_s + rel_at[1], new_at))
+            new_at = f"(at {_fmt_num(px)} {_fmt_num(py)} {_fmt_num(new_rot)})"
+            replacements.append((fp_s + rel_at[0], fp_s + rel_at[1], new_at))
 
-        # KiCad 9/10 child pad/property/fp_text angles are board-absolute: rotate by delta!
-        delta = (new_rot - (old_rot % 360.0)) % 360.0
-        if abs(delta) > 1e-6 and abs(delta - 360.0) > 1e-6:
-            for cs, ce in child_at_spans:
-                old_clause = fp_chunk[cs:ce]
-                rewritten = _rewrite_child_at_angle(old_clause, delta)
-                if rewritten is not None and rewritten != old_clause:
-                    replacements.append((fp_s + cs, fp_s + ce, rewritten))
-                    child_angles_updated += 1
+            # KiCad 9/10 child pad/property/fp_text angles + KeepUpright text normalization & justification flip!
+            if abs(delta) > 1e-6 and abs(delta - 360.0) > 1e-6:
+                for cs, ce, ctag in child_blocks:
+                    old_blk = fp_chunk[cs:ce]
+                    new_blk, changed = _rewrite_child_block_for_rotation(old_blk, ctag, delta)
+                    if changed:
+                        replacements.append((fp_s + cs, fp_s + ce, new_blk))
+                        child_angles_updated += 1
 
-        applied_refs.append(ref)
+            applied_refs.append(ref)
 
-    missing_in_pcb = sorted(set(poses.keys()) - set(applied_refs) - set(skipped_fixed_refs))
+        missing_in_pcb = sorted(set(poses.keys()) - set(applied_refs) - set(skipped_fixed_refs))
 
-    # Fail closed on side mismatch or missing footprint refs BEFORE touching pcb_path
-    if side_mismatches and not allow_side_mismatch:
-        return EXIT_INCOMPLETE, {
-            "status": "VALIDATION_INCOMPLETE",
-            "reason": "SIDE_MISMATCH_FAIL_CLOSED",
-            "rolled_back": True,
-            "original_sha256": orig_sha,
-            "side_mismatches": side_mismatches,
-            "error": (
-                f"Refused to apply poses with {len(side_mismatches)} board side mismatch(es) "
-                "(flip side in KiCad/kce first or pass --allow-side-mismatch)."
-            ),
-        }
-    if missing_in_pcb and not allow_missing_refs:
-        return EXIT_INCOMPLETE, {
-            "status": "VALIDATION_INCOMPLETE",
-            "reason": "MISSING_FOOTPRINT_REFS",
-            "rolled_back": True,
-            "original_sha256": orig_sha,
-            "missing_refs_in_pcb": missing_in_pcb,
-            "error": (
-                f"Refused to apply poses because {len(missing_in_pcb)} ref(s) are missing in PCB: "
-                f"{', '.join(missing_in_pcb[:10])} (pass --allow-missing-refs to override)."
-            ),
-        }
+        # Fail closed on routed PCB ripup, side mismatch, or missing footprint refs BEFORE touching pcb_path
+        if has_copper_segments and moved_refs and not allow_ripup_routed:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "reason": "ROUTED_PCB_RIPUP_REFUSED",
+                "rolled_back": True,
+                "original_sha256": orig_sha,
+                "moved_refs": sorted(moved_refs),
+                "error": (
+                    f"Refused to move {len(moved_refs)} footprint(s) on an already-routed PCB containing "
+                    f"(segment ...) tracks ({', '.join(sorted(moved_refs)[:10])}); pass --allow-ripup-routed to override."
+                ),
+            }
+        if side_mismatches and not allow_side_mismatch:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "reason": "SIDE_MISMATCH_FAIL_CLOSED",
+                "rolled_back": True,
+                "original_sha256": orig_sha,
+                "side_mismatches": side_mismatches,
+                "error": (
+                    f"Refused to apply poses with {len(side_mismatches)} board side mismatch(es) "
+                    "(flip side in KiCad/kce first or pass --allow-side-mismatch)."
+                ),
+            }
+        if missing_in_pcb and not allow_missing_refs:
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "reason": "MISSING_FOOTPRINT_REFS",
+                "rolled_back": True,
+                "original_sha256": orig_sha,
+                "missing_refs_in_pcb": missing_in_pcb,
+                "error": (
+                    f"Refused to apply poses because {len(missing_in_pcb)} ref(s) are missing in PCB: "
+                    f"{', '.join(missing_in_pcb[:10])} (pass --allow-missing-refs to override)."
+                ),
+            }
 
-    new_text = text
-    for s, e, rep in sorted(replacements, key=lambda r: r[0], reverse=True):
-        new_text = new_text[:s] + rep + new_text[e:]
+        new_text = text
+        for s, e, rep in sorted(replacements, key=lambda r: r[0], reverse=True):
+            new_text = new_text[:s] + rep + new_text[e:]
 
-    # Reload verification inside an isolated temp copy BEFORE touching pcb_path (never leaks .kicad_prl!)
-    if verify_reload and kicad_cli:
-        with tempfile.TemporaryDirectory(prefix="unsat_reload_") as td:
-            tdir = Path(td)
-            test_pcb = tdir / pcb_path.name
-            test_pcb.write_text(new_text, encoding="utf-8")
-            for ext in (".kicad_pro", ".kicad_dru"):
-                sib = pcb_path.with_suffix(ext)
-                if sib.is_file():
-                    shutil.copy2(sib, tdir / sib.name)
+        assert tx.mirror_dir is not None and tx.mirror_pcb_path is not None
+        tx.mirror_pcb_path.write_text(new_text, encoding="utf-8")
+
+        def _kicad_reload_check(frozen_tmp_path: Path) -> tuple[bool, str]:
+            assert tx.mirror_dir is not None and kicad_cli is not None
+            reload_pcb = tx.mirror_dir / pcb_path.name
+            reload_pcb.write_bytes(frozen_tmp_path.read_bytes())
+            reload_out = tx.mirror_dir / "reload_drc.json"
+            if reload_out.exists():
+                reload_out.unlink()
             env = dict(os.environ)
             env["LC_ALL"] = "C"
             try:
                 proc = subprocess.run(
                     [kicad_cli, "pcb", "drc", "--format", "json", "--output", "reload_drc.json", pcb_path.name],
-                    cwd=str(tdir),
+                    cwd=str(tx.mirror_dir),
                     env=env,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -2200,32 +6657,29 @@ def apply_poses_to_pcb(
                     timeout=60,
                 )
             except subprocess.TimeoutExpired:
-                return EXIT_INCOMPLETE, {
-                    "status": "VALIDATION_INCOMPLETE",
-                    "rolled_back": True,
-                    "original_sha256": orig_sha,
-                    "error": "kicad-cli reload verification timed out; original PCB untouched.",
-                }
-            if proc.returncode != 0 or not (tdir / "reload_drc.json").is_file():
-                return EXIT_INCOMPLETE, {
-                    "status": "VALIDATION_INCOMPLETE",
-                    "rolled_back": True,
-                    "original_sha256": orig_sha,
-                    "error": f"kicad-cli failed to reload updated PCB (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}",
-                }
+                return False, "kicad-cli reload verification timed out"
+            if proc.returncode != 0 or not reload_out.is_file():
+                return False, f"kicad-cli failed to reload updated PCB (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}"
+            return True, ""
 
-    # Atomic replace preserving file mode (original file stays intact on any write error!)
-    fd, tmp_name = tempfile.mkstemp(prefix=".unsat_apply_", suffix=".kicad_pcb", dir=str(pcb_path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(new_text)
-        os.chmod(tmp_name, orig_mode)
-        os.replace(tmp_name, pcb_path)
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+        prom_res = tx.promote(
+            tx.mirror_pcb_path,
+            require_pro_dru_unchanged=True,
+            require_sch_unchanged=True,
+            reload_check_fn=_kicad_reload_check if (verify_reload and kicad_cli) else None,
+        )
+        if not prom_res.get("promoted"):
+            rc_prom = int(prom_res.get("exit_code", EXIT_INCOMPLETE))
+            return rc_prom, {
+                "status": prom_res.get("status", "VALIDATION_INCOMPLETE"),
+                "code": prom_res.get("code"),
+                "rolled_back": True,
+                "original_sha256": orig_sha,
+                "transaction": prom_res,
+                "error": prom_res.get("error", "BoardTransaction promotion failed; original PCB untouched."),
+            }
 
-    new_sha = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+    new_sha = prom_res.get("after_sha256") or hashlib.sha256(pcb_path.read_bytes()).hexdigest()
     return EXIT_SAT, {
         "status": "APPLIED",
         "pcb": str(pcb_path),
@@ -2233,12 +6687,14 @@ def apply_poses_to_pcb(
         "rolled_back": False,
         "applied_count": len(applied_refs),
         "applied_refs": sorted(applied_refs),
+        "moved_refs": sorted(moved_refs),
         "skipped_fixed_refs": sorted(skipped_fixed_refs),
         "child_angles_updated": child_angles_updated,
         "missing_refs_in_pcb": missing_in_pcb,
         "side_warnings": side_mismatches,
         "original_sha256": orig_sha,
         "new_sha256": new_sha,
+        "transaction": prom_res,
     }
 
 
@@ -2682,6 +7138,325 @@ def run_self_test(out: Path | None = None) -> int:
         )
     )
 
+    # v7.0.0 comprehensive self-tests:
+    # (a) --from-pcb --mode legalize with overlapping initial components & asymmetric courtyards -> legalizes within displacement cap (exit 0, hpwl_after <= hpwl_before)
+    # (b) Circular mounting hole + nearby passive (UNSAT under bounding-square -> SAT under CEGAR; true circular overlap -> UNSAT exit 3; free passive triggers CEGAR cut -> SAT!)
+    # (c) --mode synthesize (Stage-1 force-directed seed + pin-offset CP-SAT) places connected decoupling cap next to IC and rotates IC to reduce pin-center HPWL (hpwl_after < hpwl_before) + --mode refine LNS!
+    # (d) Edge-overhanging connector (EDGE_OVERHANG_INFERRED) + functional regions[] + routing_budget rules-only (CUTLINE_SKIPPED_NO_NETS, exit 0) + UNSAT relaxation_suggestions!
+    v7_from_pcb_legalize_ok = False
+    v7_cegar_circular_hole_ok = False
+    v7_synthesize_hpwl_rotation_ok = False
+    v7_overhang_regions_rules_only_ok = False
+    v7_unsat_relaxation_ok = False
+    v7_detail: dict[str, Any] = {}
+
+    with tempfile.TemporaryDirectory(prefix="unsat_v7_test_") as td7:
+        t7 = Path(td7)
+
+        # (a) --from-pcb --mode legalize with overlapping asymmetric courtyards (origin at pin 1, NOT center!)
+        # Initially U1 ([14,20]x[13,17], pad1 at 14.5) and R1 ([17,21]x[14,16], pad1 at 20.5) overlap by 3mm
+        # with pads facing away (hpwl_before = 6.0mm). Legalize separates them within displacement cap AND reduces HPWL!
+        asym_pcb = t7 / "asym_overlap.kicad_pcb"
+        asym_pcb.write_text(
+            '(kicad_pcb (version 20260101)\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (net 1 "SIG_A")\n'
+            '  (footprint "Pkg:Asym_U1" (layer "F.Cu") (at 15 15 0)\n'
+            '    (property "Reference" "U1")\n'
+            '    (fp_rect (start -1 -2) (end 5 2) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "SIG_A"))\n'
+            '  )\n'
+            '  (footprint "Pkg:Asym_R1" (layer "F.Cu") (at 18 15 0)\n'
+            '    (property "Reference" "R1")\n'
+            '    (fp_rect (start -1 -1) (end 3 1) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd rect (at 2.5 0) (size 0.6 0.6) (layers "F.Cu") (net 1 "SIG_A"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        leg_run = subprocess.run(
+            [sys.executable, __file__, "--from-pcb", str(asym_pcb), "--mode", "legalize", "--allow-rotate", "--max-displacement-mm", "6.0", "--time-budget-s", "8.0"],
+            capture_output=True, text=True,
+        )
+        leg_norot_run = subprocess.run(
+            [sys.executable, __file__, "--from-pcb", str(asym_pcb), "--mode", "legalize", "--max-displacement-mm", "6.0", "--time-budget-s", "8.0"],
+            capture_output=True, text=True,
+        )
+        leg_norot_j = json.loads(leg_norot_run.stdout) if leg_norot_run.stdout.strip().startswith("{") else {}
+        leg_norot_ok = (
+            leg_norot_run.returncode == EXIT_SAT
+            and "poses" in leg_norot_j
+            and abs(float(leg_norot_j["poses"]["U1"]["rotation_deg"])) < 1e-4
+            and abs(float(leg_norot_j["poses"]["R1"]["rotation_deg"])) < 1e-4
+        )
+        leg_j = json.loads(leg_run.stdout) if leg_run.stdout.strip().startswith("{") else {}
+        if leg_run.returncode == EXIT_SAT and "poses" in leg_j:
+            u1_p = leg_j["poses"]["U1"]
+            r1_p = leg_j["poses"]["R1"]
+            # Check solved asymmetric boxes do NOT overlap
+            p_spec, _, _ = extract_spec_from_pcb(asym_pcb)
+            c_map = {c["ref"]: c for c in p_spec["components"]}
+            u1_off = _component_asym_offsets_mm(c_map["U1"], u1_p["rotation_deg"])
+            r1_off = _component_asym_offsets_mm(c_map["R1"], r1_p["rotation_deg"])
+            u1_box = (u1_p["x_mm"] + u1_off[0], u1_p["y_mm"] + u1_off[1], u1_p["x_mm"] + u1_off[2], u1_p["y_mm"] + u1_off[3])
+            r1_box = (r1_p["x_mm"] + r1_off[0], r1_p["y_mm"] + r1_off[1], r1_p["x_mm"] + r1_off[2], r1_p["y_mm"] + r1_off[3])
+            disjoint_asym = (
+                u1_box[2] <= r1_box[0] + 1e-4 or r1_box[2] <= u1_box[0] + 1e-4
+                or u1_box[3] <= r1_box[1] + 1e-4 or r1_box[3] <= u1_box[1] + 1e-4
+            )
+            hpwl_ok = (leg_j.get("hpwl_after_mm") is not None and leg_j.get("hpwl_before_mm") is not None
+                       and leg_j["hpwl_after_mm"] <= leg_j["hpwl_before_mm"] + 1e-3)
+            v7_from_pcb_legalize_ok = (
+                disjoint_asym
+                and leg_norot_ok
+                and leg_j.get("solver_mode") == "legalize"
+                and float(leg_j.get("max_displacement_mm_actual", 999.0)) <= 6.01
+                and bool(leg_j.get("pcb_sha256"))
+                and hpwl_ok
+            )
+        v7_detail["legalize"] = {
+            "rc": leg_run.returncode,
+            "hpwl_before_mm": leg_j.get("hpwl_before_mm"),
+            "hpwl_after_mm": leg_j.get("hpwl_after_mm"),
+            "max_disp": leg_j.get("max_displacement_mm_actual"),
+        }
+
+        # (b) Circular mounting hole (R=2.0mm at (10,10), bbox [8,8,12,12]) + nearby passive in corner:
+        # Passive 2x2 centered at (12.6, 12.6) -> rect [11.6, 11.6, 13.6, 13.6]:
+        #   - Overlaps bounding square [8,8,12,12] by 0.4x0.4mm!
+        #   - Nearest corner (11.6, 11.6) is at Euclidean distance sqrt(1.6^2 + 1.6^2) = 2.263mm > 2.0mm!
+        #   -> MUST BE SAT (exit 0) under CEGAR!
+        # True circular overlap: passive at (12.2, 10.0) -> left edge 11.2 < 12.0 -> MUST BE UNSAT (exit 3)!
+        # Free passive pulled to (12.4, 10.0) inside circle outer ring -> CEGAR injects >= 1 cut & legalizes to SAT!
+        circ_sat_spec = {
+            "board": {"width_mm": 30.0, "height_mm": 30.0},
+            "components": [
+                {"ref": "H1", "width_mm": 4.0, "depth_mm": 4.0, "shape": "circle", "diameter_mm": 4.0, "fixed": True, "x_mm": 10.0, "y_mm": 10.0},
+                {"ref": "R1", "width_mm": 2.0, "depth_mm": 2.0, "fixed": True, "x_mm": 12.6, "y_mm": 12.6},
+            ],
+        }
+        circ_unsat_spec = {
+            "board": {"width_mm": 30.0, "height_mm": 30.0},
+            "components": [
+                {"ref": "H1", "width_mm": 4.0, "depth_mm": 4.0, "shape": "circle", "diameter_mm": 4.0, "fixed": True, "x_mm": 10.0, "y_mm": 10.0},
+                {"ref": "R1", "width_mm": 2.0, "depth_mm": 2.0, "fixed": True, "x_mm": 12.2, "y_mm": 10.0},
+            ],
+        }
+        circ_cegar_cut_spec = {
+            "board": {"width_mm": 30.0, "height_mm": 30.0},
+            "components": [
+                {"ref": "H1", "width_mm": 4.0, "depth_mm": 4.0, "shape": "circle", "diameter_mm": 4.0, "fixed": True, "x_mm": 10.0, "y_mm": 10.0},
+                {"ref": "R1", "width_mm": 2.0, "depth_mm": 2.0, "x_mm": 12.6, "y_mm": 10.0, "target_x_mm": 12.6, "target_y_mm": 10.0},
+            ],
+        }
+        rc_csat, _ = solve_feasibility(circ_sat_spec)
+        rc_cunsat, _ = solve_feasibility(circ_unsat_spec)
+        rc_ccut, out_ccut = solve_feasibility(circ_cegar_cut_spec, mode="legalize")
+        # Verify solved R1 in circ_cegar_cut_spec is truly outside the R=2.0 circle!
+        cegar_disjoint_ok = False
+        if rc_ccut == EXIT_SAT and "poses" in out_ccut:
+            p_r1 = out_ccut["poses"]["R1"]
+            dx_c = max(abs(p_r1["x_mm"] - 10.0) - 1.0, 0.0)
+            dy_c = max(abs(p_r1["y_mm"] - 10.0) - 1.0, 0.0)
+            cegar_disjoint_ok = math.hypot(dx_c, dy_c) >= 2.0 - 1e-3 and int(out_ccut.get("cegar_polygon_cuts", 0)) >= 1
+        v7_cegar_circular_hole_ok = (rc_csat == EXIT_SAT and rc_cunsat == EXIT_UNSAT and rc_ccut == EXIT_SAT and cegar_disjoint_ok)
+        v7_detail["cegar"] = {
+            "corner_sat_rc": rc_csat,
+            "true_overlap_unsat_rc": rc_cunsat,
+            "cut_legalize_rc": rc_ccut,
+            "cegar_cuts": out_ccut.get("cegar_polygon_cuts"),
+        }
+
+        # (c) --mode synthesize: Force-directed seed + pin-offset CP-SAT places decoupling cap C1 next to IC U1
+        #     AND rotates U1 (from 0 -> 180 deg) so pad 1 faces J1, strictly reducing pin-center HPWL!
+        synth_spec = {
+            "board": {"width_mm": 60.0, "height_mm": 30.0},
+            "default_clearance_mm": 0.4,
+            "components": [
+                {
+                    "ref": "J1", "width_mm": 4.0, "depth_mm": 6.0, "fixed": True, "x_mm": 52.0, "y_mm": 15.0,
+                    "pads": [{"num": "1", "lx_mm": -1.5, "ly_mm": 0.0, "net": "SW_PWR"}],
+                },
+                {
+                    "ref": "U1", "width_mm": 6.0, "depth_mm": 6.0, "fixed": True, "x_mm": 30.0, "y_mm": 15.0,
+                    "rotation_deg": 0.0, "allowed_rotations": [0, 90, 180, 270], "power_w": 1.5,
+                    "pads": [
+                        {"num": "1", "lx_mm": -2.5, "ly_mm": 0.0, "net": "SW_PWR"},
+                        {"num": "2", "lx_mm": -2.5, "ly_mm": 1.5, "net": "VDD_DECAP"},
+                    ],
+                },
+                {
+                    "ref": "C1", "width_mm": 2.0, "depth_mm": 1.2, "x_mm": 6.0, "y_mm": 5.0, "rotation_deg": 0.0,
+                    "pads": [{"num": "1", "lx_mm": -0.7, "ly_mm": 0.0, "net": "VDD_DECAP"}],
+                },
+            ],
+        }
+        rc_syn, out_syn = solve_feasibility(synth_spec, mode="synthesize", timeout_s=8.0)
+        rc_ref, out_ref = solve_feasibility(synth_spec, mode="refine", timeout_s=8.0)
+        if rc_syn == EXIT_SAT and "poses" in out_syn:
+            u1_rot_syn = out_syn["poses"]["U1"]["rotation_deg"]
+            c1_p_syn = out_syn["poses"]["C1"]
+            u1_p_syn = out_syn["poses"]["U1"]
+            c1_close = math.hypot(c1_p_syn["x_mm"] - u1_p_syn["x_mm"], c1_p_syn["y_mm"] - u1_p_syn["y_mm"]) <= 8.0
+            hpwl_improved = (
+                out_syn.get("hpwl_before_mm") is not None
+                and out_syn.get("hpwl_after_mm") is not None
+                and out_syn["hpwl_after_mm"] < out_syn["hpwl_before_mm"] - 5.0
+            )
+            v7_synthesize_hpwl_rotation_ok = (
+                abs(u1_rot_syn - 180.0) < 1e-3
+                and c1_close
+                and hpwl_improved
+                and rc_ref == EXIT_SAT
+                and int(out_ref.get("lns_rounds", 0)) >= 1
+            )
+        v7_detail["synthesize"] = {
+            "rc": rc_syn,
+            "u1_rot": out_syn.get("poses", {}).get("U1", {}).get("rotation_deg"),
+            "hpwl_before_mm": out_syn.get("hpwl_before_mm"),
+            "hpwl_after_mm": out_syn.get("hpwl_after_mm"),
+            "refine_lns_rounds": out_ref.get("lns_rounds"),
+        }
+
+        # (d) Edge-overhanging connector (EDGE_OVERHANG_INFERRED) + functional regions[] + routing_budget rules-only (CUTLINE_SKIPPED_NO_NETS, exit 0)
+        ovh_pcb = t7 / "overhang_reg.kicad_pcb"
+        ovh_pcb.write_text(
+            '(kicad_pcb (version 20260101)\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Connector:EdgeConn" (layer "F.Cu") (at 2.0 15.0 0) (locked)\n'
+            '    (property "Reference" "J_EDGE")\n'
+            '    (fp_rect (start -3.5 -4.0) (end 3.0 4.0) (layer "F.CrtYd"))\n'
+            '    (pad "1" smd rect (at 1.0 -1.0) (size 1.0 0.8) (layers "F.Cu"))\n'
+            '    (pad "2" smd rect (at 1.0 1.0) (size 1.0 0.8) (layers "F.Cu"))\n'
+            '  )\n'
+            '  (footprint "Analog:OpAmp" (layer "F.Cu") (at 10.0 10.0 0)\n'
+            '    (property "Reference" "U_A1")\n'
+            '    (fp_rect (start -2.0 -2.0) (end 2.0 2.0) (layer "F.CrtYd"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        ovh_override = t7 / "ovh_override.json"
+        ovh_override.write_text(
+            json.dumps({
+                "regions": [
+                    {"id": "ANALOG", "x_min_mm": 30.0, "y_min_mm": 5.0, "width_mm": 18.0, "height_mm": 20.0, "prefixes": ["U_A"]},
+                ],
+                "routing_budget": {
+                    "signal_layers": 2,
+                    "track_width_mm": 0.15,
+                    "clearance_mm": 0.15,
+                },
+            }),
+            encoding="utf-8",
+        )
+        ovh_run = subprocess.run(
+            [sys.executable, __file__, "--from-pcb", str(ovh_pcb), "--input", str(ovh_override), "--mode", "legalize"],
+            capture_output=True, text=True,
+        )
+        ovh_j = json.loads(ovh_run.stdout) if ovh_run.stdout.strip().startswith("{") else {}
+        if ovh_run.returncode == EXIT_SAT and "poses" in ovh_j:
+            ua = ovh_j["poses"]["U_A1"]
+            in_analog = (32.0 - 1e-3 <= ua["x_mm"] <= 46.0 + 1e-3) and (7.0 - 1e-3 <= ua["y_mm"] <= 23.0 + 1e-3)
+            has_ovh_notice = any(n.get("code") == "EDGE_OVERHANG_INFERRED" and n.get("ref") == "J_EDGE" for n in ovh_j.get("notices", []))
+            has_cut_skip = (
+                ovh_j.get("cutline_capacity", {}).get("status") == "SKIPPED_NO_NETS"
+                and any(n.get("code") == "CUTLINE_SKIPPED_NO_NETS" for n in ovh_j.get("notices", []))
+            )
+            v7_overhang_regions_rules_only_ok = in_analog and has_ovh_notice and has_cut_skip
+        v7_detail["overhang_regions_rules_only"] = {
+            "rc": ovh_run.returncode,
+            "cutline_status": ovh_j.get("cutline_capacity", {}).get("status"),
+            "ua1_pose": ovh_j.get("poses", {}).get("U_A1"),
+        }
+
+        # (e) UNSAT actionable relaxation_suggestions[] diagnostic
+        unsat_win_spec = {
+            "board": {"width_mm": 30.0, "height_mm": 30.0},
+            "components": [
+                {"ref": "U1", "width_mm": 6.0, "depth_mm": 6.0, "fixed": True, "x_mm": 15.0, "y_mm": 15.0},
+                {"ref": "U2", "width_mm": 4.0, "depth_mm": 4.0, "target_x_mm": 16.0, "target_y_mm": 15.0, "window_mm": 0.5},
+            ],
+        }
+        rc_uwin, out_uwin = solve_feasibility(unsat_win_spec)
+        sugs = out_uwin.get("relaxation_suggestions") or []
+        v7_unsat_relaxation_ok = rc_uwin == EXIT_UNSAT and any("Expand window on U2" in s for s in sugs)
+        v7_detail["unsat_relaxation"] = {"rc": rc_uwin, "suggestions": sugs}
+
+        # (f) Astra #2 & Carbon #1 hardening tests: rotated pad bounds, analytic circle sagitta,
+        #     U-shape notch CEGAR soundness, verify theta-lock & near[] exact L1, copper keepouts,
+        #     KeepUpright 0->180 justification flip, and routed PCB ripup guard
+        ang_s = math.radians(7.5)
+        rc_sag, _ = solve_feasibility({
+            "board": {"width_mm": 50.0, "height_mm": 50.0},
+            "components": [
+                {"ref": "H1", "width_mm": 20.0, "depth_mm": 20.0, "shape": "circle", "radius_mm": 10.0, "fixed": True, "x_mm": 20.0, "y_mm": 20.0},
+                {"ref": "R1", "width_mm": 0.02, "depth_mm": 0.02, "fixed": True, "x_mm": 20.0 + 9.96 * math.cos(ang_s), "y_mm": 20.0 + 9.96 * math.sin(ang_s)},
+            ],
+        }, mode="verify")
+        rc_unotch, _ = solve_feasibility({
+            "board": {"width_mm": 10.0, "height_mm": 10.0},
+            "allow_high_density_override": True,
+            "components": [
+                {"ref": "U1", "width_mm": 10.0, "depth_mm": 10.0, "local_polygon_mm": [[0, 0], [10, 0], [10, 10], [5, 10], [5, 4], [2, 4], [2, 10], [0, 10]], "fixed": True, "x_mm": 0.0, "y_mm": 0.0},
+                {"ref": "R1", "width_mm": 0.20, "depth_mm": 0.20, "target_x_mm": 3.5, "target_y_mm": 7.0, "window_mm": 3.0},
+            ],
+        }, grid_mm=0.1, auto_refine_grid=False)
+        rc_vlock, _ = solve_feasibility({
+            "board": {"width_mm": 20.0, "height_mm": 20.0},
+            "components": [{"ref": "R1", "width_mm": 4.0, "depth_mm": 1.0, "fixed": True, "x_mm": 0.60, "y_mm": 10.0, "rotation_deg": 0.0, "allowed_rotations": [0, 90]}],
+        }, mode="verify")
+        rc_badpin, out_badpin = solve_feasibility({
+            "board": {"width_mm": 20.0, "height_mm": 20.0},
+            "components": [
+                {"ref": "U1", "width_mm": 2.0, "depth_mm": 2.0, "x_mm": 5.0, "y_mm": 5.0, "pads": [{"num": "1", "lx_mm": 0.5, "ly_mm": 0.0}]},
+                {"ref": "R1", "width_mm": 1.0, "depth_mm": 1.0, "x_mm": 8.0, "y_mm": 5.0, "pads": [{"num": "1", "lx_mm": -0.3, "ly_mm": 0.0}]},
+            ],
+            "near": [{"ref": "U1", "pin": "99", "target": "R1", "target_pin": "1", "max_l1_mm": 2.0}],
+        })
+        ku_p = t7 / "keep_upright.kicad_pcb"
+        ku_p.write_text(
+            '(kicad_pcb (version 20260101)\n'
+            '  (footprint "Pkg:R1" (layer "F.Cu") (at 10 10 0)\n'
+            '    (property "Reference" "R1" (at 0 -2 0) (effects (font (size 1 1)) (justify left)))\n'
+            '    (pad "1" smd rect (at -1 0 0) (size 1 1) (layers "F.Cu"))\n'
+            '  )\n'
+            ')\n', encoding="utf-8",
+        )
+        rc_ku_t, _ = apply_poses_to_pcb(ku_p, {"R1": {"x_mm": 12.0, "y_mm": 10.0, "rotation_deg": 180.0, "side": "top"}}, verify_reload=False)
+        ku_ok_t = rc_ku_t == EXIT_SAT and '(property "Reference" "R1" (at 0 -2 0) (effects (font (size 1 1)) (justify right)))' in ku_p.read_text(encoding="utf-8")
+        rt_p = t7 / "routed_guard.kicad_pcb"
+        rt_p.write_text(
+            '(kicad_pcb (version 20260101)\n'
+            '  (footprint "Pkg:R1" (layer "F.Cu") (at 10 10 0)\n'
+            '    (property "Reference" "R1" (at 0 -2 0))\n'
+            '    (pad "1" smd rect (at 0 0 0) (size 1 1) (layers "F.Cu"))\n'
+            '  )\n'
+            '  (segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net 1))\n'
+            ')\n', encoding="utf-8",
+        )
+        rc_rt_t, out_rt_t = apply_poses_to_pcb(rt_p, {"R1": {"x_mm": 15.0, "y_mm": 10.0, "rotation_deg": 0.0, "side": "top"}}, verify_reload=False)
+        v7_p7b_audit_hardening_ok = (
+            rc_sag == EXIT_UNSAT
+            and rc_unotch == EXIT_SAT
+            and rc_vlock == EXIT_UNSAT
+            and rc_badpin == EXIT_INCOMPLETE
+            and out_badpin.get("code") == "UNKNOWN_NEAR_PIN"
+            and ku_ok_t
+            and rc_rt_t == EXIT_INCOMPLETE
+            and out_rt_t.get("reason") == "ROUTED_PCB_RIPUP_REFUSED"
+        )
+        v7_detail["p7b_audit_hardening"] = {
+            "circle_sagitta_rc": rc_sag,
+            "u_notch_sat_rc": rc_unotch,
+            "verify_theta_lock_rc": rc_vlock,
+            "near_unknown_pin_rc": rc_badpin,
+            "keep_upright_flip_ok": ku_ok_t,
+            "routed_ripup_refused_rc": rc_rt_t,
+        }
+
     ok = (
         rc_fine == EXIT_SAT and fine["grid_mm_used"] == 0.02
         and [a["status"] for a in fine["grid_refinement_attempts"]] == ["UNSAT", "UNSAT", "SAT"]
@@ -2710,12 +7485,25 @@ def run_self_test(out: Path | None = None) -> int:
         and rollback_ok
         and hardening_ok
         and v62_ok
+        and v7_from_pcb_legalize_ok
+        and v7_cegar_circular_hole_ok
+        and v7_synthesize_hpwl_rotation_ok
+        and v7_overhang_regions_rules_only_ok
+        and v7_unsat_relaxation_ok
+        and v7_p7b_audit_hardening_ok
     )
     _emit_report(
         {
             "self_test": "PASS" if ok else "FAIL",
             "sat_tight_rigid_rc": rc_sat,
             "v62_pin0_allfixed_heavycu_ok": v62_ok,
+            "v7_from_pcb_legalize_ok": v7_from_pcb_legalize_ok,
+            "v7_cegar_circular_hole_ok": v7_cegar_circular_hole_ok,
+            "v7_synthesize_hpwl_rotation_ok": v7_synthesize_hpwl_rotation_ok,
+            "v7_overhang_regions_rules_only_ok": v7_overhang_regions_rules_only_ok,
+            "v7_unsat_relaxation_ok": v7_unsat_relaxation_ok,
+            "v7_p7b_audit_hardening_ok": v7_p7b_audit_hardening_ok,
+            "v7_detail": v7_detail,
             "grid_refinement_attempts": fine["grid_refinement_attempts"],
             "locked_grid_rc": rc_locked,
             "same_coord_rigid_overlap_rc": rc_bad_blk,
@@ -2745,18 +7533,29 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="OR-Tools CP-SAT feasibility, pose exporter, atomic PCB applier, cutline & escape-ring gate (v6.2.0)."
+        description="Deterministic 3-Stage EDA Placement Engine, CP-SAT Legalizer, CEGAR Verifier & Congestion Gate (v7.0.0)."
     )
-    parser.add_argument("--input", type=Path, help="Path to intent.json constraint file")
+    parser.add_argument("--input", type=Path, default=None, help="Path to intent.json constraint/override file")
+    parser.add_argument("--from-pcb", dest="from_pcb", type=Path, default=None, help="Extract outline, keepouts, asymmetric courtyards, polygons & nets directly from .kicad_pcb")
+    parser.add_argument("--mode", choices=["verify", "legalize", "synthesize", "refine"], default=None,
+                        help="Placement solver mode (default: backwards-compatible solve, or legalize when --from-pcb has free parts)")
+    parser.add_argument("--max-displacement-mm", dest="max_displacement_mm", type=float, default=None,
+                        help="Optional global displacement cap in mm for legalize mode")
+    parser.add_argument("--allow-rotate", dest="allow_rotate", action="store_true",
+                        help="Allow free components to rotate {0,90,180,270} during --mode legalize (default keeps current orientation)")
+    parser.add_argument("--time-budget-s", dest="time_budget_s", type=float, default=None,
+                        help="Deterministic time budget in seconds for CP-SAT + LNS (default: 15.0)")
     parser.add_argument("--grid-mm", type=float, help="Discretization grid in mm (default: 0.1)")
-    parser.add_argument("--timeout", type=float, default=15.0, help="Solver timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=15.0, help="Solver timeout in seconds (alias when --time-budget-s omitted)")
     parser.add_argument("--export-poses", type=Path, default=None, help="Optional output JSON path for SAT component poses")
     parser.add_argument("--apply-pcb", type=Path, default=None, help="Optional .kicad_pcb file to atomically apply SAT poses into")
     parser.add_argument("--allow-side-mismatch", action="store_true", help="Allow --apply-pcb when pose side differs from PCB layer")
     parser.add_argument("--allow-missing-refs", action="store_true", help="Allow --apply-pcb when some pose refs are absent from PCB")
+    parser.add_argument("--allow-ripup-routed", dest="allow_ripup_routed", action="store_true",
+                        help="Allow --apply-pcb to move footprints on an already-routed PCB containing copper (segment ...)")
     parser.add_argument("--kicad-cli", dest="kicad_cli", default=None, help="Explicit kicad-cli / kicad10-cli binary for --apply-pcb reload check")
     parser.add_argument("--skip-kicad-reload", action="store_true", help="Skip kicad-cli reload check during --apply-pcb")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in SAT/UNSAT/overflow/cutline/escape-ring/export/apply self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in SAT/UNSAT/overflow/cutline/escape-ring/export/apply/v7 self-tests")
     parser.add_argument("--auto-refine-grid", action=argparse.BooleanOptionalAction, default=None,
                         help="Retry geometric UNSAT on finer grids (default on with an unlocked grid)")
     parser.add_argument("--min-grid-mm", type=float, help="Finest retry grid in mm (default 0.02)")
@@ -2783,15 +7582,28 @@ def _main_inner(args: argparse.Namespace) -> int:
 
     if args.self_test:
         return run_self_test(args.out)
-    if not args.input:
-        raise ValueError("--input is required")
+    if not args.input and not args.from_pcb:
+        raise ValueError("--input or --from-pcb is required")
     spec_sha256: str | None = None
+    pcb_sha256: str | None = None
     keepouts_sha256: str | None = None
     hk_meta: dict[str, Any] = {}
+    inferred_notices: list[dict[str, Any]] = []
     try:
-        spec_bytes = args.input.read_bytes()
-        spec_sha256 = hashlib.sha256(spec_bytes).hexdigest()
-        spec = json.loads(spec_bytes.decode("utf-8"))
+        if args.from_pcb:
+            pcb_spec, pcb_sha256, inferred_notices = extract_spec_from_pcb(args.from_pcb)
+            if args.input:
+                spec_bytes = args.input.read_bytes()
+                spec_sha256 = hashlib.sha256(spec_bytes).hexdigest()
+                override_spec = json.loads(spec_bytes.decode("utf-8"))
+                spec = merge_pcb_and_intent_specs(pcb_spec, override_spec)
+            else:
+                spec = pcb_spec
+                spec_sha256 = pcb_sha256
+        else:
+            spec_bytes = args.input.read_bytes()
+            spec_sha256 = hashlib.sha256(spec_bytes).hexdigest()
+            spec = json.loads(spec_bytes.decode("utf-8"))
         if args.height_keepouts:
             rects, hk_meta = _read_height_keepouts(args.height_keepouts)
             keepouts_sha256 = hk_meta.get("keepouts_sha256")
@@ -2799,7 +7611,7 @@ def _main_inner(args: argparse.Namespace) -> int:
             rects = []
     except (ValueError, OSError) as exc:
         _emit_report(
-            {"status": "VALIDATION_INCOMPLETE", "error": str(exc)},
+            {"status": "VALIDATION_INCOMPLETE", "error": str(exc), "pcb_sha256": pcb_sha256, "blocking_scope": "board"},
             args.out,
             exit_code=EXIT_INCOMPLETE,
             spec_sha256=spec_sha256,
@@ -2807,14 +7619,27 @@ def _main_inner(args: argparse.Namespace) -> int:
         )
         return EXIT_INCOMPLETE
 
+    effective_mode = args.mode
+    if effective_mode is None and args.from_pcb is not None:
+        comps_raw = spec.get("components") if isinstance(spec, dict) else []
+        has_free = any(isinstance(c, dict) and not c.get("fixed", False) for c in (comps_raw or []))
+        effective_mode = "legalize" if has_free else "verify"
+
+    effective_budget = float(args.time_budget_s) if args.time_budget_s is not None else float(args.timeout)
+
     rc, result = solve_feasibility(
         spec,
         grid_mm=args.grid_mm,
-        timeout_s=args.timeout,
+        timeout_s=effective_budget,
         min_grid_mm=args.min_grid_mm,
         auto_refine_grid=args.auto_refine_grid,
         height_keepouts=rects,
         height_keepouts_meta=hk_meta,
+        mode=effective_mode,
+        max_displacement_mm=args.max_displacement_mm,
+        allow_rotate=args.allow_rotate,
+        pcb_sha256=pcb_sha256,
+        inferred_notices=inferred_notices,
     )
 
     if rc == EXIT_SAT and "poses" in result:
@@ -2843,6 +7668,7 @@ def _main_inner(args: argparse.Namespace) -> int:
                 verify_reload=not args.skip_kicad_reload,
                 allow_side_mismatch=args.allow_side_mismatch,
                 allow_missing_refs=args.allow_missing_refs,
+                allow_ripup_routed=args.allow_ripup_routed,
                 fixed_refs=fixed_refs,
             )
             result["pcb_apply"] = ap_res

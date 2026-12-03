@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & placer for KiCad .kicad_pcb (v6.2.0).
+"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & CP-SAT global placer (v7.0.0).
 
 Enforces clean, readable, manufacturable silkscreen typography:
-  - Zero overlap between visible silkscreen text and solder-mask openings (+ 0.20 mm buffer).
+  - Zero overlap between visible silkscreen text and solder-mask openings / holes (+0.20 mm buffer).
   - Zero overlap with OTHER component bodies (`F.Fab`/`B.Fab` + `F.CrtYd`/`B.CrtYd`), large
     module/connector housings (>= 6 mm), or board keepout zones (e.g. RF antenna corridors).
   - Minimum 0.30 mm edge-to-edge clearance between any two visible silkscreen labels.
   - Minimum 0.50 mm inset from Edge.Cuts board outline.
-  - Minimum character height >= 1.00 mm and stroke thickness >= 0.15 mm.
+  - Minimum character height >= 1.00 mm and stroke thickness >= 0.15 mm (auto-normalizable to
+    >= 1.00 mm / >= 0.15 mm via `--normalize-font` and `--fix-graphic-stroke`).
   - Readable orthogonal orientation only (0° or 90°; never upside-down 180°/270°).
+  - Multi-ring (0.15, 0.45, 0.85, 1.35 mm) × 8-direction × {0°, 90°} candidate generation with
+    Carbon's Neighbor-Ambiguity Cost and deterministic OR-Tools CP-SAT global independent-set solve.
+  - Partial feasible commit (`--commit-feasible` / `--best-effort`) with proven-unplaceable
+    certificate and optional `--allow-proven-partial` exception (<= 10% non-IC/non-polarized).
   - Anti-cheat guard: deleting all visible silkscreen on a populated board exits 3 (`SILK_MISSING_ALL_LABELS`).
   - Atomic `--apply`: writes to a temp file and swaps only after verification.
 
 Semantic exit codes:
-    0 = PASS (zero silkscreen collisions, fab-min compliant, readable)
-    3 = DESIGN_VIOLATION (silk on pad/body/keepout, label collision, near edge, below fab min, or deleted)
+    0 = PASS (zero silkscreen collisions, fab-min compliant, readable; or eligible proven partial)
+    3 = DESIGN_VIOLATION (silk on pad/body/keepout, label collision, near edge, below fab min, or unresolved)
     4 = VALIDATION_INCOMPLETE (missing/unparseable PCB or missing Edge.Cuts outline)
 """
 
@@ -26,11 +31,21 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    from ortools.sat.python import cp_model  # type: ignore
+
+    _HAS_ORTOOLS = True
+except Exception:
+    cp_model = None  # type: ignore
+    _HAS_ORTOOLS = False
 
 
 EXIT_PASS = 0
@@ -39,10 +54,21 @@ EXIT_VALIDATION_INCOMPLETE = 4
 
 MASK_BUFFER_MM = 0.20
 TEXT_GAP_MM = 0.30
+SILK_GFX_GAP_MM = 0.16
 EDGE_INSET_MM = 0.50
 MIN_FONT_HEIGHT_MM = 1.00
 MIN_FONT_STROKE_MM = 0.15
+DEFAULT_NORM_HEIGHT_MM = 1.00
+DEFAULT_NORM_STROKE_MM = 0.15
 GRID_MM = 0.10
+
+CANDIDATE_RINGS_MM: tuple[float, ...] = (0.15, 0.45, 0.85, 1.35)
+DIAGNOSTIC_RINGS_MM: tuple[float, ...] = (1.80, 2.50, 3.50, 5.00, 7.00, 9.50, 12.00)
+AMBIGUITY_WEIGHT = 3.0
+AMBIGUITY_OTHER_FACTOR = 0.75
+ROTATION_PENALTY = 0.15
+PARTIAL_EXCEPTION_MAX_RATIO = 0.10
+COST_SCALE = 1000
 
 SILK_LAYERS: set[str] = {"F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"}
 NON_ASSEMBLED_REF_RE = re.compile(r"^(?:H|MH|FID|TP|LOGO|MECH)(?:\d*$|[_-].*$)", re.IGNORECASE)
@@ -122,13 +148,32 @@ def _children(node: SNode, tag: str) -> list[SNode]:
     return [c for c in node.items[1:] if isinstance(c, SNode) and c.tag == tag]
 
 
+def _try_float(val: Any) -> float | None:
+    if not isinstance(val, (str, int, float)):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_mm(val: float) -> str:
+    r2 = round(val, 2)
+    if abs(val - r2) < 1e-6:
+        return f"{r2:.2f}"
+    return f"{val:.4f}".rstrip("0").rstrip(".")
+
+
 def _at_of(node: SNode) -> tuple[float, float, float]:
     c = _child(node, "at")
     if not c or len(c.items) < 3:
         return 0.0, 0.0, 0.0
-    x = float(c.items[1])
-    y = float(c.items[2])
-    a = float(c.items[3]) if len(c.items) >= 4 else 0.0
+    nums = [v for v in (_try_float(tok) for tok in c.items[1:]) if v is not None]
+    if len(nums) < 2:
+        return 0.0, 0.0, 0.0
+    x = nums[0]
+    y = nums[1]
+    a = nums[2] if len(nums) >= 3 else 0.0
     return x, y, a
 
 
@@ -152,10 +197,27 @@ def _rect_overlaps(a: tuple[float, float, float, float], b: tuple[float, float, 
     )
 
 
+def _point_to_rect_dist(px: float, py: float, rect: tuple[float, float, float, float]) -> float:
+    dx = max(rect[0] - px, 0.0, px - rect[2])
+    dy = max(rect[1] - py, 0.0, py - rect[3])
+    return math.hypot(dx, dy)
+
+
 def _text_bbox(cx: float, cy: float, text: str, font_w: float, font_h: float, stroke: float, angle: float) -> tuple[float, float, float, float]:
     n_chars = max(1, len(text))
     total_w = n_chars * font_w * 0.92 + stroke
     total_h = font_h + stroke
+    ang = angle % 180.0
+    if 45.0 < ang < 135.0:
+        total_w, total_h = total_h, total_w
+    return (cx - total_w / 2.0, cy - total_h / 2.0, cx + total_w / 2.0, cy + total_h / 2.0)
+
+
+def _text_bbox_silk_gfx(cx: float, cy: float, text: str, font_w: float, font_h: float, stroke: float, angle: float) -> tuple[float, float, float, float]:
+    """Conservative KiCad Newstroke glyph envelope for SilkS graphic-to-text clearance checks."""
+    n_chars = max(1, len(text))
+    total_w = n_chars * font_w * 1.06 + stroke
+    total_h = font_h * 1.12 + stroke
     ang = angle % 180.0
     if 45.0 < ang < 135.0:
         total_w, total_h = total_h, total_w
@@ -185,7 +247,8 @@ def _font_metrics(node: SNode) -> tuple[float, float, float]:
     if font:
         sz = _child(font, "size")
         if sz and len(sz.items) >= 3:
-            fw, fh = float(sz.items[1]), float(sz.items[2])
+            # KiCad S-expression syntax is (size <height> <width>)
+            fh, fw = float(sz.items[1]), float(sz.items[2])
         tc = _child(font, "thickness")
         if tc and len(tc.items) >= 2:
             th = float(tc.items[1])
@@ -227,11 +290,31 @@ def _priority_of(label_text: str, is_ref: bool, fp_ref: str) -> int:
 
 
 @dataclass
+class ObstacleBox:
+    ref: str
+    side: str
+    bbox: tuple[float, float, float, float]
+    kind: str  # "mask", "pad", "hole", "keepout"
+
+
+@dataclass
 class BodyObstacle:
     ref: str
     side: str
     bbox: tuple[float, float, float, float]
     blocks_own_label: bool
+    fp_idx: int = -1
+
+
+@dataclass
+class FootprintInfo:
+    fp_idx: int
+    ref: str
+    side: str
+    bbox: tuple[float, float, float, float]
+    elec_pad_count: int
+    is_polarized_or_ic: bool
+    is_non_assembled: bool = False
 
 
 @dataclass
@@ -254,23 +337,339 @@ class SilkItem:
     priority: int
     is_ref: bool
     fp_bbox: tuple[float, float, float, float]
+    fp_idx: int = -1
+    is_polarized_or_ic: bool = False
+    is_non_assembled: bool = False
 
 
-def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
-    tuple[float, float, float, float] | None,
-    dict[str, list[tuple[float, float, float, float]]],
-    dict[str, list[BodyObstacle]],
-    dict[str, list[tuple[float, float, float, float]]],
-    list[SilkItem],
-]:
+@dataclass
+class Candidate:
+    cx: float
+    cy: float
+    ang: float
+    bbox: tuple[float, float, float, float]
+    cost: float
+    ring: float
+    is_original: bool = False
+
+
+@dataclass
+class BoardScene:
+    outline: tuple[float, float, float, float] | None
+    mask_keepouts: dict[str, list[ObstacleBox]]
+    hole_keepouts: dict[str, list[ObstacleBox]]
+    body_obstacles: dict[str, list[BodyObstacle]]
+    zone_keepouts: dict[str, list[ObstacleBox]]
+    silk_gfx_keepouts: dict[str, list[ObstacleBox]]
+    footprints: dict[str, list[FootprintInfo]]
+    silk_items: list[SilkItem]
+
+
+def _parse_tenting_node(tnode: SNode | None, default_f: bool, default_b: bool) -> tuple[bool, bool]:
+    if tnode is None:
+        return default_f, default_b
+    tf, tb = default_f, default_b
+    front_c = _child(tnode, "front")
+    back_c = _child(tnode, "back")
+    if front_c is not None or back_c is not None:
+        if front_c is not None and len(front_c.items) >= 2:
+            tf = str(front_c.items[1]).lower() in ("yes", "true", "1")
+        if back_c is not None and len(back_c.items) >= 2:
+            tb = str(back_c.items[1]).lower() in ("yes", "true", "1")
+        return tf, tb
+    toks = {str(x).lower() for x in tnode.items[1:] if isinstance(x, str)}
+    if not toks:
+        return default_f, default_b
+    if "none" in toks:
+        return False, False
+    return ("front" in toks), ("back" in toks)
+
+
+def _parse_board_via_tenting(pcb_node: SNode) -> tuple[bool, bool]:
+    setup = _child(pcb_node, "setup")
+    if setup is None:
+        return False, False
+    tnode = _child(setup, "tenting")
+    return _parse_tenting_node(tnode, False, False)
+
+
+def _seg_boxes(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    pad: float,
+) -> list[tuple[float, float, float, float]]:
+    x1, y1 = p1
+    x2, y2 = p2
+    dx = x2 - x1
+    dy = y2 - y1
+    length = math.hypot(dx, dy)
+    if abs(dx) < 1e-4 or abs(dy) < 1e-4 or length <= 0.8:
+        return [(min(x1, x2) - pad, min(y1, y2) - pad, max(x1, x2) + pad, max(y1, y2) + pad)]
+    steps = max(2, min(16, int(math.ceil(length / 0.5))))
+    boxes: list[tuple[float, float, float, float]] = []
+    for k in range(steps):
+        t0 = k / steps
+        t1 = (k + 1) / steps
+        ax, ay = x1 + dx * t0, y1 + dy * t0
+        bx, by = x1 + dx * t1, y1 + dy * t1
+        boxes.append((min(ax, bx) - pad, min(ay, by) - pad, max(ax, bx) + pad, max(ay, by) + pad))
+    return boxes
+
+
+def _arc_sample_points(
+    ws: tuple[float, float],
+    wm: tuple[float, float],
+    we: tuple[float, float],
+) -> list[tuple[float, float]]:
+    x1, y1 = ws
+    x2, y2 = wm
+    x3, y3 = we
+    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-8:
+        return [ws, wm, we]
+    ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
+    uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
+    r = math.hypot(x1 - ux, y1 - uy)
+    if r <= 1e-6 or r > 1e5:
+        return [ws, wm, we]
+    a1 = math.atan2(y1 - uy, x1 - ux)
+    a2 = math.atan2(y2 - uy, x2 - ux)
+    a3 = math.atan2(y3 - uy, x3 - ux)
+
+    def _norm(ang: float) -> float:
+        return ang % (2.0 * math.pi)
+
+    ccw_m = _norm(a2 - a1)
+    ccw_e = _norm(a3 - a1)
+    if ccw_m <= ccw_e:
+        sweep = ccw_e
+    else:
+        sweep = ccw_e - 2.0 * math.pi
+    arc_len = abs(sweep) * r
+    steps = max(4, min(16, int(math.ceil(arc_len / 0.5))))
+    return [
+        (ux + r * math.cos(a1 + sweep * (k / steps)), uy + r * math.sin(a1 + sweep * (k / steps)))
+        for k in range(steps + 1)
+    ]
+
+
+def _poly_area(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        acc += x1 * y2 - x2 * y1
+    return 0.5 * abs(acc)
+
+
+def _extract_silk_gfx_boxes(
+    gnode: SNode,
+    fx: float,
+    fy: float,
+    fang: float,
+    *,
+    is_fp: bool,
+    min_stroke_floor: float = 0.0,
+) -> tuple[str | None, list[tuple[float, float, float, float]]]:
+    gl = _child(gnode, "layer")
+    gl_s = str(gl.items[1]) if gl and len(gl.items) >= 2 else ""
+    if gl_s not in SILK_LAYERS:
+        return None, []
+    side = "B" if gl_s.startswith("B.") else "F"
+
+    fill_node = _child(gnode, "fill")
+    is_filled = (
+        fill_node is not None
+        and len(fill_node.items) >= 2
+        and str(fill_node.items[1]).lower() in ("solid", "yes")
+    )
+    stroke_node = _child(gnode, "stroke")
+    width_node = _child(stroke_node, "width") if stroke_node else _child(gnode, "width")
+    raw_w = _try_float(width_node.items[1]) if (width_node and len(width_node.items) >= 2) else None
+    cur_w = raw_w if raw_w is not None else (0.0 if is_filled else 0.15)
+    if min_stroke_floor > 0.0 and not (is_filled and cur_w <= 1e-6):
+        eff_w = max(cur_w, min_stroke_floor)
+    else:
+        eff_w = cur_w
+    pad = 0.5 * eff_w + SILK_GFX_GAP_MM
+
+    def _to_world(lx: float, ly: float) -> tuple[float, float]:
+        if not is_fp:
+            return lx, ly
+        rx, ry = _rot_pt(lx, ly, fang)
+        return fx + rx, fy + ry
+
+    tag = gnode.tag
+    if tag in ("fp_line", "gr_line"):
+        st = _child(gnode, "start")
+        en = _child(gnode, "end")
+        if st and en and len(st.items) >= 3 and len(en.items) >= 3:
+            sx, sy = _try_float(st.items[1]), _try_float(st.items[2])
+            ex, ey = _try_float(en.items[1]), _try_float(en.items[2])
+            if sx is not None and sy is not None and ex is not None and ey is not None:
+                return side, _seg_boxes(_to_world(sx, sy), _to_world(ex, ey), pad)
+        return side, []
+
+    if tag in ("fp_rect", "gr_rect"):
+        st = _child(gnode, "start")
+        en = _child(gnode, "end")
+        if st and en and len(st.items) >= 3 and len(en.items) >= 3:
+            x1, y1 = _try_float(st.items[1]), _try_float(st.items[2])
+            x2, y2 = _try_float(en.items[1]), _try_float(en.items[2])
+            if x1 is not None and y1 is not None and x2 is not None and y2 is not None:
+                c0 = _to_world(x1, y1)
+                c1 = _to_world(x2, y1)
+                c2 = _to_world(x2, y2)
+                c3 = _to_world(x1, y2)
+                if is_filled:
+                    xs = [c0[0], c1[0], c2[0], c3[0]]
+                    ys = [c0[1], c1[1], c2[1], c3[1]]
+                    return side, [(min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)]
+                return side, (
+                    _seg_boxes(c0, c1, pad)
+                    + _seg_boxes(c1, c2, pad)
+                    + _seg_boxes(c2, c3, pad)
+                    + _seg_boxes(c3, c0, pad)
+                )
+        return side, []
+
+    if tag in ("fp_circle", "gr_circle"):
+        ct = _child(gnode, "center")
+        en = _child(gnode, "end")
+        if ct and en and len(ct.items) >= 3 and len(en.items) >= 3:
+            cx0, cy0 = _try_float(ct.items[1]), _try_float(ct.items[2])
+            ex0, ey0 = _try_float(en.items[1]), _try_float(en.items[2])
+            if cx0 is not None and cy0 is not None and ex0 is not None and ey0 is not None:
+                rad = math.hypot(ex0 - cx0, ey0 - cy0)
+                wcx, wcy = _to_world(cx0, cy0)
+                if is_filled or rad <= 2.0:
+                    return side, [(wcx - rad - pad, wcy - rad - pad, wcx + rad + pad, wcy + rad + pad)]
+                steps = 16
+                pts = [
+                    (wcx + rad * math.cos(2.0 * math.pi * k / steps), wcy + rad * math.sin(2.0 * math.pi * k / steps))
+                    for k in range(steps)
+                ]
+                boxes: list[tuple[float, float, float, float]] = []
+                for k in range(steps):
+                    boxes.extend(_seg_boxes(pts[k], pts[(k + 1) % steps], pad))
+                return side, boxes
+        return side, []
+
+    if tag in ("fp_arc", "gr_arc"):
+        st = _child(gnode, "start")
+        md = _child(gnode, "mid")
+        en = _child(gnode, "end")
+        if st and md and en and len(st.items) >= 3 and len(md.items) >= 3 and len(en.items) >= 3:
+            sx, sy = _try_float(st.items[1]), _try_float(st.items[2])
+            mx, my = _try_float(md.items[1]), _try_float(md.items[2])
+            ex, ey = _try_float(en.items[1]), _try_float(en.items[2])
+            if None not in (sx, sy, mx, my, ex, ey):
+                assert sx is not None and sy is not None and mx is not None and my is not None and ex is not None and ey is not None
+                pts = _arc_sample_points(_to_world(sx, sy), _to_world(mx, my), _to_world(ex, ey))
+                boxes = []
+                for k in range(len(pts) - 1):
+                    boxes.extend(_seg_boxes(pts[k], pts[k + 1], pad))
+                return side, boxes
+        return side, []
+
+    if tag in ("fp_poly", "gr_poly"):
+        pts_node = _child(gnode, "pts")
+        if pts_node:
+            wpts: list[tuple[float, float]] = []
+            for xy in _children(pts_node, "xy"):
+                if len(xy.items) >= 3:
+                    px, py = _try_float(xy.items[1]), _try_float(xy.items[2])
+                    if px is not None and py is not None:
+                        wpts.append(_to_world(px, py))
+            if not wpts:
+                return side, []
+            if len(wpts) == 1:
+                x0, y0 = wpts[0]
+                return side, [(x0 - pad, y0 - pad, x0 + pad, y0 + pad)]
+            xs = [p[0] for p in wpts]
+            ys = [p[1] for p in wpts]
+            xmin, xmax = min(xs), max(xs)
+            ymin, ymax = min(ys), max(ys)
+            bw, bh = xmax - xmin, ymax - ymin
+            bbox_area = bw * bh
+            poly_a = _poly_area(wpts)
+            if is_filled and (min(bw, bh) <= 1.5 or (bbox_area > 1e-6 and poly_a >= 0.45 * bbox_area)):
+                return side, [(xmin - pad, ymin - pad, xmax + pad, ymax + pad)]
+            boxes = []
+            for k in range(len(wpts)):
+                boxes.extend(_seg_boxes(wpts[k], wpts[(k + 1) % len(wpts)], pad))
+            return side, boxes
+        return side, []
+
+    return side, []
+
+
+def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> BoardScene:
     outline = _extract_outline(pcb_node)
-    mask_keepouts: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
+    mask_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
+    hole_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
     body_obstacles: dict[str, list[BodyObstacle]] = {"F": [], "B": []}
-    zone_keepouts: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
+    zone_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
+    silk_gfx_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
+    footprints: dict[str, list[FootprintInfo]] = {"F": [], "B": []}
     silk_items: list[SilkItem] = []
+
+    board_tent_f, board_tent_b = _parse_board_via_tenting(pcb_node)
+    fp_counter = 0
+    zone_counter = 0
+    via_counter = 0
+    gr_gfx_counter = 0
 
     for c in pcb_node.items[1:]:
         if not isinstance(c, SNode):
+            continue
+
+        # Top-level routing vias -> drill/untented-pad keepouts on outer layers
+        if c.tag == "via":
+            via_counter += 1
+            vx, vy, _ = _at_of(c)
+            sz_c = _child(c, "size")
+            dr_c = _child(c, "drill")
+            v_size = _try_float(sz_c.items[1]) if (sz_c and len(sz_c.items) >= 2) else None
+            v_drill = _try_float(dr_c.items[1]) if (dr_c and len(dr_c.items) >= 2) else None
+            size_mm = v_size if (v_size is not None and v_size > 0.0) else 0.60
+            drill_mm = v_drill if (v_drill is not None and v_drill > 0.0) else 0.30
+            vt_f, vt_b = _parse_tenting_node(_child(c, "tenting"), board_tent_f, board_tent_b)
+
+            vlay_c = _child(c, "layers")
+            vlayers = {str(x) for x in vlay_c.items[1:]} if vlay_c else set()
+            is_blind_or_micro = any(isinstance(tok, str) and tok.lower() in ("blind", "micro") for tok in c.items[1:])
+            if is_blind_or_micro and vlayers:
+                touches_f = any(l in ("F.Cu", "*.Cu", "F&B.Cu") for l in vlayers)
+                touches_b = any(l in ("B.Cu", "*.Cu", "F&B.Cu") for l in vlayers)
+            else:
+                touches_f = True
+                touches_b = True
+
+            vref = f"via{via_counter}"
+            if touches_f:
+                eff_f = max(drill_mm, size_mm) if not vt_f else drill_mm
+                rf = 0.5 * eff_f + MASK_BUFFER_MM
+                hole_keepouts["F"].append(ObstacleBox(vref, "F", (vx - rf, vy - rf, vx + rf, vy + rf), "via"))
+            if touches_b:
+                eff_b = max(drill_mm, size_mm) if not vt_b else drill_mm
+                rb = 0.5 * eff_b + MASK_BUFFER_MM
+                hole_keepouts["B"].append(ObstacleBox(vref, "B", (vx - rb, vy - rb, vx + rb, vy + rb), "via"))
+            continue
+
+        # Top-level silkscreen graphic primitives (gr_line/gr_arc/gr_rect/gr_circle/gr_poly)
+        if c.tag in ("gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly"):
+            gside, gboxes = _extract_silk_gfx_boxes(
+                c, 0.0, 0.0, 0.0, is_fp=False, min_stroke_floor=min_gfx_stroke_mm
+            )
+            if gside and gboxes:
+                gr_gfx_counter += 1
+                gref = f"BOARD_GFX{gr_gfx_counter}"
+                for gb in gboxes:
+                    silk_gfx_keepouts[gside].append(ObstacleBox(gref, gside, gb, "silk_gfx"))
             continue
 
         # Board keepout zones (e.g., RF antenna keepouts, copper/silk keepout corridors)
@@ -281,6 +680,8 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                 xs = [float(xy.items[1]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
                 ys = [float(xy.items[2]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
                 if xs and ys:
+                    zone_counter += 1
+                    zref = f"zone{zone_counter}"
                     zbox = (min(xs), min(ys), max(xs), max(ys))
                     lay_c = _child(c, "layer")
                     lays_c = _child(c, "layers")
@@ -290,12 +691,14 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                     if lays_c:
                         zlayers |= {str(x) for x in lays_c.items[1:]}
                     if not zlayers or any(l.startswith("F.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
-                        zone_keepouts["F"].append(zbox)
+                        zone_keepouts["F"].append(ObstacleBox(zref, "F", zbox, "keepout"))
                     if not zlayers or any(l.startswith("B.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
-                        zone_keepouts["B"].append(zbox)
+                        zone_keepouts["B"].append(ObstacleBox(zref, "B", zbox, "keepout"))
             continue
 
         if c.tag in ("footprint", "module"):
+            fp_idx = fp_counter
+            fp_counter += 1
             fx, fy, fang = _at_of(c)
             flay_c = _child(c, "layer")
             fside = "B" if (flay_c and len(flay_c.items) >= 2 and str(flay_c.items[1]).startswith("B.")) else "F"
@@ -309,23 +712,43 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                     if len(ft.items) >= 3 and str(ft.items[1]) == "reference":
                         fp_ref = str(ft.items[2])
                         break
+            obs_ref = fp_ref.strip() or f"FP{fp_idx}"
 
             pxs: list[float] = []
             pys: list[float] = []
             fxs: list[float] = []
             fys: list[float] = []
+            elec_pad_count = 0
 
             for p in _children(c, "pad"):
+                ptype = str(p.items[2]).lower() if len(p.items) >= 3 else ""
                 plx, ply, pang = _at_of(p)
                 sz = _child(p, "size")
                 pw = float(sz.items[1]) if sz and len(sz.items) >= 2 else 0.5
                 ph = float(sz.items[2]) if sz and len(sz.items) >= 3 else pw
+
+                dr = _child(p, "drill")
+                dw = 0.0
+                dh = 0.0
+                if dr:
+                    d_nums = [v for v in (_try_float(x) for x in dr.items[1:]) if v is not None]
+                    if d_nums:
+                        dw = d_nums[0]
+                        dh = d_nums[1] if len(d_nums) >= 2 else dw
+
                 lay_c = _child(p, "layers")
                 layers = {str(x) for x in lay_c.items[1:]} if lay_c else set()
+                if ptype != "np_thru_hole" and (
+                    not layers or any(l.endswith(".Cu") or l == "*.Cu" or l.upper() == "F&B.CU" for l in layers)
+                ):
+                    elec_pad_count += 1
+
                 rx, ry = _rot_pt(plx, ply, fang)
                 wx, wy = fx + rx, fy + ry
                 tot_ang = (pang if pang else fang) % 180.0
-                ew, eh = (ph, pw) if (45.0 < tot_ang < 135.0) else (pw, ph)
+                base_w = max(pw, dw)
+                base_h = max(ph, dh)
+                ew, eh = (base_h, base_w) if (45.0 < tot_ang < 135.0) else (base_w, base_h)
                 pxs.extend([wx - ew / 2.0, wx + ew / 2.0])
                 pys.extend([wy - eh / 2.0, wy + eh / 2.0])
 
@@ -335,17 +758,47 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                     wx + ew / 2.0 + MASK_BUFFER_MM,
                     wy + eh / 2.0 + MASK_BUFFER_MM,
                 )
-                if "F.Mask" in layers or "*.Mask" in layers:
-                    mask_keepouts["F"].append(kbox)
-                if "B.Mask" in layers or "*.Mask" in layers:
-                    mask_keepouts["B"].append(kbox)
+                has_f_mask = ("F.Mask" in layers or "*.Mask" in layers)
+                has_b_mask = ("B.Mask" in layers or "*.Mask" in layers)
+                if has_f_mask:
+                    mask_keepouts["F"].append(ObstacleBox(obs_ref, "F", kbox, "mask"))
+                if has_b_mask:
+                    mask_keepouts["B"].append(ObstacleBox(obs_ref, "B", kbox, "mask"))
 
-            # Extract Fab / Courtyard body geometry as obstacle
-            for gtag in ("fp_line", "fp_rect", "fp_poly"):
+                if ptype in ("np_thru_hole", "thru_hole") or dw > 0.0:
+                    hole_keepouts["F"].append(ObstacleBox(obs_ref, "F", kbox, "hole"))
+                    hole_keepouts["B"].append(ObstacleBox(obs_ref, "B", kbox, "hole"))
+                elif not has_f_mask and not has_b_mask:
+                    # Pad with no explicit mask layer still blocks copper/pad region
+                    pad_side = "B" if any(l.startswith("B.") for l in layers) else fside
+                    mask_keepouts[pad_side].append(ObstacleBox(obs_ref, pad_side, kbox, "pad"))
+
+            # Extract Fab / Courtyard body geometry as obstacle AND SilkS graphic primitives as silk_gfx_keepouts
+            for gtag in ("fp_line", "fp_rect", "fp_poly", "fp_circle", "fp_arc"):
                 for gnode in _children(c, gtag):
                     gl = _child(gnode, "layer")
                     gl_s = str(gl.items[1]) if gl and len(gl.items) >= 2 else ""
-                    if gl_s.endswith((".Fab", ".CrtYd")):
+                    if gl_s in SILK_LAYERS:
+                        gside, gboxes = _extract_silk_gfx_boxes(
+                            gnode, fx, fy, fang, is_fp=True, min_stroke_floor=min_gfx_stroke_mm
+                        )
+                        if gside and gboxes:
+                            for gb in gboxes:
+                                silk_gfx_keepouts[gside].append(ObstacleBox(obs_ref, gside, gb, "silk_gfx"))
+                        continue
+                    if gtag == "fp_arc" or not gl_s.endswith((".Fab", ".CrtYd")):
+                        continue
+                    if gtag == "fp_circle":
+                        ct = _child(gnode, "center")
+                        en = _child(gnode, "end")
+                        if ct and en and len(ct.items) >= 3 and len(en.items) >= 3:
+                            cx0, cy0 = float(ct.items[1]), float(ct.items[2])
+                            ex0, ey0 = float(en.items[1]), float(en.items[2])
+                            rad = math.hypot(ex0 - cx0, ey0 - cy0)
+                            rcx, rcy = _rot_pt(cx0, cy0, fang)
+                            fxs.extend([fx + rcx - rad, fx + rcx + rad])
+                            fys.extend([fy + rcy - rad, fy + rcy + rad])
+                    else:
                         for ptag in ("start", "end"):
                             pt = _child(gnode, ptag)
                             if pt and len(pt.items) >= 3:
@@ -363,17 +816,37 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
             all_xs = pxs + fxs
             all_ys = pys + fys
             fp_bbox = (min(all_xs), min(all_ys), max(all_xs), max(all_ys)) if all_xs else (fx - 0.5, fy - 0.5, fx + 0.5, fy + 0.5)
-            if fxs and fys:
+            is_non_assembled = (elec_pad_count == 0) or (bool(fp_ref.strip()) and bool(NON_ASSEMBLED_REF_RE.match(fp_ref.strip())))
+            is_pol_or_ic = (not is_non_assembled) and (
+                (bool(fp_ref) and bool(POLARIZED_OR_IC_REF_RE.match(fp_ref))) or elec_pad_count >= 4
+            )
+
+            footprints[fside].append(
+                FootprintInfo(
+                    fp_idx=fp_idx,
+                    ref=obs_ref,
+                    side=fside,
+                    bbox=fp_bbox,
+                    elec_pad_count=elec_pad_count,
+                    is_polarized_or_ic=is_pol_or_ic,
+                    is_non_assembled=is_non_assembled,
+                )
+            )
+
+            # Exclude non-assembled mechanical footprints (NPTH mounting holes H1..H4, MH*, FID*) from opaque body_obstacles
+            # (their drill holes remain enforced in hole_keepouts!)
+            if fxs and fys and not is_non_assembled:
                 body_box = (min(fxs), min(fys), max(fxs), max(fys))
                 bw_b = body_box[2] - body_box[0]
                 bh_b = body_box[3] - body_box[1]
-                # Large housings (>= 6 mm on either axis: modules, USB-C, MicroSD, FPC) block even their OWN labels
+                # Large housings (>= 6 mm on either axis: modules, connectors, shields) block even their OWN labels
                 body_obstacles[fside].append(
                     BodyObstacle(
-                        ref=fp_ref,
+                        ref=obs_ref,
                         side=fside,
                         bbox=body_box,
                         blocks_own_label=(max(bw_b, bh_b) >= 6.0),
+                        fp_idx=fp_idx,
                     )
                 )
 
@@ -383,7 +856,7 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                         continue
                     lay = _child(tnode, "layer")
                     lstr = str(lay.items[1]) if lay and len(lay.items) >= 2 else ""
-                    if lstr not in ("F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"):
+                    if lstr not in SILK_LAYERS:
                         continue
                     side = "B" if lstr.startswith("B.") else "F"
                     key = str(tnode.items[1])
@@ -415,6 +888,9 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                             priority=_priority_of(val, is_ref, fp_ref),
                             is_ref=is_ref,
                             fp_bbox=fp_bbox,
+                            fp_idx=fp_idx,
+                            is_polarized_or_ic=is_pol_or_ic,
+                            is_non_assembled=is_non_assembled,
                         )
                     )
 
@@ -423,7 +899,7 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                 continue
             lay = _child(c, "layer")
             lstr = str(lay.items[1]) if lay and len(lay.items) >= 2 else ""
-            if lstr not in ("F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"):
+            if lstr not in SILK_LAYERS:
                 continue
             side = "B" if lstr.startswith("B.") else "F"
             val = str(c.items[1])
@@ -449,10 +925,21 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
                     priority=_priority_of(val, False, "BOARD"),
                     is_ref=False,
                     fp_bbox=(wx, wy, wx, wy),
+                    fp_idx=-1,
+                    is_polarized_or_ic=False,
                 )
             )
 
-    return outline, mask_keepouts, body_obstacles, zone_keepouts, silk_items
+    return BoardScene(
+        outline=outline,
+        mask_keepouts=mask_keepouts,
+        hole_keepouts=hole_keepouts,
+        body_obstacles=body_obstacles,
+        zone_keepouts=zone_keepouts,
+        silk_gfx_keepouts=silk_gfx_keepouts,
+        footprints=footprints,
+        silk_items=silk_items,
+    )
 
 
 def _compute_silk_coverage(
@@ -598,10 +1085,11 @@ def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tup
     if pcb_node is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
 
-    outline, mask_keepouts, body_obstacles, zone_keepouts, items = _extract_board_silk_and_keepouts(pcb_node)
-    if outline is None:
+    scene = _extract_board_scene(pcb_node)
+    if scene.outline is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
-    bx0, by0, bx1, by1 = outline
+    bx0, by0, bx1, by1 = scene.outline
+    items = scene.silk_items
 
     silk_coverage, cov_violations, cov_warnings = _compute_silk_coverage(
         pcb_node, assembly_drawing_only=assembly_drawing_only
@@ -678,8 +1166,9 @@ def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tup
                 }
             )
 
-        for kbox in mask_keepouts[it.side]:
-            if _rect_overlaps(tb, kbox):
+        hit_mask = False
+        for kobs in scene.mask_keepouts[it.side]:
+            if _rect_overlaps(tb, kobs.bbox):
                 violations.append(
                     {
                         "code": "SILK_ON_PAD_OR_MASK",
@@ -689,10 +1178,42 @@ def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tup
                         "detail": f"Silk text '{it.text}' overlaps solder-mask opening (+{MASK_BUFFER_MM} mm buffer).",
                     }
                 )
+                hit_mask = True
+                break
+        if not hit_mask:
+            for hobs in scene.hole_keepouts[it.side]:
+                if _rect_overlaps(tb, hobs.bbox):
+                    kind_desc = "routing via drill keepout" if hobs.kind == "via" else "through-hole / NPTH drill keepout"
+                    violations.append(
+                        {
+                            "code": "SILK_ON_PAD_OR_MASK",
+                            "text": it.text,
+                            "ref": it.fp_ref,
+                            "side": it.side,
+                            "blocker": f"{hobs.kind}:{hobs.ref}",
+                            "detail": f"Silk text '{it.text}' overlaps {kind_desc} (+{MASK_BUFFER_MM} mm buffer).",
+                        }
+                    )
+                    break
+
+        tb_gfx = _text_bbox_silk_gfx(it.wx, it.wy, it.text, it.fw, it.fh, it.stroke, it.world_angle)
+        for gobs in scene.silk_gfx_keepouts[it.side]:
+            if _rect_overlaps(tb_gfx, gobs.bbox):
+                violations.append(
+                    {
+                        "code": "SILK_OVER_SILK_GRAPHIC",
+                        "text": it.text,
+                        "ref": it.fp_ref,
+                        "occluded_by": gobs.ref,
+                        "side": it.side,
+                        "detail": f"Silk text '{it.text}' overlaps {it.side}.SilkS graphic primitive of {gobs.ref} (+{SILK_GFX_GAP_MM} mm clearance).",
+                    }
+                )
                 break
 
-        for obs in body_obstacles[it.side]:
-            if obs.ref == it.fp_ref and not obs.blocks_own_label:
+        for obs in scene.body_obstacles[it.side]:
+            is_own = (obs.fp_idx == it.fp_idx) if (obs.fp_idx >= 0 and it.fp_idx >= 0) else (obs.ref == it.fp_ref)
+            if is_own and not obs.blocks_own_label:
                 continue
             if _rect_overlaps(tb, obs.bbox):
                 violations.append(
@@ -707,8 +1228,8 @@ def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tup
                 )
                 break
 
-        for zbox in zone_keepouts[it.side]:
-            if _rect_overlaps(tb, zbox):
+        for zobs in scene.zone_keepouts[it.side]:
+            if _rect_overlaps(tb, zobs.bbox):
                 violations.append(
                     {
                         "code": "SILK_IN_KEEPOUT_ZONE",
@@ -732,6 +1253,8 @@ def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tup
                             "side": side,
                             "text_a": it_a.text,
                             "text_b": it_b.text,
+                            "ref_a": it_a.fp_ref,
+                            "ref_b": it_b.fp_ref,
                             "min_gap_mm": TEXT_GAP_MM,
                             "detail": f"Silk texts '{it_a.text}' and '{it_b.text}' violate {TEXT_GAP_MM:.2f} mm min spacing on {side}.SilkS.",
                         }
@@ -754,31 +1277,583 @@ def _snap(val: float) -> float:
     return round(round(val / GRID_MM) * GRID_MM, 2)
 
 
+def _check_font_face(font_face: str | None) -> dict[str, Any]:
+    fc_bin = shutil.which("fc-match")
+    if not font_face:
+        return {"requested": None, "resolved": None, "fc_match_available": bool(fc_bin), "using_kicad_vector_font": True}
+    resolved: str | None = None
+    if fc_bin:
+        try:
+            proc = subprocess.run(
+                [fc_bin, "--format=%{family}", font_face],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                resolved = proc.stdout.strip().splitlines()[0].strip()
+        except Exception:
+            resolved = None
+    return {
+        "requested": font_face,
+        "resolved": resolved,
+        "fc_match_available": bool(fc_bin),
+        "using_kicad_vector_font": False,
+    }
+
+
+def _build_font_replacement(
+    text: str,
+    item: SilkItem,
+    min_height_mm: float,
+    min_stroke_mm: float,
+    font_face: str | None,
+) -> tuple[int, int, str] | None:
+    new_fw = max(item.fw, min_height_mm)
+    new_fh = max(item.fh, min_height_mm)
+    new_th = max(item.stroke, min_stroke_mm)
+
+    eff = _child(item.node, "effects")
+    font = _child(eff, "font") if eff else None
+    cur_face_node = _child(font, "face") if font else None
+    cur_face = str(cur_face_node.items[1]) if (cur_face_node and len(cur_face_node.items) >= 2) else None
+
+    needs_size = (item.fw < min_height_mm - 1e-6) or (item.fh < min_height_mm - 1e-6)
+    needs_th = item.stroke < min_stroke_mm - 1e-6
+    needs_face = (font_face is not None) and (cur_face != font_face)
+
+    if not (needs_size or needs_th or needs_face):
+        return None
+
+    parts: list[str] = ["font"]
+    if font_face is not None:
+        safe_face = font_face.replace('"', '\\"')
+        parts.append(f'(face "{safe_face}")')
+    elif cur_face_node is not None:
+        parts.append(text[cur_face_node.start : cur_face_node.end])
+
+    parts.append(f"(size {_fmt_mm(new_fh)} {_fmt_mm(new_fw)})")
+    parts.append(f"(thickness {_fmt_mm(new_th)})")
+
+    if font is not None:
+        for ch in font.items[1:]:
+            if isinstance(ch, SNode):
+                if ch.tag not in ("size", "thickness", "face"):
+                    parts.append(text[ch.start : ch.end])
+            elif isinstance(ch, str) and ch.strip():
+                parts.append(ch)
+
+    font_str = "(" + " ".join(parts) + ")"
+    if font is not None:
+        return (font.start, font.end, font_str)
+    if eff is not None:
+        return (eff.end - 1, eff.end - 1, " " + font_str)
+    return (item.node.end - 1, item.node.end - 1, f" (effects {font_str})")
+
+
+def _is_pin1_silk_marker(gnode: SNode) -> bool:
+    fill_node = _child(gnode, "fill")
+    is_filled = fill_node is not None and len(fill_node.items) >= 2 and str(fill_node.items[1]).lower() in ("solid", "yes")
+    if gnode.tag == "fp_circle":
+        if is_filled:
+            return True
+        ct = _child(gnode, "center")
+        en = _child(gnode, "end")
+        if ct and en and len(ct.items) >= 3 and len(en.items) >= 3:
+            rad = math.hypot(float(en.items[1]) - float(ct.items[1]), float(en.items[2]) - float(ct.items[2]))
+            if rad <= 0.65:
+                return True
+    if gnode.tag == "fp_poly" and is_filled:
+        return True
+    return False
+
+
+def _collect_graphic_stroke_fixes(
+    pcb_node: SNode,
+    min_stroke_mm: float,
+) -> tuple[list[tuple[int, int, str]], int, int]:
+    replacements: list[tuple[int, int, str]] = []
+    widened_count = 0
+    pin1_preserved = 0
+    gfx_tags = ("fp_line", "fp_arc", "fp_rect", "fp_circle", "fp_poly")
+    gr_tags = ("gr_line", "gr_arc", "gr_rect", "gr_circle", "gr_poly")
+
+    def _inspect_gfx(gnode: SNode, check_pin1: bool) -> None:
+        nonlocal widened_count, pin1_preserved
+        gl = _child(gnode, "layer")
+        gl_s = str(gl.items[1]) if gl and len(gl.items) >= 2 else ""
+        if gl_s not in SILK_LAYERS:
+            return
+        fill_node = _child(gnode, "fill")
+        is_filled = fill_node is not None and len(fill_node.items) >= 2 and str(fill_node.items[1]).lower() in ("solid", "yes")
+        if check_pin1 and _is_pin1_silk_marker(gnode):
+            pin1_preserved += 1
+        stroke_node = _child(gnode, "stroke")
+        width_node = _child(stroke_node, "width") if stroke_node else _child(gnode, "width")
+        if width_node is None or len(width_node.items) < 2:
+            return
+        cur_w = _try_float(width_node.items[1])
+        if cur_w is None:
+            return
+        # Filled Pin-1 dots/triangles legitimately use width 0 — preserve them completely untouched!
+        if is_filled and cur_w <= 1e-6:
+            return
+        if cur_w < min_stroke_mm - 1e-6:
+            replacements.append((width_node.start, width_node.end, f"(width {_fmt_mm(min_stroke_mm)})"))
+            widened_count += 1
+
+    for c in pcb_node.items[1:]:
+        if not isinstance(c, SNode):
+            continue
+        if c.tag in ("footprint", "module"):
+            for gtag in gfx_tags:
+                for gnode in _children(c, gtag):
+                    _inspect_gfx(gnode, check_pin1=True)
+        elif c.tag in gr_tags:
+            _inspect_gfx(c, check_pin1=False)
+
+    return replacements, widened_count, pin1_preserved
+
+
+def _apply_replacements(text: str, replacements: list[tuple[int, int, str]]) -> str:
+    if not replacements:
+        return text
+    ordered = sorted(replacements, key=lambda r: (r[0], r[1]), reverse=True)
+    # Guard against accidental span overlaps
+    prev_start = len(text) + 1
+    out = text
+    for s, e, rep in ordered:
+        if e > prev_start:
+            raise ValueError(f"Overlapping S-expression edit spans detected: ({s}, {e}) vs next start {prev_start}")
+        out = out[:s] + rep + out[e:]
+        prev_start = s
+    return out
+
+
+def _compass_points(
+    fp_bbox: tuple[float, float, float, float],
+    tw: float,
+    th_box: float,
+    ring: float,
+) -> list[tuple[float, float]]:
+    fbx0, fby0, fbx1, fby1 = fp_bbox
+    fcx = 0.5 * (fbx0 + fbx1)
+    fcy = 0.5 * (fby0 + fby1)
+    bw = fbx1 - fbx0
+    bh = fby1 - fby0
+    dr = ring * 0.7071067811865476
+    pts: list[tuple[float, float]] = [
+        (fcx, fby0 - th_box - ring),               # N
+        (fcx, fby1 + th_box + ring),               # S
+        (fbx1 + tw + ring, fcy),                   # E
+        (fbx0 - tw - ring, fcy),                   # W
+        (fbx1 + tw + dr, fby0 - th_box - dr),      # NE
+        (fbx0 - tw - dr, fby0 - th_box - dr),      # NW
+        (fbx1 + tw + dr, fby1 + th_box + dr),      # SE
+        (fbx0 - tw - dr, fby1 + th_box + dr),      # SW
+    ]
+    # For wider/taller footprints (connectors, MOSFETs, inductors), also sample quarter-points along
+    # the long edges so a single routing via at the edge midpoint doesn't block the entire side.
+    if bw >= 3.5:
+        off_x = 0.30 * bw
+        pts.extend([
+            (fcx - off_x, fby0 - th_box - ring),
+            (fcx + off_x, fby0 - th_box - ring),
+            (fcx - off_x, fby1 + th_box + ring),
+            (fcx + off_x, fby1 + th_box + ring),
+        ])
+    if bh >= 3.5:
+        off_y = 0.30 * bh
+        pts.extend([
+            (fbx1 + tw + ring, fcy - off_y),
+            (fbx1 + tw + ring, fcy + off_y),
+            (fbx0 - tw - ring, fcy - off_y),
+            (fbx0 - tw - ring, fcy + off_y),
+        ])
+    return pts
+
+
+def _retire_to_fab_replacement(item: SilkItem) -> tuple[int, int, str] | None:
+    lay = _child(item.node, "layer")
+    if lay is None:
+        return None
+    target_layer = "B.Fab" if item.side == "B" else "F.Fab"
+    return (lay.start, lay.end, f'(layer "{target_layer}")')
+
+
+def _carbon_ambiguity_cost(
+    cx: float,
+    cy: float,
+    ang: float,
+    item: SilkItem,
+    footprints_same_side: list[FootprintInfo],
+) -> tuple[float, float]:
+    """Carbon's Neighbor-Ambiguity Cost:
+        J(p) = d_own(p) + 3.0 * max(0, d_own(p) - 0.75 * d_nearest_other(p)) + 0.15 * I[rotated]
+    Returns (total_cost, ambiguity_excess).
+    """
+    d_own = _point_to_rect_dist(cx, cy, item.fp_bbox)
+    d_other = float("inf")
+    for fp in footprints_same_side:
+        if fp.is_non_assembled:
+            continue
+        if item.fp_idx >= 0 and fp.fp_idx == item.fp_idx:
+            continue
+        if item.fp_idx < 0 and fp.ref == item.fp_ref:
+            continue
+        d = _point_to_rect_dist(cx, cy, fp.bbox)
+        if d < d_other:
+            d_other = d
+    ambig_excess = 0.0 if math.isinf(d_other) else max(0.0, d_own - AMBIGUITY_OTHER_FACTOR * d_other)
+    rot_pen = ROTATION_PENALTY if round(ang % 180.0, 1) == 90.0 else 0.0
+    return d_own + AMBIGUITY_WEIGHT * ambig_excess + rot_pen, ambig_excess
+
+
+def _solve_cpsat(
+    movable: list[SilkItem],
+    candidates: list[list[Candidate]],
+    orig_boxes: list[tuple[float, float, float, float]],
+    orig_static_valid: list[bool],
+    timeout_s: float = 15.0,
+) -> tuple[list[Candidate | None], bool, str]:
+    assert cp_model is not None
+    n = len(movable)
+    if n == 0:
+        return [], True, "OPTIMAL"
+
+    model = cp_model.CpModel()
+    x_vars: list[list[Any]] = []
+    u_vars: list[Any] = []
+    max_cand_cost = 1000
+
+    for i in range(n):
+        u_i = model.NewBoolVar(f"u_{i}")
+        u_vars.append(u_i)
+        xi_list: list[Any] = []
+        for k, cand in enumerate(candidates[i]):
+            xi_list.append(model.NewBoolVar(f"x_{i}_{k}"))
+            ic = max(1, int(round(cand.cost * COST_SCALE)))
+            if ic > max_cand_cost:
+                max_cand_cost = ic
+        x_vars.append(xi_list)
+        if xi_list:
+            model.Add(sum(xi_list) + u_i == 1)
+        else:
+            model.Add(u_i == 1)
+
+    # Compute candidate bounding-box envelopes for fast spatial pruning of pairwise edges
+    envelopes: list[tuple[float, float, float, float] | None] = []
+    for i in range(n):
+        if not candidates[i]:
+            envelopes.append(None)
+        else:
+            envelopes.append(
+                (
+                    min(c.bbox[0] for c in candidates[i]),
+                    min(c.bbox[1] for c in candidates[i]),
+                    max(c.bbox[2] for c in candidates[i]),
+                    max(c.bbox[3] for c in candidates[i]),
+                )
+            )
+
+    # Pairwise candidate-overlap conflict edges (same side)
+    for i in range(n):
+        ei = envelopes[i]
+        if ei is None:
+            continue
+        side_i = movable[i].side
+        for j in range(i + 1, n):
+            if movable[j].side != side_i:
+                continue
+            ej = envelopes[j]
+            if ej is None or not _rect_overlaps(ei, ej, pad=TEXT_GAP_MM):
+                continue
+            ci_list = candidates[i]
+            cj_list = candidates[j]
+            for k, ck in enumerate(ci_list):
+                for l, cl in enumerate(cj_list):
+                    if _rect_overlaps(ck.bbox, cl.bbox, pad=TEXT_GAP_MM):
+                        model.Add(x_vars[i][k] + x_vars[j][l] <= 1)
+
+    # Prevent any placed label j from colliding with untouched original bbox of unplaced item i,
+    # ONLY when item i has candidates AND (item i is gr_text OR (orig bbox is statically valid AND item i is assembled)).
+    # Skipping zero-candidate / statically-violating / non-assembled items eliminates pairwise mutual poisoning
+    # while still protecting any unmoved gr_text from RefDes overlap!
+    for i in range(n):
+        if movable[i].kind != "gr_text":
+            if not candidates[i] or not orig_static_valid[i] or movable[i].is_non_assembled:
+                continue
+        side_i = movable[i].side
+        obox_i = orig_boxes[i]
+        for j in range(n):
+            if i == j or movable[j].side != side_i:
+                continue
+            ej = envelopes[j]
+            if ej is None or not _rect_overlaps(obox_i, ej, pad=TEXT_GAP_MM):
+                continue
+            for l, cl in enumerate(candidates[j]):
+                if _rect_overlaps(obox_i, cl.bbox, pad=TEXT_GAP_MM):
+                    model.Add(u_vars[i] + x_vars[j][l] <= 1)
+
+    # Strict lexicographic weight: maximizing placed assembled RefDes dominates all cost & priority tie-breaks;
+    # polarized/IC/MOSFET/connector RefDes strictly outrank passive RefDes on 1-for-1 ties;
+    # non-assembled mechanical RefDes (H1..H4, MH*, FID*) and nudged gr_text receive a soft weight so they never displace assembled parts.
+    non_asm_pen = max(20_000, max_cand_cost + 10_000)
+    m_base = max(1_000_000, (n + 1) * (non_asm_pen + 100_000))
+    obj_terms: list[Any] = []
+    for i in range(n):
+        if movable[i].is_non_assembled or movable[i].kind == "gr_text":
+            obj_terms.append(non_asm_pen * u_vars[i])
+        else:
+            pol_bonus = 50_000 if movable[i].is_polarized_or_ic else 0
+            prio_bonus = (4 - min(3, movable[i].priority)) * 10_000 + pol_bonus
+            obj_terms.append((m_base + prio_bonus) * u_vars[i])
+        for k, cand in enumerate(candidates[i]):
+            ic = max(1, int(round(cand.cost * COST_SCALE)))
+            obj_terms.append(ic * x_vars[i][k])
+    model.Minimize(sum(obj_terms))
+
+    solver = cp_model.CpSolver()
+    solver.parameters.num_search_workers = 1
+    solver.parameters.random_seed = 42
+    solver.parameters.max_time_in_seconds = max(1.0, float(timeout_s))
+    status = solver.Solve(model)
+    status_name = solver.StatusName(status)
+
+    chosen: list[Candidate | None] = [None] * n
+    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        for i in range(n):
+            for k, xv in enumerate(x_vars[i]):
+                if solver.Value(xv) == 1:
+                    chosen[i] = candidates[i][k]
+                    break
+    return chosen, (status == cp_model.OPTIMAL), status_name
+
+
+def _solve_greedy(
+    movable: list[SilkItem],
+    candidates: list[list[Candidate]],
+    orig_boxes: list[tuple[float, float, float, float]],
+    orig_static_valid: list[bool],
+) -> tuple[list[Candidate | None], bool, str]:
+    n = len(movable)
+    order = sorted(
+        range(n),
+        key=lambda i: (1 if movable[i].is_non_assembled else 0, movable[i].priority, movable[i].side, movable[i].fp_ref, movable[i].text),
+    )
+    chosen: list[Candidate | None] = [None] * n
+    placed_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
+
+    for i in order:
+        side = movable[i].side
+        ranked = sorted(candidates[i], key=lambda c: (c.cost, c.ring, c.ang, c.cx, c.cy))
+        pick: Candidate | None = None
+        for cand in ranked:
+            if not any(_rect_overlaps(cand.bbox, pb, pad=TEXT_GAP_MM) for pb in placed_boxes[side]):
+                pick = cand
+                break
+        if pick is not None:
+            chosen[i] = pick
+            placed_boxes[side].append(pick.bbox)
+        elif candidates[i] and orig_static_valid[i] and not movable[i].is_non_assembled:
+            placed_boxes[side].append(orig_boxes[i])
+
+    # Greedy only proves optimality if every unplaced assembled item had zero statically-valid candidates
+    proven = all(
+        (chosen[i] is not None) or movable[i].is_non_assembled or (len(candidates[i]) == 0)
+        for i in range(n)
+    )
+    return chosen, proven, "GREEDY"
+
+
 def place_silkscreen(
     pcb_path: Path,
     out_path: Path,
     assembly_drawing_only: bool = False,
+    *,
+    normalize_font: bool = False,
+    min_height_mm: float = DEFAULT_NORM_HEIGHT_MM,
+    min_stroke_mm: float = DEFAULT_NORM_STROKE_MM,
+    font_face: str | None = None,
+    fix_graphic_stroke: bool = False,
+    solver: str = "cpsat",
+    commit_feasible: bool = False,
+    allow_proven_partial: bool = False,
+    timeout_s: float = 15.0,
 ) -> tuple[int, dict[str, Any]]:
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
-    text = pcb_path.read_text(encoding="utf-8", errors="replace")
+
+    before_bytes = pcb_path.read_bytes()
+    before_sha256 = hashlib.sha256(before_bytes).hexdigest()
+    text = before_bytes.decode("utf-8", errors="replace")
     roots = parse_sexpr_spans(text)
     pcb_node = next((r for r in roots if r.tag == "kicad_pcb"), None)
     if pcb_node is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
 
-    outline, mask_keepouts, body_obstacles, zone_keepouts, items = _extract_board_silk_and_keepouts(pcb_node)
-    if outline is None:
+    scene = _extract_board_scene(pcb_node, min_gfx_stroke_mm=(min_stroke_mm if fix_graphic_stroke else 0.0))
+    if scene.outline is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
-    bx0, by0, bx1, by1 = outline
+    bx0, by0, bx1, by1 = scene.outline
+    items = scene.silk_items
 
-    ordered = sorted(items, key=lambda x: (x.priority, x.side, x.fp_ref, x.text))
-    placed_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
-    replacements: list[tuple[int, int, str]] = []
-    moved = 0
-    unplaceable: list[dict[str, Any]] = []
+    font_face_info = _check_font_face(font_face)
 
-    def is_valid(it: SilkItem, box: tuple[float, float, float, float]) -> bool:
+    # Effective per-item font metrics (reflecting --normalize-font when requested)
+    def _eff_metrics(it: SilkItem) -> tuple[float, float, float]:
+        if normalize_font:
+            return max(it.fw, min_height_mm), max(it.fh, min_height_mm), max(it.stroke, min_stroke_mm)
+        return max(it.fw, MIN_FONT_HEIGHT_MM), max(it.fh, MIN_FONT_HEIGHT_MM), max(it.stroke, MIN_FONT_STROKE_MM)
+
+    def _has_non_text_static_hit(it: SilkItem, box: tuple[float, float, float, float], gfx_box: tuple[float, float, float, float]) -> bool:
+        if (
+            box[0] < bx0 + EDGE_INSET_MM
+            or box[2] > bx1 - EDGE_INSET_MM
+            or box[1] < by0 + EDGE_INSET_MM
+            or box[3] > by1 - EDGE_INSET_MM
+        ):
+            return True
+        if any(_rect_overlaps(box, kb.bbox) for kb in scene.mask_keepouts[it.side]):
+            return True
+        if any(_rect_overlaps(box, hb.bbox) for hb in scene.hole_keepouts[it.side]):
+            return True
+        if any(_rect_overlaps(gfx_box, gobs.bbox) for gobs in scene.silk_gfx_keepouts[it.side]):
+            return True
+        for obs in scene.body_obstacles[it.side]:
+            is_own = (obs.fp_idx == it.fp_idx) if (obs.fp_idx >= 0 and it.fp_idx >= 0) else (obs.ref == it.fp_ref)
+            if is_own and not obs.blocks_own_label:
+                continue
+            if _rect_overlaps(box, obs.bbox):
+                return True
+        if any(_rect_overlaps(box, zobs.bbox) for zobs in scene.zone_keepouts[it.side]):
+            return True
+        return False
+
+    def _nudge_grid_offsets(max_rad: float, step: float, *, include_fine_rays: bool = False) -> list[tuple[float, float, float]]:
+        lim = int(math.ceil(max_rad / step))
+        offs: list[tuple[float, float, float]] = []
+        seen_off: set[tuple[float, float]] = set()
+        if include_fine_rays:
+            ray_dirs = (
+                (0.0, -1.0), (0.0, 1.0), (1.0, 0.0), (-1.0, 0.0),
+                (0.70710678, -0.70710678), (-0.70710678, -0.70710678),
+                (0.70710678, 0.70710678), (-0.70710678, 0.70710678),
+            )
+            for rad in (0.4, 0.8, 1.2, 1.6, 2.2, 3.0):
+                for rdx, rdy in ray_dirs:
+                    dx, dy = round(rdx * rad, 2), round(rdy * rad, 2)
+                    if (dx, dy) not in seen_off:
+                        seen_off.add((dx, dy))
+                        offs.append((math.hypot(dx, dy), dx, dy))
+        for ix in range(-lim, lim + 1):
+            dx = round(ix * step, 2)
+            for iy in range(-lim, lim + 1):
+                dy = round(iy * step, 2)
+                rad = math.hypot(dx, dy)
+                if 0.25 <= rad <= max_rad + 1e-6 and (dx, dy) not in seen_off:
+                    seen_off.add((dx, dy))
+                    offs.append((rad, dx, dy))
+        offs.sort()
+        return offs
+
+    gr_nudge_offsets = _nudge_grid_offsets(max_rad=6.0, step=0.5, include_fine_rays=True)
+    legend_nudge_offsets = _nudge_grid_offsets(max_rad=6.5, step=0.5, include_fine_rays=True)
+
+    fixed_items: list[SilkItem] = []
+    movable: list[SilkItem] = []
+    all_gr_texts: set[str] = set()
+    for it in items:
+        if it.kind == "gr_text":
+            all_gr_texts.add(it.text)
+            if it.at_node is not None:
+                fw0, fh0, th0 = _eff_metrics(it)
+                b0 = _text_bbox(it.wx, it.wy, it.text, fw0, fh0, th0, it.world_angle)
+                gb0 = _text_bbox_silk_gfx(it.wx, it.wy, it.text, fw0, fh0, th0, it.world_angle)
+                # Only promote a colliding gr_text into movable if a legal local nudge actually exists;
+                # immovable colliding gr_text stays in fixed_items so no RefDes ever lands on top of it!
+                if _has_non_text_static_hit(it, b0, gb0):
+                    norm_a0 = round(it.world_angle % 360.0, 1)
+                    gr_a0 = norm_a0 if norm_a0 in (0.0, 90.0) else (90.0 if 45.0 < (it.world_angle % 180.0) < 135.0 else 0.0)
+                    has_nudge = False
+                    for _, dx, dy in gr_nudge_offsets:
+                        sx, sy = _snap(it.wx + dx), _snap(it.wy + dy)
+                        nb = _text_bbox(sx, sy, it.text, fw0, fh0, th0, gr_a0)
+                        ngb = _text_bbox_silk_gfx(sx, sy, it.text, fw0, fh0, th0, gr_a0)
+                        if not _has_non_text_static_hit(it, nb, ngb):
+                            has_nudge = True
+                            break
+                    if has_nudge:
+                        movable.append(it)
+                        continue
+            fixed_items.append(it)
+        elif it.at_node is None:
+            fixed_items.append(it)
+        else:
+            movable.append(it)
+    movable.sort(
+        key=lambda x: (
+            2 if x.kind == "gr_text" else (1 if x.is_non_assembled else 0),
+            x.priority,
+            x.side,
+            x.fp_ref,
+            x.text,
+            x.fp_idx,
+        )
+    )
+
+    fixed_gr_texts: set[str] = all_gr_texts
+    fixed_text_boxes: dict[str, list[tuple[str, tuple[float, float, float, float]]]] = {"F": [], "B": []}
+    for fit in fixed_items:
+        ffw, ffh, fth = _eff_metrics(fit)
+        fbox = _text_bbox(fit.wx, fit.wy, fit.text, ffw, ffh, fth, fit.world_angle)
+        fixed_text_boxes[fit.side].append((fit.fp_ref or fit.text, fbox))
+
+    def _static_blockers(
+        it: SilkItem,
+        box: tuple[float, float, float, float],
+        gfx_box: tuple[float, float, float, float] | None = None,
+    ) -> list[str]:
+        gb = gfx_box if gfx_box is not None else box
+        blockers: list[str] = []
+        if (
+            box[0] < bx0 + EDGE_INSET_MM
+            or box[2] > bx1 - EDGE_INSET_MM
+            or box[1] < by0 + EDGE_INSET_MM
+            or box[3] > by1 - EDGE_INSET_MM
+        ):
+            blockers.append("edge:Edge.Cuts")
+        for kb in scene.mask_keepouts[it.side]:
+            if _rect_overlaps(box, kb.bbox):
+                blockers.append(f"{kb.kind}:{kb.ref}")
+        for hb in scene.hole_keepouts[it.side]:
+            if _rect_overlaps(box, hb.bbox):
+                blockers.append(f"{hb.kind}:{hb.ref}")
+        for gobs in scene.silk_gfx_keepouts[it.side]:
+            if _rect_overlaps(gb, gobs.bbox):
+                blockers.append(f"silk_gfx:{gobs.ref}")
+        for obs in scene.body_obstacles[it.side]:
+            is_own = (obs.fp_idx == it.fp_idx) if (obs.fp_idx >= 0 and it.fp_idx >= 0) else (obs.ref == it.fp_ref)
+            if is_own and not obs.blocks_own_label:
+                continue
+            if _rect_overlaps(box, obs.bbox):
+                blockers.append(f"body:{obs.ref}")
+        for zobs in scene.zone_keepouts[it.side]:
+            if _rect_overlaps(box, zobs.bbox):
+                blockers.append(f"keepout:{zobs.ref}")
+        for fref, fbox in fixed_text_boxes[it.side]:
+            if _rect_overlaps(box, fbox, pad=TEXT_GAP_MM):
+                blockers.append(f"silk:{fref}")
+        return blockers
+
+    def _is_valid_static(
+        it: SilkItem,
+        box: tuple[float, float, float, float],
+        gfx_box: tuple[float, float, float, float] | None = None,
+    ) -> bool:
+        gb = gfx_box if gfx_box is not None else box
         if (
             box[0] < bx0 + EDGE_INSET_MM
             or box[2] > bx1 - EDGE_INSET_MM
@@ -786,127 +1861,537 @@ def place_silkscreen(
             or box[3] > by1 - EDGE_INSET_MM
         ):
             return False
-        for kb in mask_keepouts[it.side]:
-            if _rect_overlaps(box, kb):
+        for kb in scene.mask_keepouts[it.side]:
+            if _rect_overlaps(box, kb.bbox):
                 return False
-        for obs in body_obstacles[it.side]:
-            if obs.ref == it.fp_ref and not obs.blocks_own_label:
+        for hb in scene.hole_keepouts[it.side]:
+            if _rect_overlaps(box, hb.bbox):
+                return False
+        for gobs in scene.silk_gfx_keepouts[it.side]:
+            if _rect_overlaps(gb, gobs.bbox):
+                return False
+        for obs in scene.body_obstacles[it.side]:
+            is_own = (obs.fp_idx == it.fp_idx) if (obs.fp_idx >= 0 and it.fp_idx >= 0) else (obs.ref == it.fp_ref)
+            if is_own and not obs.blocks_own_label:
                 continue
             if _rect_overlaps(box, obs.bbox):
                 return False
-        for zbox in zone_keepouts[it.side]:
-            if _rect_overlaps(box, zbox):
+        for zobs in scene.zone_keepouts[it.side]:
+            if _rect_overlaps(box, zobs.bbox):
                 return False
-        for pb in placed_boxes[it.side]:
-            if _rect_overlaps(box, pb, pad=TEXT_GAP_MM):
+        for _, fbox in fixed_text_boxes[it.side]:
+            if _rect_overlaps(box, fbox, pad=TEXT_GAP_MM):
                 return False
         return True
 
-    for it in ordered:
-        fw = max(it.fw, MIN_FONT_HEIGHT_MM)
-        fh = max(it.fh, MIN_FONT_HEIGHT_MM)
-        th = max(it.stroke, MIN_FONT_STROKE_MM)
+    # Generate multi-ring × 8-direction × {0°, 90°} candidates for each movable item
+    all_candidates: list[list[Candidate]] = []
+    orig_boxes: list[tuple[float, float, float, float]] = []
+    orig_static_valid: list[bool] = []
+    for it in movable:
+        fw, fh, th = _eff_metrics(it)
+        norm_orig_ang = round(it.world_angle % 360.0, 1)
+        orig_box = _text_bbox(it.wx, it.wy, it.text, fw, fh, th, it.world_angle)
+        orig_gfx_box = _text_bbox_silk_gfx(it.wx, it.wy, it.text, fw, fh, th, it.world_angle)
+        orig_boxes.append(orig_box)
+        is_orig_valid = _is_valid_static(it, orig_box, orig_gfx_box)
+        orig_static_valid.append(is_orig_valid)
 
-        cur_ang = 0.0 if round(it.world_angle % 360.0, 1) not in (0.0, 90.0) else round(it.world_angle % 360.0, 1)
-        cur_box = _text_bbox(it.wx, it.wy, it.text, fw, fh, th, cur_ang)
+        cands: list[Candidate] = []
+        seen: set[tuple[float, float, float]] = set()
+        fps_side = scene.footprints[it.side]
+
         if it.kind == "gr_text":
-            placed_boxes[it.side].append(cur_box)
-            continue
-
-        if is_valid(it, cur_box) and round(it.world_angle % 360.0, 1) in (0.0, 90.0):
-            placed_boxes[it.side].append(cur_box)
-            continue
-
-        fbx0, fby0, fbx1, fby1 = it.fp_bbox
-        fcx = 0.5 * (fbx0 + fbx1)
-        fcy = 0.5 * (fby0 + fby1)
-
-        found: tuple[float, float, float, tuple[float, float, float, float]] | None = None
-        for ring in [0.4, 0.8, 1.2, 1.8, 2.5, 3.5, 5.0, 7.0, 9.5]:
-            if found is not None:
-                break
-            for ang in (0.0, 90.0):
-                if found is not None:
+            # Local 2D grid nudge around original position (preserving orientation) to slide colliding board text off vias/pads
+            gr_ang = norm_orig_ang if norm_orig_ang in (0.0, 90.0) else (90.0 if 45.0 < (it.world_angle % 180.0) < 135.0 else 0.0)
+            for rad, dx, dy in gr_nudge_offsets:
+                sx, sy = _snap(it.wx + dx), _snap(it.wy + dy)
+                key = (sx, sy, gr_ang)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cbox = _text_bbox(sx, sy, it.text, fw, fh, th, gr_ang)
+                cgbox = _text_bbox_silk_gfx(sx, sy, it.text, fw, fh, th, gr_ang)
+                if not _is_valid_static(it, cbox, cgbox):
+                    continue
+                cands.append(Candidate(sx, sy, gr_ang, cbox, cost=max(0.01, rad), ring=round(rad, 2), is_original=False))
+                if len(cands) >= 48:
                     break
+            all_candidates.append(cands)
+            continue
+
+        # Include current position as a candidate if it is already readable (0°/90°) and statically valid
+        if norm_orig_ang in (0.0, 90.0) and is_orig_valid:
+            cost0, ambig0 = _carbon_ambiguity_cost(it.wx, it.wy, norm_orig_ang, it, fps_side)
+            # Tiny stickiness preference only when unambiguous so already-clean labels stay stable
+            adj_cost = max(0.001, cost0 - (0.005 if ambig0 <= 1e-6 else 0.0))
+            key0 = (round(it.wx, 2), round(it.wy, 2), norm_orig_ang)
+            seen.add(key0)
+            cands.append(Candidate(it.wx, it.wy, norm_orig_ang, orig_box, adj_cost, ring=0.0, is_original=True))
+
+        for ring in CANDIDATE_RINGS_MM:
+            for ang in (0.0, 90.0):
                 tb0 = _text_bbox(0.0, 0.0, it.text, fw, fh, th, ang)
                 tw = 0.5 * (tb0[2] - tb0[0])
                 th_box = 0.5 * (tb0[3] - tb0[1])
-                candidates = [
-                    (fcx, fby0 - th_box - ring),
-                    (fcx, fby1 + th_box + ring),
-                    (fbx1 + tw + ring, fcy),
-                    (fbx0 - tw - ring, fcy),
-                    (fbx1 + tw + ring, fby0 - th_box - ring),
-                    (fbx0 - tw - ring, fby0 - th_box - ring),
-                    (fbx1 + tw + ring, fby1 + th_box + ring),
-                    (fbx0 - tw - ring, fby1 + th_box + ring),
-                ]
-                for cx, cy in candidates:
+                for cx, cy in _compass_points(it.fp_bbox, tw, th_box, ring):
                     sx, sy = _snap(cx), _snap(cy)
-                    cand_box = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
-                    if is_valid(it, cand_box):
-                        found = (sx, sy, ang, cand_box)
-                        break
+                    key = (sx, sy, ang)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cbox = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
+                    cgbox = _text_bbox_silk_gfx(sx, sy, it.text, fw, fh, th, ang)
+                    if not _is_valid_static(it, cbox, cgbox):
+                        continue
+                    cost, _ = _carbon_ambiguity_cost(sx, sy, ang, it, fps_side)
+                    cands.append(Candidate(sx, sy, ang, cbox, cost, ring=ring, is_original=False))
 
-        if found is None:
-            unplaceable.append({"ref": it.fp_ref, "text": it.text, "side": it.side})
-            placed_boxes[it.side].append(cur_box)
+        # External-legend local nudge & extended-perimeter fallback:
+        # When a RefDes was already positioned outside its own dense cluster (> 0.5 mm from fp_bbox)
+        # and is clipped by a routing via/body at its original location, search extended perimeter rings
+        # (<= 5.5 mm) and a compact 2D local grid around (wx, wy) if primary rings yielded < 3 legal slots.
+        if (not is_orig_valid) and len(cands) < 3 and _point_to_rect_dist(it.wx, it.wy, it.fp_bbox) > 0.5:
+            extra_cands: list[Candidate] = []
+            pref_angs = (norm_orig_ang, 90.0 if norm_orig_ang == 0.0 else 0.0) if norm_orig_ang in (0.0, 90.0) else (0.0, 90.0)
+            for ring in (1.8, 2.5, 3.5, 4.5, 5.5):
+                for ang in pref_angs:
+                    tb0 = _text_bbox(0.0, 0.0, it.text, fw, fh, th, ang)
+                    tw = 0.5 * (tb0[2] - tb0[0])
+                    th_box = 0.5 * (tb0[3] - tb0[1])
+                    for cx, cy in _compass_points(it.fp_bbox, tw, th_box, ring):
+                        sx, sy = _snap(cx), _snap(cy)
+                        key = (sx, sy, ang)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        cbox = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
+                        cgbox = _text_bbox_silk_gfx(sx, sy, it.text, fw, fh, th, ang)
+                        if not _is_valid_static(it, cbox, cgbox):
+                            continue
+                        cost, _ = _carbon_ambiguity_cost(sx, sy, ang, it, fps_side)
+                        extra_cands.append(Candidate(sx, sy, ang, cbox, cost + 2.0 + 0.5 * ring, ring=ring, is_original=False))
+            for rad, dx, dy in legend_nudge_offsets:
+                sx, sy = _snap(it.wx + dx), _snap(it.wy + dy)
+                for ang in pref_angs:
+                    key = (sx, sy, ang)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cbox = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
+                    cgbox = _text_bbox_silk_gfx(sx, sy, it.text, fw, fh, th, ang)
+                    if not _is_valid_static(it, cbox, cgbox):
+                        continue
+                    cost, _ = _carbon_ambiguity_cost(sx, sy, ang, it, fps_side)
+                    extra_cands.append(Candidate(sx, sy, ang, cbox, cost + 2.0 + 0.6 * rad, ring=round(rad, 2), is_original=False))
+                if len(extra_cands) >= 48:
+                    break
+            extra_cands.sort(key=lambda c: (c.cost, c.ring, c.ang, c.cx, c.cy))
+            cands.extend(extra_cands[:24])
+
+        all_candidates.append(cands)
+
+    # Solve global assignment
+    solver_used = solver
+    solver_fallback: str | None = None
+    if solver == "cpsat" and _HAS_ORTOOLS:
+        chosen, solver_proven_optimal, solver_status = _solve_cpsat(
+            movable, all_candidates, orig_boxes, orig_static_valid, timeout_s=timeout_s
+        )
+    else:
+        if solver == "cpsat" and not _HAS_ORTOOLS:
+            solver_used = "greedy"
+            solver_fallback = "ortools not available; fell back to greedy solver"
+        chosen, solver_proven_optimal, solver_status = _solve_greedy(
+            movable, all_candidates, orig_boxes, orig_static_valid
+        )
+
+    # Collect span replacements for positions, fonts, and silkscreen graphics
+    replacements: list[tuple[int, int, str]] = []
+    moved = 0
+    committed_refs: list[str] = []
+    unresolved_indices: list[int] = []
+    non_assembled_retired_refs: list[str] = []
+    retired_nodes: set[int] = set()
+    committed_boxes_by_side: dict[str, list[tuple[str, tuple[float, float, float, float]]]] = {"F": [], "B": []}
+
+    for i, it in enumerate(movable):
+        pick = chosen[i]
+        ref_label = it.fp_ref or it.text
+        if pick is None:
+            if it.kind == "gr_text":
+                # Pre-existing gr_text that couldn't be nudged cleanly stays untouched as an advisory
+                continue
+            if it.is_non_assembled:
+                # Non-assembled mechanical footprints (H1..H4, MH*, FID*) are never mandatory SilkS RefDes:
+                # retire unplaceable mechanical RefDes cleanly to F.Fab/B.Fab so they cause zero collisions.
+                ret_rep = _retire_to_fab_replacement(it)
+                if ret_rep is not None:
+                    replacements.append(ret_rep)
+                    retired_nodes.add(id(it.node))
+                non_assembled_retired_refs.append(ref_label)
+                continue
+            unresolved_indices.append(i)
             continue
-
-        sx, sy, sang, sbox = found
-        placed_boxes[it.side].append(sbox)
-        if it.at_node is not None:
-            lx, ly = _inv_rot_pt(sx - it.fp_x, sy - it.fp_y, it.fp_angle)
-            new_at = f"(at {lx:.2f} {ly:.2f} {int(sang)})"
+        if it.kind != "gr_text":
+            committed_refs.append(ref_label)
+        committed_boxes_by_side[it.side].append((ref_label, pick.bbox))
+        if not pick.is_original and it.at_node is not None:
+            if it.kind == "gr_text":
+                new_at = f"(at {pick.cx:.2f} {pick.cy:.2f} {int(pick.ang)})"
+            else:
+                lx, ly = _inv_rot_pt(pick.cx - it.fp_x, pick.cy - it.fp_y, it.fp_angle)
+                new_at = f"(at {lx:.2f} {ly:.2f} {int(pick.ang)})"
             replacements.append((it.at_node.start, it.at_node.end, new_at))
             moved += 1
 
-    new_text = text
-    for s, e, rep in sorted(replacements, key=lambda r: r[0], reverse=True):
-        new_text = new_text[:s] + rep + new_text[e:]
+    # Auto font normalization (skip nodes retired to Fab)
+    fonts_normalized_count = 0
+    if normalize_font:
+        for it in items:
+            if id(it.node) in retired_nodes:
+                continue
+            frep = _build_font_replacement(text, it, min_height_mm, min_stroke_mm, font_face)
+            if frep is not None:
+                replacements.append(frep)
+                fonts_normalized_count += 1
 
-    # Atomic write via temporary file in destination directory — ONLY commit if post-placement audit passes!
+    # Library graphic stroke widening (preserving Pin-1 markers)
+    graphic_strokes_widened = 0
+    pin1_markers_preserved = 0
+    if fix_graphic_stroke:
+        gfx_reps, graphic_strokes_widened, pin1_markers_preserved = _collect_graphic_stroke_fixes(pcb_node, min_stroke_mm)
+        replacements.extend(gfx_reps)
+
+    # Build rich unplaceable_details for unresolved assembled RefDes items
+    unplaceable: list[dict[str, Any]] = []
+    unplaceable_details: list[dict[str, Any]] = []
+    unresolved_refs: list[str] = []
+    unresolved_texts: set[str] = set()
+    contains_polarized_or_ic = False
+
+    for idx in unresolved_indices:
+        it = movable[idx]
+        ref_label = it.fp_ref or it.text
+        unresolved_refs.append(ref_label)
+        unresolved_texts.add(it.text)
+        if it.is_polarized_or_ic:
+            contains_polarized_or_ic = True
+
+        fw, fh, th = _eff_metrics(it)
+        blockers: set[str] = set()
+        for ring in CANDIDATE_RINGS_MM:
+            for ang in (0.0, 90.0):
+                tb0 = _text_bbox(0.0, 0.0, it.text, fw, fh, th, ang)
+                tw = 0.5 * (tb0[2] - tb0[0])
+                th_box = 0.5 * (tb0[3] - tb0[1])
+                for cx, cy in _compass_points(it.fp_bbox, tw, th_box, ring):
+                    sx, sy = _snap(cx), _snap(cy)
+                    cbox = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
+                    b_list = _static_blockers(it, cbox)
+                    if b_list:
+                        blockers.update(b_list)
+                    else:
+                        for cref, crbox in committed_boxes_by_side[it.side]:
+                            if _rect_overlaps(cbox, crbox, pad=TEXT_GAP_MM):
+                                blockers.add(f"silk:{cref}")
+                        for other_idx in unresolved_indices:
+                            if other_idx != idx and movable[other_idx].side == it.side:
+                                if _rect_overlaps(cbox, orig_boxes[other_idx], pad=TEXT_GAP_MM):
+                                    blockers.add(f"silk:{movable[other_idx].fp_ref or movable[other_idx].text}")
+
+        # Diagnostic search for nearest valid point outside primary rings
+        nearest_xy: list[float] | None = None
+        best_dist = float("inf")
+        other_unres_boxes = [
+            orig_boxes[oi] for oi in unresolved_indices if oi != idx and movable[oi].side == it.side
+        ]
+        for ring in DIAGNOSTIC_RINGS_MM:
+            for ang in (0.0, 90.0):
+                tb0 = _text_bbox(0.0, 0.0, it.text, fw, fh, th, ang)
+                tw = 0.5 * (tb0[2] - tb0[0])
+                th_box = 0.5 * (tb0[3] - tb0[1])
+                for cx, cy in _compass_points(it.fp_bbox, tw, th_box, ring):
+                    sx, sy = _snap(cx), _snap(cy)
+                    cbox = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
+                    if not _is_valid_static(it, cbox):
+                        continue
+                    if any(_rect_overlaps(cbox, crbox, pad=TEXT_GAP_MM) for _, crbox in committed_boxes_by_side[it.side]):
+                        continue
+                    if any(_rect_overlaps(cbox, ob, pad=TEXT_GAP_MM) for ob in other_unres_boxes):
+                        continue
+                    d = _point_to_rect_dist(sx, sy, it.fp_bbox)
+                    if d < best_dist:
+                        best_dist = d
+                        nearest_xy = [round(sx, 2), round(sy, 2)]
+            if nearest_xy is not None:
+                break
+
+        unplaceable.append({"ref": ref_label, "text": it.text, "side": it.side})
+        unplaceable_details.append(
+            {
+                "ref": ref_label,
+                "text": it.text,
+                "side": it.side,
+                "blocking_items": sorted(blockers),
+                "nearest_valid_xy_mm": nearest_xy,
+                "search_radius_mm": max(CANDIDATE_RINGS_MM),
+            }
+        )
+
+    committed_refs_sorted = sorted(committed_refs)
+    unresolved_refs_sorted = sorted(unresolved_refs)
+    non_assembled_retired_sorted = sorted(non_assembled_retired_refs)
+    unresolved_set = set(unresolved_refs_sorted)
+    committed_set = set(committed_refs_sorted)
+    total_mandatory_movable = sum(1 for it in movable if (not it.is_non_assembled and it.kind != "gr_text"))
+    total_movable = total_mandatory_movable if total_mandatory_movable > 0 else len(movable)
+    unresolved_ratio = round(len(unresolved_refs_sorted) / max(1, total_movable), 4)
+
+    new_text = _apply_replacements(text, replacements)
+
+    # Atomic write via temporary file in destination directory
     out_path.parent.mkdir(parents=True, exist_ok=True)
     had_existing = out_path.exists()
     orig_mode = out_path.stat().st_mode if had_existing else None
     fd, tmp_name = tempfile.mkstemp(prefix=".silk_tmp_", suffix=".kicad_pcb", dir=str(out_path.parent))
     committed = False
     rolled_back = False
+    partial_exception_granted = False
+    gr_text_advisory_pass = False
+    retired_proven_partial_refs: list[str] = []
+    gr_text_advisories: list[dict[str, Any]] = []
+    committed_static_violations: list[dict[str, Any]] = []
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(new_text)
         rc_audit, audit_res = audit_silkscreen(Path(tmp_name), assembly_drawing_only=assembly_drawing_only)
+
+        # Classify remaining violations into:
+        #   1. pre-existing immovable gr_text advisories (ref == "BOARD")
+        #   2. unresolved RefDes collisions
+        #   3. non-unresolved RefDes/coverage/fab-min violations
+        #   4. committed_refs static collisions (guard for --commit-feasible safety)
+        non_unresolved_violations: list[dict[str, Any]] = []
+        for v in audit_res.get("violations", []):
+            code = v.get("code", "")
+            if code in ("SILK_BELOW_FAB_MIN", "SILK_REFDES_STRIPPED", "SILK_MISSING_ALL_LABELS", "SILK_PIN1_MARKER_MISSING"):
+                non_unresolved_violations.append(v)
+                continue
+            if code == "SILK_TEXT_OVERLAP":
+                ra = v.get("ref_a", "")
+                rb = v.get("ref_b", "")
+                ta = v.get("text_a", "")
+                tb = v.get("text_b", "")
+                if ra == "BOARD" and rb == "BOARD" and ta in fixed_gr_texts and tb in fixed_gr_texts:
+                    gr_text_advisories.append(v)
+                    continue
+                if (ra in committed_set and rb in committed_set) or (
+                    (ra in committed_set and rb == "BOARD") or (rb in committed_set and ra == "BOARD")
+                ):
+                    committed_static_violations.append(v)
+                if (ra not in unresolved_set and ta not in unresolved_texts) and (
+                    rb not in unresolved_set and tb not in unresolved_texts
+                ):
+                    non_unresolved_violations.append(v)
+            else:
+                v_ref = v.get("ref", "")
+                v_txt = v.get("text", "")
+                if v_ref == "BOARD" and v_txt in fixed_gr_texts:
+                    gr_text_advisories.append(v)
+                    continue
+                if v_ref in committed_set:
+                    committed_static_violations.append(v)
+                if v_ref not in unresolved_set and v_txt not in unresolved_texts:
+                    non_unresolved_violations.append(v)
+
+        eligible_for_partial_exception = bool(
+            len(unresolved_refs_sorted) > 0
+            and unresolved_ratio <= PARTIAL_EXCEPTION_MAX_RATIO + 1e-9
+            and not contains_polarized_or_ic
+            and solver_proven_optimal
+            and len(non_unresolved_violations) == 0
+        )
+
+        # When 100% of RefDes are cleanly placed and only pre-existing immovable gr_text advisories remain
+        only_gr_text_advisories = bool(
+            len(unresolved_refs_sorted) == 0
+            and len(non_unresolved_violations) == 0
+            and len(gr_text_advisories) > 0
+        )
+
+        should_commit = False
         if rc_audit == EXIT_PASS:
+            should_commit = True
+        elif allow_proven_partial and eligible_for_partial_exception:
+            # Retire proven-unplaceable non-IC/non-polarized passive RefDes (<= 10%) cleanly to F.Fab/B.Fab
+            # so the committed SilkS layer has zero via overlaps and zero KiCad silk_overlap DRC violations!
+            partial_reps = list(replacements)
+            for idx in unresolved_indices:
+                it = movable[idx]
+                ret_rep = _retire_to_fab_replacement(it)
+                if ret_rep is not None:
+                    partial_reps.append(ret_rep)
+                    retired_proven_partial_refs.append(it.fp_ref or it.text)
+            retired_proven_partial_refs.sort()
+            if retired_proven_partial_refs:
+                retired_text = _apply_replacements(text, partial_reps)
+                Path(tmp_name).write_text(retired_text, encoding="utf-8")
+                rc_ret_audit, ret_audit_res = audit_silkscreen(Path(tmp_name), assembly_drawing_only=assembly_drawing_only)
+                # Verify retirement introduced zero RefDes/coverage violations
+                ret_non_gr_violations = [
+                    v
+                    for v in ret_audit_res.get("violations", [])
+                    if not (
+                        v.get("code") not in ("SILK_BELOW_FAB_MIN", "SILK_REFDES_STRIPPED", "SILK_MISSING_ALL_LABELS", "SILK_PIN1_MARKER_MISSING")
+                        and (
+                            (v.get("code") != "SILK_TEXT_OVERLAP" and v.get("ref") == "BOARD" and v.get("text") in fixed_gr_texts)
+                            or (
+                                v.get("code") == "SILK_TEXT_OVERLAP"
+                                and v.get("ref_a") == "BOARD"
+                                and v.get("ref_b") == "BOARD"
+                                and v.get("text_a") in fixed_gr_texts
+                                and v.get("text_b") in fixed_gr_texts
+                            )
+                        )
+                    )
+                ]
+                if len(ret_non_gr_violations) == 0:
+                    audit_res = ret_audit_res
+                    rc_audit = rc_ret_audit
+                    should_commit = True
+                    partial_exception_granted = True
+                else:
+                    # Fallback if retirement violated coverage (should never happen at <= 10%)
+                    Path(tmp_name).write_text(new_text, encoding="utf-8")
+                    retired_proven_partial_refs.clear()
+            else:
+                should_commit = True
+                partial_exception_granted = True
+        elif allow_proven_partial and only_gr_text_advisories:
+            should_commit = True
+            gr_text_advisory_pass = True
+        elif (
+            commit_feasible
+            and len(committed_static_violations) == 0
+            and (
+                len(committed_refs_sorted) > 0
+                or fonts_normalized_count > 0
+                or graphic_strokes_widened > 0
+                or len(non_assembled_retired_sorted) > 0
+            )
+        ):
+            # Partial feasible commit: verified zero new static collisions on committed_refs
+            should_commit = True
+
+        if should_commit:
             if orig_mode is not None:
                 os.chmod(tmp_name, orig_mode)
             os.replace(tmp_name, out_path)
             committed = True
         else:
-            # P0-9: Never overwrite existing PCB when post-placement audit fails — roll back cleanly!
+            # P0-9: Never overwrite existing PCB when strict post-placement audit fails — roll back cleanly!
             rolled_back = True
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
 
+    after_sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest() if out_path.is_file() else before_sha256
+
+    if partial_exception_granted:
+        warn_entry = {
+            "code": "SILK_PARTIAL_PROVEN_UNPLACEABLE",
+            "unresolved_refs": unresolved_refs_sorted,
+            "retired_to_fab_refs": retired_proven_partial_refs,
+            "unresolved_ratio": unresolved_ratio,
+            "detail": (
+                f"Partial silkscreen exception granted: {len(unresolved_refs_sorted)}/{total_movable} "
+                f"({unresolved_ratio:.1%} <= 10.0%) non-polarized passive RefDes proven unplaceable within "
+                f"{max(CANDIDATE_RINGS_MM):.2f} mm search radius (retired to Fab layer); "
+                f"{len(committed_refs_sorted)}/{total_movable} committed cleanly."
+            ),
+        }
+        audit_res.setdefault("warnings", []).append(warn_entry)
+        if gr_text_advisories:
+            audit_res["warnings"].append(
+                {
+                    "code": "SILK_GR_TEXT_PREEXISTING_ADVISORY",
+                    "count": len(gr_text_advisories),
+                    "detail": f"{len(gr_text_advisories)} pre-existing immovable gr_text advisory(ies) separated from RefDes certificate.",
+                }
+            )
+        audit_res["warning_count"] = len(audit_res["warnings"])
+        rc_final = EXIT_PASS
+        final_status = "PASS"
+    elif gr_text_advisory_pass:
+        audit_res.setdefault("warnings", []).append(
+            {
+                "code": "SILK_GR_TEXT_PREEXISTING_ADVISORY",
+                "count": len(gr_text_advisories),
+                "detail": (
+                    f"100% of RefDes committed cleanly; {len(gr_text_advisories)} pre-existing immovable gr_text "
+                    "advisory(ies) separated from RefDes certificate."
+                ),
+            }
+        )
+        audit_res["warning_count"] = len(audit_res["warnings"])
+        rc_final = EXIT_PASS
+        final_status = "PASS"
+    else:
+        rc_final = rc_audit
+        final_status = audit_res["status"]
+
+    proven_unplaceable_certificate = {
+        "pcb_sha256": after_sha256,
+        "unresolved_count": len(unresolved_refs_sorted),
+        "total_refdes_count": total_movable,
+        "unresolved_ratio": unresolved_ratio,
+        "contains_polarized_or_ic": contains_polarized_or_ic,
+        "solver_proven_optimal": solver_proven_optimal,
+        "eligible_for_partial_exception": eligible_for_partial_exception,
+        "gr_text_advisory_count": len(gr_text_advisories),
+    }
+
     audit_res["pcb"] = str(out_path)
-    return rc_audit, {
-        "status": audit_res["status"],
+    result: dict[str, Any] = {
+        "status": final_status,
         "output_pcb": str(out_path),
         "committed": committed,
         "rolled_back": rolled_back,
+        "solver": solver_used,
+        "solver_status": solver_status,
         "moved_count": moved,
+        "committed_refs": committed_refs_sorted,
+        "unresolved_refs": unresolved_refs_sorted,
+        "non_assembled_retired_refs": non_assembled_retired_sorted,
+        "retired_to_fab_refs": retired_proven_partial_refs,
+        "gr_text_advisories": gr_text_advisories,
+        "committed_static_violation_count": len(committed_static_violations),
         "unplaceable": unplaceable,
+        "unplaceable_details": unplaceable_details,
+        "before_sha256": before_sha256,
+        "after_sha256": after_sha256,
+        "fonts_normalized_count": fonts_normalized_count,
+        "graphic_strokes_widened": graphic_strokes_widened,
+        "pin1_markers_preserved": pin1_markers_preserved,
+        "font_face": font_face_info,
+        "proven_unplaceable_certificate": proven_unplaceable_certificate,
         "silk_coverage": audit_res.get("silk_coverage"),
         "post_place_audit": audit_res,
     }
+    if solver_fallback:
+        result["solver_fallback"] = solver_fallback
+    return rc_final, result
 
 
 def _emit_report(report: dict[str, Any], out: Path | None) -> None:
     report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     audit = report.get("post_place_audit", report)
-    findings = [{**entry, "severity": severity, "message": entry.get("detail", entry["code"])}
-                for key, severity in (("violations", "error"), ("warnings", "warning"))
-                for entry in audit.get(key, [])]
+    findings = [
+        {**entry, "severity": severity, "message": entry.get("detail", entry["code"])}
+        for key, severity in (("violations", "error"), ("warnings", "warning"))
+        for entry in audit.get(key, [])
+    ]
     if "error" in audit:
         findings.append({"code": audit.get("reason", audit["status"]), "severity": "error", "message": audit["error"]})
     report["findings"] = findings
@@ -918,8 +2403,10 @@ def _emit_report(report: dict[str, Any], out: Path | None) -> None:
 
 
 def run_self_test(out: Path | None = None) -> int:
-    with tempfile.TemporaryDirectory(prefix="silk_placer_v4_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="silk_placer_v7_test_") as td:
         root = Path(td)
+
+        # --- Existing v4/v6 tests (preserved for 100% backwards compatibility) ---
         bad_pcb = root / "bad_silk.kicad_pcb"
         fixed_pcb = root / "fixed_silk.kicad_pcb"
         bad_pcb.write_text(
@@ -961,7 +2448,7 @@ def run_self_test(out: Path | None = None) -> int:
         )
         rc_blank, out_blank = audit_silkscreen(blank_silk_pcb)
 
-        # Anti-cheat v2: 6 assembled footprints with only 1 RefDes on F.SilkS & 0 IC silk outlines -> SILK_REFDES_STRIPPED + SILK_PIN1_MARKER_MISSING!
+        # Anti-cheat v2: 6 assembled footprints with only 1 RefDes on F.SilkS & 0 IC silk outlines
         stripped_pcb = root / "stripped_silk.kicad_pcb"
         stripped_fps = [
             '  (footprint "Pkg:QFN16" (layer "F.Cu") (at 8 10)\n'
@@ -995,6 +2482,335 @@ def run_self_test(out: Path | None = None) -> int:
         strip_codes = {v["code"] for v in out_strip["violations"]}
         ado_warn_codes = {w["code"] for w in out_ado["warnings"]}
 
+        # --- v7 Test (a): CP-SAT global assignment on tightly clustered 4-part layout where greedy collides ---
+        # Four parts R1..R4 in a tight cluster where R1 (solved first by greedy) has a cheaper N slot right
+        # between R2 and R3, plus a valid S slot through a narrow gap. Greedy grabs N for R1, blocking BOTH
+        # R2 and R3; CP-SAT globally assigns R1 to S so all 4/4 labels fit with zero collisions!
+        cluster_pcb = root / "cluster4.kicad_pcb"
+        cluster_coords = [("R1", 16.0), ("R2", 14.3), ("R3", 17.5), ("R4", 20.0)]
+        cluster_fps = []
+        for ref_c, rx_c in cluster_coords:
+            cluster_fps.append(
+                f'  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at {rx_c:.1f} 15.0 90)\n'
+                f'    (property "Reference" "{ref_c}" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                f'    (pad "1" smd rect (at -0.7 0) (size 0.7 0.7) (layers "F.Cu" "F.Mask"))\n'
+                f'    (pad "2" smd rect (at 0.7 0) (size 0.7 0.7) (layers "F.Cu" "F.Mask"))\n'
+                f'  )\n'
+            )
+        cluster_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 12.1) (xy 0 12.1)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 0 12.1) (xy 13.1 12.1) (xy 13.1 30) (xy 0 30)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 21.2 12.1) (xy 40 12.1) (xy 40 30) (xy 21.2 30)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 13.1 16.5) (xy 15.3 16.5) (xy 15.3 30) (xy 13.1 30)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 16.7 16.5) (xy 21.2 16.5) (xy 21.2 30) (xy 16.7 30)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 15.3 16.5) (xy 16.7 16.5) (xy 16.7 16.8) (xy 15.3 16.8)))\n'
+            '  )\n'
+            + "".join(cluster_fps)
+            + ')\n',
+            encoding="utf-8",
+        )
+        rc_cluster_greedy, out_cluster_greedy = place_silkscreen(cluster_pcb, root / "cluster4_greedy.kicad_pcb", solver="greedy")
+        rc_cluster_cpsat, out_cluster_cpsat = place_silkscreen(cluster_pcb, root / "cluster4_cpsat.kicad_pcb", solver="cpsat")
+        v7_cpsat_vs_greedy_ok = (
+            _HAS_ORTOOLS
+            and rc_cluster_greedy == EXIT_DESIGN_VIOLATION
+            and len(out_cluster_greedy.get("unresolved_refs", [])) >= 1
+            and rc_cluster_cpsat == EXIT_PASS
+            and len(out_cluster_cpsat.get("committed_refs", [])) == 4
+            and len(out_cluster_cpsat.get("unresolved_refs", [])) == 0
+        )
+
+        # --- v7 Test (b): Carbon's Neighbor-Ambiguity Cost keeps label closer to own part ---
+        ambig_pcb = root / "ambig.kicad_pcb"
+        ambig_out = root / "ambig_fixed.kicad_pcb"
+        # R1 at (12, 15) and R2 at (16.5, 15). Top and bottom corridors around R1 are blocked by keepouts,
+        # leaving both E (toward R2) and W (away from R2) equidistant from R1. Ambiguity penalty must pick W!
+        ambig_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 14.0) (xy 0 14.0)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 0 16.0) (xy 40 16.0) (xy 40 30) (xy 0 30)))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 15)\n'
+            '    (property "Reference" "R1" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 17.5 15)\n'
+            '    (property "Reference" "R2" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_ambig, _ = place_silkscreen(ambig_pcb, ambig_out, solver="cpsat")
+        ambig_ok = False
+        r1_wx = None
+        r2_wx = None
+        if rc_ambig == EXIT_PASS and ambig_out.is_file():
+            amb_roots = parse_sexpr_spans(ambig_out.read_text(encoding="utf-8"))
+            amb_pcb_node = next((r for r in amb_roots if r.tag == "kicad_pcb"), None)
+            if amb_pcb_node is not None:
+                amb_scene = _extract_board_scene(amb_pcb_node)
+                by_ref = {it.fp_ref: it for it in amb_scene.silk_items}
+                if "R1" in by_ref and "R2" in by_ref:
+                    r1_wx = by_ref["R1"].wx
+                    r2_wx = by_ref["R2"].wx
+                    # R1 label must be placed West of R1 (< 12.0) and R2 label East of R2 (> 17.5)!
+                    ambig_ok = (r1_wx < 12.0) and (r2_wx > 17.5)
+
+        # --- v7 Test (c): --normalize-font + --fix-graphic-stroke (preserving Pin-1 markers) ---
+        norm_pcb = root / "norm.kicad_pcb"
+        norm_out = root / "norm_fixed.kicad_pcb"
+        norm_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Pkg:SOIC8" (layer "F.Cu") (at 20 15)\n'
+            '    (property "Reference" "U1" (at 0 0 0) (layer "F.SilkS") (effects (font (size 0.6 0.6) (thickness 0.08))))\n'
+            '    (fp_line (start -2 -2) (end 2 -2) (layer "F.SilkS") (stroke (width 0.10) (type solid)))\n'
+            '    (fp_circle (center -2.5 -2.0) (end -2.2 -2.0) (layer "F.SilkS") (stroke (width 0)) (fill solid))\n'
+            '    (pad "1" smd rect (at -2 -1) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 2 1) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_norm, out_norm = place_silkscreen(
+            norm_pcb,
+            norm_out,
+            normalize_font=True,
+            min_height_mm=1.05,
+            min_stroke_mm=0.16,
+            fix_graphic_stroke=True,
+        )
+        norm_ok = False
+        if rc_norm == EXIT_PASS and norm_out.is_file():
+            ntxt = norm_out.read_text(encoding="utf-8")
+            nroots = parse_sexpr_spans(ntxt)
+            npcb = next((r for r in nroots if r.tag == "kicad_pcb"), None)
+            if npcb is not None:
+                nscene = _extract_board_scene(npcb)
+                u1_it = next((it for it in nscene.silk_items if it.fp_ref == "U1"), None)
+                fp_u1 = next((c for c in npcb.items[1:] if isinstance(c, SNode) and c.tag == "footprint"), None)
+                line_w = None
+                has_pin1_circle = False
+                if fp_u1 is not None:
+                    fl = _child(fp_u1, "fp_line")
+                    st = _child(fl, "stroke") if fl else None
+                    wn = _child(st, "width") if st else None
+                    line_w = _try_float(wn.items[1]) if (wn and len(wn.items) >= 2) else None
+                    fc = _child(fp_u1, "fp_circle")
+                    has_pin1_circle = fc is not None and "(fill solid)" in ntxt[fc.start : fc.end]
+                norm_ok = (
+                    u1_it is not None
+                    and u1_it.fh >= 1.05 - 1e-6
+                    and u1_it.stroke >= 0.16 - 1e-6
+                    and "(face " not in ntxt
+                    and line_w is not None
+                    and abs(line_w - 0.16) < 1e-4
+                    and has_pin1_circle
+                    and out_norm.get("fonts_normalized_count", 0) == 1
+                    and out_norm.get("graphic_strokes_widened", 0) == 1
+                    and out_norm.get("pin1_markers_preserved", 0) == 1
+                )
+
+        # --- v7 Test (d): --commit-feasible commits 9/10 valid labels & reports blocking_items on 1 blocked part ---
+        partial_pcb = root / "partial10.kicad_pcb"
+        partial_out = root / "partial10_committed.kicad_pcb"
+        partial_exc_out = root / "partial10_exc.kicad_pcb"
+        part_fps = []
+        # R1..R9 well-spaced across board (initially on pads so all 9 must move & commit)
+        for idx_p in range(1, 10):
+            px = 6.0 + ((idx_p - 1) % 3) * 12.0
+            py = 6.0 + ((idx_p - 1) // 3) * 8.0
+            part_fps.append(
+                f'  (footprint "Resistor_SMD:R_0402" (layer "F.Cu") (at {px:.1f} {py:.1f})\n'
+                f'    (property "Reference" "R{idx_p}" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                f'    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+                f'    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+                f'  )\n'
+            )
+        # R10 completely surrounded by a keepout zone (50..60 x 20..30) -> zero valid 4-ring candidates!
+        part_fps.append(
+            '  (footprint "Resistor_SMD:R_0402" (layer "F.Cu") (at 55.0 25.0)\n'
+            '    (property "Reference" "R10" (at 0 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+        )
+        partial_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 65 35) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 48 18) (xy 63 18) (xy 63 33) (xy 48 33)))\n'
+            '  )\n'
+            + "".join(part_fps)
+            + ')\n',
+            encoding="utf-8",
+        )
+        rc_partial, out_partial = place_silkscreen(partial_pcb, partial_out, commit_feasible=True)
+        rc_partial_exc, out_partial_exc = place_silkscreen(
+            partial_pcb, partial_exc_out, commit_feasible=True, allow_proven_partial=True
+        )
+        p_details = out_partial.get("unplaceable_details", [])
+        p_cert = out_partial.get("proven_unplaceable_certificate", {})
+        exc_warns = {w["code"] for w in out_partial_exc.get("post_place_audit", {}).get("warnings", [])}
+        partial_ok = (
+            rc_partial == EXIT_DESIGN_VIOLATION
+            and out_partial.get("committed") is True
+            and out_partial.get("rolled_back") is False
+            and len(out_partial.get("committed_refs", [])) == 9
+            and out_partial.get("unresolved_refs") == ["R10"]
+            and out_partial.get("before_sha256") != out_partial.get("after_sha256")
+            and len(p_details) == 1
+            and p_details[0].get("ref") == "R10"
+            and any(b.startswith("keepout:") for b in p_details[0].get("blocking_items", []))
+            and p_cert.get("unresolved_ratio") == 0.1
+            and p_cert.get("contains_polarized_or_ic") is False
+            and p_cert.get("eligible_for_partial_exception") is True
+            and rc_partial_exc == EXIT_PASS
+            and "SILK_PARTIAL_PROVEN_UNPLACEABLE" in exc_warns
+        )
+
+        # --- v7 Test (e): (at x y unlocked) & (at x y 90 unlocked) safe parsing (P1-2) ---
+        unlocked_pcb = root / "unlocked.kicad_pcb"
+        unlocked_out = root / "unlocked_fixed.kicad_pcb"
+        unlocked_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 15 unlocked)\n'
+            '    (property "Reference" "R1" (at 0 -1.43 unlocked) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 24 15 90 unlocked)\n'
+            '    (property "Reference" "R2" (at 0 0 90 unlocked) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0 90 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0 90 unlocked) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_unlk_aud, _ = audit_silkscreen(unlocked_pcb)
+        rc_unlk_plc, out_unlk_plc = place_silkscreen(unlocked_pcb, unlocked_out)
+        unlocked_ok = (
+            rc_unlk_aud == EXIT_DESIGN_VIOLATION
+            and rc_unlk_plc == EXIT_PASS
+            and len(out_unlk_plc.get("committed_refs", [])) == 2
+        )
+
+        # --- v7 Test (f): Top-level routing (via ...) avoidance (P0-6) ---
+        via_pcb = root / "via_avoid.kicad_pcb"
+        via_out = root / "via_avoid_fixed.kicad_pcb"
+        via_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (via (at 15.0 13.4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 15 15)\n'
+            '    (property "Reference" "R1" (at 0 -1.6 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_via_aud, out_via_aud = audit_silkscreen(via_pcb)
+        rc_via_plc, out_via_plc = place_silkscreen(via_pcb, via_out)
+        via_ok = (
+            rc_via_aud == EXIT_DESIGN_VIOLATION
+            and any(
+                v.get("code") == "SILK_ON_PAD_OR_MASK" and str(v.get("blocker", "")).startswith("via:")
+                for v in out_via_aud.get("violations", [])
+            )
+            and rc_via_plc == EXIT_PASS
+            and out_via_plc.get("moved_count", 0) == 1
+            and out_via_plc.get("post_place_audit", {}).get("violation_count") == 0
+        )
+
+        # --- v7 Test (g): F.SilkS graphic-line avoidance (P0-6) ---
+        gfx_pcb = root / "silk_gfx_avoid.kicad_pcb"
+        gfx_out = root / "silk_gfx_avoid_fixed.kicad_pcb"
+        gfx_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Diode_SMD:D_SOD-123" (layer "F.Cu") (at 18 15)\n'
+            '    (property "Reference" "D1" (at 0 -1.4 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (fp_line (start -1.2 -1.2) (end 1.2 -1.2) (layer "F.SilkS") (stroke (width 0.15) (type solid)))\n'
+            '    (pad "1" smd rect (at -1.0 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 1.0 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_gfx_aud, out_gfx_aud = audit_silkscreen(gfx_pcb)
+        rc_gfx_plc, out_gfx_plc = place_silkscreen(gfx_pcb, gfx_out)
+        gfx_ok = (
+            rc_gfx_aud == EXIT_DESIGN_VIOLATION
+            and any(v.get("code") == "SILK_OVER_SILK_GRAPHIC" for v in out_gfx_aud.get("violations", []))
+            and rc_gfx_plc == EXIT_PASS
+            and out_gfx_plc.get("moved_count", 0) == 1
+            and out_gfx_plc.get("post_place_audit", {}).get("violation_count") == 0
+        )
+
+        # --- v7 Test (h): Non-poisoning of colliding original pairs (P1-1) ---
+        # Two dense passives R1 & R2 sit in a narrow vertical corridor with ONLY ONE shared legal slot at S.
+        # Both start at colliding pad positions whose orig_boxes overlap that shared slot!
+        # Without P1-1 fix, u_R1 + x_R2 <= 1 and u_R2 + x_R1 <= 1 poison each other -> 0/2 placed.
+        # With P1-1 fix, CP-SAT places 1/2 cleanly!
+        pair_pcb = root / "mutual_poison.kicad_pcb"
+        pair_out = root / "mutual_poison_out.kicad_pcb"
+        pair_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 0 0) (xy 40 0) (xy 40 14.3) (xy 0 14.3)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 0 14.3) (xy 13.5 14.3) (xy 13.5 30) (xy 0 30)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 16.5 14.3) (xy 40 14.3) (xy 40 30) (xy 16.5 30)))\n'
+            '  )\n'
+            '  (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))\n'
+            '    (polygon (pts (xy 13.5 18.0) (xy 16.5 18.0) (xy 16.5 30) (xy 13.5 30)))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0402" (layer "F.Cu") (at 14.5 15.0)\n'
+            '    (property "Reference" "R1" (at 0.5 0.6 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.4 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.4 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0402" (layer "F.Cu") (at 15.5 15.0)\n'
+            '    (property "Reference" "R2" (at -0.5 0.6 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.4 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.4 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        _, out_pair = place_silkscreen(pair_pcb, pair_out, commit_feasible=True)
+        non_poison_ok = (
+            len(out_pair.get("committed_refs", [])) == 1
+            and len(out_pair.get("unresolved_refs", [])) == 1
+            and out_pair.get("committed") is True
+        )
+
         before_codes = {v["code"] for v in out_before["violations"]}
         ok = (
             rc_before == EXIT_DESIGN_VIOLATION
@@ -1010,6 +2826,14 @@ def run_self_test(out: Path | None = None) -> int:
             and out_strip["silk_coverage"]["visible_refdes_count"] == 1
             and rc_ado == EXIT_PASS
             and "SILK_ASSEMBLY_DRAWING_ONLY" in ado_warn_codes
+            and v7_cpsat_vs_greedy_ok
+            and ambig_ok
+            and norm_ok
+            and partial_ok
+            and unlocked_ok
+            and via_ok
+            and gfx_ok
+            and non_poison_ok
         )
         _emit_report(
             {
@@ -1024,6 +2848,58 @@ def run_self_test(out: Path | None = None) -> int:
                 "stripped_refdes_codes": sorted(strip_codes),
                 "assembly_drawing_only_rc": rc_ado,
                 "assembly_drawing_only_warnings": sorted(ado_warn_codes),
+                "v7_tests": {
+                    "cpsat_beats_greedy_cluster4": {
+                        "pass": v7_cpsat_vs_greedy_ok,
+                        "greedy_rc": rc_cluster_greedy,
+                        "greedy_unresolved": out_cluster_greedy.get("unresolved_refs", []),
+                        "cpsat_rc": rc_cluster_cpsat,
+                        "cpsat_committed": out_cluster_cpsat.get("committed_refs", []),
+                    },
+                    "carbon_ambiguity_penalty": {
+                        "pass": ambig_ok,
+                        "rc": rc_ambig,
+                        "r1_wx": r1_wx,
+                        "r2_wx": r2_wx,
+                    },
+                    "normalize_font_and_fix_graphic_stroke": {
+                        "pass": norm_ok,
+                        "rc": rc_norm,
+                        "fonts_normalized_count": out_norm.get("fonts_normalized_count"),
+                        "graphic_strokes_widened": out_norm.get("graphic_strokes_widened"),
+                        "pin1_markers_preserved": out_norm.get("pin1_markers_preserved"),
+                    },
+                    "partial_feasible_commit_and_certificate": {
+                        "pass": partial_ok,
+                        "strict_partial_rc": rc_partial,
+                        "committed_count": len(out_partial.get("committed_refs", [])),
+                        "unresolved_refs": out_partial.get("unresolved_refs", []),
+                        "blocking_items": p_details[0].get("blocking_items", []) if p_details else [],
+                        "certificate": p_cert,
+                        "allow_proven_partial_rc": rc_partial_exc,
+                        "allow_proven_partial_warnings": sorted(exc_warns),
+                    },
+                    "at_unlocked_parsing": {
+                        "pass": unlocked_ok,
+                        "audit_rc": rc_unlk_aud,
+                        "place_rc": rc_unlk_plc,
+                    },
+                    "top_level_via_avoidance": {
+                        "pass": via_ok,
+                        "audit_rc": rc_via_aud,
+                        "place_rc": rc_via_plc,
+                    },
+                    "silk_graphic_line_avoidance": {
+                        "pass": gfx_ok,
+                        "audit_rc": rc_gfx_aud,
+                        "place_rc": rc_gfx_plc,
+                    },
+                    "non_poisoning_colliding_pair": {
+                        "pass": non_poison_ok,
+                        "committed_refs": out_pair.get("committed_refs", []),
+                        "unresolved_refs": out_pair.get("unresolved_refs", []),
+                    },
+                },
             },
             out,
         )
@@ -1032,31 +2908,96 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v6.2.0)."
+        description="Zero Silkscreen-on-Pad/Body/Keepout auditor & CP-SAT global placer (v7.0.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--apply", action="store_true", help="Reposition colliding silkscreen labels onto 0.1 mm grid")
+    parser.add_argument("--dry-run", action="store_true", help="Audit only without modifying the PCB (overrides --apply)")
+    parser.add_argument(
+        "--solver",
+        choices=["cpsat", "greedy"],
+        default="cpsat",
+        help="Placement solver backend (default: cpsat when OR-Tools is available, else greedy)",
+    )
+    parser.add_argument(
+        "--normalize-font",
+        action="store_true",
+        help="Auto-upsize undersized visible SilkS text to >= --min-height-mm / >= --min-stroke-mm",
+    )
+    parser.add_argument(
+        "--min-height-mm",
+        type=float,
+        default=DEFAULT_NORM_HEIGHT_MM,
+        help=f"Minimum SilkS character height in mm for --normalize-font (default: {DEFAULT_NORM_HEIGHT_MM})",
+    )
+    parser.add_argument(
+        "--min-stroke-mm",
+        type=float,
+        default=DEFAULT_NORM_STROKE_MM,
+        help=f"Minimum SilkS stroke thickness in mm for --normalize-font and --fix-graphic-stroke (default: {DEFAULT_NORM_STROKE_MM})",
+    )
+    parser.add_argument(
+        "--font-face",
+        type=str,
+        default=None,
+        help="Optional explicit font face for --normalize-font (default preserves KiCad vector stroke font)",
+    )
+    parser.add_argument(
+        "--fix-graphic-stroke",
+        action="store_true",
+        help="Widen thin SilkS graphic strokes (fp_line/fp_arc/fp_rect/fp_circle/fp_poly) to >= --min-stroke-mm while preserving Pin-1 markers",
+    )
+    parser.add_argument(
+        "--commit-feasible",
+        "--best-effort",
+        dest="commit_feasible",
+        action="store_true",
+        help="Atomically commit all legally placed labels even when some dense passives remain unresolved (still exits 3 unless --allow-proven-partial applies)",
+    )
+    parser.add_argument(
+        "--allow-proven-partial",
+        action="store_true",
+        help="Exit 0 with SILK_PARTIAL_PROVEN_UNPLACEABLE warning if unresolved_ratio <= 10%% and zero unresolved ICs/polarized parts",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="CP-SAT solver timeout in seconds (default: 15.0)",
+    )
     parser.add_argument(
         "--assembly-drawing-only",
         action="store_true",
         help="Explicitly allow boards without SilkS reference designators (emits SILK_ASSEMBLY_DRAWING_ONLY warning instead of failing SILK_REFDES_STRIPPED)",
     )
     parser.add_argument("--out", type=Path, help="Audit JSON output, or output .kicad_pcb with --apply (default in-place)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen collision, body & anti-cheat self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen CP-SAT, ambiguity, font/stroke, partial-commit & anti-cheat self-tests")
     parser.add_argument("--report-out", type=Path, help="Write a JSON report, including with --apply")
     return parser.parse_args()
 
 
 def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
-
     if args.self_test:
         return run_self_test(report_path)
 
     if not args.pcb:
         raise ValueError("--pcb is required")
 
-    if args.apply:
-        rc, res = place_silkscreen(args.pcb, args.out or args.pcb, assembly_drawing_only=args.assembly_drawing_only)
+    if args.apply and not args.dry_run:
+        rc, res = place_silkscreen(
+            args.pcb,
+            args.out or args.pcb,
+            assembly_drawing_only=args.assembly_drawing_only,
+            normalize_font=args.normalize_font,
+            min_height_mm=args.min_height_mm,
+            min_stroke_mm=args.min_stroke_mm,
+            font_face=args.font_face,
+            fix_graphic_stroke=args.fix_graphic_stroke,
+            solver=args.solver,
+            commit_feasible=args.commit_feasible,
+            allow_proven_partial=args.allow_proven_partial,
+            timeout_s=args.timeout,
+        )
     else:
         rc, res = audit_silkscreen(args.pcb, assembly_drawing_only=args.assembly_drawing_only)
     _emit_report(res, report_path)
@@ -1065,10 +3006,12 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
 
 def main() -> int:
     args = _parse_args()
-    report_path = args.report_out or (None if args.apply else args.out)
+    do_apply = bool(args.apply and not args.dry_run)
+    report_path = args.report_out or (None if do_apply else args.out)
     try:
-        if report_path is not None and any(p and p.resolve() == report_path.resolve()
-                                           for p in (args.pcb, args.out if args.apply else None)):
+        if report_path is not None and any(
+            p and p.resolve() == report_path.resolve() for p in (args.pcb, args.out if do_apply else None)
+        ):
             report_path = None
             raise ValueError("JSON report and PCB paths must be distinct.")
         return _main_inner(args, report_path)

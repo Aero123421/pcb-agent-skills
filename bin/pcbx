@@ -15,6 +15,9 @@ Pure-stdlib cross-harness launcher providing:
       `pcbx datasheet facts|attest`
       `pcbx lock check`
       `pcbx check dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir`
+      `pcbx place solve [args...]`
+      `pcbx route run|clean|stitch|fanout|via-bank [args...]`
+      `pcbx silk place [args...]`
 """
 
 from __future__ import annotations
@@ -289,17 +292,46 @@ def _sentinel(
     return norm_rc
 
 
+_INPUT_PCB_FLAGS: tuple[str, ...] = ("--pcb", "--board", "--from-pcb", "--apply-pcb")
+_OUTPUT_PATH_FLAGS: tuple[str, ...] = ("--out", "--report-out", "--output-json")
+
+
 def _extract_explicit_pcb_from_args(args_list: list[str]) -> Path | None:
-    for i, tok in enumerate(args_list):
-        if tok in ("--pcb", "--board") and i + 1 < len(args_list):
-            return Path(args_list[i + 1]).resolve()
-        if tok.startswith("--pcb="):
-            return Path(tok.split("=", 1)[1]).resolve()
-        if tok.startswith("--board="):
-            return Path(tok.split("=", 1)[1]).resolve()
-    for tok in args_list:
+    i = 0
+    n = len(args_list)
+    while i < n:
+        tok = args_list[i]
+        if tok in _OUTPUT_PATH_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _OUTPUT_PATH_FLAGS):
+            i += 1
+            continue
+        if tok in _INPUT_PCB_FLAGS and i + 1 < n:
+            val = args_list[i + 1].strip()
+            if val:
+                return Path(val).resolve()
+            i += 2
+            continue
+        for flag in _INPUT_PCB_FLAGS:
+            if tok.startswith(flag + "="):
+                val = tok.split("=", 1)[1].strip()
+                if val:
+                    return Path(val).resolve()
+        i += 1
+
+    i = 0
+    while i < n:
+        tok = args_list[i]
+        if tok in _OUTPUT_PATH_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _OUTPUT_PATH_FLAGS):
+            i += 1
+            continue
         if not tok.startswith("-") and tok.endswith(".kicad_pcb"):
             return Path(tok).resolve()
+        i += 1
     return None
 
 
@@ -310,19 +342,49 @@ def _discover_pcb_in_dir(project_dir: Path, *, explicit_pcb: str | Path | None =
 def _infer_project_dir_from_args(args_list: list[str], explicit: str | None = None) -> Path | None:
     if explicit:
         return Path(explicit).resolve()
-    for i, tok in enumerate(args_list):
-        if tok in ("--project-dir", "--project") and i + 1 < len(args_list):
+    n = len(args_list)
+    i = 0
+    while i < n:
+        tok = args_list[i]
+        if tok in _OUTPUT_PATH_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _OUTPUT_PATH_FLAGS):
+            i += 1
+            continue
+        if tok in ("--project-dir", "--project") and i + 1 < n:
             p = Path(args_list[i + 1]).resolve()
             if p.is_dir():
                 return p
-        if tok in ("--pcb", "--board") and i + 1 < len(args_list):
-            p = Path(args_list[i + 1]).resolve()
-            if p.parent.is_dir():
-                return p.parent
-        if tok.endswith(".kicad_pcb") or tok.endswith(".kicad_pro"):
+            i += 2
+            continue
+        if tok.startswith("--project-dir=") or tok.startswith("--project="):
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                p = Path(val).resolve()
+                if p.is_dir():
+                    return p
+        i += 1
+
+    explicit_pcb = _extract_explicit_pcb_from_args(args_list)
+    if explicit_pcb is not None and explicit_pcb.parent.is_dir():
+        return explicit_pcb.parent
+
+    i = 0
+    while i < n:
+        tok = args_list[i]
+        if tok in _OUTPUT_PATH_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(f + "=") for f in _OUTPUT_PATH_FLAGS):
+            i += 1
+            continue
+        if not tok.startswith("-") and tok.endswith(".kicad_pro"):
             p = Path(tok).resolve()
             if p.parent.is_dir():
                 return p.parent
+        i += 1
+
     cwd = Path.cwd().resolve()
     if _discover_pcb_in_dir(cwd) or (cwd / ".pcbx").is_dir() or (cwd / "parts.lock.json").is_file():
         return cwd
@@ -568,7 +630,7 @@ def cmd_ir(args: argparse.Namespace) -> int:
             },
         )
         return report.emit_report(rep, brief=not args.json, force_sentinel=True)
-    return 2
+    return _sentinel("ir", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
 
 
 def cmd_lib(args: argparse.Namespace) -> int:
@@ -613,7 +675,7 @@ def cmd_lib(args: argparse.Namespace) -> int:
             findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="part", message=str(exc))],
         )
         return report.emit_report(rep, brief=False, force_sentinel=True)
-    return 2
+    return _sentinel("lib", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
 
 
 def cmd_explain(args: argparse.Namespace) -> int:
@@ -786,6 +848,63 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return rc
 
 
+_VIA_BANK_FLAG_MAP: dict[str, str] = {
+    "--net": "--via-bank-net",
+    "--target-a": "--via-bank-target-a",
+    "--near": "--via-bank-near",
+    "--between": "--via-bank-between",
+    "--max-a": "--via-bank-max-a",
+}
+
+
+def _has_help_flag(args_list: list[str]) -> bool:
+    return any(tok in ("-h", "--help") for tok in args_list)
+
+
+def _prepend_flag_once(flag: str, args_list: list[str]) -> list[str]:
+    if flag in args_list:
+        return list(args_list)
+    return [flag, *args_list]
+
+
+def _map_via_bank_args(raw_args: list[str]) -> list[str]:
+    mapped: list[str] = []
+    for tok in raw_args:
+        if tok in _VIA_BANK_FLAG_MAP:
+            mapped.append(_VIA_BANK_FLAG_MAP[tok])
+            continue
+        replaced = False
+        for src, dst in _VIA_BANK_FLAG_MAP.items():
+            if tok.startswith(src + "="):
+                mapped.append(dst + "=" + tok.split("=", 1)[1])
+                replaced = True
+                break
+        if not replaced:
+            mapped.append(tok)
+    return mapped
+
+
+def _has_sentinel_bytes(data: bytes) -> bool:
+    if not data:
+        return False
+    for line in data.splitlines():
+        if line.lstrip().startswith(b"PCBX_RESULT "):
+            return True
+    return False
+
+
+def _write_stream_bytes(stream: Any, data: bytes) -> None:
+    if not data:
+        return
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        buf.write(data)
+        buf.flush()
+    else:
+        stream.write(data.decode("utf-8", errors="replace"))
+        stream.flush()
+
+
 def _dispatch_tool(
     verb_label: str,
     tool_name: str,
@@ -828,12 +947,15 @@ def _dispatch_tool(
     explicit_pcb = _extract_explicit_pcb_from_args(passthrough_args)
     pre_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb)) if pdir else None
 
-    proc = subprocess.run(cmd, env=env, check=False)
+    proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
+    _write_stream_bytes(sys.stdout, proc.stdout or b"")
+    _write_stream_bytes(sys.stderr, proc.stderr or b"")
+
     rc = report.normalize_exit_code(int(proc.returncode))
-    json_out = "--json" in passthrough_args
+    child_has_sentinel = _has_sentinel_bytes(proc.stderr or b"") or _has_sentinel_bytes(proc.stdout or b"")
 
     try:
-        if pdir is not None and pdir.is_dir():
+        if pdir is not None and pdir.is_dir() and not _has_help_flag(passthrough_args):
             post_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb))
             fp = f"{norm_verb}:rc{rc}" if rc != 0 else None
             if rc != 0:
@@ -865,7 +987,10 @@ def _dispatch_tool(
             except Exception as exc:
                 print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
     finally:
-        _sentinel(norm_verb, rc, json_stdout=json_out)
+        # Always emit PCBX_RESULT to stderr so child JSON stdout is never corrupted,
+        # and suppress duplicate parent emission if the child already emitted a sentinel.
+        if not child_has_sentinel:
+            _sentinel(norm_verb, rc, json_stdout=True)
     return rc
 
 
@@ -947,6 +1072,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ed.add_argument("--project-dir", default=None)
     p_ed.add_argument("--dry-run", action="store_true")
 
+    # place (Phase 7B passthrough)
+    p_pl = sub.add_parser("place", help="Placement CP-SAT solver (`pcbx place solve [args...]`)")
+    p_pl.add_argument("place_args", nargs=argparse.REMAINDER)
+
+    # route (Phase 7B passthrough)
+    p_rt = sub.add_parser(
+        "route",
+        help="Staged router & copper hygiene (`pcbx route run|clean|stitch|fanout|via-bank [args...]`)",
+    )
+    p_rt.add_argument("route_args", nargs=argparse.REMAINDER)
+
+    # silk (Phase 7B passthrough)
+    p_sk = sub.add_parser("silk", help="CP-SAT global silkscreen placer (`pcbx silk place [args...]`)")
+    p_sk.add_argument("silk_args", nargs=argparse.REMAINDER)
+
     return ap
 
 
@@ -962,7 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
     if head in ("run", "gate"):
         if len(raw) < 2:
             print("Usage: pcbx run|gate <tool_name> [args...]", file=sys.stderr)
-            return 2
+            return _sentinel(head, report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         return _dispatch_tool(f"{head}-{raw[1]}", raw[1], raw[2:], allow_direct_path=True)
 
     if head == "fetch-datasheet":
@@ -971,14 +1111,14 @@ def main(argv: list[str] | None = None) -> int:
     if head == "datasheet":
         if len(raw) < 2 or raw[1] not in ("facts", "attest"):
             print("Usage: pcbx datasheet <facts|attest> [args...]", file=sys.stderr)
-            return 2
+            return _sentinel("datasheet", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         sub_verb = raw[1]
         return _dispatch_tool(f"datasheet-{sub_verb}", f"datasheet-{sub_verb}", raw[2:])
 
     if head == "lock":
         if len(raw) < 2 or raw[1] != "check":
             print("Usage: pcbx lock check [args...]", file=sys.stderr)
-            return 2
+            return _sentinel("lock", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         return _dispatch_tool("lock-check", "lock", raw[2:])
 
     if head == "check":
@@ -987,12 +1127,113 @@ def main(argv: list[str] | None = None) -> int:
                 "Usage: pcbx check <dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir> [args...]",
                 file=sys.stderr,
             )
-            return 2
+            return _sentinel("check", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         gate_key = raw[1]
         return _dispatch_tool(f"check-{gate_key}", gate_key, raw[2:])
 
+    if head == "place":
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
+            print("Usage: pcbx place solve [args...]", file=stream)
+            if is_help:
+                return 0
+            return _sentinel("place", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        if raw[1] != "solve":
+            print(f"Unknown place subcommand '{raw[1]}'. Usage: pcbx place solve [args...]", file=sys.stderr)
+            return _sentinel("place", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        return _dispatch_tool("place-solve", "unsat", raw[2:])
+
+    if head == "route":
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
+            print(
+                "Usage: pcbx route <run|clean|stitch|fanout|via-bank> [args...]\n"
+                "  run       Full staged routing pipeline (staged_route.py)\n"
+                "  clean     Deterministic copper cleanup (staged_route.py --clean-only)\n"
+                "  stitch    GND stitch-via synthesis (staged_route.py --stitch-only)\n"
+                "  fanout    BGA/QFN escape fanout (staged_route.py --fanout-only)\n"
+                "  via-bank  High-current via-bank insertion (--net, --target-a, --near, --between, --max-a)",
+                file=stream,
+            )
+            if is_help:
+                return 0
+            return _sentinel("route", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        sub_verb = raw[1]
+        rest = raw[2:]
+        if sub_verb == "run":
+            return _dispatch_tool("route-run", "route", rest)
+        if sub_verb == "clean":
+            mapped = rest if _has_help_flag(rest) else _prepend_flag_once("--clean-only", rest)
+            return _dispatch_tool("route-clean", "route", mapped)
+        if sub_verb == "stitch":
+            mapped = rest if _has_help_flag(rest) else _prepend_flag_once("--stitch-only", rest)
+            return _dispatch_tool("route-stitch", "route", mapped)
+        if sub_verb == "fanout":
+            mapped = rest if _has_help_flag(rest) else _prepend_flag_once("--fanout-only", rest)
+            return _dispatch_tool("route-fanout", "route", mapped)
+        if sub_verb == "via-bank":
+            mapped = _map_via_bank_args(rest)
+            if _has_help_flag(rest) or "--self-test" in rest:
+                return _dispatch_tool("route-via-bank", "route", mapped)
+            has_net = False
+            for idx_t, tok in enumerate(mapped):
+                if tok == "--via-bank-net" and idx_t + 1 < len(mapped) and mapped[idx_t + 1].strip():
+                    has_net = True
+                    break
+                if tok.startswith("--via-bank-net=") and tok.split("=", 1)[1].strip():
+                    has_net = True
+                    break
+            if not has_net:
+                rep = report.build_report(
+                    verb="route-via-bank",
+                    exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                    findings=[
+                        report.make_finding(
+                            "VALIDATION_INCOMPLETE",
+                            scope="board",
+                            message="Missing required --net <NET_NAME> for `pcbx route via-bank`.",
+                            repair="Pass `--net <NET_NAME>` (e.g., `pcbx route via-bank --pcb board.kicad_pcb --net VBUS --target-a 6.0`).",
+                        )
+                    ],
+                )
+                return report.emit_report(rep, brief=False, force_sentinel=True)
+            mapped = _prepend_flag_once("--via-bank-only", mapped)
+            return _dispatch_tool("route-via-bank", "route", mapped)
+        print(
+            f"Unknown route subcommand '{sub_verb}'. Usage: pcbx route <run|clean|stitch|fanout|via-bank> [args...]",
+            file=sys.stderr,
+        )
+        return _sentinel("route", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+
+    if head == "silk":
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
+            print("Usage: pcbx silk place [args...]", file=stream)
+            if is_help:
+                return 0
+            return _sentinel("silk", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        if raw[1] != "place":
+            print(f"Unknown silk subcommand '{raw[1]}'. Usage: pcbx silk place [args...]", file=sys.stderr)
+            return _sentinel("silk", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        rest = raw[2:]
+        if _has_help_flag(rest) or "--self-test" in rest or "--dry-run" in rest:
+            mapped = list(rest)
+        else:
+            mapped = _prepend_flag_once("--apply", rest)
+        return _dispatch_tool("silk-place", "silk", mapped)
+
     ap = build_parser()
-    args = ap.parse_args(raw)
+    try:
+        args = ap.parse_args(raw)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else report.EXIT_VALIDATION_INCOMPLETE
+        if code == 0:
+            return 0
+        verb_err = head if head and not head.startswith("-") else "pcbx"
+        return _sentinel(verb_err, code, scope="board", json_stdout=True)
 
     if args.cmd == "doctor":
         return cmd_doctor(args)

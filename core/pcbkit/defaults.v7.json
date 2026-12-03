@@ -1563,6 +1563,426 @@
       "meaning": "Regulator entry requires output capacitance verification, but `output_pin` or `output_net` was omitted or disconnected from the regulator.",
       "formula": "output_net is None OR (output_pin is None AND ambiguous_output_pins)",
       "repair_hint": "Declare `output_net` (and `output_pin`) on the regulator entry in `parts.lock.json` and confirm it connects in the schematic."
+    },
+    "DESIGN_VIOLATION": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Verification gate completed and found one or more hardware/layout design rule or engineering specification violations.",
+      "formula": "exit_code == 3",
+      "repair_hint": "Inspect the structured findings and witness coordinates in the JSON report, fix the underlying PCB/schematic defect, and re-run the gate."
+    },
+    "EXTERNAL_CONFIRMATION": {
+      "severity": "warning",
+      "scope": "release",
+      "meaning": "Gate requires explicit human/external confirmation before release signoff.",
+      "formula": "exit_code == 6",
+      "repair_hint": "Review the flagged release evidence and record explicit signoff before fabrication."
+    },
+    "CONCURRENT_EDIT_CONFLICT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Live `.kicad_pcb` changed on disk while an isolated `BoardTransaction` was in flight; promotion was aborted to avoid overwriting concurrent work.",
+      "formula": "sha256(live_pcb_at_promote) != before_hashes['pcb']",
+      "repair_hint": "Re-read the latest `.kicad_pcb` and re-run the operation cleanly without overlapping writers."
+    },
+    "MISSING_CANDIDATE_PCB": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Transaction promotion was invoked with a candidate `.kicad_pcb` path that does not exist.",
+      "formula": "not candidate_pcb.is_file()",
+      "repair_hint": "Verify the mutation stage wrote its candidate PCB inside the transaction mirror before calling `promote()`."
+    },
+    "EMPTY_CANDIDATE_PCB": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Candidate `.kicad_pcb` is 0 bytes; transaction promotion refused to replace the live board with an empty file.",
+      "formula": "len(candidate_bytes) == 0",
+      "repair_hint": "Inspect the failing writer or subprocess logs; the live `.kicad_pcb` remains untouched."
+    },
+    "RELOAD_VERIFICATION_FAILED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Frozen candidate `.kicad_pcb` failed post-mutation reload verification (`reload_check_fn`); transaction rolled back without touching the live board.",
+      "formula": "reload_check_fn(frozen_candidate) is False OR raised exception",
+      "repair_hint": "Inspect the malformed S-expression or failing DRC/reload check output and fix the candidate generation step."
+    },
+    "FROZEN_CANDIDATE_MUTATED": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Frozen sibling staging file changed SHA-256 between reload verification and atomic `os.replace` (TOCTOU tamper guard).",
+      "formula": "sha256(frozen_tmp_after_reload) != frozen_sha256",
+      "repair_hint": "Ensure no external process modifies temporary staging files during transaction promotion and rerun cleanly."
+    },
+    "AMBIGUOUS_LEGACY_HEIGHT_MM": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Placement spec uses ambiguous legacy `height_mm` on a component instead of explicit 2D footprint `depth_mm` and 3D `z_height_mm`.",
+      "formula": "'height_mm' in component_spec AND 'depth_mm' not in component_spec",
+      "repair_hint": "Replace component `height_mm` with `depth_mm` (2D Y-span) and `z_height_mm` (3D vertical height)."
+    },
+    "CEGAR_ITERATION_LIMIT_EXCEEDED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Placement CEGAR exact-geometry refinement loop reached its maximum cut-injection iterations without finding a polygon-disjoint solution.",
+      "formula": "cegar_iterations >= max_cegar_iters AND exact_geometry_violation_remains",
+      "repair_hint": "Inspect the conflicting circular/concave keepout or outline geometry, loosen tight placement windows, or increase `--time-budget-s`."
+    },
+    "COURTYARD_UTILIZATION": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Aggregate component courtyard area occupies a high fraction of usable board area, increasing placement and routing congestion.",
+      "formula": "sum(courtyard_area) / usable_board_area > utilization_warn_threshold",
+      "repair_hint": "Increase board area, move passives to the opposite side, or select smaller packages."
+    },
+    "CUTLINE_CAPACITY_WARNING": {
+      "severity": "warning",
+      "scope": "block",
+      "meaning": "Estimated net crossings across an interior board cutline approach physical routing channel track capacity.",
+      "formula": "cutline_utilization > warning_threshold",
+      "repair_hint": "Reorder functional blocks to shorten bus crossings or verify layer count and trace/space rules."
+    },
+    "CUTLINE_SKIPPED_NO_NETS": {
+      "severity": "info",
+      "scope": "board",
+      "meaning": "Cutline routing capacity check was skipped because the input spec/PCB contained no net connectivity (rules-only placement mode).",
+      "formula": "len(nets) == 0 AND routing_budget_rules_present",
+      "repair_hint": "Import netlist/connectivity into the PCB or placement spec to enable full cutline congestion checking."
+    },
+    "EDGE_OVERHANG_INFERRED": {
+      "severity": "info",
+      "scope": "part",
+      "meaning": "Fixed board-edge connector courtyard extends past `Edge.Cuts` while all pads remain inside the board; controlled edge overhang was inferred automatically.",
+      "formula": "fixed AND courtyard_overhangs_edge AND all_pads_inside_board",
+      "repair_hint": "Verify mechanical enclosure cutout clearance for the overhanging connector shell."
+    },
+    "EXACT_FIXED_COMPONENT_OVERLAP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Two fixed components have intersecting exact 2D courtyard polygons.",
+      "formula": "area(intersection(poly_a, poly_b)) > 0",
+      "repair_hint": "Separate the overlapping fixed components or unfix one so `pcbx place solve --mode legalize` can resolve the collision."
+    },
+    "EXACT_FIXED_CONCAVE_OUT_OF_BOUNDS": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A fixed component's exact courtyard protrudes into a concave cutout or outside a non-rectangular `Edge.Cuts` polygon.",
+      "formula": "not board_polygon.contains(component_polygon)",
+      "repair_hint": "Move the fixed component clear of the board notch/cutout or adjust the board outline."
+    },
+    "EXACT_FIXED_EDGE_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A fixed component violates its declared board-edge attachment constraint.",
+      "formula": "edge_distance(component, target_edge) > tol",
+      "repair_hint": "Align the fixed connector to its declared board edge or update the edge constraint."
+    },
+    "EXACT_FIXED_GROUP_DIST_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Fixed members of a placement group exceed their maximum allowed inter-component distance.",
+      "formula": "dist(fixed_a, fixed_b) > group.max_dist_mm",
+      "repair_hint": "Move grouped fixed components closer together or relax the group's distance limit if electrically acceptable."
+    },
+    "EXACT_FIXED_HEIGHT_KEEPOUT_OVERLAP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A fixed component overlaps an enclosure height keepout region with a 3D height exceeding the ceiling limit.",
+      "formula": "intersects(comp_poly, height_keepout) AND comp.z_height_mm > keepout.max_z_mm",
+      "repair_hint": "Move the tall component outside the low-ceiling region or select a lower-profile package."
+    },
+    "EXACT_FIXED_KEEPOUT_OVERLAP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A fixed component's exact courtyard overlaps a forbidden footprint keepout zone.",
+      "formula": "intersects(comp_poly, footprint_keepout_poly)",
+      "repair_hint": "Relocate the component outside the footprint keepout zone."
+    },
+    "EXACT_FIXED_NEAR_DIST_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Two fixed components (or fixed pin centers) violate a `near` proximity constraint.",
+      "formula": "dist(anchor_a, anchor_b) > near.max_dist_mm",
+      "repair_hint": "Place the decoupling/bypass or paired component closer to its target anchor pin."
+    },
+    "EXACT_FIXED_OUT_OF_BOUNDS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A fixed component courtyard extends outside the board outline bounds without valid edge-overhang anchoring.",
+      "formula": "not board_bounds.contains(comp_bbox)",
+      "repair_hint": "Move the fixed component inside `Edge.Cuts` with adequate edge clearance."
+    },
+    "EXACT_FIXED_OVERHANG_ANCHOR_INSUFFICIENT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "An edge-overhanging fixed connector does not have sufficient body/anchor area inside the PCB outline.",
+      "formula": "inside_area_ratio(overhanging_comp) < min_anchor_ratio",
+      "repair_hint": "Pull the connector further onto the PCB so mounting pads and mechanical anchor tabs sit securely inside `Edge.Cuts`."
+    },
+    "EXACT_FIXED_PADS_OUT_OF_BOUNDS": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "One or more rotated copper pads of a fixed component protrude outside `Edge.Cuts` (even if the nominal courtyard was permitted to overhang).",
+      "formula": "not board_polygon.contains(rotated_pad_poly)",
+      "repair_hint": "Pull the component inward or rotate it so all copper pads remain strictly inside `Edge.Cuts` with edge clearance."
+    },
+    "EXACT_FIXED_PAD_KEEPOUT_OVERLAP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "One or more copper pads of a fixed component overlap a copper/pad keepout zone.",
+      "formula": "intersects(pad_poly, copper_keepout_poly)",
+      "repair_hint": "Move the component so its pads stay clear of the copper keepout / isolation moat."
+    },
+    "EXACT_FIXED_REGION_VIOLATION": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A fixed component lies outside its assigned functional placement region.",
+      "formula": "not region_polygon.contains(comp_poly)",
+      "repair_hint": "Move the component inside its declared functional region (e.g. analog/power/digital zone)."
+    },
+    "EXACT_FIXED_RIGID_OFFSET_MISMATCH": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Two fixed members of a rigid placement block do not satisfy their declared relative `(dx_mm, dy_mm)` offset.",
+      "formula": "|(pos_b - pos_a) - expected_offset| > tol",
+      "repair_hint": "Adjust the fixed member coordinates to match the rigid block definition or unfix the relative member."
+    },
+    "EXACT_FIXED_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A fixed component violates an exact 2D placement constraint.",
+      "formula": "exact_fixed_check_failed",
+      "repair_hint": "Inspect the witness coordinates in the placement report and resolve the conflicting fixed pose."
+    },
+    "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Fine-pitch IC footprint under heavy copper (2oz+) rules has tight pad-to-pad escape channels that may require staggered fanout.",
+      "formula": "copper_oz >= 2.0 AND pin_pitch_mm <= 0.50",
+      "repair_hint": "Run `pcbx route fanout --pcb <board.kicad_pcb> --fanout-refs <REF>` for DRC-clean multi-row staggered fanout."
+    },
+    "HEIGHT_KEEPOUTS_BOUNDS_MISMATCH": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Declared `height_keepouts` board envelope disagrees with the PCB `Edge.Cuts` dimensions.",
+      "formula": "|keepout_board_bounds - pcb_bounds| > tol",
+      "repair_hint": "Regenerate `height_keepouts.json` from the matching enclosure STEP and board outline."
+    },
+    "HEIGHT_UNCHECKED_COMPONENT": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Component omitted `z_height_mm`, so enclosure ceiling clearance could not be verified for it during placement.",
+      "formula": "comp.z_height_mm is None AND len(height_keepouts) > 0",
+      "repair_hint": "Populate `z_height_mm` from datasheet/STEP metadata so height keepouts are enforced."
+    },
+    "MISSING_FOOTPRINT_REFS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Placement apply refused because one or more solved pose references do not exist in the target `.kicad_pcb`.",
+      "formula": "set(solved_refs) - set(pcb_refs) != empty",
+      "repair_hint": "Confirm `--from-pcb` and `--apply-pcb` target the same board revision."
+    },
+    "ROUTED_PCB_RIPUP_REFUSED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Placement apply refused to move components on an already-routed `.kicad_pcb` because moving footprints would break existing tracks/vias without explicit ripup approval.",
+      "formula": "has_routed_copper(pcb) AND not allow_ripup",
+      "repair_hint": "Pass `--allow-ripup` only when intending to re-route after moving footprints, or keep routed footprints fixed."
+    },
+    "SHAPELY_MISSING_EXACT_GEOMETRY": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Exact polygon/circular CEGAR geometry verification requires `shapely`, which is unavailable in the active Python environment (fail-closed).",
+      "formula": "needs_exact_geometry AND shapely is None",
+      "repair_hint": "Run via `pcbx place solve` or `~/.local/bin/pcb-python` with `shapely` installed."
+    },
+    "SIDE_MISMATCH_FAIL_CLOSED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Placement apply refused to flip a footprint's board side (`top`/`bottom`) in-place without full pad/layer/silk mirror transformation.",
+      "formula": "solved_pose.side != pcb_footprint.side",
+      "repair_hint": "Perform intentional side flips via KiCad/pcbnew or keep the component's current side fixed in the placement spec."
+    },
+    "SINGLE_SIDE_AREA_OVERFLOW": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Total component courtyard area assigned to a single board side exceeds the available board area.",
+      "formula": "sum(side_courtyard_area) > usable_board_area",
+      "repair_hint": "Increase board dimensions, allow dual-sided placement, or downsize bulky component packages."
+    },
+    "SOLVER_NOTICE": {
+      "severity": "info",
+      "scope": "board",
+      "meaning": "Informational diagnostic notice emitted by the CP-SAT placement solver.",
+      "formula": "solver_notice",
+      "repair_hint": "Review the notice detail to confirm placement assumptions match design intent."
+    },
+    "SOLVER_VERIFY_ONLY_ALL_FIXED": {
+      "severity": "info",
+      "scope": "board",
+      "meaning": "All components in the placement spec are fixed, so the solver ran in exact verification mode without moving any parts.",
+      "formula": "all(c.fixed for c in components)",
+      "repair_hint": "Unlock specific footprints or pass `--mode legalize` / `--mode synthesize` if you want the solver to optimize poses."
+    },
+    "UNKNOWN_NEAR_PIN": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A `near` placement constraint referenced a pin number that does not exist on the specified component footprint.",
+      "formula": "near.pin not in component.pad_numbers",
+      "repair_hint": "Check the footprint pad numbers and fix the `pin` identifier in the `near` constraint."
+    },
+    "VERIFY_MISSING_COORDINATES": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Placement `--mode verify` encountered a component lacking `(x_mm, y_mm)` coordinates.",
+      "formula": "mode == 'verify' AND (x_mm is None OR y_mm is None)",
+      "repair_hint": "Use `--from-pcb` or provide explicit `(x_mm, y_mm)` coordinates for every component in verify mode."
+    },
+    "BUDGET_STARVED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Autorouter pass terminated with zero search expansions due to insufficient timeout/search budget rather than geometric infeasibility.",
+      "formula": "router_expansions == 0 AND unconnected_remaining > 0",
+      "repair_hint": "Increase `--timeout` or reduce pass scope (e.g. route critical nets first via `--critical-nets`)."
+    },
+    "DECLARED_NET_NOT_FOUND": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A net declared in `--critical-nets`, `--diff-pairs`, or `--emc-spec` does not exist on the target `.kicad_pcb`.",
+      "formula": "declared_net not in pcb_net_names",
+      "repair_hint": "Check net spelling (including hierarchical `/` prefix) against the PCB net table."
+    },
+    "DIFF_CHAIN_ORDER_PLACEMENT_CONFLICT": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Differential pair component chain placement order conflicts with required ESD/series flow-through topology (e.g., TVS placed behind IC instead of between connector and IC).",
+      "formula": "geometric_chain_order != [Connector, TVS, Series, IC]",
+      "repair_hint": "Reposition the TVS/series passive directly along the signal path between the connector and IC before routing."
+    },
+    "DIFF_PAIR_LOCKED_POST_STAGE1_LOW_COUPLING": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Differential pair segments were locked after Stage 1 despite having coupling below the required minimum.",
+      "formula": "locked_post_stage1 > 0 AND coupled_ratio < min_coupling",
+      "repair_hint": "Unlock and rip up the poorly coupled pair so Stage 1.5 coupled A* can route and lock it cleanly."
+    },
+    "DIFF_PAIR_LOW_COUPLING_POST_STAGE1": {
+      "severity": "warning",
+      "scope": "block",
+      "meaning": "Stage 1 differential pair route fell below minimum coupling and is eligible for Stage 1.5 coupled centerline A* rerouting.",
+      "formula": "stage1_coupled_ratio < min_coupling",
+      "repair_hint": "Allow Stage 1.5 coupled diff-pair router (`route_algorithms.py`) to reroute and auto-lock the pair."
+    },
+    "DIFF_PAIR_POLARITY_SWAP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Differential pair P and N pads cross polarity between adjacent chain components on the same copper layer without a planned layer swap.",
+      "formula": "dot(p_to_n_start, p_to_n_end) < 0 on single layer",
+      "repair_hint": "Rotate/mirror the component or reassign differential pin polarity in the schematic (if supported) to eliminate the single-layer crossover."
+    },
+    "DIFF_PAIR_PRELOCKED_LOW_COUPLING": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Differential pair entered staged routing with pre-locked segments whose coupling ratio is already below `min_coupling`.",
+      "formula": "locked_pre_stage1 > 0 AND coupled_ratio < min_coupling",
+      "repair_hint": "Unlock and remove the pre-locked uncoupled segments so the coupled diff-pair router can reroute them."
+    },
+    "FORBIDDEN_LAYER_TRACKS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Candidate routing pass placed or shifted copper tracks onto a copper layer excluded by `--layers` policy (e.g., dedicated solid GND/power plane).",
+      "formula": "new_or_shifted_tracks_on_excluded_layers > 0",
+      "repair_hint": "Keep solid reference planes track-free; `staged_route.py` automatically rejects forbidden-layer candidates."
+    },
+    "LAYER_POLICY_CHECK_UNAVAILABLE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Candidate acceptance failed closed because the layer-policy diff check could not run to prove zero forbidden-layer tracks.",
+      "formula": "excluded_layers non-empty AND route_algorithms unavailable",
+      "repair_hint": "Ensure `skills/pcb-route/scripts/route_algorithms.py` and `core/pcbkit` are intact and rerun via `pcbx route`."
+    },
+    "LAYER_POLICY_MODULE_UNAVAILABLE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Staged router could not import `route_algorithms.py` required to enforce `--layers` policy (fail-closed).",
+      "formula": "import route_algorithms failed",
+      "repair_hint": "Verify `skills/pcb-route/scripts/route_algorithms.py` is installed (`./scripts/install.sh --copy --with-tools`)."
+    },
+    "REPORT_WRITE_FAILED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Staged router failed to write its JSON report file to the requested output path.",
+      "formula": "OSError writing report_out",
+      "repair_hint": "Check output directory permissions and disk space, then rerun."
+    },
+    "ROUTE_ALREADY_RUNNING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Another `staged_route.py` instance already holds the project `.pcb-route.lock` flock; concurrent routing was refused fail-closed.",
+      "formula": "fcntl.flock(LOCK_EX | LOCK_NB) raised BlockingIOError",
+      "repair_hint": "Wait for the active routing run to complete before starting another routing command on the same project."
+    },
+    "STAGNATION_TIMEOUT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "External router subprocess produced no stdout/stderr progress for longer than the stagnation timeout and was terminated.",
+      "formula": "idle_seconds > stagnation_timeout_s",
+      "repair_hint": "Inspect congestion/DRC blockers, simplify the pass net subset, or try an alternate router backend."
+    },
+    "STANDALONE_REPAIR_FAILED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Standalone routing repair verb (`clean`, `stitch`, `fanout`, or `via-bank`) could not produce a DRC-clean accepted candidate.",
+      "formula": "standalone_stage.accepted is False",
+      "repair_hint": "Inspect the stage diagnostics and reject_reasons in the JSON report to resolve clearance, keepout, or net-name blockers."
+    },
+    "VIPPO_INCREASE": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Candidate routing pass introduced new undeclared via-in-pad (VIPPO) collisions on SMD pads and was rejected.",
+      "formula": "candidate.vippo_count > baseline.vippo_count",
+      "repair_hint": "Use off-pad dog-bone fanout (`pcbx route fanout`) or keep vias outside SMD pad boundaries."
+    },
+    "SILK_GR_TEXT_PREEXISTING_ADVISORY": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Pre-existing board-level `gr_text` silkscreen legend has an overlap/clearance issue that `silk_placer.py` does not auto-move because it is not a footprint RefDes.",
+      "formula": "preexisting_board_gr_text_violation",
+      "repair_hint": "Manually reposition or resize the board-level `gr_text` legend if needed for manufacturing clarity."
+    },
+    "SILK_IN_KEEPOUT_ZONE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen text intrudes into a board keepout zone (such as an antenna, isolation moat, or mechanical keepout).",
+      "formula": "intersects(silk_bbox, keepout_zone)",
+      "repair_hint": "Run `pcbx silk place --pcb <board.kicad_pcb>` to move the RefDes outside keepout zones."
+    },
+    "SILK_NEAR_EDGE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen text sits closer to `Edge.Cuts` than the minimum 0.25 mm fabrication clearance and risks clipping during routing/V-scoring.",
+      "formula": "dist(silk_bbox, Edge.Cuts) < 0.25 mm",
+      "repair_hint": "Run `pcbx silk place --pcb <board.kicad_pcb>` to pull silkscreen labels >= 0.25 mm inside the board edge."
+    },
+    "SILK_ORIENTATION_NON_STANDARD": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen text orientation is not a standard readable upright angle (0 deg or 90 deg).",
+      "formula": "angle_mod_360 not in {0, 90}",
+      "repair_hint": "Normalize silkscreen angles to 0 deg or 90 deg using `pcbx silk place --pcb <board.kicad_pcb>`."
+    },
+    "SILK_OVER_SILK_GRAPHIC": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Silkscreen text collides with a silkscreen graphic outline, polarity mark, or pin-1 dot.",
+      "formula": "dist(silk_text, silk_graphic) < 0.16 mm",
+      "repair_hint": "Run `pcbx silk place --pcb <board.kicad_pcb>` so labels clear silkscreen graphics and pin-1 dots."
+    },
+    "SILK_PARTIAL_PROVEN_UNPLACEABLE": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "CP-SAT silkscreen solver committed all feasible labels and proved a small subset of non-IC/non-polarized passives has zero collision-free candidates under `--allow-proven-partial`.",
+      "formula": "unresolved_ratio <= 0.10 AND contains_polarized_or_ic == False",
+      "repair_hint": "Confirm assembly drawing PDF documents the unplaceable passive RefDes or relax tight passive crowding if silkscreen labels are required."
     }
   }
 }

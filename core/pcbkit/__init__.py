@@ -9,6 +9,8 @@ MIT Core Cleanliness Guarantee:
 
 from __future__ import annotations
 
+from .transaction import BoardTransaction
+
 __version__ = "7.0.0"
 
 __all__ = [
@@ -18,4 +20,6 @@ __all__ = [
     "ledger",
     "design_ir",
     "kicad_cache",
+    "transaction",
+    "BoardTransaction",
 ]

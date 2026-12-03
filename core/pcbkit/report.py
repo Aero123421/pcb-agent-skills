@@ -367,8 +367,17 @@ def build_report(
 
 
 def normalize_exit_code(rc: int) -> int:
-    """Convert negative subprocess signal return codes (-sig) to POSIX 128+sig."""
-    return (128 + abs(int(rc))) if int(rc) < 0 else int(rc)
+    """Normalize subprocess/CLI return codes to v7 semantics.
+
+    - Negative subprocess signal return codes (-sig) -> POSIX 128+sig.
+    - CLI/argparse usage exit code 2 -> EXIT_VALIDATION_INCOMPLETE (4).
+    """
+    code = int(rc)
+    if code < 0:
+        return 128 + abs(code)
+    if code == 2:
+        return EXIT_VALIDATION_INCOMPLETE
+    return code
 
 
 def format_sentinel(report: dict[str, Any], out_path: str | Path | None = None) -> str:
@@ -544,6 +553,12 @@ def self_test() -> dict[str, Any]:
         (tmp / "board.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
         assert discover_pcb(tmp) == (tmp / "board.kicad_pcb").resolve()
 
+        # Verify normalize_exit_code maps argparse exit 2 -> 4 and negative signals -> 128+sig
+        assert normalize_exit_code(2) == EXIT_VALIDATION_INCOMPLETE
+        assert normalize_exit_code(-9) == 137
+        assert normalize_exit_code(EXIT_DESIGN_VIOLATION) == EXIT_DESIGN_VIOLATION
+        assert normalize_exit_code(EXIT_PASS) == EXIT_PASS
+
         # Verify defaults.v7.json loads cleanly
         defaults = load_defaults()
         assert defaults["schema"] == "pcb.defaults.v7"
@@ -557,6 +572,7 @@ def self_test() -> dict[str, Any]:
             "atomic_out_path_write",
             "brief_output_and_continue_stderr",
             "pcbx_sentinel_line",
+            "normalize_exit_code_v7",
             "defaults_v7_loaded",
         ],
     }
