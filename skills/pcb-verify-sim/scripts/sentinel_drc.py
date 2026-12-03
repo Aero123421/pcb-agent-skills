@@ -799,6 +799,8 @@ def _run_kicad_drc(
     out_filename: str,
     schematic_parity: bool = True,
     timeout_s: int = DEFAULT_DRC_TIMEOUT_S,
+    *,
+    all_track_errors: bool = True,
 ) -> tuple[bool, dict[str, Any] | None, str, str]:
     if _DRC_ADAPTER is not None:
         ad_res = _DRC_ADAPTER.run_drc_with_refill(
@@ -809,6 +811,7 @@ def _run_kicad_drc(
             save_board=False,
             schematic_parity=schematic_parity,
             severity_all=True,
+            all_track_errors=all_track_errors,
             cwd=work_dir,
             timeout_s=timeout_s,
             accepted_returncodes=(0,),
@@ -826,6 +829,8 @@ def _run_kicad_drc(
         "--refill-zones",
         "--severity-all",
     ]
+    if all_track_errors:
+        cmd.append("--all-track-errors")
     if schematic_parity:
         cmd.append("--schematic-parity")
     cmd.extend(["--output", out_filename, pcb_filename])
@@ -1126,6 +1131,15 @@ def run_sentinel_drc(
 
     dru_path = pcb_path.with_suffix(".kicad_dru")
 
+    if _DRC_ADAPTER is not None:
+        caps = _DRC_ADAPTER.probe_kicad_drc_capabilities(kicad_cli)
+        all_track_errors = caps["supports_all_track_errors"] or not caps["probe_ok"]
+    else:
+        help_result = subprocess.run(
+            [kicad_cli, "pcb", "drc", "--help"], capture_output=True, text=True, timeout=timeout_s
+        )
+        all_track_errors = help_result.returncode != 0 or "--all-track-errors" in (help_result.stdout + help_result.stderr)
+
     # Pass 1: Isolated sentinel pass (O(N) unary rules only)
     with tempfile.TemporaryDirectory(prefix="pcb_sentinel_", dir=str(temp_root) if temp_root else None) as td:
         tdir = Path(td)
@@ -1134,7 +1148,8 @@ def run_sentinel_drc(
         sentinel_dru_path.write_text(_build_sentinel_dru(dru_path if dru_path.is_file() else None), encoding="utf-8")
 
         ok_sent, sent_json, sent_out, sent_err = _run_kicad_drc(
-            kicad_cli, tdir, pcb_path.name, "sentinel_drc.json", schematic_parity=False, timeout_s=timeout_s
+            kicad_cli, tdir, pcb_path.name, "sentinel_drc.json", schematic_parity=False,
+            timeout_s=timeout_s, all_track_errors=all_track_errors,
         )
         dru_diag = _detect_dru_parse_error(sent_out, sent_err, dru_path if dru_path.is_file() else None)
         if not ok_sent or sent_json is None:
@@ -1204,6 +1219,7 @@ def run_sentinel_drc(
             "real_drc.json",
             schematic_parity=require_parity,
             timeout_s=timeout_s,
+            all_track_errors=all_track_errors,
         )
         if not ok_real or real_json is None:
             return EXIT_VALIDATION_INCOMPLETE, {
@@ -1429,6 +1445,7 @@ def run_sentinel_drc(
             "release_ready": False,
             "oracle_path": str(oracle_path) if oracle_path else None,
             "drc_truncation": drc_truncation,
+            "all_track_errors": all_track_errors,
             "warnings": oracle_warnings,
             "error": (
                 f"KiCad DRC report hit error-code cap for {drc_truncation['capped_types']}; "
@@ -1471,6 +1488,7 @@ def run_sentinel_drc(
         "release_ready": release_ready,
         "oracle_path": str(oracle_path) if oracle_path else None,
         "drc_truncation": drc_truncation,
+        "all_track_errors": all_track_errors,
         "warnings": oracle_warnings,
         "summary": {
             "errors": len(active_errors),
@@ -1568,7 +1586,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if "--help" in args:
-    print("Usage: pcb drc [--output FILE] [--format FORMAT] [--severity-all] [--schematic-parity] [--refill-zones] [--save-board] INPUT")
+    print("Usage: pcb drc [--output FILE] [--format FORMAT] [--severity-all] [--all-track-errors] [--schematic-parity] [--refill-zones] [--save-board] INPUT")
     sys.exit(0)
 out_path = Path(args[args.index("--output") + 1])
 mode = os.environ.get("MOCK_DRC_MODE", "pass")
@@ -1585,6 +1603,7 @@ if args[0] == "sch":
         )
     sys.exit(0)
 
+assert "--all-track-errors" in args
 pcb_path = Path(args[-1])
 dru_path = pcb_path.with_suffix(".kicad_dru")
 dru_text = dru_path.read_text(encoding="utf-8") if dru_path.is_file() else ""
@@ -1628,8 +1647,8 @@ sys.exit(0)
 
         # 1. PASS (0)
         os.environ["MOCK_DRC_MODE"] = "pass"
-        rc, _ = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
-        results["pass_exit_0"] = rc == EXIT_PASS
+        rc, passed = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
+        results["pass_exit_0"] = rc == EXIT_PASS and passed.get("all_track_errors") is True
 
         # 2. TOOL_MISSING (1)
         rc, _ = run_sentinel_drc(pcb, kicad_cli_arg="/nonexistent/kicad-cli", oracle_path_arg=oracle_file)
@@ -1836,6 +1855,7 @@ if "--help" in args:
     print("Usage: pcb drc [--output FILE] [--format FORMAT] [--severity-all] [--schematic-parity] INPUT")
     sys.exit(0)
 assert "--refill-zones" not in args, f"KiCad 9 CLI must NOT receive --refill-zones: {args}"
+assert "--all-track-errors" not in args
 out_path = Path(args[args.index("--output") + 1])
 if args[0] == "sch":
     out_path.write_text('<export><nets><net name="VDD"><node ref="R1" pin="1"/></net><net name="GND"><node ref="R1" pin="2"/></net></nets></export>', encoding="utf-8")
@@ -1856,6 +1876,7 @@ sys.exit(0)
         rc_k9, out_k9 = run_sentinel_drc(pcb, kicad_cli_arg=str(mock_k9_cli), oracle_path_arg=oracle_file, strict_oracle_path=True)
         results["kicad9_cli_no_refill_zones_compat"] = (
             rc_k9 == EXIT_PASS
+            and out_k9.get("all_track_errors") is False
             and (out_k9.get("drc_truncation") or {}).get("enumeration_complete") is True
         )
 

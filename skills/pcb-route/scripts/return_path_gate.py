@@ -67,6 +67,7 @@ try:
         SCHEMA_VERSION,
         SegmentRecord,
         ViaRecord,
+        build_component_connectivity_graph,
         combine_exit_codes,
         extract_board_ir,
         load_board_ir,
@@ -117,6 +118,7 @@ ALLOWED_TOP_KEYS: set[str] = {
     "allow_cap_bridge_nets",
     "max_void_mm",
     "max_stitch_via_mm",
+    "max_stitch_mm",
     "cap_bridges",
     "require_filled_zones",
 }
@@ -127,6 +129,7 @@ ALLOWED_SIGNAL_KEYS: set[str] = {
     "allow_cap_bridge_nets",
     "max_void_mm",
     "max_stitch_via_mm",
+    "max_stitch_mm",
     "notes",
 }
 
@@ -140,7 +143,11 @@ ALLOWED_CAP_BRIDGE_KEYS: set[str] = {
 }
 
 
-def validate_return_spec(ir: BoardIR, spec: dict[str, Any]) -> list[str]:
+def _stitch_limit(settings: dict[str, Any], default: float) -> float:
+    return settings.get("max_stitch_via_mm", settings.get("max_stitch_mm", default))
+
+
+def validate_return_spec(ir: BoardIR, spec: dict[str, Any], *, unavailable: dict[str, str] | None = None) -> list[str]:
     """Fail-closed validation of return_spec.json against BoardIR."""
     errors: list[str] = []
     if not isinstance(spec, dict):
@@ -197,10 +204,13 @@ def validate_return_spec(ir: BoardIR, spec: dict[str, Any]) -> list[str]:
         if not isinstance(net, str) or not net.strip():
             errors.append(f"signals[{idx}] missing valid 'net' string")
             continue
-        if net not in ir.all_nets:
-            errors.append(f"Declared signal net '{net}' not found in PCB nets")
-        elif seg_by_net.get(net, 0) == 0:
-            errors.append(f"Declared signal net '{net}' has zero routed segments/arcs on PCB")
+        if net not in ir.all_nets or not seg_by_net[net]:
+            reason = "not found in PCB nets" if net not in ir.all_nets else "has zero routed segments/arcs on PCB"
+            message = f"Declared signal net '{net}' {reason}"
+            if unavailable is None:
+                errors.append(message)
+            else:
+                unavailable[net] = message
 
         ref_nets = sig.get("reference_nets", global_refs)
         if not isinstance(ref_nets, list) or len(ref_nets) == 0:
@@ -228,7 +238,7 @@ def validate_return_spec(ir: BoardIR, spec: dict[str, Any]) -> list[str]:
                         all_referenced_ref_nets.add(cn)
 
         mv = sig.get("max_void_mm", spec.get("max_void_mm", 0.5))
-        ms = sig.get("max_stitch_via_mm", spec.get("max_stitch_via_mm", 2.0))
+        ms = _stitch_limit(sig, _stitch_limit(spec, 2.0))
         if not isinstance(mv, (int, float)) or not math.isfinite(mv) or mv < 0:
             errors.append(f"signals[{idx}] ('{net}') has invalid max_void_mm: {mv!r}")
         if not isinstance(ms, (int, float)) or not math.isfinite(ms) or ms <= 0:
@@ -247,25 +257,6 @@ def validate_return_spec(ir: BoardIR, spec: dict[str, Any]) -> list[str]:
 # ---------------------------------------------------------------------------
 # Component-Level Connectivity Graph (for Cap Bridge & Same-Net Continuity)
 # ---------------------------------------------------------------------------
-
-
-def _build_component_connectivity_graph(ir: BoardIR) -> dict[str, set[str]]:
-    """Build undirected graph of component_ids connected by real vias or PTH pads (same net)."""
-    adj: dict[str, set[str]] = defaultdict(set)
-    for v in ir.vias:
-        cids = list(v.contacts.values())
-        for i in range(len(cids)):
-            for j in range(i + 1, len(cids)):
-                adj[cids[i]].add(cids[j])
-                adj[cids[j]].add(cids[i])
-    for p in ir.pads:
-        if p.is_thru and len(p.component_ids) >= 2:
-            cids = list(p.component_ids.values())
-            for i in range(len(cids)):
-                for j in range(i + 1, len(cids)):
-                    adj[cids[i]].add(cids[j])
-                    adj[cids[j]].add(cids[i])
-    return adj
 
 
 def _components_connected(adj: dict[str, set[str]], cid_a: str, cid_b: str) -> bool:
@@ -291,7 +282,7 @@ def _components_connected(adj: dict[str, set[str]], cid_a: str, cid_b: str) -> b
 
 def _max_gap_and_witness(line: LineString, cover_poly: Any) -> tuple[float, float, tuple[float, float]]:
     """Return (total_uncovered_mm, max_contiguous_gap_mm, witness_xy) for line vs polygon."""
-    diff = line.difference(cover_poly)
+    diff = shapely.line_merge(line.difference(cover_poly))
     if diff.is_empty:
         mid = line.interpolate(0.5, normalized=True)
         return 0.0, 0.0, (float(mid.x), float(mid.y))
@@ -384,7 +375,7 @@ def _evaluate_line_against_layer(
             "witness_xy": witness_xy,
         }
 
-    if total_uncov <= max_void_mm + 1e-6 and max_gap <= max_void_mm + 1e-6:
+    if max_gap <= max_void_mm + 1e-6:
         return {
             "ref_layer": ref_layer,
             "status": "CONTINUOUS",
@@ -410,6 +401,70 @@ def _evaluate_line_against_layer(
         "max_gap_mm": max_gap,
         "witness_xy": witness_xy,
     }
+
+
+def _branched_voids(ir: BoardIR, layer: str, segments: list[SegmentRecord],
+                    ref_nets: list[str], max_void_mm: float) -> list[dict[str, Any]]:
+    """Measure uninterrupted unbacked paths through same-layer trace junctions."""
+    if len(segments) < 2:
+        return []
+    lines = [s.centerline() for s in segments]
+    route = shapely.union_all(lines)  # Nodes branches and dissolves duplicate tracks.
+    adjacent = ir.adjacent_copper_layers(layer)
+    cover = [c.polygon for lyr in adjacent for net in ref_nets
+             for c in ir.conductors.get(lyr, {}).get(net, []) if route.intersects(c.polygon)]
+    if not cover:
+        return []  # Already reported as missing adjacent reference on each segment.
+    gaps = shapely.line_merge(route.difference(shapely.union_all(cover)))
+    if gaps.length <= max_void_mm + 1e-6:
+        return []
+    arms = list(shapely.get_parts(gaps))
+    junctions = defaultdict(list)
+    for idx, arm in enumerate(arms):
+        if not arm.is_empty:
+            junctions[arm.coords[0]].append((idx, False))
+            junctions[arm.coords[-1]].append((idx, True))
+
+    # line_merge stops at branches. Follow each unbacked arm across those junctions
+    # until the limit is exceeded or a supported portion of the trace is reached.
+    findings = []
+    reported = set()
+    for idx, arm in enumerate(arms):
+        if arm.is_empty:
+            continue
+        for reverse in (False, True):
+            points = list(arm.coords)
+            if reverse:
+                points.reverse()
+            pending = [(points, frozenset([idx]), arm.length)]
+            while pending:
+                path, used, length = pending.pop()
+                if length > max_void_mm + 1e-6:
+                    if used in reported:
+                        continue
+                    reported.add(used)
+                    gap = LineString(path)
+                    ids = [s.segment_id for s, line in zip(segments, lines)
+                           if line.intersection(gap).length > 0]
+                    if len(used) > 1 and len(ids) > 1:
+                        mid = gap.interpolate(0.5, normalized=True)
+                        findings.append({
+                            "code": "RETURN_VOID_EXCEEDED", "severity": "error",
+                            "net": segments[0].net, "signal_layer": layer, "segment_ids": ids,
+                            "adjacent_layers_checked": adjacent, "witness_mm": [round(mid.x, 4), round(mid.y, 4)],
+                            "max_gap_mm": round(length, 4), "uncovered_mm": round(length, 4),
+                            "max_void_mm": max_void_mm,
+                            "message": f"Connected traces on {layer} cross a continuous {length:.3f} mm reference void",
+                        })
+                    continue
+                for nxt, flip in junctions[path[-1]]:
+                    if nxt in used:
+                        continue
+                    coords = list(arms[nxt].coords)
+                    if flip:
+                        coords.reverse()
+                    pending.append((path + coords[1:], used | {nxt}, length + arms[nxt].length))
+    return findings
 
 
 def _find_reference_at_point_on_layer(
@@ -518,7 +573,8 @@ def _discover_cap_bridges(ir: BoardIR, spec: dict[str, Any]) -> list[dict[str, A
 def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
     """Execute real-copper connected-component return-path audit on BoardIR."""
     t0 = time.perf_counter()
-    errors = validate_return_spec(ir, spec)
+    unavailable: dict[str, str] = {}
+    errors = validate_return_spec(ir, spec, unavailable=unavailable)
     if errors:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -530,14 +586,14 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             "executed_scope": {"signals": 0},
             "validity_band_hz": [0.0, 0.0],
             "convergence": {},
-            "validation_errors": errors,
+            "validation_errors": errors + list(unavailable.values()),
             "findings": [],
             "artifacts": {},
             "wall_s": round(time.perf_counter() - t0, 4),
             "peak_rss_bytes": peak_rss_bytes(),
         }
 
-    comp_adj = _build_component_connectivity_graph(ir)
+    comp_adj = build_component_connectivity_graph(ir)
     cap_bridges = _discover_cap_bridges(ir, spec)
     findings: list[dict[str, Any]] = []
     signal_reports: list[dict[str, Any]] = []
@@ -545,15 +601,17 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
     global_refs = spec.get("reference_nets", [])
     global_cap_nets = spec.get("allow_cap_bridge_nets", [])
     global_max_void = float(spec.get("max_void_mm", 0.5))
-    global_max_stitch = float(spec.get("max_stitch_via_mm", 2.0))
+    global_max_stitch = float(_stitch_limit(spec, 2.0))
 
     for sig in spec["signals"]:
         sig_net = sig["net"]
+        if sig_net in unavailable:
+            continue
         primary_refs = list(sig.get("reference_nets", global_refs))
         cap_nets = list(sig.get("allow_cap_bridge_nets", global_cap_nets))
         all_refs = primary_refs + [n for n in cap_nets if n not in primary_refs]
         max_void_mm = float(sig.get("max_void_mm", global_max_void))
-        max_stitch_mm = float(sig.get("max_stitch_via_mm", global_max_stitch))
+        max_stitch_mm = float(_stitch_limit(sig, global_max_stitch))
 
         sig_segs = [s for s in ir.segments if s.net == sig_net]
         sig_vias = [v for v in ir.vias if v.net == sig_net]
@@ -562,10 +620,27 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         # Track per-segment dominant reference component for same-layer chain continuity check
         seg_ref_choice: dict[str, CopperComponent | None] = {}
 
-        # 1. Per-segment / arc continuous single-component adjacent reference check
+        segs_by_layer: dict[str, list[SegmentRecord]] = defaultdict(list)
         for seg in sig_segs:
-            line = seg.centerline()
-            adj_layers = ir.adjacent_copper_layers(seg.layer)
+            segs_by_layer[seg.layer].append(seg)
+
+        # Evaluate each continuous chain against each candidate adjacent plane.
+        # Disconnected tracks and branches remain separate LineStrings.
+        chains = []
+        for layer, segments in segs_by_layer.items():
+            lines = [seg.centerline() for seg in segments]
+            index = shapely.STRtree(lines)
+            merged = shapely.get_parts(shapely.line_merge(shapely.union_all(lines)))
+            for line in merged:
+                members = sorted(i for i in index.query(line, predicate="intersects")
+                                 if line.intersection(lines[i]).length > 0)
+                if members:
+                    chains.append((layer, line, [segments[i].segment_id for i in members]))
+            if len(merged) > 1:
+                findings.extend(_branched_voids(ir, layer, segments, all_refs, max_void_mm))
+
+        for layer, line, ids in chains:
+            adj_layers = ir.adjacent_copper_layers(layer)
             evals = [
                 _evaluate_line_against_layer(ir, line, r_lyr, all_refs, max_void_mm) for r_lyr in adj_layers
             ]
@@ -578,10 +653,9 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                         ev["uncovered_mm"],
                     )
                 )
-                seg_ref_choice[seg.segment_id] = passing[0]["best_component"]
+                for sid in ids:
+                    seg_ref_choice[sid] = passing[0]["best_component"]
                 continue
-
-            seg_ref_choice[seg.segment_id] = None
 
             # Classify worst/most-informative failure across adjacent layers
             split_evals = [ev for ev in evals if ev["status"] == "SPLIT_CROSSING"]
@@ -595,15 +669,16 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                         "code": "RETURN_PLANE_SPLIT_CROSSING",
                         "severity": "error",
                         "net": sig_net,
-                        "segment_id": seg.segment_id,
-                        "signal_layer": seg.layer,
+                        "segment_id": ids[0],
+                        "segment_ids": ids,
+                        "signal_layer": layer,
                         "reference_layer": ev["ref_layer"],
                         "witness_mm": [round(wx, 4), round(wy, 4)],
                         "uncovered_mm": round(ev["uncovered_mm"], 4),
                         "max_void_mm": max_void_mm,
                         "touched_components": ev["touched_components"],
                         "message": (
-                            f"Signal '{sig_net}' on {seg.layer} crosses reference split on {ev['ref_layer']} "
+                            f"Signal '{sig_net}' on {layer} crosses reference split on {ev['ref_layer']} "
                             f"between disconnected components {[c['component_id'] for c in ev['touched_components']]} "
                             f"near ({wx:.3f}, {wy:.3f}) mm"
                         ),
@@ -617,8 +692,9 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                         "code": "RETURN_VOID_EXCEEDED",
                         "severity": "error",
                         "net": sig_net,
-                        "segment_id": seg.segment_id,
-                        "signal_layer": seg.layer,
+                        "segment_id": ids[0],
+                        "segment_ids": ids,
+                        "signal_layer": layer,
                         "reference_layer": ev["ref_layer"],
                         "witness_mm": [round(wx, 4), round(wy, 4)],
                         "uncovered_mm": round(ev["uncovered_mm"], 4),
@@ -626,7 +702,7 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                         "max_void_mm": max_void_mm,
                         "touched_components": ev["touched_components"],
                         "message": (
-                            f"Signal '{sig_net}' on {seg.layer} has {ev['uncovered_mm']:.3f} mm uncovered over "
+                            f"Signal '{sig_net}' on {layer} has a {ev['max_gap_mm']:.3f} mm continuous gap over "
                             f"{ev['ref_layer']} (limit {max_void_mm:.3f} mm) near ({wx:.3f}, {wy:.3f}) mm"
                         ),
                     }
@@ -638,24 +714,21 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                         "code": "MISSING_ADJACENT_REFERENCE",
                         "severity": "error",
                         "net": sig_net,
-                        "segment_id": seg.segment_id,
-                        "signal_layer": seg.layer,
+                        "segment_id": ids[0],
+                        "segment_ids": ids,
+                        "signal_layer": layer,
                         "adjacent_layers_checked": adj_layers,
                         "reference_nets": all_refs,
                         "witness_mm": [round(float(mid.x), 4), round(float(mid.y), 4)],
                         "uncovered_mm": round(float(line.length), 4),
                         "message": (
-                            f"Signal '{sig_net}' on {seg.layer} has NO adjacent reference copper plane "
+                            f"Signal '{sig_net}' on {layer} has NO adjacent reference copper plane "
                             f"({all_refs}) on {adj_layers} near ({mid.x:.3f}, {mid.y:.3f}) mm"
                         ),
                     }
                 )
 
         # 2. Same-layer segment-to-segment chain split check (prevents splitting a trace at the slot edge!)
-        segs_by_layer: dict[str, list[SegmentRecord]] = defaultdict(list)
-        for s in sig_segs:
-            segs_by_layer[s.layer].append(s)
-
         for lyr, lsegs in segs_by_layer.items():
             for i in range(len(lsegs)):
                 sa = lsegs[i]
@@ -913,7 +986,8 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    exit_code = EXIT_DESIGN_VIOLATION if findings else EXIT_PASS
+    exit_code = combine_exit_codes([EXIT_VALIDATION_INCOMPLETE if unavailable else EXIT_PASS,
+                                    EXIT_DESIGN_VIOLATION if findings else EXIT_PASS])
     return {
         "schema_version": SCHEMA_VERSION,
         "status": EXIT_STATUS_NAMES[exit_code],
@@ -934,6 +1008,7 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         "validity_band_hz": [0.0, 0.0],
         "convergence": {"component_based_exact": True},
         "signals": signal_reports,
+        "validation_errors": list(unavailable.values()),
         "findings": findings,
         "artifacts": {},
         "wall_s": round(time.perf_counter() - t0, 4),
@@ -1075,6 +1150,22 @@ def _run_self_test() -> dict[str, Any]:
         checks.append({"name": "clean_4l_continuous_and_valid_stitch", "pass": ok1, "exit_code": r1["exit_code"]})
         all_ok = all_ok and ok1
 
+        # A window in one connected plane crosses the join of two collinear tracks.
+        coupon = p1.read_text().replace(
+            "(segment (start 2 10) (end 15 10)",
+            '(segment (start 2 10) (end 10 10) (width 0.15) (layer "F.Cu") (net 2))'
+            " (segment (start 10 10) (end 15 10)",
+        ).replace("(pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))",
+                  "(pts (xy 0 0) (xy 9.6 0) (xy 9.6 12) (xy 10.4 12) (xy 10.4 0)"
+                  " (xy 20 0) (xy 20 20) (xy 0 20))", 1)
+        gap_board = tmp / "chain.kicad_pcb"
+        gap_board.write_text(coupon)
+        gaps = run_return_path_audit(extract_board_ir(gap_board), base_spec)["findings"]
+        ok = any(f["code"] == "RETURN_VOID_EXCEEDED" and f["max_gap_mm"] == 0.8
+                 and len(f.get("segment_ids", [])) == 2 for f in gaps)
+        checks.append({"name": "void_across_track_junction", "pass": ok})
+        all_ok = all_ok and ok
+
         # Case 2: Clock crossing real In1.Cu GND split (0.4 mm gap < 0.5 mm max_void!) -> exit 3 SPLIT_CROSSING
         p2 = tmp / "split.kicad_pcb"
         p2.write_text(_make_4l_pcb(split_in1=True, bridge_in1=False, stitch_via_layers=("F.Cu", "B.Cu")), encoding="utf-8")
@@ -1095,6 +1186,17 @@ def _run_self_test() -> dict[str, Any]:
             }
         )
         all_ok = all_ok and ok2
+
+        mixed = run_return_path_audit(extract_board_ir(p2), {
+            "reference_nets": ["GND"], "max_stitch_mm": 2.0,
+            "signals": [{"net": "CLK", "max_stitch_mm": 1.5}, {"net": "GND"}, {"net": "MISSING"}],
+        })
+        ok = (mixed["exit_code"] == EXIT_VALIDATION_INCOMPLETE
+              and mixed["executed_scope"]["signals"] == ["CLK"]
+              and len(mixed["validation_errors"]) == 2
+              and any(f["code"] == "RETURN_PLANE_SPLIT_CROSSING" for f in mixed["findings"]))
+        checks.append({"name": "routed_findings_preserved_with_unavailable_signals", "pass": ok})
+        all_ok = all_ok and ok
 
         # Case 3: Signal layer transition with blind stitch via touching ONLY F.Cu..In1.Cu -> exit 3 DISCONNECTED
         p3 = tmp / "blind_stitch.kicad_pcb"

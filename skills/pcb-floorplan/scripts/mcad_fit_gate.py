@@ -19,13 +19,12 @@ Core capabilities:
   3. Exact 3D Minimum Clearance, Volume Penetration & Full Containment:
      - Conservative AABB broad-phase pruning (`Bnd_Box` via `BRepBndLib.AddOptimal_s`).
      - Exact B-Rep distance via `BRepExtrema_DistShapeShape` with 3D witness points `(p_pcb, p_enclosure)`.
-     - Full-containment detection via `BRepClass3d_SolidClassifier` whenever AABBs overlap (catches parts
-       buried completely inside solid bosses even when surface-to-surface distance > min_clearance!).
+     - Tests the common volume whenever AABBs overlap, including parts buried within solid bosses.
      - Volume interference vs surface touching via `BRepAlgoAPI_Common` + `BRepGProp.VolumeProperties_s`.
      - Worst-case tolerance stackup: `margin_mm = dist_mm - req_clearance - dim_tol - place_tol - reg_tol`.
   4. Swept Access Envelopes:
      - Checks plug insertion corridors, screwdriver shafts, and assembly paths (`box` / `cylinder` swept
-       along `sweep_vec_mm`) against all non-excluded PCB components (`MCAD_ACCESS_ENVELOPE_VIOLATION`).
+       along `sweep_vec_mm`) against the enclosure and all non-excluded PCB components (`MCAD_ACCESS_ENVELOPE_VIOLATION`).
   5. Automatic Height-Keepout Extraction (`--export-height-keepouts <out.json>`):
      - Slices transformed enclosure solids across configured Z height slabs above `top_z_mm` and below
        `bottom_z_mm`, projects obstacles onto XY conservatively (inflated by clearance + tolerances +
@@ -119,18 +118,18 @@ if __name__ == "__main__":
 try:
     import ctypes
     import numpy as np
-    from shapely.geometry import Polygon
+    from shapely.geometry import Polygon, box
     from shapely.ops import unary_union
     from OCP.Bnd import Bnd_Box
     from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
     from OCP.BRepBndLib import BRepBndLib
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
     from OCP.BRepCheck import BRepCheck_Analyzer
-    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     from OCP.BRepGProp import BRepGProp
+    from OCP.BRepLib import BRepLib
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
     from OCP.collections import Sequence_TDF_Label
@@ -143,7 +142,7 @@ try:
     from OCP.TCollection import TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
     from OCP.TDocStd import TDocStd_Document
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_SOLID, TopAbs_VERTEX
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
@@ -446,17 +445,17 @@ def read_step_xcaf(
     extra_loc = TopLoc_Location(extra_trsf) if extra_trsf is not None else TopLoc_Location()
 
     def _resolve_ref_des(occ_name: str, proto_name: str, path: list[str]) -> str:
-        # KiCad 3-level pattern: ['Board 1', 'C57'] -> '=>[0:1:1:3]' (C_0603)
-        # Multi-solid component pattern: ['Board 1', 'Y1', '=>[0:1:1:25]'] -> '1'
-        # Flat 2-level pattern: ['PCB_Assembly'] -> 'C1' (CAP_0805_SHARED)
-        # Single solid pattern: [] -> 'Enclosure'
-        if len(path) >= 2 and not _is_auto_xcaf_name(path[1]):
-            return path[1]
+        # A shared model may contain auto-named or numbered solids below
+        # its component instance. Nested assemblies can also contain named leaves.
+        names = [occ_name, *reversed(path[1:])]
+        for name in names:
+            if re.fullmatch(r"[A-Za-z]+[0-9]+[A-Za-z]?", name):
+                return name
+        for name in names:
+            if not _is_auto_xcaf_name(name) and not name.isdecimal():
+                return name
         if not _is_auto_xcaf_name(occ_name):
             return occ_name
-        for ancestor in reversed(path[1:] if len(path) > 1 else path):
-            if not _is_auto_xcaf_name(ancestor):
-                return ancestor
         if not _is_auto_xcaf_name(proto_name):
             return proto_name
         return f"unnamed_{len(occurrences)}"
@@ -635,51 +634,9 @@ def _check_pair_exact(
     classification = "CLEAR"
     interference_vol_mm3 = 0.0
 
-    # 1. Check strict full containment whenever AABBs overlap!
-    #    (CRITICAL: On hollow/Boolean solids, BRepExtrema_DistShapeShape can return dist > 0 even when
-    #     a small part is completely buried inside a solid wall/boss! Testing any boundary vertex of each
-    #     connected solid against the other solid via BRepClass3d_SolidClassifier catches 100% of burials.)
-    contained_hit = False
+    # A buried part may have positive surface distance. Test the actual
+    # intersection even in that case, and take a witness from the common solid.
     if _aabb_overlap(bb_a, bb_b, pad=1e-4):
-        solids_a = occ_a["solids"]
-        solids_b = occ_b["solids"]
-        for sa in solids_a:
-            pt_a = _solid_boundary_point(sa)
-            if pt_a is None:
-                continue
-            for sb in solids_b:
-                clf = BRepClass3d_SolidClassifier(sb, pt_a, 1e-6)
-                if clf.State() == TopAbs_IN:
-                    contained_hit = True
-                    dist_mm = 0.0
-                    interference_vol_mm3 = _shape_volume(sa)
-                    w_a = [round(float(pt_a.X()), 4), round(float(pt_a.Y()), 4), round(float(pt_a.Z()), 4)]
-                    w_b = list(w_a)
-                    classification = "CONTAINMENT"
-                    break
-            if contained_hit:
-                break
-        if not contained_hit:
-            for sb in solids_b:
-                pt_b = _solid_boundary_point(sb)
-                if pt_b is None:
-                    continue
-                for sa in solids_a:
-                    clf = BRepClass3d_SolidClassifier(sa, pt_b, 1e-6)
-                    if clf.State() == TopAbs_IN:
-                        contained_hit = True
-                        dist_mm = 0.0
-                        interference_vol_mm3 = _shape_volume(sb)
-                        w_a = [round(float(pt_b.X()), 4), round(float(pt_b.Y()), 4), round(float(pt_b.Z()), 4)]
-                        w_b = list(w_a)
-                        classification = "CONTAINMENT"
-                        break
-                if contained_hit:
-                    break
-
-    # 2. If surfaces touch or intersect (dist <= 1e-4 mm) and not already flagged as strict interior containment,
-    #    distinguish volume collision / full containment vs pure surface touching via BRepAlgoAPI_Common!
-    if not contained_hit and dist_mm <= 1e-4:
         common = BRepAlgoAPI_Common(shape_a, shape_b)
         common.Build()
         if not common.IsDone():
@@ -687,14 +644,14 @@ def _check_pair_exact(
         cvol = _shape_volume(common.Shape())
         interference_vol_mm3 = cvol
         if cvol > 1e-6:
-            min_v = min(v for v in (occ_a["volume_mm3"], occ_b["volume_mm3"]) if v > 1e-9) if (
-                occ_a["volume_mm3"] > 1e-9 or occ_b["volume_mm3"] > 1e-9
-            ) else 0.0
-            if min_v > 1e-9 and cvol >= 0.99 * min_v:
-                classification = "CONTAINMENT"
-            else:
-                classification = "COLLISION"
-        else:
+            dist_mm = 0.0
+            pt = _solid_boundary_point(common.Shape())
+            if pt is not None:
+                w_a = [round(v, 4) for v in (pt.X(), pt.Y(), pt.Z())]
+                w_b = list(w_a)
+            smaller_volume = min(occ_a["volume_mm3"], occ_b["volume_mm3"])
+            classification = "CONTAINMENT" if 0 < 0.99 * smaller_volume <= cvol else "COLLISION"
+        elif dist_mm <= 1e-4:
             classification = "TOUCHING"
 
     margin_mm = dist_mm - req_clearance_mm - total_tol_mm
@@ -717,6 +674,8 @@ def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dic
     """Build exact 3D OCCT solid for a swept access envelope (box or cylinder)."""
     if not isinstance(env_spec, dict):
         return None, f"access_envelopes[{idx}] must be an object."
+    if not isinstance(env_spec.get("check_enclosure", True), bool):
+        return None, f"access_envelopes[{idx}].check_enclosure must be a boolean."
     name = str(env_spec.get("name") or f"access_envelope_{idx}")
     shape_kind = str(env_spec.get("shape", "box")).strip().lower()
     exclude_refs = {str(r).strip() for r in (env_spec.get("exclude_refs") or []) if str(r).strip()}
@@ -785,31 +744,48 @@ def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dic
         length = _finite_float(env_spec.get("length_mm"), name=f"access_envelopes[{idx}].length_mm", strict_positive=True)
 
         sv = np.array([vx, vy, vz], dtype=float)
-        sv_norm = float(np.linalg.norm(sv))
-        if sv_norm > 1e-9 and abs(float(np.dot(sv / sv_norm, ax_u))) > 1.0 - 1e-5:
-            # Sweep parallel to cylinder axis -> exact extended cylinder
-            proj = float(np.dot(sv, ax_u))
-            if proj < 0.0:
-                x0 += proj * ax_u[0]
-                y0 += proj * ax_u[1]
-                z0 += proj * ax_u[2]
-                length += abs(proj)
-            else:
-                length += proj
-            ax2 = gp_Ax2(gp_Pnt(x0, y0, z0), gp_Dir(float(ax_u[0]), float(ax_u[1]), float(ax_u[2])))
-            shp = BRepPrimAPI_MakeCylinder(ax2, rad, length).Shape()
+        axial = float(np.dot(sv, ax_u))
+        lateral = sv - axial * ax_u
+        origin = np.array([x0, y0, z0])
+        if np.linalg.norm(lateral) <= 1e-9:
+            start = origin + min(0.0, axial) * ax_u
+            axis = gp_Ax2(gp_Pnt(*start), gp_Dir(*ax_u))
+            shp = BRepPrimAPI_MakeCylinder(axis, rad, length + abs(axial)).Shape()
         else:
-            ax2 = gp_Ax2(gp_Pnt(x0, y0, z0), gp_Dir(float(ax_u[0]), float(ax_u[1]), float(ax_u[2])))
-            base = BRepPrimAPI_MakeCylinder(ax2, rad, length).Shape()
-            shp = base
-            if sv_norm > 1e-9:
-                tr = gp_Trsf()
-                tr.SetTranslation(gp_Vec(vx, vy, vz))
-                end_cyl = BRepBuilderAPI_Transform(base, tr, True).Shape()
-                fused = BRepAlgoAPI_Fuse(base, end_cyl)
-                fused.Build()
-                if fused.IsDone():
-                    shp = fused.Shape()
+            # Split the barrel at the two tangent generators. Keep its trailing
+            # half at the start, its leading half at the end, and extrude the
+            # four silhouette edges between them. This also handles oblique
+            # travel without Boolean fusions of nearly coincident surfaces.
+            if axial < 0:
+                origin += length * ax_u
+                ax_u = -ax_u
+            tangent = np.cross(sv, ax_u)
+            tangent /= np.linalg.norm(tangent)
+            axis = gp_Ax2(gp_Pnt(*origin), gp_Dir(*ax_u), gp_Dir(*tangent))
+            opposite = gp_Ax2(gp_Pnt(*origin), gp_Dir(*ax_u), gp_Dir(*(-tangent)))
+            cylinder = BRepPrimAPI_MakeCylinder(axis, rad, length)
+            leading = BRepPrimAPI_MakeCylinder(axis, rad, length, math.pi)
+            trailing = BRepPrimAPI_MakeCylinder(opposite, rad, length, math.pi)
+            travel = gp_Vec(*sv)
+            transform = gp_Trsf()
+            transform.SetTranslation(travel)
+            end = TopLoc_Location(transform)
+
+            shell = BRepBuilderAPI_Sewing()
+            shell.Add(cylinder.Cylinder().BottomFace())
+            shell.Add(cylinder.Cylinder().TopFace().Moved(end))
+            shell.Add(trailing.Face())
+            shell.Add(leading.Face().Moved(end))
+            for edge in (leading.Cylinder().StartEdge(), leading.Cylinder().EndEdge(),
+                         leading.Cylinder().BottomEdge(), trailing.Cylinder().TopEdge()):
+                shell.Add(BRepPrimAPI_MakePrism(edge, travel).Shape())
+            shell.Perform()
+            sewn = shell.SewedShape()
+            if sewn.IsNull() or sewn.ShapeType() != TopAbs_SHELL or shell.NbFreeEdges():
+                return None, f"Could not close swept cylinder for access_envelopes[{idx}]."
+            shp = BRepBuilderAPI_MakeSolid(TopoDS.Shell(sewn)).Solid()
+            if not BRepLib.OrientClosedSolid_s(shp) or not BRepCheck_Analyzer(shp).IsValid():
+                return None, f"Invalid swept cylinder for access_envelopes[{idx}]."
     else:
         return None, f"Unsupported access_envelopes[{idx}].shape '{shape_kind}'; expected 'box' or 'cylinder'."
 
@@ -828,35 +804,49 @@ def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dic
     }, None
 
 
-def _project_shape_xy(shape: Any, deflection: float = 0.05) -> Any | None:
-    """Conservatively project a 3D OCCT shape onto the XY plane via incremental triangulation."""
+def _project_faces_kicad_xy(shape: Any, deflection: float):
+    """Yield each face's STEP bounds and projected footprint in KiCad XY."""
     mesh = BRepMesh_IncrementalMesh(shape, deflection)
     mesh.Perform()
-    tris: list[Any] = []
     exp = TopExp_Explorer(shape, TopAbs_FACE)
     while exp.More():
         face = TopoDS.Face(exp.Current())
+        exp.Next()
         loc = TopLoc_Location()
         tri = BRep_Tool.Triangulation_s(face, loc)
-        if tri is not None:
-            trsf = loc.Transformation()
-            for t in range(1, tri.NbTriangles() + 1):
-                n1, n2, n3 = tri.Triangle(t).Get()
-                p1 = tri.Node(n1).Transformed(trsf)
-                p2 = tri.Node(n2).Transformed(trsf)
-                p3 = tri.Node(n3).Transformed(trsf)
-                poly = Polygon([(float(p1.X()), float(p1.Y())), (float(p2.X()), float(p2.Y())), (float(p3.X()), float(p3.Y()))])
-                if not poly.is_valid:
-                    poly = poly.buffer(0)
-                if not poly.is_empty and poly.area > 1e-8:
-                    tris.append(poly)
-        exp.Next()
-    if not tris:
-        return None
-    u = unary_union(tris)
-    if not u.is_valid:
-        u = u.buffer(0)
-    return u if not u.is_empty else None
+        if tri is None:
+            raise ValueError("Could not triangulate enclosure face for height keepout")
+        trsf = loc.Transformation()
+        triangles = []
+        for t in range(1, tri.NbTriangles() + 1):
+            points = [tri.Node(i).Transformed(trsf) for i in tri.Triangle(t).Get()]
+            poly = Polygon([(pt.X(), -pt.Y()) for pt in points])
+            if poly.area > 0:
+                triangles.append(poly)
+        if triangles:
+            bounds = Bnd_Box()
+            BRepBndLib.AddOptimal_s(face, bounds, False, False)
+            yield bounds.CornerMin().Z(), bounds.CornerMax().Z(), unary_union(triangles)
+
+
+def _polygon_parts(geom):
+    if geom.geom_type == "Polygon" and not geom.is_empty:
+        yield geom
+    elif hasattr(geom, "geoms"):
+        for part in geom.geoms:
+            yield from _polygon_parts(part)
+
+
+def _keepout_rectangles(poly):
+    """Cover the projection with X strips, retaining interior windows on orthogonal parts."""
+    if poly.equals(poly.envelope):
+        yield poly.bounds
+        return
+    xs = sorted({x for ring in (poly.exterior, *poly.interiors) for x, y in ring.coords})
+    _, y0, _, y1 = poly.bounds
+    for left, right in zip(xs, xs[1:]):
+        for piece in _polygon_parts(poly.intersection(box(left, y0, right, y1))):
+            yield piece.bounds
 
 
 def extract_height_keepouts(
@@ -870,9 +860,13 @@ def extract_height_keepouts(
     bottom_slabs_mm: list[float] | None = None,
     mesh_deflection_mm: float = 0.05,
 ) -> dict[str, Any]:
-    """Slice enclosure solids across Z slabs above top_z_mm and below bottom_z_mm to emit XY height keepouts."""
+    """Slice solids in board-local STEP coordinates, exporting KiCad XY (X, -Y).
+
+    Standalone geometry defaults to a top-surface datum of zero. The KiCad
+    STEP entry point supplies its mounting planes from the board thickness.
+    """
     if not enclosure_occs:
-        return {"height_keepout_regions": [], "unsat_keepout_rects": []}
+        return {"height_keepout_regions": [], "unsat_keepout_rects": [], "keepouts": []}
 
     ex0 = min(o["bbox"][0] for o in enclosure_occs) - 5.0
     ey0 = min(o["bbox"][1] for o in enclosure_occs) - 5.0
@@ -884,72 +878,64 @@ def extract_height_keepouts(
 
     inflate_xy = clearance_mm + total_tol_mm + mesh_deflection_mm
     z_margin = clearance_mm + total_tol_mm
-    z_eps = 0.05  # Avoid grazing board seating ledge right at z == top_z_mm / bottom_z_mm
-
     regions: list[dict[str, Any]] = []
     unsat_rects: list[dict[str, Any]] = []
 
-    def _process_slab(side: str, h_mm: float, z_lo: float, z_hi: float) -> None:
-        if z_hi <= z_lo + 1e-6:
-            return
-        slab = BRepPrimAPI_MakeBox(gp_Pnt(ex0, ey0, z_lo), gp_Pnt(ex1, ey1, z_hi)).Shape()
-        slab_bb = (ex0, ey0, z_lo, ex1, ey1, z_hi)
-        proj_polys: list[Any] = []
-        for enc in enclosure_occs:
-            if not _aabb_overlap(enc["bbox"], slab_bb, pad=1e-4):
-                continue
-            inter = BRepAlgoAPI_Common(enc["shape"], slab)
-            inter.Build()
-            if not inter.IsDone():
-                continue
-            if _shape_volume(inter.Shape()) <= 1e-8:
-                continue
-            p2d = _project_shape_xy(inter.Shape(), deflection=mesh_deflection_mm)
-            if p2d is not None and not p2d.is_empty:
-                proj_polys.append(p2d)
-        if not proj_polys:
-            return
-        merged = unary_union(proj_polys)
-        if inflate_xy > 1e-9:
-            merged = merged.buffer(inflate_xy, join_style=2)  # Mitre/conservative inflation
-        polys = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
-        for pidx, poly in enumerate(polys):
-            if poly.is_empty or poly.geom_type != "Polygon" or poly.area <= 1e-6:
-                continue
-            bx0, by0, bx1, by1 = poly.bounds
-            simp = poly.simplify(0.02, preserve_topology=True)
-            coords = [[round(float(x), 3), round(float(y), 3)] for x, y in list(simp.exterior.coords)[:-1]]
-            regions.append(
-                {
-                    "id": f"{side.lower()}_h{h_mm:g}_{pidx}",
-                    "side": side,
-                    "forbids_height_gt_mm": round(h_mm, 3),
-                    "z_slab_mm": [round(z_lo, 4), round(z_hi, 4)],
-                    "xy_inflation_mm": round(inflate_xy, 4),
-                    "bbox_mm": [round(bx0, 3), round(by0, 3), round(bx1, 3), round(by1, 3)],
-                    "area_mm2": round(float(poly.area), 3),
-                    "polygon_mm": coords,
-                }
-            )
-            unsat_rects.append(
-                {
-                    "id": f"{side.lower()}_h{h_mm:g}_{pidx}",
-                    "side": side,
-                    "max_height_mm": round(h_mm, 3),
-                    "x0": round(bx0, 3),
-                    "y0": round(by0, 3),
-                    "x1": round(bx1, 3),
-                    "y1": round(by1, 3),
-                }
-            )
+    def process_side(side, plane, direction, slabs):
+        covered = Polygon()
+        near = plane
+        for h in slabs:
+            far = plane + direction * (h + z_margin)
+            z_lo, z_hi = sorted((near, far))
+            near = far
+            slab = BRepPrimAPI_MakeBox(gp_Pnt(ex0, ey0, z_lo), gp_Pnt(ex1, ey1, z_hi)).Shape()
+            slab_bb = (ex0, ey0, z_lo, ex1, ey1, z_hi)
+            footprints = {}
+            for enc in enclosure_occs:
+                if not _aabb_overlap(enc["bbox"], slab_bb):
+                    continue
+                common = BRepAlgoAPI_Common(enc["shape"], slab)
+                if not common.IsDone():
+                    raise ValueError(f"Could not slice enclosure at {z_lo:g}..{z_hi:g} mm")
+                for solid in _extract_solids(common.Shape()):
+                    for low, high, footprint in _project_faces_kicad_xy(solid, mesh_deflection_mm):
+                        distance = low - plane if direction > 0 else plane - high
+                        limit = max(0.0, distance - z_margin)
+                        footprints.setdefault(limit, []).append(footprint)
 
-    for h in t_slabs:
-        _process_slab("Top", h, top_z_mm + z_eps, top_z_mm + h + z_margin)
-    for h in b_slabs:
-        _process_slab("Bot", h, bottom_z_mm - h - z_margin, bottom_z_mm - z_eps)
+            # The closest face controls each XY location, including on a
+            # single solid with a raised roof and a lower rib. A sloping face
+            # uses its closest Z within this slice as a conservative limit.
+            for limit, footprints_at_height in sorted(footprints.items()):
+                footprint = unary_union(footprints_at_height).buffer(inflate_xy, join_style=2)
+                exposed = footprint.difference(covered)
+                covered = covered.union(footprint)
+                for poly in _polygon_parts(exposed):
+                    region_id = f"{side.lower()}_h{h:g}_{len(regions)}"
+                    regions.append({
+                        "id": region_id, "side": side, "max_height_mm": limit,
+                        "forbids_height_gt_mm": limit, "z_slab_mm": [z_lo, z_hi],
+                        "xy_inflation_mm": inflate_xy, "bbox_mm": list(poly.bounds),
+                        "area_mm2": poly.area, "polygon_mm": list(poly.exterior.coords)[:-1],
+                        "holes_mm": [list(ring.coords)[:-1] for ring in poly.interiors],
+                    })
+                    for idx, (x0, y0, x1, y1) in enumerate(_keepout_rectangles(poly)):
+                        width, height = x1 - x0, y1 - y0
+                        unsat_rects.append({
+                            "id": f"{region_id}_r{idx}", "region_id": region_id, "side": side,
+                            "layers": ["F.Cu" if direction > 0 else "B.Cu"], "max_height_mm": limit,
+                            "x_min_mm": x0, "y_min_mm": y0, "width_mm": width, "height_mm": height,
+                            "x": x0, "y": y0, "w": width, "h": height,
+                            "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                        })
+
+    process_side("Top", top_z_mm, 1, t_slabs)
+    process_side("Bot", bottom_z_mm, -1, b_slabs)
 
     return {
         "schema": "mcad_height_keepouts.v1",
+        "xy_frame": "kicad_board_mm",
+        "keepouts": unsat_rects,
         "top_z_mm": top_z_mm,
         "bottom_z_mm": bottom_z_mm,
         "clearance_mm": clearance_mm,
@@ -1019,7 +1005,7 @@ def audit_mcad_fit(
             non_negative=True,
         )
         board_thickness = _finite_float(spec.get("board_thickness_mm", 1.6), name="board_thickness_mm", strict_positive=True)
-        top_z = _finite_float(spec.get("top_z_mm", 0.0), name="top_z_mm")
+        top_z = _finite_float(spec.get("top_z_mm", board_thickness), name="top_z_mm")
         bottom_z = _finite_float(spec.get("bottom_z_mm", top_z - board_thickness), name="bottom_z_mm")
 
         tols = spec.get("tolerances") or {}
@@ -1265,13 +1251,14 @@ def audit_mcad_fit(
         env_pad = env_clr + total_tol + 0.05
         excl = env_occ["exclude_refs"]
 
-        for b_occ in board_occs:
-            b_ref = b_occ["ref_des"]
-            if b_ref in excl or (exclude_pcb_substrate and b_occ["is_pcb_substrate"]):
+        obstacles = [("component", occ) for occ in board_occs
+                     if occ["ref_des"] not in excl and not (exclude_pcb_substrate and occ["is_pcb_substrate"])]
+        if env_spec.get("check_enclosure", True):
+            obstacles.extend(("enclosure", occ) for occ in enc_occs)
+        for kind, obstacle in obstacles:
+            if not _aabb_overlap(obstacle["bbox"], env_occ["bbox"], pad=env_pad):
                 continue
-            if not _aabb_overlap(b_occ["bbox"], env_occ["bbox"], pad=env_pad):
-                continue
-            res = _check_pair_exact(b_occ, env_occ, env_clr, total_tol)
+            res = _check_pair_exact(obstacle, env_occ, env_clr, total_tol)
             if "error" in res:
                 incomplete_reasons.append({"code": "MCAD_EXACT_QUERY_ERROR", "detail": res["error"]})
                 continue
@@ -1281,10 +1268,11 @@ def audit_mcad_fit(
                     {
                         "code": "MCAD_ACCESS_ENVELOPE_VIOLATION",
                         "envelope_name": env_occ["ref_des"],
-                        "ref_des": b_ref,
+                        "obstacle_type": kind,
+                        "ref_des": obstacle["ref_des"],
                         **res,
                         "detail": (
-                            f"Component '{b_ref}' blocks swept access envelope '{env_occ['ref_des']}' "
+                            f"{kind.title()} '{obstacle['ref_des']}' blocks swept access envelope '{env_occ['ref_des']}' "
                             f"({cls}, dist={res['dist_mm']:.4f} mm, vol={res['interference_volume_mm3']:.4f} mm^3)."
                         ),
                     }
@@ -1398,18 +1386,24 @@ def _write_xcaf_step(step_path: Path, root_name: str, parts: list[tuple[str, str
         raise RuntimeError(f"STEPCAFControl_Writer failed writing '{step_path}' (status={status})")
 
 
-def run_self_test() -> int:
+def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    data = json.dumps(report, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(data + "\n", encoding="utf-8")
+    print(data)
+
+
+def run_self_test(out: Path | None = None) -> int:
     if not OCP_OK:
-        print(
-            json.dumps(
-                {
-                    "status": "TOOL_MISSING_FAIL_CLOSED",
-                    "self_test": "FAIL",
-                    "exit_code": EXIT_TOOL_MISSING,
-                    "error": OCP_ERR,
-                },
-                indent=2,
-            )
+        _emit_report(
+            {
+                "status": "TOOL_MISSING_FAIL_CLOSED",
+                "self_test": "FAIL",
+                "exit_code": EXIT_TOOL_MISSING,
+                "error": OCP_ERR,
+            },
+            out,
         )
         return EXIT_TOOL_MISSING
 
@@ -1553,6 +1547,21 @@ def run_self_test() -> int:
         ]
 
         # ------------------------------------------------------------------
+        # Extend the insertion path through the wall. Excluding the enclosure
+        # from this envelope must still report the capacitor in the plug path.
+        plug_spec = json.loads(spec_plug.read_text())
+        envelope = plug_spec["access_envelopes"][0]
+        envelope["sweep_vec_mm"][0] = -10.0
+        wall_blockers = []
+        for check_wall in (True, False):
+            if not check_wall:
+                envelope["check_enclosure"] = False
+            spec_plug.write_text(json.dumps(plug_spec))
+            _, wall_report = audit_mcad_fit(board_plug_step, enc_step, spec_path=spec_plug)
+            wall_blockers.append({v["obstacle_type"] for v in wall_report["violations"]
+                                  if v["code"] == "MCAD_ACCESS_ENVELOPE_VIOLATION"})
+        wall_ok = wall_blockers == [{"component", "enclosure"}, {"component"}]
+
         # TEST 6: Missing critical 3D model -> exit 4 (MCAD_MISSING_CRITICAL_MODEL)
         # ------------------------------------------------------------------
         spec_missing = root / "spec_missing.json"
@@ -1583,16 +1592,29 @@ def run_self_test() -> int:
         )
         rc_mirror, out_mirror = audit_mcad_fit(board_clean_step, enc_step, spec_path=spec_mirror)
 
-        # Verify height-keepout extraction caught the z=6 lid rib inside the h=7.0 mm slab (x in [18..24], y in [5..35])!
-        rib_keepout_hit = False
-        for reg in hk_data.get("height_keepout_regions", []):
-            if reg["side"] == "Top" and abs(reg["forbids_height_gt_mm"] - 7.0) < 1e-3:
-                poly = Polygon(reg["polygon_mm"])
-                # Center of lid rib at (21.0, 20.0) MUST be inside the forbidden XY zone for 7 mm components!
-                if poly.contains(Polygon([(20.5, 19.5), (21.5, 19.5), (21.5, 20.5), (20.5, 20.5)])):
-                    rib_keepout_hit = True
-                    break
+        # A 6 mm rib above the top plane leaves 5.5 mm after clearance.
+        rib_keepout_hit = any(
+            reg["side"] == "Top" and abs(reg["max_height_mm"] - 5.5) < 1e-6
+            and Polygon(reg["polygon_mm"], reg["holes_mm"]).covers(box(20.5, -20.5, 21.5, -19.5))
+            for reg in hk_data["height_keepout_regions"]
+        )
 
+        # Volume increment is the projected silhouette area times travel.
+        sweep_ok = True
+        for vx, vy, vz in ((-3, 4, 0), (3, 4, -2), (0.003, 0, 100)):
+            swept, error = _build_swept_envelope_shape({
+                "shape": "cylinder", "origin_mm": [2, -1, 3], "radius_mm": 1.2,
+                "length_mm": 3, "sweep_vec_mm": [vx, vy, vz],
+            }, 0)
+            volume = math.pi * 1.2**2 * (3 + abs(vz)) + 2 * 1.2 * 3 * math.hypot(vx, vy)
+            sweep_ok = sweep_ok and error is None and len(swept["solids"]) == 1 and math.isclose(
+                swept["volume_mm3"], volume, rel_tol=1e-9
+            )
+
+        ring_ok = any(
+            reg["holes_mm"] and math.isclose(Polygon(reg["polygon_mm"], reg["holes_mm"]).area, reg["area_mm2"])
+            for reg in hk_data["height_keepout_regions"]
+        )
         shared_refs_ok = all(f"C{i}" in out_clean["board_refs"] for i in range(1, 6))
         ok = (
             rc_clean == EXIT_PASS
@@ -1606,43 +1628,43 @@ def run_self_test() -> int:
             and rc_buried == EXIT_DESIGN_VIOLATION
             and len(buried_v) >= 1
             and rc_plug == EXIT_DESIGN_VIOLATION
-            and len(plug_v) >= 1
+            and len(plug_v) >= 1 and wall_ok
             and rc_missing == EXIT_VALIDATION_INCOMPLETE
             and out_missing.get("code") == "MCAD_MISSING_CRITICAL_MODEL"
             and "J_MISSING" in out_missing["model_coverage"]["missing_critical_refs"]
             and rc_mirror == EXIT_VALIDATION_INCOMPLETE
             and out_mirror.get("code") == "MCAD_INVALID_REGISTRATION_TRANSFORM"
-            and rib_keepout_hit
+            and rib_keepout_hit and ring_ok and sweep_ok
         )
-        print(
-            json.dumps(
-                {
-                    "self_test": "PASS" if ok else "FAIL",
-                    "python_executable": sys.executable,
-                    "shared_proto_occurrences_count": out_clean["board_occurrences_count"],
-                    "shared_proto_refs": out_clean["board_refs"],
-                    "clean_clearance_rc": rc_clean,
-                    "clean_min_distance_mm": out_clean["min_distance_mm"],
-                    "collision_tall_cap_rc": rc_hit,
-                    "collision_ref": hit_v[0]["ref_des"] if hit_v else None,
-                    "collision_volume_mm3": hit_v[0]["interference_volume_mm3"] if hit_v else None,
-                    "containment_buried_rc": rc_buried,
-                    "containment_ref": buried_v[0]["ref_des"] if buried_v else None,
-                    "swept_plug_clash_rc": rc_plug,
-                    "swept_plug_blocking_ref": plug_v[0]["ref_des"] if plug_v else None,
-                    "missing_critical_model_rc": rc_missing,
-                    "missing_critical_refs": out_missing["model_coverage"]["missing_critical_refs"],
-                    "mirror_transform_rejected_rc": rc_mirror,
-                    "height_keepout_regions_count": len(hk_data["height_keepout_regions"]),
-                    "height_keepout_lid_rib_captured": rib_keepout_hit,
-                },
-                indent=2,
-            )
+        _emit_report(
+            {
+                "self_test": "PASS" if ok else "FAIL",
+                "python_executable": sys.executable,
+                "shared_proto_occurrences_count": out_clean["board_occurrences_count"],
+                "shared_proto_refs": out_clean["board_refs"],
+                "clean_clearance_rc": rc_clean,
+                "clean_min_distance_mm": out_clean["min_distance_mm"],
+                "collision_tall_cap_rc": rc_hit,
+                "collision_ref": hit_v[0]["ref_des"] if hit_v else None,
+                "collision_volume_mm3": hit_v[0]["interference_volume_mm3"] if hit_v else None,
+                "containment_buried_rc": rc_buried,
+                "containment_ref": buried_v[0]["ref_des"] if buried_v else None,
+                "cylinder_sweep_volumes_ok": sweep_ok,
+                "height_keepout_hole_roundtrip_ok": ring_ok,
+                "swept_plug_clash_rc": rc_plug,
+                "swept_plug_blocking_ref": plug_v[0]["ref_des"] if plug_v else None,
+                "missing_critical_model_rc": rc_missing,
+                "missing_critical_refs": out_missing["model_coverage"]["missing_critical_refs"],
+                "mirror_transform_rejected_rc": rc_mirror,
+                "height_keepout_regions_count": len(hk_data["height_keepout_regions"]),
+                "height_keepout_lid_rib_captured": rib_keepout_hit,
+            },
+            out,
         )
         return EXIT_PASS if ok else EXIT_VALIDATION_INCOMPLETE
 
 
-def _main_inner() -> int:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Headless ECAD-MCAD 3D XCAF Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.0.0)."
     )
@@ -1653,10 +1675,14 @@ def _main_inner() -> int:
     parser.add_argument("--min-clearance-mm", type=float, default=None, help="Minimum required 3D clearance in mm (default: 0.5)")
     parser.add_argument("--export-height-keepouts", type=Path, default=None, help="Optional output JSON path for XY height-keepout polygons")
     parser.add_argument("--self-test", action="store_true", help="Run built-in v6.0 OCCT XCAF self-test suite")
-    args = parser.parse_args()
+    parser.add_argument("--out", type=Path, help="Write the JSON report to this path as well as stdout")
+    return parser.parse_args()
+
+
+def _main_inner(args: argparse.Namespace) -> int:
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.board_step or not args.enclosure_step:
         parser.error("--board-step and --enclosure-step are required unless --self-test is specified")
@@ -1669,25 +1695,20 @@ def _main_inner() -> int:
         min_clearance_mm=args.min_clearance_mm,
         export_height_keepouts=args.export_height_keepouts,
     )
-    print(json.dumps(res, indent=2))
+    _emit_report(res, args.out)
     return rc
 
 
 def main() -> int:
+    args = _parse_args()
     try:
-        return _main_inner()
-    except SystemExit:
-        raise
+        return _main_inner(args)
     except Exception as exc:
-        print(
-            json.dumps(
-                {
-                    "status": "ERROR",
-                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
-        )
+        report = {"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            _emit_report(report, args.out)
+        except OSError:
+            print(json.dumps(report))
         return EXIT_VALIDATION_INCOMPLETE
 
 

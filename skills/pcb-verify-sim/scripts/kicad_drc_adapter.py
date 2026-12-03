@@ -365,7 +365,7 @@ def run_drc_with_refill(
     save_board: bool = False,
     schematic_parity: bool = False,
     severity_all: bool = True,
-    all_track_errors: bool = False,
+    all_track_errors: bool = True,
     kicad_python: str | None = None,
     cwd: Path | None = None,
     timeout_s: int = 180,
@@ -531,7 +531,8 @@ def run_drc_with_refill(
 
         try:
             data = json.loads(out_json.read_text(encoding="utf-8"))
-        except Exception as exc:
+            trunc = analyze_drc_report(data)
+        except (OSError, ValueError) as exc:
             return {
                 "ok": False,
                 "tool_missing": False,
@@ -547,23 +548,6 @@ def run_drc_with_refill(
                 "truncation": None,
             }
 
-        if not isinstance(data, dict):
-            return {
-                "ok": False,
-                "tool_missing": False,
-                "rc": rc,
-                "timed_out": False,
-                "stdout": stdout,
-                "stderr": stderr,
-                "error": "DRC JSON root is not an object",
-                "refill_method": refill_method,
-                "capabilities": caps,
-                "cmd": cmd,
-                "drc_data": None,
-                "truncation": None,
-            }
-
-        trunc = analyze_drc_report(data)
         return {
             "ok": True,
             "tool_missing": False,
@@ -573,6 +557,7 @@ def run_drc_with_refill(
             "stderr": stderr,
             "error": None,
             "refill_method": refill_method,
+            "all_track_errors": all_track_errors or "--all-track-errors" in (extra_args or []),
             "capabilities": caps,
             "cmd": cmd,
             "drc_data": data,
@@ -609,15 +594,16 @@ def analyze_drc_report(drc_json: dict[str, Any]) -> dict[str, Any]:
     counts_excl: Counter[tuple[str, str]] = Counter()
     total_raw: dict[str, int] = {}
 
+    if not isinstance(drc_json, dict):
+        raise ValueError("DRC JSON root must be an object")
     for arr_name in DRC_ARRAYS:
         raw_items = drc_json.get(arr_name)
         if not isinstance(raw_items, list):
-            total_raw[arr_name] = 0
-            continue
+            raise ValueError(f"DRC JSON requires an array named '{arr_name}'")
         total_raw[arr_name] = len(raw_items)
-        for item in raw_items:
+        for index, item in enumerate(raw_items):
             if not isinstance(item, dict):
-                continue
+                raise ValueError(f"DRC JSON '{arr_name}[{index}]' must be an object")
             default_type = "unconnected_items" if arr_name == "unconnected_items" else (
                 "schematic_parity" if arr_name == "schematic_parity" else "unknown"
             )
@@ -879,12 +865,7 @@ def compare_drc_reports(
     def _build_multiset(report: dict[str, Any]) -> Counter[tuple[Any, ...]]:
         ms: Counter[tuple[Any, ...]] = Counter()
         for arr_name in ("violations", "schematic_parity"):
-            items = report.get(arr_name)
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
+            for item in report[arr_name]:
                 if item.get("excluded") is True:
                     continue
                 sev = str(item.get("severity") or "error").strip().lower()
@@ -907,10 +888,8 @@ def compare_drc_reports(
 
     # Per-net unconnected_items regression check (routing one pair on a net must not be penalized
     # for shifting remaining ratline endpoints on the same net, while adding opens on any net IS caught!)
-    base_unc_raw = baseline.get("unconnected_items") if isinstance(baseline.get("unconnected_items"), list) else []
-    cand_unc_raw = candidate.get("unconnected_items") if isinstance(candidate.get("unconnected_items"), list) else []
-    base_unc_nets = Counter(_extract_unconnected_net(u) for u in base_unc_raw if isinstance(u, dict) and not u.get("excluded"))
-    cand_unc_nets = Counter(_extract_unconnected_net(u) for u in cand_unc_raw if isinstance(u, dict) and not u.get("excluded"))
+    base_unc_nets = Counter(_extract_unconnected_net(u) for u in baseline["unconnected_items"] if not u.get("excluded"))
+    cand_unc_nets = Counter(_extract_unconnected_net(u) for u in candidate["unconnected_items"] if not u.get("excluded"))
     regressed_open_nets: dict[str, dict[str, int]] = {}
     if check_unconnected_net_regressions:
         for net, c_cnt in sorted(cand_unc_nets.items()):
@@ -948,8 +927,11 @@ def compare_drc_reports(
     # Determine fail-closed no_new_violations verdict
     if added_count > 0:
         no_new: bool | str = False
+    elif not any(cand_trunc["total_raw_counts"].values()):
+        # An empty candidate has no new violations even if baseline counts were lower bounds.
+        no_new = True
     elif unresolved_truncated or base_trunc["possibly_truncated"] or cand_trunc["possibly_truncated"]:
-        # True ONLY when NOT truncated AND zero new violations appeared!
+        # Keep the conservative saturation guard for nonempty candidates.
         no_new = "unknown"
     else:
         no_new = True
@@ -1110,6 +1092,12 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
         "schematic_parity": [],
     }
     diff_499 = compare_drc_reports(base_499, cand_499)
+    clean = {key: [] for key in DRC_ARRAYS}
+    tests.append({
+        "name": "empty_candidate_proves_complete_repair_after_saturation",
+        "passed": all(compare_drc_reports(baseline, clean)["no_new_violations"] is True
+                      for baseline in (rep_199, rep_c499, rep_u499)),
+    })
     tests.append(
         {
             "name": "saturation_499_to_499_returns_unknown",
@@ -1157,8 +1145,9 @@ import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 if "--help" in args:
-    print("Usage: pcb drc [--output FILE] [--format FORMAT] [--severity-all] INPUT")
+    print("Usage: pcb drc [--output FILE] [--format FORMAT] [--severity-all] [--all-track-errors] INPUT")
     sys.exit(0)
+assert "--all-track-errors" in args
 assert "--refill-zones" not in args, f"KiCad 9 CLI must NOT receive --refill-zones: {{args}}"
 assert "--save-board" not in args, f"KiCad 9 CLI must NOT receive --save-board: {{args}}"
 out_p = Path(args[args.index("--output") + 1])
@@ -1215,6 +1204,7 @@ sys.exit(0)
                 "name": "kicad9_pcbnew_refill_fallback_isolated_and_save",
                 "passed": (
                     res_nosave["ok"] is True
+                    and res_nosave["all_track_errors"] is True
                     and res_nosave["refill_method"] == "pcbnew_save_board_skip_settings"
                     and nosave_unmutated is True
                     and res_save["ok"] is True
@@ -1250,6 +1240,20 @@ sys.exit(0)
                 "rc": trap_rc,
             }
         )
+        valid = Path(td_trap) / "clean.json"
+        valid.write_text(json.dumps(clean), encoding="utf-8")
+        for key in DRC_ARRAYS:
+            invalid = clean.copy()
+            del invalid[key]
+            for problem, report in (("missing", invalid), ("nonlist", {**clean, key: {}})):
+                bad_json.write_text(json.dumps(report), encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    codes = [main(args) for args in (
+                        ["--analyze-drc", str(bad_json)],
+                        ["--compare", str(valid), str(bad_json)],
+                        ["--compare", str(bad_json), str(valid)],
+                    )]
+                tests.append({"name": f"{problem}_{key}", "passed": codes == [EXIT_VALIDATION_INCOMPLETE] * 3})
 
     all_passed = all(t["passed"] for t in tests)
     return (EXIT_PASS if all_passed else EXIT_DESIGN_VIOLATION), {
@@ -1306,6 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_VALIDATION_INCOMPLETE
     except SystemExit:
         raise
+    except ValueError as exc:
+        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": str(exc)}, indent=2))
+        return EXIT_VALIDATION_INCOMPLETE
     except Exception as exc:
         print(
             json.dumps(

@@ -807,7 +807,15 @@ def _write_test_fp(path: Path, n_pads: int) -> None:
     path.write_text(f'(footprint "TestFP_{n_pads}" (layer "F.Cu")\n{pads}\n)\n', encoding="utf-8")
 
 
-def run_self_test() -> int:
+def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    data = json.dumps(report, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(data + "\n", encoding="utf-8")
+    print(data)
+
+
+def run_self_test(out: Path | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="parts_lock_test_") as td:
         root = Path(td)
         sym_lib = root / "local.kicad_sym"
@@ -929,25 +937,23 @@ def run_self_test() -> int:
             and any(v["code"] == "SYMBOL_PIN_FUNCTION_MISMATCH" for v in out_colshift["violations"])
             and rc_unverif == EXIT_VALIDATION_INCOMPLETE
         )
-        print(
-            json.dumps(
-                {
-                    "self_test": "PASS" if ok else "FAIL",
-                    "clean_rc": rc_clean,
-                    "pin_mismatch_rc": rc_mismatch,
-                    "bad_cap_rc": rc_cap,
-                    "bad_cap_codes": sorted(cap_codes),
-                    "missing_file_rc": rc_missing,
-                    "pin_function_colshift_rc": rc_colshift,
-                    "unverifiable_entry_rc": rc_unverif,
-                },
-                indent=2,
-            )
+        _emit_report(
+            {
+                "self_test": "PASS" if ok else "FAIL",
+                "clean_rc": rc_clean,
+                "pin_mismatch_rc": rc_mismatch,
+                "bad_cap_rc": rc_cap,
+                "bad_cap_codes": sorted(cap_codes),
+                "missing_file_rc": rc_missing,
+                "pin_function_colshift_rc": rc_colshift,
+                "unverifiable_entry_rc": rc_unverif,
+            },
+            out,
         )
         return 0 if ok else 1
 
 
-def _main_inner() -> int:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Validate parts.lock.json (symbol-footprint pin match, LCSC catalog, cap derating)."
     )
@@ -959,16 +965,20 @@ def _main_inner() -> int:
     parser.add_argument("--sym-source", type=Path, action="append", default=[], help="Source .kicad_symdir or .kicad_sym for --pack-symbols")
     parser.add_argument("--sym-name", action="append", default=[], help="Symbol name to pack (repeatable)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in pin-mismatch & derating self-tests")
-    args = parser.parse_args()
+    parser.add_argument("--out", type=Path, help="Write the JSON report to this path as well as stdout")
+    return parser.parse_args()
+
+
+def _main_inner(args: argparse.Namespace) -> int:
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     pack_out: dict[str, Any] | None = None
     if args.pack_symbols:
         rc, pack_out = _pack_symbols_via_cli(args.sym_source, args.sym_name, args.pack_symbols)
         if rc != EXIT_PASS or not args.lock:
-            print(json.dumps(pack_out, indent=2))
+            _emit_report(pack_out, args.out)
             return rc
 
     if not args.lock:
@@ -977,7 +987,7 @@ def _main_inner() -> int:
     try:
         lock_data = json.loads(args.lock.read_text(encoding="utf-8"))
     except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read lock JSON: {exc}"}))
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read lock JSON: {exc}"}, args.out)
         return EXIT_VALIDATION_INCOMPLETE
 
     pdir = args.project_dir or args.lock.parent
@@ -989,17 +999,20 @@ def _main_inner() -> int:
     )
     if pack_out is not None:
         result["symbol_pack"] = pack_out
-    print(json.dumps(result, indent=2))
+    _emit_report(result, args.out)
     return rc
 
 
 def main() -> int:
+    args = _parse_args()
     try:
-        return _main_inner()
-    except SystemExit:
-        raise
+        return _main_inner(args)
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        report = {"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            _emit_report(report, args.out)
+        except OSError:
+            print(json.dumps(report))
         return EXIT_VALIDATION_INCOMPLETE
 
 

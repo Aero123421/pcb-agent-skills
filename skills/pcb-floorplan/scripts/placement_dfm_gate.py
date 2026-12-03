@@ -1105,7 +1105,15 @@ def _make_pcb(body: str, layers: int = 4) -> str:
     )
 
 
-def run_self_test() -> int:
+def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    data = json.dumps(report, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(data + "\n", encoding="utf-8")
+    print(data)
+
+
+def run_self_test(out: Path | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="placement_dfm_v4_test_") as td:
         root = Path(td)
 
@@ -1217,25 +1225,23 @@ def run_self_test() -> int:
                 "THT_ANNULAR_RING_INSUFFICIENT",
             }.issubset(bad_codes)
         )
-        print(
-            json.dumps(
-                {
-                    "self_test": "PASS" if ok else "FAIL",
-                    "clean_with_xxx_3d_rc": rc_clean,
-                    "clean_warns": sorted(clean_warns),
-                    "edge_graze_vippo_rc": rc_graze,
-                    "edge_graze_count": out_graze["vippo_edge_encroachment_count"],
-                    "bad_rc": rc_bad,
-                    "empty_board_rc": rc_empty,
-                    "bad_codes": sorted(bad_codes),
-                },
-                indent=2,
-            )
+        _emit_report(
+            {
+                "self_test": "PASS" if ok else "FAIL",
+                "clean_with_xxx_3d_rc": rc_clean,
+                "clean_warns": sorted(clean_warns),
+                "edge_graze_vippo_rc": rc_graze,
+                "edge_graze_count": out_graze["vippo_edge_encroachment_count"],
+                "bad_rc": rc_bad,
+                "empty_board_rc": rc_empty,
+                "bad_codes": sorted(bad_codes),
+            },
+            out,
         )
         return 0 if ok else EXIT_VALIDATION_INCOMPLETE
 
 
-def _main_inner() -> int:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v5.1)."
     )
@@ -1276,10 +1282,14 @@ def _main_inner() -> int:
         help="Allow 0-component empty PCB without exit 4 EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS",
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 DFM/slot-capsule/VIPPO/empty-board self-tests")
-    args = parser.parse_args()
+    parser.add_argument("--out", type=Path, help="Write the JSON report to this path as well as stdout")
+    return parser.parse_args()
+
+
+def _main_inner(args: argparse.Namespace) -> int:
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
 
     if not args.pcb:
         parser.error("--pcb is required unless --self-test is specified")
@@ -1297,17 +1307,20 @@ def _main_inner() -> int:
         parts_lock_path=args.parts_lock,
         allow_empty=args.allow_empty,
     )
-    print(json.dumps(result, indent=2))
+    _emit_report(result, args.out)
     return rc
 
 
 def main() -> int:
+    args = _parse_args()
     try:
-        return _main_inner()
-    except SystemExit:
-        raise
+        return _main_inner(args)
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        report = {"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            _emit_report(report, args.out)
+        except OSError:
+            print(json.dumps(report))
         return EXIT_VALIDATION_INCOMPLETE
 
 

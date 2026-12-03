@@ -2,6 +2,17 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [6.0.1] — 2026-12-03
+
+Fixes from the Astra 6.2 Max audit and four live-board benchmarks.
+
+- **DC IR.** The solver connects cut cells through shared copper faces, fits electrodes to their contact areas, and uses the physical component and barrel graph to distinguish mesh disconnections (exit 4) from open circuits (exit 3). Simultaneous rails share a return solve, and repeated load references retain each pin’s current.
+- **Copper and Gerber geometry.** Extraction models plated bores, slotted barrels, custom and rounded pads, and every land of a repeated pin. Pad and via lands honor KiCad’s unused-layer and end-layer settings. The Gerber comparison reconstructs pre-drill artwork, composes holed flashes with their polarity, bounds arc chord error, and requires a unique film for every copper layer.
+- **Routing and return paths.** Plane-void measurements span track junctions. The return-path gate accepts `max_stitch_mm` and reports routed-net findings when missing or unrouted signals require exit 4. TraceMaker receives one time limit, and the route summary records starvation in any pass.
+- **DRC and waivers.** Routing and sentinel checks request full track-error enumeration where supported. DRC comparison validates required arrays, accepts a clean candidate after a saturated baseline, and requires a conclusive comparison before promotion. Waivers match exact allowlisted IDs and structured targets. Triage preserves sentinel findings and rejects malformed summaries.
+- **Stencil CAM.** Curved apertures use local width for aspect ratio. Web reporting uses the nearest aperture. Step checks merge equal-thickness regions and respect explicit regional clearances when a CLI override changes the default.
+- **Mechanical fit and reporting.** XCAF preserves nested occurrence names. Collision checks use common volume, and access checks sweep the full insertion path against components and enclosure solids, with a per-envelope `check_enclosure` opt-out. Height keepouts preserve holes and use the board datum, KiCad coordinates, and physical clearance for placement. Explicit MCAD requests require an enclosure. The MCAD, placement DFM, and parts-lock gates support `--out` alongside JSON stdout.
+
 ## [6.0.0] — 2026-12-03 (Real-Copper IR, DC IR FEM, Return-Path, Paste Stencil CAM & 3D ECAD-MCAD XCAF Edition)
 
 ### Added (6 New Deterministic Physics, CAM & 3D MCAD Gates — 23 Scripts Total)

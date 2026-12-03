@@ -86,7 +86,7 @@ Options:
   --dc-ir-spec FILE             Optional dc_ir_spec.json for real-copper DC IR-drop & via current gate (dc_ir_gate.py)
   --stencil-thickness-mm FLOAT  Optional stencil foil thickness mm for paste stencil CAM gate (stencil_gate.py)
   --stencil-spec FILE           Optional stencil_spec.json for step-stencil CAM gate (stencil_gate.py)
-  --mcad-enclosure FILE         Optional enclosure STEP file for 3D XCAF ECAD-MCAD fit gate (mcad_fit_gate.py)
+  --mcad-enclosure FILE         Enclosure STEP file (required when any MCAD option is supplied)
   --mcad-board-step FILE        Optional board assembly STEP file (auto-exported via kicad-cli if omitted)
   --mcad-spec FILE              Optional mcad_spec.json forwarded to mcad_fit_gate.py
   --check-weird                 Run KRT py_router/check_weird.py copper hygiene gate
@@ -105,6 +105,7 @@ Options:
   --require-kicadiff            Fail closed (exit 1) if kicadiff is unavailable
   --skip-erc                    Skip schematic ERC even if .kicad_sch exists
   --claude-hook                 Map any non-zero failure to exit code 2 (Claude Code Stop/PostToolUse hook)
+  --self-test                   Test MCAD option validation and exit
   -h, --help                    Show this help
 EOF
 }
@@ -116,6 +117,21 @@ require_arg() {
     exit 4
   fi
 }
+
+if [[ $# -eq 1 && "$1" == --self-test ]]; then
+  test_dir="$(mktemp -d)" || exit 4
+  trap 'rmdir "$test_dir"' EXIT
+  for option in --mcad-spec --mcad-board-step --mcad-enclosure; do
+    output="$(bash "${BASH_SOURCE[0]}" --project-dir "$test_dir" "$option" "$test_dir/missing")"
+    rc=$?
+    if [[ "$rc" -ne 4 || "$output" != *'"stage":"mcad_fit"'* ]]; then
+      echo "MCAD input self-test failed for $option (exit $rc)" >&2
+      exit 4
+    fi
+  done
+  echo '{"self_test":"PASS"}'
+  exit 0
+fi
 
 # Pre-scan --claude-hook so even early argument/security exits return 2 in hook mode
 for _arg in "$@"; do
@@ -258,6 +274,15 @@ STENCIL_SPEC="$(resolve_rel_path "$STENCIL_SPEC")"
 MCAD_ENCLOSURE="$(resolve_rel_path "$MCAD_ENCLOSURE")"
 MCAD_BOARD_STEP="$(resolve_rel_path "$MCAD_BOARD_STEP")"
 MCAD_SPEC="$(resolve_rel_path "$MCAD_SPEC")"
+MCAD_REQUESTED=0
+if [[ -n "$MCAD_ENCLOSURE" || -n "$MCAD_BOARD_STEP" || -n "$MCAD_SPEC" ]]; then
+  MCAD_REQUESTED=1
+  if [[ ! -f "$MCAD_ENCLOSURE" ]]; then
+    echo '{"status":"VALIDATION_INCOMPLETE","stage":"mcad_fit","exit_code":4,"release_ready":false,"error":"MCAD options require --mcad-enclosure pointing to an existing file"}'
+    [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify failed: missing MCAD enclosure" >&2; exit 2; }
+    exit 4
+  fi
+fi
 JLC_ORDER_SPEC="$(resolve_rel_path "$JLC_ORDER_SPEC")"
 FAB_GERBER="$(resolve_rel_path "$FAB_GERBER")"
 PARTS_LOCK="$(resolve_rel_path "$PARTS_LOCK")"
@@ -792,7 +817,7 @@ update_rc "$STENCIL_RC"
 # Stage 17: Optional 3D ECAD-MCAD XCAF Enclosure Fit gate (mcad_fit_gate.py, v6.0)
 MCAD_OUT="$TMP_DIR/mcad_fit.json"
 MCAD_RC=0
-if [[ -n "$MCAD_ENCLOSURE" ]]; then
+if [[ "$MCAD_REQUESTED" -eq 1 ]]; then
   MCAD_SCRIPT="$SKILLS_ROOT/pcb-floorplan/scripts/mcad_fit_gate.py"
   EFF_BOARD_STEP="$MCAD_BOARD_STEP"
   if [[ -z "$EFF_BOARD_STEP" ]]; then
@@ -826,7 +851,7 @@ if [[ -n "$MCAD_ENCLOSURE" ]]; then
     fi
   fi
 else
-  echo '{"status":"SKIPPED","reason":"--mcad-enclosure not provided"}' > "$MCAD_OUT"
+  echo '{"status":"SKIPPED","reason":"No MCAD options provided"}' > "$MCAD_OUT"
 fi
 update_rc "$MCAD_RC"
 

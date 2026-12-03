@@ -12,7 +12,7 @@ holes, aperture macros, curved Region arcs, and inch/mm units):
      - AR = A / (P * t_local), where P includes exterior and any interior hole perimeters.
      - Fails with `STENCIL_AREA_RATIO_LOW` (exit 3) if AR < `--min-area-ratio` (default 0.66).
   3. Aspect Ratio:
-     - AspR = W_min / t_local using exact minimum rotated rectangle minor width.
+     - AspR = W_min / t_local using the diameter of the largest circle that fits inside the aperture.
      - Fails with `STENCIL_ASPECT_RATIO_LOW` (exit 3) if AspR < `--min-aspect-ratio` (default 1.5).
   4. Stencil Web / Bridge Clearance:
      - R-tree spatial check of edge-to-edge separation between adjacent paste apertures on the same side.
@@ -51,9 +51,9 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 try:
-    from rtree import index as rtree_index
-    from shapely.geometry import Polygon
-    from shapely.ops import unary_union
+    from shapely.geometry import Polygon, box
+    from shapely.ops import polylabel, unary_union
+    from shapely.strtree import STRtree
     import fab_geometry_gate as _fgg
 
     DEPS_OK = bool(getattr(_fgg, "DEPS_OK", False))
@@ -133,6 +133,45 @@ def _min_rotated_rect_dims(poly: Any) -> tuple[float, float]:
     return (min(dx, dy), max(dx, dy))
 
 
+def _inscribed_width(poly: Any, bounding_width: float) -> float:
+    # The bounding width is an upper bound. For symmetric pads the centroid
+    # often attains it, avoiding a search along the full length of a slot.
+    center = poly.centroid
+    if poly.contains(center) and 2 * center.distance(poly.boundary) >= bounding_width - 1e-9:
+        return bounding_width
+    center = polylabel(poly, tolerance=min(0.0001, bounding_width / 1000))
+    return 2 * center.distance(poly.boundary)
+
+
+def _step_zones(regions, side, default_thickness, default_keepout):
+    """Merge equal-thickness foil and keep each clearance rule on its exposed edges."""
+    by_thickness = {}
+    for region in regions:
+        if region["side"] in ("All", side):
+            by_thickness.setdefault(region["thickness_mm"], []).append(region)
+    merged = {t: unary_union([r["polygon"] for r in group]) for t, group in by_thickness.items()}
+    physical_edges = unary_union([zone.boundary for t, zone in merged.items() if t != default_thickness])
+    for thickness, geometry in merged.items():
+        for zone in _extract_polygons(geometry):
+            perimeter = zone.boundary
+            if thickness == default_thickness:
+                perimeter = perimeter.intersection(physical_edges)
+            rules = {}
+            names = []
+            for region in by_thickness[thickness]:
+                if not zone.relate_pattern(region["polygon"], "T********"):
+                    continue
+                names.append(region["name"])
+                edge = perimeter.intersection(region["polygon"].boundary)
+                if edge.length > 0:
+                    keepout = region["keepout_mm"]
+                    if keepout is None:
+                        keepout = default_keepout
+                    rules.setdefault(keepout, []).append(edge)
+            edges = [(keepout, unary_union(parts)) for keepout, parts in rules.items()]
+            yield " + ".join(names), thickness, zone, edges
+
+
 def _normalize_side(raw: str | None) -> str:
     if not raw:
         return "All"
@@ -146,10 +185,7 @@ def _normalize_side(raw: str | None) -> str:
     raise ValueError(f"Unsupported side '{raw}'; expected Top, Bot, or All")
 
 
-def _parse_spec(
-    spec_path: Path,
-    default_step_keepout_mm: float,
-) -> tuple[dict[str, Any] | None, str | None]:
+def _parse_spec(spec_path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not spec_path.is_file():
         return None, f"Stencil spec file not found: {spec_path}"
     try:
@@ -173,7 +209,7 @@ def _parse_spec(
             parsed["min_aspect_ratio"] = _finite_float(raw["min_aspect_ratio"], name="spec.min_aspect_ratio", strict_positive=True)
         if "min_web_mm" in raw and raw["min_web_mm"] is not None:
             parsed["min_web_mm"] = _finite_float(raw["min_web_mm"], name="spec.min_web_mm", non_negative=True)
-        step_ko_default = default_step_keepout_mm
+        step_ko_default = 1.5
         if "step_keepout_mm" in raw and raw["step_keepout_mm"] is not None:
             step_ko_default = _finite_float(raw["step_keepout_mm"], name="spec.step_keepout_mm", non_negative=True)
         parsed["step_keepout_mm"] = step_ko_default
@@ -191,8 +227,10 @@ def _parse_spec(
             rname = str(reg.get("name") or f"region_{idx}")
             rside = _normalize_side(reg.get("side", "All"))
             rthick = _finite_float(reg.get("thickness_mm"), name=f"thickness_regions[{idx}].thickness_mm", strict_positive=True)
-            rko_raw = reg.get("keepout_mm", reg.get("step_keepout_mm", step_ko_default))
-            rko = _finite_float(rko_raw, name=f"thickness_regions[{idx}].keepout_mm", non_negative=True)
+            rko = None
+            if "keepout_mm" in reg or "step_keepout_mm" in reg:
+                rko = _finite_float(reg.get("keepout_mm", reg.get("step_keepout_mm")),
+                                    name=f"thickness_regions[{idx}].keepout_mm", non_negative=True)
 
             if "polygon" in reg and reg["polygon"] is not None:
                 pts_raw = reg["polygon"]
@@ -326,7 +364,7 @@ def audit_stencil(
 
     spec_data: dict[str, Any] = {"thickness_regions": []}
     if spec_path is not None:
-        parsed_spec, spec_err = _parse_spec(spec_path, default_step_keepout_mm=1.5 if step_keepout_mm is None else step_keepout_mm)
+        parsed_spec, spec_err = _parse_spec(spec_path)
         if spec_err or parsed_spec is None:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
@@ -402,7 +440,7 @@ def audit_stencil(
             apertures = []
 
         total_apertures += len(apertures)
-        applicable_regions = [r for r in regions if r["side"] == "All" or r["side"] == side]
+        zones = list(_step_zones(regions, side, eff_thickness, eff_step_ko))
 
         ar_low_samples: list[dict[str, Any]] = []
         aspr_low_samples: list[dict[str, Any]] = []
@@ -418,60 +456,35 @@ def audit_stencil(
             perim = float(poly.length)
             if area <= 1e-10 or perim <= 1e-10:
                 continue
-            w_min, w_max = _min_rotated_rect_dims(poly)
+            bounding_width, w_max = _min_rotated_rect_dims(poly)
+            w_min = _inscribed_width(poly, bounding_width)
             c = poly.centroid
             loc = [round(float(c.x), 4), round(float(c.y), 4)]
 
             # Determine local thickness and step-stencil keepout compliance
             t_local = eff_thickness
             active_region_name: str | None = None
-            for reg in applicable_regions:
-                rpoly = reg["polygon"]
-                rko = float(reg["keepout_mm"])
-                if rpoly.contains(poly):
-                    t_local = float(reg["thickness_mm"])
-                    active_region_name = reg["name"]
-                    if rko > 0.0:
-                        d_edge = float(poly.distance(rpoly.boundary))
-                        if d_edge < rko - 1e-4:
-                            step_ko_samples.append(
-                                {
-                                    "aperture_idx": idx,
-                                    "region": reg["name"],
-                                    "reason": "inside_step_keepout_band",
-                                    "distance_to_step_edge_mm": round(d_edge, 4),
-                                    "required_keepout_mm": rko,
-                                    "centroid_mm": loc,
-                                }
-                            )
-                elif poly.intersects(rpoly):
-                    # Aperture straddles the step-stencil transition edge!
-                    t_local = max(t_local, float(reg["thickness_mm"]))
-                    active_region_name = f"STRADDLES:{reg['name']}"
-                    step_ko_samples.append(
-                        {
+            for name, thickness, zone, edges in zones:
+                inside = zone.covers(poly)
+                if inside:
+                    t_local = thickness
+                    active_region_name = name
+                elif zone.intersects(poly):
+                    t_local = max(t_local, thickness)
+                    active_region_name = f"STRADDLES:{name}"
+                for keepout, edge in edges:
+                    distance = float(poly.distance(edge))
+                    straddles = not inside and distance == 0.0
+                    if straddles or distance < keepout - 1e-4:
+                        reason = "inside_step_keepout_band" if inside else "outside_step_keepout_band"
+                        step_ko_samples.append({
                             "aperture_idx": idx,
-                            "region": reg["name"],
-                            "reason": "straddles_step_boundary",
-                            "distance_to_step_edge_mm": 0.0,
-                            "required_keepout_mm": rko,
+                            "region": name,
+                            "reason": "straddles_step_boundary" if straddles else reason,
+                            "distance_to_step_edge_mm": round(distance, 4),
+                            "required_keepout_mm": keepout,
                             "centroid_mm": loc,
-                        }
-                    )
-                else:
-                    if rko > 0.0:
-                        d_edge = float(poly.distance(rpoly))
-                        if d_edge < rko - 1e-4:
-                            step_ko_samples.append(
-                                {
-                                    "aperture_idx": idx,
-                                    "region": reg["name"],
-                                    "reason": "outside_step_keepout_band",
-                                    "distance_to_step_edge_mm": round(d_edge, 4),
-                                    "required_keepout_mm": rko,
-                                    "centroid_mm": loc,
-                                }
-                            )
+                        })
 
             ar = area / (perim * t_local)
             aspr = w_min / t_local
@@ -509,33 +522,32 @@ def audit_stencil(
                 )
 
         # Aperture-to-aperture stencil web / bridge clearance check via R-tree
-        if len(apertures) >= 2 and eff_min_web > 0.0:
-            ridx = rtree_index.Index()
-            for i, poly in enumerate(apertures):
-                ridx.insert(i, poly.bounds)
-            pad = eff_min_web + 0.05
+        if len(apertures) >= 2:
+            tree = STRtree(apertures)
+            _, distances = tree.query_nearest(apertures, exclusive=True, return_distance=True)
+            min_obs_web = float(min(distances))
+        if min_obs_web is not None and min_obs_web < eff_min_web - 1e-4:
             for i, p1 in enumerate(apertures):
-                b = p1.bounds
-                for j in ridx.intersection((b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad)):
+                x0, y0, x1, y1 = p1.bounds
+                search = box(x0 - eff_min_web, y0 - eff_min_web, x1 + eff_min_web, y1 + eff_min_web)
+                for neighbor in tree.query(search):
+                    j = int(neighbor)
                     if j <= i:
                         continue
                     d = float(p1.distance(apertures[j]))
-                    if d > 1e-9:
-                        if min_obs_web is None or d < min_obs_web:
-                            min_obs_web = d
-                        if d < eff_min_web - 1e-4:
-                            c1, c2 = p1.centroid, apertures[j].centroid
-                            web_narrow_samples.append(
-                                {
-                                    "pair": [i, j],
-                                    "web_mm": round(d, 4),
-                                    "required_min_web_mm": eff_min_web,
-                                    "centroids_mm": [
-                                        [round(float(c1.x), 4), round(float(c1.y), 4)],
-                                        [round(float(c2.x), 4), round(float(c2.y), 4)],
-                                    ],
-                                }
-                            )
+                    if d < eff_min_web - 1e-4:
+                        c1, c2 = p1.centroid, apertures[j].centroid
+                        web_narrow_samples.append(
+                            {
+                                "pair": [i, j],
+                                "web_mm": round(d, 4),
+                                "required_min_web_mm": eff_min_web,
+                                "centroids_mm": [
+                                    [round(float(c1.x), 4), round(float(c1.y), 4)],
+                                    [round(float(c2.x), 4), round(float(c2.y), 4)],
+                                ],
+                            }
+                        )
 
         side_stats[side] = {
             "file": fname,
@@ -773,8 +785,33 @@ def run_self_test() -> int:
         rc_aspr, out_aspr = audit_stencil(gerber_path=zip_aspr, thickness_mm=0.100)
         aspr_codes = {v["code"] for v in out_aspr["violations"]}
 
+        curved = root / "channel.gtp"
+        curved.write_text(
+            "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,3X2.6*%\n%ADD11R,1X0.5*%\n"
+            "D10*\nX0Y0D03*\n%LPC*%\nD11*\nX1500000Y0D03*\nM02*\n",
+            encoding="utf-8",
+        )
+        _, channel_report = audit_stencil(paste_files=[curved], thickness_mm=0.15)
+        channel_aspect = channel_report["side_stats"]["Top"]["min_aspect_ratio"]
+        _, web_disabled = audit_stencil(paste_files=[web_bad_gbr], thickness_mm=0.1, min_web_mm=0)
+
+        # The square spans the seam, 0.335 mm from the physical outer step.
+        split = {"thickness_mm": 0.1, "step_keepout_mm": 1.0, "thickness_regions": [
+            {"bbox": [-4, -0.5, 0, 4], "thickness_mm": 0.075},
+            {"bbox": [0, -0.5, 4, 4], "thickness_mm": 0.075},
+        ]}
+        step_spec.write_text(json.dumps(split), encoding="utf-8")
+        rc_seam, _ = audit_stencil(paste_files=[sq_gbr], spec_path=step_spec, step_keepout_mm=0.2)
+        split["thickness_regions"][1]["keepout_mm"] = 0.5
+        step_spec.write_text(json.dumps(split), encoding="utf-8")
+        _, local_rule = audit_stencil(paste_files=[sq_gbr], spec_path=step_spec, step_keepout_mm=0.2)
+
         ok = (
-            rc_sq == EXIT_DESIGN_VIOLATION
+            rc_seam == EXIT_PASS
+            and local_rule["side_stats"]["Top"]["step_keepout_violations"] == 1
+            and abs(channel_aspect - 0.2 / 0.15) < 0.002
+            and web_disabled["side_stats"]["Top"]["min_web_mm"] == web_obs
+            and rc_sq == EXIT_DESIGN_VIOLATION
             and sq_ar is not None
             and abs(sq_ar - 0.5834) < 0.005
             and "STENCIL_AREA_RATIO_LOW" in sq_codes
@@ -802,6 +839,8 @@ def run_self_test() -> int:
             json.dumps(
                 {
                     "self_test": "PASS" if ok else "FAIL",
+                    "curved_channel_aspect_ratio": channel_aspect,
+                    "split_step_rc": rc_seam,
                     "sq_0330_at_0100_rc": rc_sq,
                     "sq_0330_at_0100_ar": sq_ar,
                     "sq_0330_step_0075_rc": rc_step_ok,

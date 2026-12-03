@@ -38,6 +38,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import resource
 import sys
 import tempfile
@@ -50,6 +51,8 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "v6.0.0"
+# Use the same angular resolution for physical copper and its Gerber exposure.
+COPPER_QUAD_SEGS = 32
 
 EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
@@ -333,6 +336,45 @@ def discretize_arc_3pt(
     return pts
 
 
+def _custom_pad_primitive(node: list[Any]) -> Any:
+    """Build one filled or stroked KiCad primitive in local pad coordinates."""
+    kind = node[0]
+
+    def xy(tag: str) -> tuple[float, float]:
+        point = _find_child(node, tag)
+        if not point or len(point) != 3:
+            raise ValueError(f"Invalid {tag} in custom pad {kind}")
+        return float(point[1]), float(point[2])
+
+    width_node = _find_child(node, "width")
+    width = float(width_node[1]) if width_node else 0.0
+    fill = _find_child(node, "fill")
+    filled = fill is not None and fill[1] in ("yes", "solid")
+    if kind == "gr_poly":
+        pts = _find_child(node, "pts") or []
+        if any(p[0] != "xy" for p in pts[1:]):
+            raise ValueError("Unsupported custom pad gr_poly vertex")
+        geom = Polygon([(float(p[1]), float(p[2])) for p in pts[1:]])
+    elif kind == "gr_rect":
+        geom = shp_box(*xy("start"), *xy("end"))
+    elif kind == "gr_circle":
+        center = xy("center")
+        geom = Point(center).buffer(math.dist(center, xy("end")), quad_segs=COPPER_QUAD_SEGS)
+    elif kind == "gr_line":
+        geom = LineString([xy("start"), xy("end")])
+    elif kind == "gr_arc":
+        geom = LineString(discretize_arc_3pt(*xy("start"), *xy("mid"), *xy("end")))
+    else:
+        raise ValueError(f"UNSUPPORTED_CUSTOM_PAD_PRIMITIVE: {kind}")
+    if isinstance(geom, Polygon) and not filled:
+        geom = geom.boundary
+    if width > 0:
+        geom = geom.buffer(width / 2, quad_segs=COPPER_QUAD_SEGS)
+    if geom.is_empty or geom.area <= 0 or not geom.is_valid:
+        raise ValueError(f"Invalid custom pad copper primitive: {kind}")
+    return geom
+
+
 def _make_pad_polygon(
     shape: str,
     sx: float,
@@ -341,26 +383,37 @@ def _make_pad_polygon(
     wy: float,
     rot_deg: float,
     rratio: float = 0.25,
+    pad_node: list[Any] | None = None,
 ) -> Polygon:
     """Create exact Shapely polygon for a KiCad pad transformed to board coordinates."""
     hx = max(sx / 2.0, 0.005)
     hy = max(sy / 2.0, 0.005)
     shape_l = shape.lower()
-    if shape_l == "circle":
-        poly = Point(0.0, 0.0).buffer(max(hx, hy), quad_segs=16)
+    if shape_l == "custom":
+        anchor = _find_child(_find_child(pad_node or [], "options") or [], "anchor")
+        anchor_shape = anchor[1] if anchor else "circle"
+        if anchor_shape not in ("rect", "circle"):
+            raise ValueError(f"Unsupported custom pad anchor: {anchor_shape}")
+        primitives = _find_child(pad_node or [], "primitives") or []
+        anchor_poly = _make_pad_polygon(anchor_shape, sx, sy, 0, 0, 0)
+        poly = unary_union([anchor_poly, *(_custom_pad_primitive(n) for n in primitives[1:])])
+        if not isinstance(poly, Polygon):
+            raise ValueError("Unsupported disconnected custom pad copper")
+    elif shape_l == "circle":
+        poly = Point(0.0, 0.0).buffer(max(hx, hy), quad_segs=COPPER_QUAD_SEGS)
     elif shape_l in ("oval", "obround"):
         if sx >= sy:
             half_seg = max(0.0, (sx - sy) / 2.0)
             if half_seg < 1e-9:
-                poly = Point(0.0, 0.0).buffer(hy, quad_segs=16)
+                poly = Point(0.0, 0.0).buffer(hy, quad_segs=COPPER_QUAD_SEGS)
             else:
-                poly = LineString([(-half_seg, 0.0), (half_seg, 0.0)]).buffer(hy, cap_style=1, quad_segs=16)
+                poly = LineString([(-half_seg, 0.0), (half_seg, 0.0)]).buffer(hy, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
         else:
             half_seg = max(0.0, (sy - sx) / 2.0)
             if half_seg < 1e-9:
-                poly = Point(0.0, 0.0).buffer(hx, quad_segs=16)
+                poly = Point(0.0, 0.0).buffer(hx, quad_segs=COPPER_QUAD_SEGS)
             else:
-                poly = LineString([(0.0, -half_seg), (0.0, half_seg)]).buffer(hx, cap_style=1, quad_segs=16)
+                poly = LineString([(0.0, -half_seg), (0.0, half_seg)]).buffer(hx, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
     elif shape_l == "roundrect":
         r = max(0.0, min(rratio, 0.5)) * min(sx, sy)
         if r < 1e-6:
@@ -369,13 +422,13 @@ def _make_pad_polygon(
             ihx = max(0.0, hx - r)
             ihy = max(0.0, hy - r)
             if ihx < 1e-9 and ihy < 1e-9:
-                poly = Point(0.0, 0.0).buffer(r, quad_segs=12)
+                poly = Point(0.0, 0.0).buffer(r, quad_segs=COPPER_QUAD_SEGS)
             elif ihx < 1e-9:
-                poly = LineString([(0.0, -ihy), (0.0, ihy)]).buffer(r, cap_style=1, quad_segs=12)
+                poly = LineString([(0.0, -ihy), (0.0, ihy)]).buffer(r, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
             elif ihy < 1e-9:
-                poly = LineString([(-ihx, 0.0), (ihx, 0.0)]).buffer(r, cap_style=1, quad_segs=12)
+                poly = LineString([(-ihx, 0.0), (ihx, 0.0)]).buffer(r, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
             else:
-                poly = shp_box(-ihx, -ihy, ihx, ihy).buffer(r, join_style=1, quad_segs=8)
+                poly = shp_box(-ihx, -ihy, ihx, ihy).buffer(r, join_style=1, quad_segs=COPPER_QUAD_SEGS)
     else:
         poly = shp_box(-hx, -hy, hx, hy)
 
@@ -385,6 +438,26 @@ def _make_pad_polygon(
     poly = affinity.translate(poly, xoff=wx, yoff=wy)
     cleaned = _clean_polygons(poly)
     return cleaned[0] if cleaned else shp_box(wx - hx, wy - hy, wx + hx, wy + hy)
+
+
+def _drill_dimensions(node: list[Any] | None, default: float) -> tuple[float, float]:
+    if not node:
+        return default, default
+    if node[1] == "oval":
+        return float(node[2]), float(node[3])
+    diameter = float(node[1])
+    return diameter, diameter
+
+
+def _drill_polygon(x: float, y: float, dx: float, dy: float, angle: float) -> Polygon:
+    """Circumscribe the round ends so sheet copper never extends into the bore."""
+    radius = min(dx, dy) / 2
+    straight = abs(dx - dy) / 2
+    axis = (straight, 0.0) if dx >= dy else (0.0, straight)
+    spine = LineString([(-axis[0], -axis[1]), axis]) if straight else Point(0, 0)
+    segments = 32
+    bore = spine.buffer(radius / math.cos(math.pi / (4 * segments)), quad_segs=segments)
+    return affinity.translate(affinity.rotate(bore, -angle, origin=(0, 0)), x, y)
 
 
 def _expand_copper_layers(raw_layers: list[str], copper_layers: list[str]) -> list[str]:
@@ -526,9 +599,11 @@ class PadRecord:
     plating_thickness_mm: float = 0.025
     component_ids: dict[str, str] = field(default_factory=dict)
     polygon: Polygon | None = field(default=None, repr=False)
+    drill_y_mm: float | None = None
 
     def to_dict(self, include_wkt: bool = True) -> dict[str, Any]:
         d: dict[str, Any] = {
+            "drill_y_mm": self.drill_y_mm or self.drill_mm,
             "pad_id": self.pad_id,
             "ref": self.ref,
             "pin": self.pin,
@@ -565,8 +640,11 @@ class ViaRecord:
     is_micro: bool = False
     contacts: dict[str, str] = field(default_factory=dict)  # layer -> component_id
 
+    drill_y_mm: float | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "drill_y_mm": self.drill_y_mm or self.drill_mm,
             "via_id": self.via_id,
             "net": self.net,
             "x_mm": round(self.x_mm, 6),
@@ -649,6 +727,8 @@ class BoardIR:
     unfilled_copper_zones: list[dict[str, Any]]
     ports: dict[str, dict[str, Any]]
     geometry_audit: dict[str, Any] | None = None
+    # Plated bore interiors that were exposed in the copper artwork before drilling.
+    drilled_artwork: dict[str, Any] = field(default_factory=dict)
 
     def copper_layer_names(self) -> list[str]:
         return [l.name for l in self.copper_layers]
@@ -748,6 +828,7 @@ class BoardIR:
             "unfilled_copper_zones": list(self.unfilled_copper_zones),
             "ports": dict(self.ports),
             "geometry_audit": self.geometry_audit,
+            "drilled_artwork_wkt": {l: g.wkt for l, g in self.drilled_artwork.items()} if include_wkt else {},
         }
 
 
@@ -1092,7 +1173,22 @@ def extract_board_ir(
     # Raw polygon accumulators per (layer, net)
     raw_polys: dict[str, dict[str, list[Polygon]]] = {l: defaultdict(list) for l in copper_layer_names}
     npth_cutouts: list[Polygon] = []
+    plated_cutouts: dict[str, list[Polygon]] = defaultdict(list)
     drills: list[DrillHoleRecord] = []
+
+    # Keep optional lands separate until all same-net artwork is known.
+    optional_lands: dict[tuple[str, str], list[tuple[Polygon, PadRecord | None]]] = defaultdict(list)
+
+    def add_lands(node: list[Any], net: str, polygon: Polygon,
+                  layers: list[str], pad_record: PadRecord | None = None) -> None:
+        remove = _find_child(node, "remove_unused_layers")
+        keep_ends = _find_child(node, "keep_end_layers")
+        ends = {layers[0], layers[-1]} if keep_ends and keep_ends[1:] != ["no"] else set()
+        for layer in layers:
+            if remove and remove[1:] != ["no"] and layer not in ends:
+                optional_lands[layer, net].append((polygon, pad_record))
+            else:
+                raw_polys[layer][net].append(polygon)
 
     # 3. Footprints & Pads
     footprints: dict[str, FootprintRecord] = {}
@@ -1210,18 +1306,7 @@ def extract_board_ir(
             rratio = float(rr_n[1]) if (rr_n and len(rr_n) >= 2) else 0.25
 
             drill_n = _find_child(pad, "drill")
-            drill_x = 0.0
-            drill_y = 0.0
-            if drill_n and len(drill_n) >= 2:
-                idx_d = 1
-                if str(drill_n[1]) == "oval" and len(drill_n) >= 3:
-                    idx_d = 2
-                try:
-                    drill_x = float(drill_n[idx_d])
-                    drill_y = float(drill_n[idx_d + 1]) if (len(drill_n) > idx_d + 1 and not isinstance(drill_n[idx_d + 1], list)) else drill_x
-                except ValueError:
-                    drill_x = 0.0
-                    drill_y = 0.0
+            drill_x, drill_y = _drill_dimensions(drill_n, 0.0)
 
             pad_id = f"{ref}.{pnum}" if pnum else f"{ref}._"
 
@@ -1259,9 +1344,12 @@ def extract_board_ir(
                 all_nets.add(net_name)
                 fp_nets.add(net_name)
 
-            pad_poly = _make_pad_polygon(pshape, sx, sy, wx, wy, prot, rratio=rratio)
+            pad_poly = _make_pad_polygon(pshape, sx, sy, wx, wy, prot, rratio=rratio, pad_node=pad)
             is_thru = ptype == "thru_hole"
             if is_thru and drill_x > 0:
+                bore = _drill_polygon(wx, wy, drill_x, drill_y, prot)
+                for lyr in copper_layer_names:
+                    plated_cutouts[lyr].append(bore)
                 drills.append(
                     DrillHoleRecord(
                         x_mm=wx,
@@ -1273,9 +1361,6 @@ def extract_board_ir(
                         source_id=pad_id,
                     )
                 )
-
-            for lyr in cu_lyrs:
-                raw_polys[lyr][net_name].append(pad_poly)
 
             fp_pad_ids.append(pad_id)
             pads.append(
@@ -1290,12 +1375,15 @@ def extract_board_ir(
                     size_mm=(sx, sy),
                     rot_deg=prot,
                     drill_mm=drill_x,
+                    drill_y_mm=drill_y,
                     layers=cu_lyrs,
                     is_thru=is_thru,
                     plating_thickness_mm=default_via_plating_mm,
                     polygon=pad_poly,
                 )
             )
+
+            add_lands(pad, net_name, pad_poly, sorted(cu_lyrs, key=copper_layer_names.index), pads[-1])
 
         # Footprint-local zones (if any)
         for fz_idx, fzn in enumerate(_find_children(fp, "zone")):
@@ -1332,9 +1420,9 @@ def extract_board_ir(
             all_nets.add(net_name)
         length = math.hypot(x2 - x1, y2 - y1)
         if length < 1e-7:
-            poly = Point(x1, y1).buffer(w / 2.0, quad_segs=12)
+            poly = Point(x1, y1).buffer(w / 2.0, quad_segs=COPPER_QUAD_SEGS)
         else:
-            poly = LineString([(x1, y1), (x2, y2)]).buffer(w / 2.0, cap_style=1, quad_segs=12)
+            poly = LineString([(x1, y1), (x2, y2)]).buffer(w / 2.0, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
         for p in _clean_polygons(poly):
             raw_polys[lyr][net_name].append(p)
         seg_counter += 1
@@ -1375,7 +1463,7 @@ def extract_board_ir(
             all_nets.add(net_name)
         pts = discretize_arc_3pt(x1, y1, xm, ym, x2, y2, max_chord_error_mm=arc_chord_error_mm)
         line = LineString(pts)
-        poly = line.buffer(w / 2.0, cap_style=1, quad_segs=12)
+        poly = line.buffer(w / 2.0, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
         for p in _clean_polygons(poly):
             raw_polys[lyr][net_name].append(p)
         seg_counter += 1
@@ -1399,8 +1487,7 @@ def extract_board_ir(
     for z_idx, zn in enumerate(_find_children(root, "zone")):
         _ingest_zone_node(zn, f"board:zone:{z_idx}")
 
-    # 7. Parse Vias (before final component merge so vias bridge traces meeting at via pads
-    #    ONLY on layers in their span where copper intersects or at start/end layers)
+    # 7. Add via artwork and drill only the physical span.
     vias: list[ViaRecord] = []
     via_nodes = _find_children(root, "via")
     for v_idx, vn in enumerate(via_nodes):
@@ -1412,7 +1499,7 @@ def extract_board_ir(
             continue
         vx, vy = float(at_n[1]), float(at_n[2])
         vsize = float(sz_n[1]) if (sz_n and len(sz_n) >= 2) else 0.6
-        vdrill = float(dr_n[1]) if (dr_n and len(dr_n) >= 2) else 0.3
+        vdrill, vdrill_y = _drill_dimensions(dr_n, 0.3)
         net_name = _parse_net_node(_find_child(vn, "net"), id_to_net)
         if net_name:
             all_nets.add(net_name)
@@ -1444,7 +1531,7 @@ def extract_board_ir(
                 x_mm=vx,
                 y_mm=vy,
                 drill_mm=vdrill,
-                drill_y_mm=vdrill,
+                drill_y_mm=vdrill_y,
                 rot_deg=0.0,
                 plated=True,
                 source_id=via_id,
@@ -1458,6 +1545,7 @@ def extract_board_ir(
                 y_mm=vy,
                 size_mm=vsize,
                 drill_mm=vdrill,
+                drill_y_mm=vdrill_y,
                 start_layer=start_l,
                 end_layer=end_l,
                 span_layers=span_lyrs,
@@ -1467,33 +1555,32 @@ def extract_board_ir(
             )
         )
 
-    # Pre-merge non-via copper to test which internal layers a via actually touches,
-    # then add via pad disks ONLY on start/end layers (if connected or standalone) and
-    # internal span layers where same-net copper actually intersects the via pad.
-    # Wait: on start/end layers, a via ALWAYS has its annular pad copper (unless no copper
-    # exists anywhere? In real PCBs, start & end layers always have the via pad, and if
-    # it sits in a plane void it remains its own tiny isolated component distinct from the plane!).
-    # On strictly internal span layers, only include the via pad if same-net copper touches it
-    # (so passing through an antipad void on an inner plane doesn't create phantom copper).
-    pre_union: dict[str, dict[str, Any]] = {l: {} for l in copper_layer_names}
-    for lyr in copper_layer_names:
-        for net_name, plist in raw_polys[lyr].items():
-            if plist:
-                pre_union[lyr][net_name] = unary_union(plist)
+        vpad = Point(vx, vy).buffer(vsize / 2.0, quad_segs=COPPER_QUAD_SEGS)
+        bore = _drill_polygon(vx, vy, vdrill, vdrill_y, 0)
+        for lyr in span_lyrs:
+            plated_cutouts[lyr].append(bore)
+        add_lands(vn, net_name, vpad, span_lyrs)
 
-    for v in vias:
-        vpad = Point(v.x_mm, v.y_mm).buffer(max(v.size_mm / 2.0, 0.05), quad_segs=12)
-        for lyr in v.span_layers:
-            existing = pre_union[lyr].get(v.net)
-            is_endpoint = lyr in (v.start_layer, v.end_layer)
-            if is_endpoint or (existing is not None and not existing.is_empty and existing.intersects(vpad)):
-                raw_polys[lyr][v.net].append(vpad)
+    for (layer, net), lands in optional_lands.items():
+        fixed = raw_polys[layer][net]
+        # Query other copper only. A land must never keep itself on a layer.
+        offset = len(fixed)
+        index = shapely.STRtree(fixed + [poly for poly, _ in lands])
+        for i, (poly, pad_record) in enumerate(lands, offset):
+            if net and any(j != i for j in index.query(poly, predicate="intersects")):
+                fixed.append(poly)
+            elif pad_record is not None:
+                pad_record.layers.remove(layer)
 
-    # 8. Final per-(layer, net) union, NPTH subtraction, and explicit connected-component decomposition
+    # Save the copper removed by plated drills for pre-drill artwork comparison.
+    drilled_artwork: dict[str, Any] = {}
     npth_union = unary_union(npth_cutouts) if npth_cutouts else None
     conductors: dict[str, dict[str, list[CopperComponent]]] = {l: {} for l in copper_layer_names}
 
     for lyr in copper_layer_names:
+        holes = plated_cutouts[lyr]
+        hole_index = shapely.STRtree(holes)
+        removed = []
         for net_name in sorted(raw_polys[lyr].keys()):
             plist = raw_polys[lyr][net_name]
             if not plist:
@@ -1507,6 +1594,17 @@ def extract_board_ir(
                     else:
                         cut_polys.append(p)
                 polys = cut_polys
+
+            sheets = []
+            for poly in polys:
+                hits = hole_index.query(poly, predicate="intersects")
+                if len(hits):
+                    bores = unary_union([holes[i] for i in hits])
+                    removed.append(poly.intersection(bores))
+                    sheets.extend(_clean_polygons(poly.difference(bores)))
+                else:
+                    sheets.append(poly)
+            polys = sheets
 
             # Deterministic sort by (minx, miny, -area)
             polys.sort(key=lambda p: (round(p.bounds[0], 5), round(p.bounds[1], 5), -round(p.area, 6)))
@@ -1530,39 +1628,30 @@ def extract_board_ir(
             if comps:
                 conductors[lyr][net_name] = comps
 
+        if removed:
+            drilled_artwork[lyr] = unary_union(removed)
+
     # 9. Resolve exact physical contacts for every via (STRICTLY within span_layers!)
     for v in vias:
-        vpad = Point(v.x_mm, v.y_mm).buffer(max(v.size_mm / 2.0, 0.05), quad_segs=12)
+        vpad = Point(v.x_mm, v.y_mm).buffer(v.size_mm / 2.0, quad_segs=COPPER_QUAD_SEGS)
         for lyr in v.span_layers:
             comps = conductors.get(lyr, {}).get(v.net, [])
             for c in comps:
-                if c.polygon.intersects(vpad):
+                if c.polygon.intersects(vpad) and c.polygon.intersection(vpad).area > 0:
                     v.contacts[lyr] = c.component_id
                     break
 
     # 10. Resolve exact pad component_ids and build port map
-    ports: dict[str, dict[str, Any]] = {}
     for p in pads:
-        pt = Point(p.center_mm[0], p.center_mm[1])
         for lyr in p.layers:
             comps = conductors.get(lyr, {}).get(p.net, [])
             for c in comps:
-                if (p.polygon is not None and c.polygon.intersects(p.polygon)) or c.polygon.covers(pt):
+                if c.polygon.intersects(p.polygon) and c.polygon.intersection(p.polygon).area > 0:
                     p.component_ids[lyr] = c.component_id
                     break
-        ports[p.pad_id] = {
-            "pad_id": p.pad_id,
-            "ref": p.ref,
-            "pin": p.pin,
-            "net": p.net,
-            "center_mm": [round(p.center_mm[0], 6), round(p.center_mm[1], 6)],
-            "layers": list(p.layers),
-            "component_ids": dict(p.component_ids),
-            "drill_mm": round(p.drill_mm, 6),
-            "is_thru": p.is_thru,
-        }
 
     return BoardIR(
+        drilled_artwork=drilled_artwork,
         source_path=str(pcb_path),
         source_sha256=source_sha256,
         kicad_version=kicad_version,
@@ -1580,13 +1669,55 @@ def extract_board_ir(
         footprints=footprints,
         drills=drills,
         unfilled_copper_zones=unfilled_copper_zones,
-        ports=ports,
+        ports=_ports_from_pads(pads),
     )
 
 
 # ---------------------------------------------------------------------------
 # Serialization Reload (`load_board_ir`)
 # ---------------------------------------------------------------------------
+
+
+def build_component_connectivity_graph(ir: BoardIR) -> dict[str, set[str]]:
+    """Build undirected graph of component_ids connected by real vias or PTH pads (same net)."""
+    adj: dict[str, set[str]] = defaultdict(set)
+    for v in ir.vias:
+        cids = list(v.contacts.values())
+        for i in range(len(cids)):
+            for j in range(i + 1, len(cids)):
+                adj[cids[i]].add(cids[j])
+                adj[cids[j]].add(cids[i])
+    for p in ir.pads:
+        if p.is_thru and len(p.component_ids) >= 2:
+            cids = list(p.component_ids.values())
+            for i in range(len(cids)):
+                for j in range(i + 1, len(cids)):
+                    adj[cids[i]].add(cids[j])
+                    adj[cids[j]].add(cids[i])
+    return adj
+
+
+def _ports_from_pads(pads: list[PadRecord]) -> dict[str, dict[str, Any]]:
+    ports: dict[str, dict[str, Any]] = {}
+    for pad_index, p in enumerate(pads):
+        land = {
+            "pad_index": pad_index,
+            "pad_id": p.pad_id,
+            "ref": p.ref,
+            "pin": p.pin,
+            "net": p.net,
+            "center_mm": [round(p.center_mm[0], 6), round(p.center_mm[1], 6)],
+            "layers": list(p.layers),
+            "component_ids": dict(p.component_ids),
+            "drill_mm": round(p.drill_mm, 6),
+            "drill_y_mm": round(p.drill_y_mm or p.drill_mm, 6),
+            "is_thru": p.is_thru,
+        }
+
+        lands = ports.get(p.pad_id, {}).get("lands", [])
+        lands.append(land)
+        ports[p.pad_id] = {**land, "lands": lands}
+    return ports
 
 
 def load_board_ir(ir_path: Path) -> BoardIR:
@@ -1617,6 +1748,26 @@ def load_board_ir(ir_path: Path) -> BoardIR:
         )
         for d in bm.get("dielectrics", [])
     ]
+    # Old exports omitted unused inner lands, custom primitives and bore cutouts.
+    # Recover missing geometry only from the PCB that produced this cache.
+    legacy_copper = data.get("vias") or any(
+        p.get("is_thru") or p.get("shape") == "custom" for p in data.get("pads", [])
+    )
+    if "drilled_artwork_wkt" not in data and legacy_copper:
+        source = Path(bm["source_path"])
+        for candidate in (source, ir_path.parent / source):
+            if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == bm["source_sha256"]:
+                records = data.get("vias") or data.get("pads") or [{}]
+                rebuilt = extract_board_ir(candidate, default_via_plating_mm=records[0].get("plating_thickness_mm", 0.025))
+                if rebuilt.source_sha256 != bm["source_sha256"]:
+                    raise ValueError("PCB changed while rebuilding legacy copper geometry")
+                rebuilt.copper_layers = copper_layers
+                rebuilt.dielectric_layers = dielectrics
+                rebuilt.board_thickness_mm = bm.get("board_thickness_mm")
+                rebuilt.stackup_provenance = bm.get("stackup_provenance", "missing")
+                return rebuilt
+        raise ValueError("Legacy copper IR requires regeneration from its matching source PCB")
+
     outline = shp_wkt.loads(bm["board_outline_wkt"]) if bm.get("board_outline_wkt") else None
 
     conductors: dict[str, dict[str, list[CopperComponent]]] = {}
@@ -1669,6 +1820,7 @@ def load_board_ir(ir_path: Path) -> BoardIR:
             size_mm=(float(p["size_mm"][0]), float(p["size_mm"][1])),
             rot_deg=float(p.get("rot_deg", 0.0)),
             drill_mm=float(p.get("drill_mm", 0.0)),
+            drill_y_mm=float(p.get("drill_y_mm", p.get("drill_mm", 0.0))),
             layers=list(p["layers"]),
             is_thru=bool(p.get("is_thru", False)),
             plating_thickness_mm=float(p.get("plating_thickness_mm", 0.025)),
@@ -1686,6 +1838,7 @@ def load_board_ir(ir_path: Path) -> BoardIR:
             y_mm=float(v["y_mm"]),
             size_mm=float(v["size_mm"]),
             drill_mm=float(v["drill_mm"]),
+            drill_y_mm=float(v.get("drill_y_mm", v["drill_mm"])),
             start_layer=v["start_layer"],
             end_layer=v["end_layer"],
             span_layers=list(v["span_layers"]),
@@ -1742,8 +1895,9 @@ def load_board_ir(ir_path: Path) -> BoardIR:
         footprints=footprints,
         drills=drills,
         unfilled_copper_zones=list(data.get("unfilled_copper_zones", [])),
-        ports=dict(data.get("ports", {})),
+        ports=_ports_from_pads(pads),
         geometry_audit=data.get("geometry_audit"),
+        drilled_artwork={l: shp_wkt.loads(w) for l, w in data.get("drilled_artwork_wkt", {}).items()},
     )
 
 
@@ -1761,7 +1915,7 @@ def gerber_primitive_to_shapely(prim: Any, max_chord_error_mm: float = 0.005) ->
         r = abs(float(prim.r))
         if r < 1e-9:
             return None
-        return Point(float(prim.x), float(prim.y)).buffer(r, quad_segs=24)
+        return Point(float(prim.x), float(prim.y)).buffer(r, quad_segs=COPPER_QUAD_SEGS)
 
     if isinstance(prim, gp.Rectangle):
         w = abs(float(prim.w))
@@ -1780,8 +1934,8 @@ def gerber_primitive_to_shapely(prim: Any, max_chord_error_mm: float = 0.005) ->
             return None
         x1, y1, x2, y2 = float(prim.x1), float(prim.y1), float(prim.x2), float(prim.y2)
         if math.hypot(x2 - x1, y2 - y1) < 1e-9:
-            return Point(x1, y1).buffer(r, quad_segs=24)
-        return LineString([(x1, y1), (x2, y2)]).buffer(r, cap_style=1, quad_segs=24)
+            return Point(x1, y1).buffer(r, quad_segs=COPPER_QUAD_SEGS)
+        return LineString([(x1, y1), (x2, y2)]).buffer(r, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
 
     if isinstance(prim, gp.Arc):
         r = abs(float(prim.width)) / 2.0
@@ -1800,8 +1954,8 @@ def gerber_primitive_to_shapely(prim: Any, max_chord_error_mm: float = 0.005) ->
             )
         )
         if len(pts) < 2:
-            return Point(float(prim.x1), float(prim.y1)).buffer(r, quad_segs=16)
-        return LineString(pts).buffer(r, cap_style=1, quad_segs=16)
+            return Point(float(prim.x1), float(prim.y1)).buffer(r, quad_segs=COPPER_QUAD_SEGS)
+        return LineString(pts).buffer(r, cap_style=1, quad_segs=COPPER_QUAD_SEGS)
 
     if isinstance(prim, gp.ArcPoly):
         approx = prim.approximate_arcs(max_error=max_chord_error_mm)
@@ -1815,58 +1969,68 @@ def gerber_primitive_to_shapely(prim: Any, max_chord_error_mm: float = 0.005) ->
 
 def gerber_objects_to_copper_polygons(objects: list[Any], max_chord_error_mm: float = 0.005) -> list[Polygon]:
     """Composite Gerber objects in exact dark/clear polarity order preserving flash holes."""
+    from gerbonara.graphic_objects import Flash
     from gerbonara.utils import MM
 
     active: list[Polygon] = []
     for obj in objects:
-        for prim in obj.to_primitives(unit=MM):
-            poly = gerber_primitive_to_shapely(prim, max_chord_error_mm=max_chord_error_mm)
-            if poly is None or poly.is_empty:
-                continue
-            is_dark = bool(getattr(prim, "polarity_dark", True))
-            if is_dark:
-                active.extend(_clean_polygons(poly))
-            else:
-                gb = poly.bounds
-                next_active: list[Polygon] = []
-                for prev in active:
-                    pb = prev.bounds
-                    if not (pb[2] < gb[0] or gb[2] < pb[0] or pb[3] < gb[1] or gb[3] < pb[1]):
-                        next_active.extend(_clean_polygons(prev.difference(poly)))
-                    else:
-                        next_active.append(prev)
-                active = next_active
+        if isinstance(obj, Flash):
+            flash = obj.converted(MM)
+            body = Polygon()
+            for prim in obj.aperture.flash(flash.x, flash.y, MM, True):
+                geom = gerber_primitive_to_shapely(prim, max_chord_error_mm)
+                if geom is not None:
+                    body = body.union(geom) if prim.polarity_dark else body.difference(geom)
+        else:
+            parts = (gerber_primitive_to_shapely(p, max_chord_error_mm) for p in obj.to_primitives(unit=MM))
+            body = unary_union([p for p in parts if p is not None])
+        if body.is_empty:
+            continue
+        if obj.polarity_dark:
+            active.extend(_clean_polygons(body))
+        else:
+            active = [piece for prev in active for piece in
+                      (_clean_polygons(prev.difference(body)) if prev.intersects(body) else [prev])]
     return _union_to_polygons(active)
 
 
-def _match_gerber_to_copper_layer(filename: str, gfile: Any, copper_layers: list[str]) -> str | None:
-    """Map Gerber file to KiCad copper layer name via X2 FileFunction or filename."""
-    attrs = getattr(gfile, "file_attrs", {}) or {}
-    ff = attrs.get("FileFunction")
-    if ff:
-        parts = [str(p) for p in ff] if isinstance(ff, (list, tuple)) else str(ff).split(",")
-        if parts and parts[0].lower() == "copper":
-            if any(p.lower() == "top" for p in parts) and "F.Cu" in copper_layers:
-                return "F.Cu"
-            if any(p.lower() in ("bot", "bottom") for p in parts) and "B.Cu" in copper_layers:
-                return "B.Cu"
-            for p in parts:
-                if p.upper().startswith("L") and p[1:].isdigit():
-                    idx = int(p[1:]) - 1
-                    if 0 <= idx < len(copper_layers):
-                        return copper_layers[idx]
+def _gerber_copper_layer_id(filename: str, gfile: Any) -> tuple[str | None, str | None]:
+    """Identify artwork with the same X2/filename classifier used by the fab gate."""
+    from fab_geometry_gate import _classify_layer
 
-    low = filename.lower()
-    if any(tok in low for tok in ("f_cu", "f.cu", ".gtl")):
-        return "F.Cu" if "F.Cu" in copper_layers else None
-    if any(tok in low for tok in ("b_cu", "b.cu", ".gbl")):
+    attrs = getattr(gfile, "file_attrs", {}) or {}
+    ff = attrs.get(".FileFunction", attrs.get("FileFunction"))
+    if ff:
+        parts = ff.split(",") if isinstance(ff, str) else list(ff)
+        if parts[0].lower() != "copper":
+            return None, None
+        kind, layer_id = _classify_layer(filename, {".FileFunction": parts})
+        side = next((p.lower() for p in parts[1:] if p.lower() in ("top", "bot", "bottom", "inr")), None)
+        if str(layer_id).lower() in ("top", "bot", "bottom"):
+            layer_id = "L1" if side == "top" else "Bot"
+    else:
+        kind, layer_id = _classify_layer(filename, {})
+        side = None
+        # Legacy KiCad inner-layer filenames may retain the dot in InN.Cu.
+        if kind != "copper" and (inner := re.search(r"in(\d+)\.cu", filename.lower())):
+            return f"L{int(inner[1]) + 1}", "inr"
+    return (layer_id, side) if kind == "copper" else (None, None)
+
+
+def _match_gerber_to_copper_layer(filename: str, gfile: Any, copper_layers: list[str]) -> str | None:
+    layer_id, side = _gerber_copper_layer_id(filename, gfile)
+    if layer_id == "Bot":
         return "B.Cu" if "B.Cu" in copper_layers else None
-    for lyr in copper_layers:
-        if lyr.startswith("In") and lyr.endswith(".Cu"):
-            num = lyr[2:-3]
-            if f"in{num}_cu" in low or f"in{num}.cu" in low or low.endswith(f".g{num}"):
-                return lyr
-    return None
+    if not layer_id or not re.fullmatch(r"L[0-9]+", layer_id, re.I):
+        return None
+    index = int(layer_id[1:]) - 1
+    if not 0 <= index < len(copper_layers):
+        return None
+    layer = copper_layers[index]
+    outer = {"top": "F.Cu", "bot": "B.Cu", "bottom": "B.Cu"}.get(side)
+    if (outer and outer != layer) or (side == "inr" and layer in ("F.Cu", "B.Cu")):
+        return None
+    return layer
 
 
 def audit_ir_against_gerber(
@@ -1895,14 +2059,18 @@ def audit_ir_against_gerber(
         else:
             raise ValueError(f"--gerber must be a directory or .zip archive: {gerber_path}")
 
-        gerber_exts = {".gbr", ".gtl", ".gbl", ".g1", ".g2", ".g3", ".g4", ".g5", ".g6", ".ger", ".pho"}
+        gerber_exts = {".gbr", ".gtl", ".gbl", ".ger", ".pho"}
         gerber_files = [
-            p for p in sorted(scan_dir.rglob("*")) if p.is_file() and p.suffix.lower() in gerber_exts
+            p for p in sorted(scan_dir.rglob("*")) if p.is_file()
+            and (p.suffix.lower() in gerber_exts or re.fullmatch(r"\.g[0-9]+", p.suffix.lower()))
         ]
 
         copper_names = ir.copper_layer_names()
         layer_reports: dict[str, Any] = {}
         matched_layers: set[str] = set()
+        duplicate_layers: list[str] = []
+        unexpected_files: list[str] = []
+        unreadable_files: list[str] = []
         total_xor = 0.0
         any_mismatch = False
 
@@ -1910,9 +2078,16 @@ def audit_ir_against_gerber(
             try:
                 gfile = GerberFile.open(gf_path)
             except Exception:
+                unreadable_files.append(gf_path.name)
                 continue
             lyr = _match_gerber_to_copper_layer(gf_path.name, gfile, copper_names)
             if not lyr:
+                layer_id, _ = _gerber_copper_layer_id(gf_path.name, gfile)
+                if layer_id is not None:
+                    unexpected_files.append(gf_path.name)
+                continue
+            if lyr in matched_layers:
+                duplicate_layers.append(lyr)
                 continue
             matched_layers.add(lyr)
 
@@ -1920,6 +2095,8 @@ def audit_ir_against_gerber(
             # KiCad exports Gerber with Y negated (Y-up vs KiCad Y-down); pick orientation
             # that matches KiCad copper overlap (or Y-negated default).
             k_polys = [c.polygon for comps in ir.conductors.get(lyr, {}).values() for c in comps]
+            if lyr in ir.drilled_artwork:
+                k_polys.append(ir.drilled_artwork[lyr])
             k_union = unary_union(k_polys) if k_polys else Polygon()
             g_union_raw = unary_union(g_polys) if g_polys else Polygon()
             g_union_yflip = affinity.scale(g_union_raw, xfact=1.0, yfact=-1.0, origin=(0.0, 0.0)) if not g_union_raw.is_empty else Polygon()
@@ -1968,7 +2145,11 @@ def audit_ir_against_gerber(
             "matched_layers": sorted(matched_layers),
             "unmatched_copper_layers": unmatched_copper,
             "layers": layer_reports,
-            "pass": (not any_mismatch) and (len(matched_layers) > 0),
+            "duplicate_layers": duplicate_layers,
+            "unexpected_copper_files": unexpected_files,
+            "unreadable_files": unreadable_files,
+            "pass": bool(matched_layers) and not (any_mismatch or unmatched_copper or duplicate_layers
+                                                  or unexpected_files or unreadable_files),
         }
     finally:
         if tmpdir_obj is not None:
@@ -2176,10 +2357,59 @@ def _run_self_test() -> dict[str, Any]:
                     "obround_expected_mm2": round(expected_ob, 6),
                 }
             )
+            # Transparent aperture holes leave previous artwork intact in both polarities.
+            solid = Flash(0, 0, CircleAperture(2.0, unit=MM), unit=MM)
+            ring_clear = Flash(0, 0, fl_hole.aperture, polarity_dark=False, unit=MM)
+            stacked = unary_union(gerber_objects_to_copper_polygons([solid, fl_hole]))
+            cleared = unary_union(gerber_objects_to_copper_polygons([solid, ring_clear]))
+            ok = (stacked.covers(Point(0, 0)) and cleared.covers(Point(0, 0))
+                  and not cleared.covers(Point(0.4, 0))
+                  and not gerber_objects_to_copper_polygons([ring_clear]))
+            checks.append({"name": "aperture_polarity_before_layer_polarity", "pass": ok})
+            all_ok = all_ok and ok
             all_ok = all_ok and c6_ok
         except ImportError:
             checks.append({"name": "gerber_flash_hole_and_obround_exact", "pass": False, "error": "gerbonara missing"})
             all_ok = False
+
+        via_board = tmp / "via_artwork.kicad_pcb"
+        via_board.write_text(
+            '(kicad_pcb (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))'
+            ' (via (at 0 0) (size 1) (drill 0.4) (layers "F.Cu" "B.Cu") (net "GND")))'
+        )
+        via_ir = extract_board_ir(via_board)
+        trimmed = tmp / "trimmed.kicad_pcb"
+        trimmed.write_text(
+            '(kicad_pcb (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))'
+            ' (footprint "J" (property "Reference" "J1") (pad "1" thru_hole circle (at 0 0)'
+            ' (size 1 1) (drill 0.4) (layers "*.Cu") (remove_unused_layers yes) (keep_end_layers yes) (net "A")))'
+            ' (via (at 3 0) (size 1) (drill 0.4) (layers "F.Cu" "B.Cu") (remove_unused_layers yes) (net "A"))'
+            ' (segment (start 2 0) (end 3 0) (width 0.2) (layer "In1.Cu") (net "A"))'
+            ' (segment (start -1 0) (end 0 0) (width 0.2) (layer "In1.Cu") (net "B")))')
+        trimmed_ir = extract_board_ir(trimmed)
+        ok = (trimmed_ir.pads[0].layers == ["F.Cu", "B.Cu"] and set(trimmed_ir.vias[0].contacts) == {"In1.Cu"})
+        checks.append({"name": "unused_pad_and_via_layers", "pass": ok})
+        all_ok = all_ok and ok
+        film_dir = tmp / "films"
+        film_dir.mkdir()
+        for n, side in enumerate(("Top", "Inr", "Bot"), 1):
+            film = (f"%FSLAX36Y36*%\n%MOMM*%\n%TF.FileFunction,Copper,L{n},{side}*%\n"
+                    "%ADD10C,1*%\nD10*\nX0Y0D03*\nM02*")
+            (film_dir / f"{n}.gbr").write_text(film)
+        complete = audit_ir_against_gerber(via_ir, film_dir)
+        duplicate = film_dir / "duplicate.gbr"
+        duplicate.write_bytes((film_dir / "2.gbr").read_bytes())
+        duplicated = audit_ir_against_gerber(via_ir, film_dir)
+        duplicate.unlink()
+        (film_dir / "2.gbr").unlink()
+        missing = audit_ir_against_gerber(via_ir, film_dir)
+        sheets = [via_ir.get_component(cid).polygon for cid in via_ir.vias[0].contacts.values()]
+        ok = (len(sheets) == 3 and all(s.covers(Point(0.35, 0)) and not s.covers(Point(0, 0))
+                                       for s in sheets) and complete["pass"]
+              and not duplicated["pass"] and duplicated["duplicate_layers"] == ["In1.Cu"]
+              and not missing["pass"] and missing["unmatched_copper_layers"] == ["In1.Cu"])
+        checks.append({"name": "drilled_sheets_and_complete_unique_x2_artwork", "pass": ok})
+        all_ok = all_ok and ok
 
         # Check 7: Unbalanced & empty PCB fail closed (exit 4)
         pcb_bad = tmp / "broken.kicad_pcb"

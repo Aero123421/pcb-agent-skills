@@ -59,16 +59,19 @@ EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
 
 try:
-    from shapely.geometry import LineString, Point, Polygon, box as shp_box
+    from shapely.geometry import LineString, Point, Polygon
     from shapely.ops import unary_union
-    from shapely import affinity
-except ImportError:
+    verify_scripts = Path(__file__).resolve().parents[2] / "pcb-verify-sim" / "scripts"
+    if str(verify_scripts) not in sys.path:
+        sys.path.insert(0, str(verify_scripts))
+    from em_geometry_ir import _make_pad_polygon
+except ImportError as exc:
     print(
         json.dumps(
             {
                 "status": "TOOL_MISSING",
                 "exit_code": EXIT_TOOL_MISSING,
-                "error": "Required Python package 'shapely' is not installed (run with pcb-python)",
+                "error": f"Failed to import pad geometry dependencies: {exc}",
             },
             indent=2,
         )
@@ -317,25 +320,6 @@ def _expand_copper_layers(raw_layers: list[str], all_cu: list[str]) -> list[str]
     return out
 
 
-def _make_pad_polygon(shape: str, sx: float, sy: float, wx: float, wy: float, rot_deg: float) -> Any:
-    hx = max(sx / 2.0, 0.01)
-    hy = max(sy / 2.0, 0.01)
-    if shape == "circle":
-        poly = Point(0.0, 0.0).buffer(max(hx, hy), quad_segs=12)
-    elif shape == "oval":
-        if sx >= sy:
-            half_seg = max(0.0, (sx - sy) / 2.0)
-            poly = LineString([(-half_seg, 0.0), (half_seg, 0.0)]).buffer(hy, quad_segs=12)
-        else:
-            half_seg = max(0.0, (sy - sx) / 2.0)
-            poly = LineString([(0.0, -half_seg), (0.0, half_seg)]).buffer(hx, quad_segs=12)
-    else:
-        poly = shp_box(-hx, -hy, hx, hy)
-    if abs(rot_deg) > 1e-6:
-        poly = affinity.rotate(poly, -rot_deg, origin=(0.0, 0.0))
-    return affinity.translate(poly, xoff=wx, yoff=wy)
-
-
 def _discretize_arc(x1: float, y1: float, xm: float, ym: float, x2: float, y2: float, steps: int = 12) -> list[tuple[float, float]]:
     ax, ay, bx, by, cx, cy = x1, y1, xm, ym, x2, y2
     d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
@@ -502,7 +486,8 @@ def parse_board(pcb_path: Path) -> BoardModel:
             net_name = _parse_net_node(_find_child(pad, "net"), bm.id_to_net)
             if net_name:
                 bm.all_nets.add(net_name)
-            poly = _make_pad_polygon(pshape, sx, sy, wx, wy, prot)
+            rr = _find_child(pad, "roundrect_rratio")
+            poly = _make_pad_polygon(pshape, sx, sy, wx, wy, prot, float(rr[1]) if rr else 0.25, pad)
             bm.pads.append(
                 PadObj(
                     ref=ref,
@@ -2205,6 +2190,22 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
     try:
         with tempfile.TemporaryDirectory(prefix="emc_si_selftest_") as td_str:
             td = Path(td_str)
+
+            pad_board = td / "pad_shapes.kicad_pcb"
+            pad_board.write_text(
+                '(kicad_pcb (layers (0 "F.Cu" signal) (31 "B.Cu" signal))'
+                ' (footprint "shape" (layer "F.Cu") (at 4 4) (property "Reference" "J1")'
+                ' (pad "1" smd roundrect (at 0 0) (size 2 1) (roundrect_rratio 0.4) (layers "F.Cu"))'
+                ' (pad "2" smd custom (at 4 0 90) (size 1 1) (layers "F.Cu")'
+                ' (options (anchor rect)) (primitives (gr_rect (start 0 -0.5) (end 2 0.5)'
+                ' (width 0) (fill yes))))))'
+            )
+            rounded, custom = parse_board(pad_board).pads
+            results.append({
+                "name": "roundrect_ratio_and_rotated_custom_pad",
+                "passed": (abs(rounded.geom.area - (2 - (4 - math.pi) * 0.4**2)) < 0.001
+                           and abs(custom.geom.area - 2.5) < 1e-8 and custom.geom.covers(Point(8, 2.1))),
+            })
 
             # Standard defect injection cases
             cases: list[tuple[str, dict[str, bool], dict[str, Any], dict[str, Any], int, set[str]]] = [

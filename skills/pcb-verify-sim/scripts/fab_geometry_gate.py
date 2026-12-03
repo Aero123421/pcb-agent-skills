@@ -109,7 +109,7 @@ def _sample_arc_pts_abs(
     cx: float,
     cy: float,
     clockwise: bool,
-    n_segs: int = 32,
+    max_chord_error_mm: float = 0.002,
 ) -> list[tuple[float, float]]:
     """Sample circular arc from (x1, y1) to (x2, y2) around absolute center (cx, cy)."""
     r = math.hypot(x1 - cx, y1 - cy)
@@ -128,7 +128,9 @@ def _sample_arc_pts_abs(
             delta = a2 - a1
             if delta <= 1e-9:
                 delta += 2.0 * math.pi
-    steps = max(8, min(128, int(math.ceil(abs(delta) / (math.pi / max(8, n_segs))))))
+    # Sagitta = 2 R sin²(theta / 4). This form is stable for large radii.
+    max_angle = 4 * math.asin(math.sqrt(min(1.0, max_chord_error_mm / (2 * r))))
+    steps = max(1, math.ceil(abs(delta) / min(math.pi / 32, max_angle)))
     pts = [(x1, y1)]
     for k in range(1, steps):
         ang = a1 + delta * (k / steps)
@@ -202,7 +204,7 @@ def _primitive_to_shapely(prim: Any) -> Any | None:
         r = w / 2.0
         if r <= 1e-9:
             return None
-        pts = _sample_arc_pts_abs(x1, y1, x2, y2, cx, cy, bool(prim.clockwise), n_segs=32)
+        pts = _sample_arc_pts_abs(x1, y1, x2, y2, cx, cy, bool(prim.clockwise))
         if len(pts) < 2:
             return Point(x1, y1).buffer(r, quad_segs=32)
         return LineString(pts).buffer(r, quad_segs=16)
@@ -1376,8 +1378,16 @@ def run_self_test() -> int:
         unfilled_codes = {v["code"] for v in out_unfilled["violations"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
         thin_codes = {v["code"] for v in out_slot_thin["violations"]}
+        # Check every chord, including a full turn requiring more than 128 segments.
+        arc_errors = []
+        for radius, end_angle, clockwise in ((70.0, math.pi / 2, False), (310.0, 0.0, True)):
+            pts = _sample_arc_pts_abs(radius, 0, radius * math.cos(end_angle),
+                                      radius * math.sin(end_angle), 0, 0, clockwise)
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                arc_errors.append(radius - math.hypot((ax + bx) / 2, (ay + by) / 2))
         ok = (
-            rc_clean == EXIT_PASS
+            max(arc_errors) <= 0.002
+            and rc_clean == EXIT_PASS
             and rc_lshape == EXIT_PASS
             and abs(l2_area - 36.0) < 0.2
             and rc_unfilled == EXIT_DESIGN_VIOLATION
@@ -1409,6 +1419,7 @@ def run_self_test() -> int:
             json.dumps(
                 {
                     "self_test": "PASS" if ok else "FAIL",
+                    "max_test_arc_chord_error_mm": max(arc_errors),
                     "clean_4l_rc": rc_clean,
                     "lshape_polygon_area_mm2": l2_area,
                     "unfilled_zone_rc": rc_unfilled,

@@ -6,8 +6,9 @@ Solves exact per-layer 2D DC sheet conduction:
 on BOTH supply (`VDD`/power) AND return (`GND`) real copper geometries extracted
 by `em_geometry_ir.py`, coupled across layers by exact hollow plated via/PTH
 barrels:
-    R_via = rho(T) * L / (pi * (r_o^2 - r_i^2))
-where r_o = d_drill / 2, r_i = max(r_o - t_plating, 0.005 mm), and
+    R_barrel = rho(T) * L / A_plated
+For round and slotted drills, A_plated is the difference between the outer
+and inner capsule cross-sections at the specified plating thickness, and
 rho(T) = rho_20 * (1 + alpha * (T - 20 C)).
 
 Numerical guarantees:
@@ -80,6 +81,7 @@ try:
     from em_geometry_ir import (
         BoardIR,
         CopperComponent,
+        COPPER_QUAD_SEGS,
         EXIT_DESIGN_VIOLATION,
         EXIT_EXTERNAL_CONFIRMATION,
         EXIT_PASS,
@@ -90,6 +92,8 @@ try:
         PadRecord,
         SCHEMA_VERSION,
         ViaRecord,
+        _clean_polygons,
+        build_component_connectivity_graph,
         combine_exit_codes,
         extract_board_ir,
         load_board_ir,
@@ -120,13 +124,13 @@ DEFAULT_TEMP_C = 20.0
 DEFAULT_VIA_PLATING_MM = 0.025
 DEFAULT_MAX_VIA_CURRENT_A = 1.0
 DEFAULT_HOTSPOT_PATCH_MM = 0.5
-MIN_HOLLOW_INNER_RADIUS_MM = 0.005
 
 ALLOWED_TOP_KEYS: set[str] = {
     "schema_version",
     "description",
     "notes",
     "rails",
+    "operating_mode",
     "vrm_pos",
     "vrm_gnd",
     "vdd_net",
@@ -183,18 +187,15 @@ def hollow_via_barrel_resistance_ohm(
     length_mm: float,
     plating_mm: float = DEFAULT_VIA_PLATING_MM,
     rho_ohm_m: float = DEFAULT_RHO_20C_OHM_M,
+    drill_y_mm: float | None = None,
 ) -> float:
-    """Analytical hollow plated copper via barrel resistance: R = rho * L / (pi * (r_o^2 - r_i^2))."""
-    if drill_mm <= 0 or length_mm <= 0 or plating_mm <= 0:
-        raise ValueError(f"Invalid via barrel dimensions: drill={drill_mm}, len={length_mm}, plating={plating_mm}")
-    r_o_mm = drill_mm / 2.0
-    r_i_mm = max(r_o_mm - plating_mm, MIN_HOLLOW_INNER_RADIUS_MM)
-    if r_i_mm >= r_o_mm:
-        # Fully filled microvia/tiny drill: solid cylinder
-        area_m2 = math.pi * (r_o_mm * 1e-3) ** 2
-    else:
-        area_m2 = math.pi * ((r_o_mm * 1e-3) ** 2 - (r_i_mm * 1e-3) ** 2)
-    return float(rho_ohm_m * (length_mm * 1e-3) / area_m2)
+    """Resistance of a plated circular or capsule bore with the given outer drill dimensions."""
+    minor, major = sorted((drill_mm, drill_mm if drill_y_mm is None else drill_y_mm))
+    if minor <= 0 or length_mm <= 0 or plating_mm <= 0:
+        raise ValueError("Barrel drill dimensions, length and plating must be positive")
+    t = min(plating_mm, minor / 2)
+    area_mm2 = math.pi * t * (minor - t) + 2 * t * (major - minor)
+    return rho_ohm_m * length_mm * 1e3 / area_mm2
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +360,7 @@ def validate_dc_ir_spec(ir: BoardIR, spec: dict[str, Any]) -> tuple[list[dict[st
             norm_loads.append(
                 {
                     "ref": lref,
+                    "key": (r_idx, l_idx, lref, tuple(vp_ids), tuple(gp_ids)),
                     "vdd_pads": vp_ids,
                     "gnd_pads": gp_ids,
                     "current_a": float(curr) if _is_finite_num(curr) else 0.0,
@@ -405,6 +407,15 @@ def validate_dc_ir_spec(ir: BoardIR, spec: dict[str, Any]) -> tuple[list[dict[st
             }
         )
 
+    mode = spec.get("operating_mode", "simultaneous")
+    if mode not in ("simultaneous", "independent"):
+        errors.append("operating_mode must be simultaneous or independent")
+    if mode == "simultaneous":
+        temperatures = {}
+        for rail in norm_rails:
+            temp = rail["ambient_temp_c"]
+            if temperatures.setdefault(rail["gnd_net"], temp) != temp:
+                errors.append(f"Conflicting temperatures for shared ground {rail['gnd_net']}")
     return norm_rails, errors
 
 
@@ -421,8 +432,9 @@ class ComponentMesh:
     y0: float
     nx: int
     ny: int
-    # Local cell grid index (ix, iy) -> global node id
-    cell_to_node: dict[tuple[int, int], int]
+    cell_nodes: dict[tuple[int, int], list[int]]
+    cut_pieces: dict[int, Polygon]
+    electrode_nodes: set[int]
     # Global node id -> (cx_mm, cy_mm, area_mm2)
     node_coords: dict[int, tuple[float, float, float]]
 
@@ -468,9 +480,13 @@ def _mesh_component_cutcell(
     edges_v: list[int],
     edges_g: list[float],
     edge_meta: list[dict[str, Any]],
+    electrodes: list[Polygon] | None = None,
 ) -> tuple[ComponentMesh, int]:
     """Build exact-face cut-cell FVM conductance graph for one CopperComponent (slit-safe!)."""
-    poly = comp.polygon
+    # Use one coordinate lattice for clipping and shared faces. At a pad edge,
+    # equivalent KiCad and grid coordinates can otherwise differ by one ULP.
+    precision_mm = 1e-10
+    poly = shapely.set_precision(comp.polygon, precision_mm)
     minx, miny, maxx, maxy = comp.bounds_mm
     nx = max(1, int(math.ceil((maxx - minx) / h_mm)))
     ny = max(1, int(math.ceil((maxy - miny) / h_mm)))
@@ -478,193 +494,132 @@ def _mesh_component_cutcell(
     x0 = minx
     y0 = miny
 
-    # Vectorized corner occupancy grid: shape (nx + 1, ny + 1)
-    gx = x0 + np.arange(nx + 1, dtype=np.float64) * h_mm
-    gy = y0 + np.arange(ny + 1, dtype=np.float64) * h_mm
-    XX, YY = np.meshgrid(gx, gy, indexing="ij")
-    # Small tolerance via covers check: contains_xy is strictly interior, so also test centers
-    corner_in = shapely.contains_xy(poly, XX, YY)
-
-    cx = x0 + (np.arange(nx, dtype=np.float64) + 0.5) * h_mm
-    cy = y0 + (np.arange(ny, dtype=np.float64) + 0.5) * h_mm
-    CXX, CYY = np.meshgrid(cx, cy, indexing="ij")
-    center_in = shapely.contains_xy(poly, CXX, CYY)
-
-    # Quarter-point sub-grid inside each cell so narrow boundary strips (e.g. non-commensurate width)
-    # are captured cleanly
-    q_any = center_in.copy()
-    for dx in (0.25, 0.75):
-        for dy in (0.25, 0.75):
-            q_any |= shapely.contains_xy(
-                poly,
-                x0 + (np.arange(nx, dtype=np.float64)[:, None] + dx) * h_mm,
-                y0 + (np.arange(ny, dtype=np.float64)[None, :] + dy) * h_mm,
-            )
-
-    all_corners_in = corner_in[:-1, :-1] & corner_in[1:, :-1] & corner_in[:-1, 1:] & corner_in[1:, 1:]
-    # Fully interior cells have all 4 corners + center inside AND no interior hole overlapping cell
-    has_holes = len(poly.interiors) > 0
-    if has_holes:
-        # Mark cells whose bbox intersects any hole boundary as boundary cells (not fast-path interior)
-        hole_boxes = [Polygon(ring).bounds for ring in poly.interiors]
-        near_hole = np.zeros((nx, ny), dtype=bool)
-        for hminx, hminy, hmaxx, hmaxy in hole_boxes:
-            i0 = max(0, int(math.floor((hminx - x0) / h_mm)) - 1)
-            i1 = min(nx, int(math.ceil((hmaxx - x0) / h_mm)) + 1)
-            j0 = max(0, int(math.floor((hminy - y0) / h_mm)) - 1)
-            j1 = min(ny, int(math.ceil((hmaxy - y0) / h_mm)) + 1)
-            near_hole[i0:i1, j0:j1] = True
-        strict_interior = all_corners_in & center_in & (~near_hole)
-    else:
-        strict_interior = all_corners_in & center_in
-
-    active_mask = strict_interior | q_any
-    prep_poly = prep(poly)
-
-    cell_to_node: dict[tuple[int, int], int] = {}
-    node_coords: dict[int, tuple[float, float, float]] = {}
-
-    active_ix, active_iy = np.nonzero(active_mask)
-    if len(active_ix) == 0:
-        # Fallback for ultra-tiny copper sliver smaller than h/4: single centroid node
-        pt = poly.representative_point()
-        nid = next_node_id
-        next_node_id += 1
-        ix = min(nx - 1, max(0, int((pt.x - x0) / h_mm)))
-        iy = min(ny - 1, max(0, int((pt.y - y0) / h_mm)))
-        cell_to_node[(ix, iy)] = nid
-        node_coords[nid] = (float(pt.x), float(pt.y), float(poly.area))
-        return ComponentMesh(comp, h_mm, x0, y0, nx, ny, cell_to_node, node_coords), next_node_id
-
-    # Assign global node IDs and exact representative point & area for each active cell
-    cell_rep_pt: dict[tuple[int, int], tuple[float, float]] = {}
-    for ix_np, iy_np in zip(active_ix, active_iy):
-        ix, iy = int(ix_np), int(iy_np)
-        if strict_interior[ix, iy]:
-            nid = next_node_id
-            next_node_id += 1
-            px = x0 + (ix + 0.5) * h_mm
-            py = y0 + (iy + 0.5) * h_mm
-            cell_to_node[(ix, iy)] = nid
-            cell_rep_pt[(ix, iy)] = (px, py)
-            node_coords[nid] = (px, py, h_mm * h_mm)
-        else:
-            cbox = shp_box(x0 + ix * h_mm, y0 + iy * h_mm, x0 + (ix + 1) * h_mm, y0 + (iy + 1) * h_mm)
-            inter = poly.intersection(cbox)
-            if inter.is_empty or inter.area <= 1e-10:
+    gx = np.round(x0 + np.arange(nx + 1) * h_mm, 10)
+    gy = np.round(y0 + np.arange(ny + 1) * h_mm, 10)
+    cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+    pieces: dict[int, Polygon] = {}
+    coords: dict[int, tuple[float, float, float]] = {}
+    electrode = shapely.set_precision(shapely.union_all(electrodes or []), precision_mm)
+    electrode_nodes: set[int] = set()
+    prepared = prep(poly)
+    # Clip in tiles to bound the cost of intersecting a large perforated plane.
+    tile_size = 32
+    for i in range(0, nx, tile_size):
+        for j in range(0, ny, tile_size):
+            im, jm = min(i + tile_size, nx), min(j + tile_size, ny)
+            tile = shp_box(gx[i], gy[j], gx[im], gy[jm])
+            if not prepared.intersects(tile):
                 continue
-            nid = next_node_id
+            local = poly.intersection(tile)
+            ix, iy = np.mgrid[i:im, j:jm].reshape(2, -1)
+            boxes = shapely.box(gx[ix], gy[iy], gx[ix + 1], gy[iy + 1])
+            shapely.prepare(local)
+            full = shapely.covers(local, boxes)
+            if electrode.intersects(tile):
+                full &= ~shapely.intersects(electrode, boxes)
+            for x, y in zip(ix[full], iy[full]):
+                cells[x, y].append(next_node_id)
+                coords[next_node_id] = ((gx[x] + gx[x + 1]) / 2, (gy[y] + gy[y + 1]) / 2, h_mm**2)
+                next_node_id += 1
+            cut = ~full & shapely.intersects(local, boxes)
+            for x, y, clipped in zip(ix[cut], iy[cut], shapely.intersection(local, boxes[cut])):
+                # Fit equipotential contact boundaries, even inside a single grid cell.
+                if electrode.intersects(clipped):
+                    regions = ((clipped.intersection(electrode), True), (clipped.difference(electrode), False))
+                else:
+                    regions = ((clipped, False),)
+                for region, is_electrode in regions:
+                    for piece in _clean_polygons(region):
+                        point = piece.centroid
+                        if not piece.contains(point):
+                            point = piece.representative_point()
+                        cells[x, y].append(next_node_id)
+                        coords[next_node_id] = (point.x, point.y, piece.area)
+                        pieces[next_node_id] = piece
+                        if is_electrode:
+                            electrode_nodes.add(next_node_id)
+                        next_node_id += 1
+
+    def connect(u: int, v: int, interface: Any = None, axis: int | None = None) -> None:
+        nonlocal next_node_id
+        ux, uy, _ = coords[u]
+        vx, vy, _ = coords[v]
+        g = g_sheet_s
+        if interface is not None:
+            if interface.length <= 1e-6:
+                return
+            if (u in electrode_nodes) != (v in electrode_nodes):
+                # The voltage boundary is on the electrode face. Only the free
+                # copper between that face and its cell centre has sheet resistance.
+                free = v if u in electrode_nodes else u
+                distance = Point(coords[free][:2]).distance(interface)
+            elif axis is None:
+                distance = math.hypot(vx - ux, vy - uy)
+            else:
+                distance = abs(coords[u][axis] - coords[v][axis])
+            if distance <= 0:
+                return
+            g *= interface.length / distance
+        meta = {"kind": "sheet", "layer": comp.layer, "x": (ux + vx) / 2, "y": (uy + vy) / 2}
+        if interface is not None and not prepared.covers(LineString([(ux, uy), (vx, vy)])):
+            # Copper can turn a corner at the face. Represent that turn with a
+            # zero-area face node and two series resistors of the same total R.
+            face_line = max(shapely.get_parts(interface), key=lambda geom: geom.length)
+            point = face_line.interpolate(0.5, normalized=True)
+            mid = next_node_id
             next_node_id += 1
-            px = x0 + (ix + 0.5) * h_mm
-            py = y0 + (iy + 0.5) * h_mm
-            # Keep representative point strictly inside copper for slit safety
-            if not center_in[ix, iy]:
-                rp = inter.representative_point()
-                px, py = float(rp.x), float(rp.y)
-            cell_to_node[(ix, iy)] = nid
-            cell_rep_pt[(ix, iy)] = (px, py)
-            node_coords[nid] = (px, py, float(inter.area))
+            coords[mid] = (point.x, point.y, 0.0)
+            edges_u.extend((u, mid))
+            edges_v.extend((mid, v))
+            edges_g.extend((2 * g, 2 * g))
+            edge_meta.extend(({**meta, "heat_node": u}, {**meta, "heat_node": v}))
+        else:
+            edges_u.append(u)
+            edges_v.append(v)
+            edges_g.append(g)
+            edge_meta.append(meta)
 
-    # Build horizontal edges (ix, iy) <-> (ix + 1, iy) and vertical edges (ix, iy) <-> (ix, iy + 1)
-    for (ix, iy), u in cell_to_node.items():
-        u_int = bool(strict_interior[ix, iy])
-        ux, uy = cell_rep_pt[(ix, iy)]
+    for (x, y), nodes in cells.items():
+        for i, u in enumerate(nodes):
+            for v in nodes[i + 1:]:
+                # Contact and free subcells may share an internal interface.
+                connect(u, v, pieces[u].intersection(pieces[v]))
+        for dx, dy in ((1, 0), (0, 1)):
+            neighbors = cells.get((x + dx, y + dy), ())
+            for u in nodes:
+                for v in neighbors:
+                    # Two fully covered adjacent boxes contain their entire link.
+                    if u not in pieces and v not in pieces:
+                        connect(u, v)
+                        continue
+                    face = LineString([(gx[x + dx], gy[y + dy]), (gx[x + 1], gy[y + 1])])
+                    for node in (u, v):
+                        if node in pieces:
+                            face = face.intersection(pieces[node])
+                    connect(u, v, face, 0 if dx else 1)
 
-        # Right neighbor (+x)
-        nbr_x = (ix + 1, iy)
-        if nbr_x in cell_to_node:
-            v = cell_to_node[nbr_x]
-            if u_int and bool(strict_interior[ix + 1, iy]):
-                # Fast path: both strictly interior -> exact full face conductance G_sheet
-                edges_u.append(u)
-                edges_v.append(v)
-                edges_g.append(g_sheet_s)
-                edge_meta.append({"kind": "sheet", "layer": comp.layer, "x": x0 + (ix + 1) * h_mm, "y": uy})
-            else:
-                vx, vy = cell_rep_pt[nbr_x]
-                face_x = x0 + (ix + 1) * h_mm
-                face = LineString([(face_x, y0 + iy * h_mm), (face_x, y0 + (iy + 1) * h_mm)])
-                face_cov = float(poly.intersection(face).length)
-                if face_cov > 1e-6:
-                    # Slit-safe check: ensure a continuous copper path connects u and v across the face
-                    # (check segment from u_rep -> face_mid -> v_rep covered by poly)
-                    f_inter = poly.intersection(face)
-                    fm = f_inter.representative_point()
-                    seg1 = LineString([(ux, uy), (float(fm.x), float(fm.y))])
-                    seg2 = LineString([(float(fm.x), float(fm.y)), (vx, vy)])
-                    if prep_poly.covers(seg1) and prep_poly.covers(seg2):
-                        g_e = g_sheet_s * (face_cov / h_mm)
-                        edges_u.append(u)
-                        edges_v.append(v)
-                        edges_g.append(g_e)
-                        edge_meta.append({"kind": "sheet", "layer": comp.layer, "x": face_x, "y": float(fm.y)})
-
-        # Top neighbor (+y)
-        nbr_y = (ix, iy + 1)
-        if nbr_y in cell_to_node:
-            v = cell_to_node[nbr_y]
-            if u_int and bool(strict_interior[ix, iy + 1]):
-                edges_u.append(u)
-                edges_v.append(v)
-                edges_g.append(g_sheet_s)
-                edge_meta.append({"kind": "sheet", "layer": comp.layer, "x": ux, "y": y0 + (iy + 1) * h_mm})
-            else:
-                vx, vy = cell_rep_pt[nbr_y]
-                face_y = y0 + (iy + 1) * h_mm
-                face = LineString([(x0 + ix * h_mm, face_y), (x0 + (ix + 1) * h_mm, face_y)])
-                face_cov = float(poly.intersection(face).length)
-                if face_cov > 1e-6:
-                    f_inter = poly.intersection(face)
-                    fm = f_inter.representative_point()
-                    seg1 = LineString([(ux, uy), (float(fm.x), float(fm.y))])
-                    seg2 = LineString([(float(fm.x), float(fm.y)), (vx, vy)])
-                    if prep_poly.covers(seg1) and prep_poly.covers(seg2):
-                        g_e = g_sheet_s * (face_cov / h_mm)
-                        edges_u.append(u)
-                        edges_v.append(v)
-                        edges_g.append(g_e)
-                        edge_meta.append({"kind": "sheet", "layer": comp.layer, "x": float(fm.x), "y": face_y})
-
-    return ComponentMesh(comp, h_mm, x0, y0, nx, ny, cell_to_node, node_coords), next_node_id
+    return ComponentMesh(comp, h_mm, x0, y0, nx, ny, cells, pieces, electrode_nodes, coords), next_node_id
 
 
 def _nodes_overlapping_region(cmesh: ComponentMesh, region: Polygon, fallback_xy: tuple[float, float]) -> list[int]:
-    """Find all mesh nodes inside a pad/via footprint on this ComponentMesh."""
-    rminx, rminy, rmaxx, rmaxy = region.bounds
-    i0 = max(0, int(math.floor((rminx - cmesh.x0) / cmesh.h_mm)) - 1)
-    i1 = min(cmesh.nx - 1, int(math.ceil((rmaxx - cmesh.x0) / cmesh.h_mm)) + 1)
-    j0 = max(0, int(math.floor((rminy - cmesh.y0) / cmesh.h_mm)) - 1)
-    j1 = min(cmesh.ny - 1, int(math.ceil((rmaxy - cmesh.y0) / cmesh.h_mm)) + 1)
-
-    hits: list[int] = []
-    prep_reg = prep(region)
-    for ix in range(i0, i1 + 1):
-        for iy in range(j0, j1 + 1):
-            nid = cmesh.cell_to_node.get((ix, iy))
-            if nid is None:
-                continue
-            nx_c, ny_c, _ = cmesh.node_coords[nid]
-            if prep_reg.covers(Point(nx_c, ny_c)):
-                hits.append(nid)
-            else:
-                cbox = shp_box(
-                    cmesh.x0 + ix * cmesh.h_mm,
-                    cmesh.y0 + iy * cmesh.h_mm,
-                    cmesh.x0 + (ix + 1) * cmesh.h_mm,
-                    cmesh.y0 + (iy + 1) * cmesh.h_mm,
-                )
-                if prep_reg.intersects(cbox):
-                    hits.append(nid)
-    if hits:
-        return hits
-
-    # Fallback: closest node in this component to fallback_xy
-    fx, fy = fallback_xy
-    best_nid = min(
-        cmesh.node_coords.keys(),
-        key=lambda n: (cmesh.node_coords[n][0] - fx) ** 2 + (cmesh.node_coords[n][1] - fy) ** 2,
-    )
-    return [best_nid]
+    """Select only cell pieces with positive physical contact area."""
+    xmin, ymin, xmax, ymax = region.bounds
+    h = cmesh.h_mm
+    hits = []
+    i0 = max(0, math.floor((xmin - cmesh.x0) / h) - 1)
+    i1 = min(cmesh.nx, math.ceil((xmax - cmesh.x0) / h) + 1)
+    j0 = max(0, math.floor((ymin - cmesh.y0) / h) - 1)
+    j1 = min(cmesh.ny, math.ceil((ymax - cmesh.y0) / h) + 1)
+    for x in range(i0, i1):
+        for y in range(j0, j1):
+            for node in cmesh.cell_nodes.get((x, y), ()):
+                piece = cmesh.cut_pieces.get(node)
+                if piece is None:
+                    piece = shp_box(cmesh.x0 + x * h, cmesh.y0 + y * h,
+                                    cmesh.x0 + (x + 1) * h, cmesh.y0 + (y + 1) * h)
+                if piece.intersection(region).area > 0:
+                    hits.append(node)
+    return hits
 
 
 def _solve_single_net_dc(
@@ -694,12 +649,23 @@ def _solve_single_net_dc(
     edge_meta: list[dict[str, Any]] = []
     comp_meshes: dict[str, ComponentMesh] = {}
 
+    terminal_ids = set(vrm_pad_ids)
+    for load in load_terminals:
+        terminal_ids.update(load["pad_ids"])
+    electrode_polys = defaultdict(list)
+    for pad in ir.pads:
+        if pad.pad_id in terminal_ids and pad.net == net_name:
+            for cid in pad.component_ids.values():
+                if pad.polygon is None:
+                    raise ValueError(f"Missing terminal copper polygon for {pad.pad_id}")
+                electrode_polys[cid].append(pad.polygon)
+
     for lyr in layer_names:
         g_sq = layer_sheet_g[lyr]
         for comp in ir.conductors.get(lyr, {}).get(net_name, []):
             h_mm = _choose_component_pitch_mm(ir, comp, explicit_grid_mm)
             cmesh, next_nid = _mesh_component_cutcell(
-                comp, h_mm, g_sq, next_nid, edges_u, edges_v, edges_g, edge_meta
+                comp, h_mm, g_sq, next_nid, edges_u, edges_v, edges_g, edge_meta, electrode_polys[comp.component_id]
             )
             comp_meshes[comp.component_id] = cmesh
 
@@ -715,22 +681,24 @@ def _solve_single_net_dc(
         kind: str,
         x_mm: float,
         y_mm: float,
-        size_mm: float,
+        land: Polygon,
         drill_mm: float,
         plating_mm: float,
         contacts: dict[str, str],
+        drill_y_mm: float | None = None,
     ) -> None:
         nonlocal next_nid
         active_lyrs = [l for l in layer_names if l in contacts and contacts[l] in comp_meshes]
         if len(active_lyrs) < 2:
             return
-        pad_disk = Point(x_mm, y_mm).buffer(max(size_mm / 2.0, 0.05), quad_segs=12)
         layer_via_nodes: list[tuple[str, int]] = []
         for lyr in active_lyrs:
             cmesh = comp_meshes[contacts[lyr]]
             v_nid = next_nid
             next_nid += 1
-            hit_nodes = _nodes_overlapping_region(cmesh, pad_disk, (x_mm, y_mm))
+            hit_nodes = _nodes_overlapping_region(cmesh, land, (x_mm, y_mm))
+            if not hit_nodes:
+                raise ValueError(f"No sheet contact for {barrel_id} on {lyr}")
             g_per = tie_total_g / float(len(hit_nodes))
             for hn in hit_nodes:
                 edges_u.append(v_nid)
@@ -745,6 +713,7 @@ def _solve_single_net_dc(
                 raise ValueError(f"Cannot compute barrel z-span between {la} and {lb} for {barrel_id}")
             r_bar = hollow_via_barrel_resistance_ohm(
                 drill_mm=drill_mm,
+                drill_y_mm=drill_y_mm,
                 length_mm=z_len,
                 plating_mm=plating_mm,
                 rho_ohm_m=rho_ohm_m,
@@ -768,6 +737,7 @@ def _solve_single_net_dc(
                     "x_mm": x_mm,
                     "y_mm": y_mm,
                     "drill_mm": drill_mm,
+                    "drill_y_mm": drill_y_mm or drill_mm,
                     "length_mm": z_len,
                 }
             )
@@ -779,20 +749,25 @@ def _solve_single_net_dc(
                 kind="via",
                 x_mm=v.x_mm,
                 y_mm=v.y_mm,
-                size_mm=v.size_mm,
+                land=Point(v.x_mm, v.y_mm).buffer(v.size_mm / 2, quad_segs=COPPER_QUAD_SEGS),
                 drill_mm=v.drill_mm,
+                drill_y_mm=v.drill_y_mm,
                 plating_mm=via_plating_mm if via_plating_mm > 0 else v.plating_thickness_mm,
                 contacts=v.contacts,
             )
 
+    pth_counts = defaultdict(int)
     for p in ir.pads:
         if p.net == net_name and p.is_thru and p.drill_mm > 0 and len(p.component_ids) >= 2:
+            pth_counts[p.pad_id] += 1
+            suffix = f"#{pth_counts[p.pad_id]}" if pth_counts[p.pad_id] > 1 else ""
             _add_barrel_chain(
-                barrel_id=f"PTH:{p.pad_id}",
+                barrel_id=f"PTH:{p.pad_id}{suffix}",
                 kind="pth_pad",
                 x_mm=p.center_mm[0],
                 y_mm=p.center_mm[1],
-                size_mm=max(p.size_mm),
+                land=p.polygon,
+                drill_y_mm=p.drill_y_mm,
                 drill_mm=p.drill_mm,
                 plating_mm=via_plating_mm if via_plating_mm > 0 else p.plating_thickness_mm,
                 contacts=p.component_ids,
@@ -810,12 +785,12 @@ def _solve_single_net_dc(
         tied_sheet_nodes: list[int] = []
         for pid in pad_ids:
             for p in pad_lookup.get(pid, []):
-                reg = p.polygon if p.polygon is not None else Point(p.center_mm).buffer(max(max(p.size_mm) / 2.0, 0.05))
                 for lyr, cid in p.component_ids.items():
                     cmesh = comp_meshes.get(cid)
                     if cmesh is None:
                         continue
-                    tied_sheet_nodes.extend(_nodes_overlapping_region(cmesh, reg, p.center_mm))
+                    hits = _nodes_overlapping_region(cmesh, p.polygon, p.center_mm)
+                    tied_sheet_nodes.extend(n for n in hits if n in cmesh.electrode_nodes)
         # Deduplicate preserving order
         tied_sheet_nodes = list(dict.fromkeys(tied_sheet_nodes))
         if tied_sheet_nodes:
@@ -828,10 +803,13 @@ def _solve_single_net_dc(
         return t_nid, tied_sheet_nodes
 
     vrm_nid, vrm_sheet_nodes = _tie_terminal(vrm_pad_ids, "VRM")
-    load_term_nodes: dict[str, dict[str, Any]] = {}
+    load_term_nodes = {}
     for lt in load_terminals:
         lnid, lsnodes = _tie_terminal(lt["pad_ids"], lt["ref"])
-        load_term_nodes[lt["ref"]] = {
+        key = lt.get("key", lt["ref"])
+        if key in load_term_nodes:
+            raise ValueError(f"Duplicate load terminal key: {key}")
+        load_term_nodes[key] = {
             "nid": lnid,
             "sheet_nodes": lsnodes,
             "inject_current_a": float(lt["inject_current_a"]),
@@ -856,13 +834,31 @@ def _solve_single_net_dc(
                     reachable.add(nxt)
                     q.append(nxt)
 
-    disconnected_loads: list[str] = []
-    connected_loads: list[str] = []
+    disconnected_loads = []
+    connected_loads = []
     for ref, info in load_term_nodes.items():
         if info["nid"] in reachable and len(info["sheet_nodes"]) > 0:
             connected_loads.append(ref)
         else:
             disconnected_loads.append(ref)
+
+    mesh_disconnected = []
+    if disconnected_loads:
+        def terminal_components(pad_ids):
+            return {cid for pid in pad_ids for pad in pad_lookup[pid] if pad.net == net_name
+                    for cid in pad.component_ids.values()}
+
+        copper_graph = build_component_connectivity_graph(ir)
+        physical = terminal_components(vrm_pad_ids)
+        pending = list(physical)
+        while pending:
+            neighbors = copper_graph.get(pending.pop(), set()) - physical
+            physical.update(neighbors)
+            pending.extend(neighbors)
+        for load in load_terminals:
+            key = load.get("key", load["ref"])
+            if key in disconnected_loads and physical.intersection(terminal_components(load["pad_ids"])):
+                mesh_disconnected.append(key)
 
     if not connected_loads:
         return {
@@ -872,6 +868,7 @@ def _solve_single_net_dc(
             "vrm_voltage_v": vrm_voltage_v,
             "load_voltages_v": {},
             "disconnected_loads": disconnected_loads,
+            "mesh_disconnected_loads": mesh_disconnected,
             "via_currents": [],
             "max_via_current_a": 0.0,
             "total_i2r_loss_w": 0.0,
@@ -895,12 +892,16 @@ def _solve_single_net_dc(
     rhs = np.zeros(n_free, dtype=np.float64)
 
     # Current injections at connected load terminal nodes
-    total_load_inj = 0.0
     for ref in connected_loads:
         info = load_term_nodes[ref]
         r_idx = g2r[info["nid"]]
         rhs[r_idx] += info["inject_current_a"]
-        total_load_inj += info["inject_current_a"]
+
+    # Every requested ampere must be assembled or attributed to a reported open.
+    requested = math.fsum(lt["inject_current_a"] for lt in load_terminals)
+    unserved = math.fsum(load_term_nodes[key]["inject_current_a"] for key in disconnected_loads)
+    if not math.isclose(float(rhs.sum()) + unserved, requested, rel_tol=1e-12, abs_tol=1e-15):
+        raise ValueError(f"Requested and assembled currents disagree on {net_name}")
 
     # Solve in shifted potential u = V - vrm_voltage_v (so u_vrm = 0.0 exactly).
     # This eliminates floating-point cancellation on high-voltage rails (e.g. 12V/48V)
@@ -946,14 +947,14 @@ def _solve_single_net_dc(
     #    Current leaving VRM into network: I_vrm = sum(g * (0 - U_nbr))
     #    By KCL, I_vrm + sum(inject_current_a) == 0 -> I_vrm == -total_load_inj
     i_vrm_out = sum(g * (-U[nbr]) for nbr, g in vrm_incident_edges)
-    expected_i_vrm_out = -total_load_inj
+    expected_i_vrm_out = -(requested - unserved)
     i_scale = max(abs(expected_i_vrm_out), 1e-12)
     kcl_err_rel = abs(i_vrm_out - expected_i_vrm_out) / i_scale
 
     # 7. Exact Tellegen power balance + per-via currents + sheet loss map
     #    In shifted potential (u_vrm = 0): P_supplied = sum(U_load * I_load_inj)
     p_supplied = 0.0
-    load_voltages: dict[str, float] = {}
+    load_voltages = {}
     for ref in connected_loads:
         info = load_term_nodes[ref]
         load_voltages[ref] = V[info["nid"]]
@@ -972,8 +973,11 @@ def _solve_single_net_dc(
         p_dissipated_total += pe
         if meta["kind"] == "sheet":
             p_dissipated_sheet += pe
-            node_power_w[u] += 0.5 * pe
-            node_power_w[v] += 0.5 * pe
+            if "heat_node" in meta:
+                node_power_w[meta["heat_node"]] += pe
+            else:
+                node_power_w[u] += 0.5 * pe
+                node_power_w[v] += 0.5 * pe
         elif meta["kind"] == "barrel":
             p_dissipated_barrels += pe
 
@@ -998,6 +1002,7 @@ def _solve_single_net_dc(
                 "y_mm": round(vb["y_mm"], 4),
                 "layers": vb["layers"],
                 "drill_mm": round(vb["drill_mm"], 4),
+                "drill_y_mm": round(vb["drill_y_mm"], 4),
                 "barrel_r_mohm": round(vb["r_mohm"], 5),
                 "barrel_dv_mv": round(abs(dv) * 1e3, 5),
                 "current_a": round(curr_a, 6),
@@ -1016,10 +1021,9 @@ def _solve_single_net_dc(
         p_grid = np.zeros((cmesh.nx, cmesh.ny), dtype=np.float64)
         a_grid = np.zeros((cmesh.nx, cmesh.ny), dtype=np.float64)
         has_p = False
-        for (ix, iy), nid in cmesh.cell_to_node.items():
-            pw = node_power_w.get(nid, 0.0)
-            _, _, area_c = cmesh.node_coords[nid]
-            a_grid[ix, iy] = area_c
+        for (ix, iy), nodes in cmesh.cell_nodes.items():
+            pw = sum(node_power_w.get(n, 0.0) for n in nodes)
+            a_grid[ix, iy] = sum(cmesh.node_coords[n][2] for n in nodes)
             if pw > 0:
                 p_grid[ix, iy] = pw
                 has_p = True
@@ -1056,6 +1060,7 @@ def _solve_single_net_dc(
         "vrm_voltage_v": vrm_voltage_v,
         "load_voltages_v": load_voltages,
         "disconnected_loads": disconnected_loads,
+        "mesh_disconnected_loads": mesh_disconnected,
         "via_currents": via_currents,
         "max_via_current_a": max_via_i,
         "total_i2r_loss_w": p_dissipated_total,
@@ -1113,7 +1118,25 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
     max_kcl_err = 0.0
     max_pwr_err = 0.0
 
-    for rail in rails:
+    simultaneous = spec.get("operating_mode", "simultaneous") == "simultaneous"
+    ground_groups = defaultdict(list)
+    for i, rail in enumerate(rails):
+        group = rail["gnd_net"] if simultaneous else i
+        ground_groups[group].append(rail)
+    grounds = {}
+    for group, members in ground_groups.items():
+        terms = [{"key": ld["key"], "ref": ld["ref"], "pad_ids": ld["gnd_pads"],
+                  "inject_current_a": ld["current_a"]} for rail in members for ld in rail["loads"]]
+        sources = list(dict.fromkeys(pid for rail in members for pid in rail["vrm_gnd"]))
+        grids = [rail["grid_mm"] for rail in members if rail["grid_mm"] is not None]
+        grounds[group] = _solve_single_net_dc(
+            ir, members[0]["gnd_net"], sources, 0.0, terms,
+            rho_ohm_m=copper_resistivity_ohm_m(members[0]["ambient_temp_c"], rho_20, alpha_k),
+            via_plating_mm=via_plating, explicit_grid_mm=min(grids, default=None),
+            hotspot_patch_mm=hotspot_patch_mm,
+        )
+
+    for i, rail in enumerate(rails):
         temp_c = float(rail["ambient_temp_c"])
         rho_t = copper_resistivity_ohm_m(temp_c=temp_c, rho_20c=rho_20, alpha_per_k=alpha_k)
         v_nom = float(rail["v_nom"])
@@ -1122,14 +1145,9 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         max_hotspot_lim = rail["max_hotspot_w_per_mm2"]
 
         vdd_terms = [
-            {"ref": ld["ref"], "pad_ids": ld["vdd_pads"], "inject_current_a": -ld["current_a"]}
+            {"key": ld["key"], "ref": ld["ref"], "pad_ids": ld["vdd_pads"], "inject_current_a": -ld["current_a"]}
             for ld in rail["loads"]
         ]
-        gnd_terms = [
-            {"ref": ld["ref"], "pad_ids": ld["gnd_pads"], "inject_current_a": +ld["current_a"]}
-            for ld in rail["loads"]
-        ]
-
         res_vdd = _solve_single_net_dc(
             ir,
             rail["vdd_net"],
@@ -1141,17 +1159,7 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             explicit_grid_mm=grid_mm,
             hotspot_patch_mm=hotspot_patch_mm,
         )
-        res_gnd = _solve_single_net_dc(
-            ir,
-            rail["gnd_net"],
-            rail["vrm_gnd"],
-            0.0,
-            gnd_terms,
-            rho_ohm_m=rho_t,
-            via_plating_mm=via_plating,
-            explicit_grid_mm=grid_mm,
-            hotspot_patch_mm=hotspot_patch_mm,
-        )
+        res_gnd = grounds[rail["gnd_net"] if simultaneous else i]
 
         # Fail-closed conservation checks
         kcl_err = max(res_vdd["kcl_error_rel"], res_gnd["kcl_error_rel"])
@@ -1186,26 +1194,32 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         load_reports: list[dict[str, Any]] = []
         for ld in rail["loads"]:
             lref = ld["ref"]
-            vdd_open = lref in res_vdd["disconnected_loads"]
-            gnd_open = lref in res_gnd["disconnected_loads"]
+            vdd_open = ld["key"] in res_vdd["disconnected_loads"]
+            gnd_open = ld["key"] in res_gnd["disconnected_loads"]
             if vdd_open or gnd_open:
-                codes.append(EXIT_DESIGN_VIOLATION)
-                which = "both" if (vdd_open and gnd_open) else ("vdd" if vdd_open else "gnd")
-                findings.append(
-                    {
-                        "code": "DC_IR_OPEN_PATH",
+                which = "both" if vdd_open and gnd_open else ("vdd" if vdd_open else "gnd")
+                for mesh_error in (False, True):
+                    affected = [side for side, result in (("vdd", res_vdd), ("gnd", res_gnd))
+                                if ld["key"] in result["disconnected_loads"]
+                                and (ld["key"] in result["mesh_disconnected_loads"]) == mesh_error]
+                    if not affected:
+                        continue
+                    codes.append(EXIT_VALIDATION_INCOMPLETE if mesh_error else EXIT_DESIGN_VIOLATION)
+                    findings.append({
+                        "code": "DC_IR_MESH_RESOLUTION_DISCONNECTED" if mesh_error else "DC_IR_OPEN_PATH",
                         "severity": "error",
                         "rail": rail["name"],
                         "load_ref": lref,
-                        "open_side": which,
+                        "open_side": "both" if len(affected) == 2 else affected[0],
                         "vdd_net": rail["vdd_net"],
                         "gnd_net": rail["gnd_net"],
-                        "message": f"Load '{lref}' on rail '{rail['name']}' has an open/disconnected copper path on {which}",
-                    }
-                )
+                        "message": ("Physically connected copper is disconnected in the solver mesh"
+                                    if mesh_error else "No physical copper path from source to load"),
+                    })
                 load_reports.append(
                     {
                         "ref": lref,
+                        "vdd_pads": ld["vdd_pads"], "gnd_pads": ld["gnd_pads"],
                         "current_a": ld["current_a"],
                         "connected": False,
                         "open_side": which,
@@ -1218,8 +1232,8 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                 )
                 continue
 
-            v_load_vdd = res_vdd["load_voltages_v"][lref]
-            v_load_gnd = res_gnd["load_voltages_v"][lref]
+            v_load_vdd = res_vdd["load_voltages_v"][ld["key"]]
+            v_load_gnd = res_gnd["load_voltages_v"][ld["key"]]
             vdd_drop_mv = (v_nom - v_load_vdd) * 1e3
             gnd_rise_mv = (v_load_gnd - 0.0) * 1e3
             total_drop_mv = ((v_nom - 0.0) - (v_load_vdd - v_load_gnd)) * 1e3
@@ -1246,6 +1260,7 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             load_reports.append(
                 {
                     "ref": lref,
+                    "vdd_pads": ld["vdd_pads"], "gnd_pads": ld["gnd_pads"],
                     "current_a": ld["current_a"],
                     "connected": True,
                     "vdd_drop_mv": round(vdd_drop_mv, 5),
@@ -1312,6 +1327,14 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
+        group = rail["gnd_net"] if simultaneous else i
+        # Attribute the shared sheet/barrel loss by terminal power. The sum over
+        # the simultaneous rails equals the common return network dissipation.
+        gnd_loss = res_gnd["total_i2r_loss_w"]
+        if len(ground_groups[group]) > 1:
+            gnd_loss = math.fsum(ld["current_a"] * res_gnd["load_voltages_v"].get(ld["key"], 0.0)
+                                 for ld in rail["loads"])
+
         rail_reports.append(
             {
                 "name": rail["name"],
@@ -1330,9 +1353,11 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                 "hotspot_layer": hs_lyr,
                 "hotspot_net": hs_net,
                 "hotspot_patch_mm": hotspot_patch_mm,
-                "total_i2r_loss_w": round(res_vdd["total_i2r_loss_w"] + res_gnd["total_i2r_loss_w"], 6),
+                "total_i2r_loss_w": round(res_vdd["total_i2r_loss_w"] + gnd_loss, 6),
                 "vdd_loss_w": round(res_vdd["total_i2r_loss_w"], 6),
-                "gnd_loss_w": round(res_gnd["total_i2r_loss_w"], 6),
+                "gnd_loss_w": round(gnd_loss, 6),
+                "gnd_network_loss_w": round(res_gnd["total_i2r_loss_w"], 6),
+                "gnd_solve_rails": [r["name"] for r in ground_groups[group]],
                 "kcl_error_rel": float(f"{kcl_err:.3e}"),
                 "power_balance_error_rel": float(f"{pwr_err:.3e}"),
                 "vdd_active_nodes": res_vdd["active_nodes"],
@@ -1367,6 +1392,7 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             "hotspot_patch_mm": hotspot_patch_mm,
         },
         "rails": rail_reports,
+        "operating_mode": spec.get("operating_mode", "simultaneous"),
         "findings": findings,
         "artifacts": {},
         "wall_s": round(time.perf_counter() - t0, 4),
@@ -1571,6 +1597,25 @@ def _run_self_test() -> dict[str, Any]:
         all_ok = all_ok and ok2
 
         # ------------------------------------------------------------------
+        # Drive current between opposite sheets through a rotated slotted pad.
+        slot_board = tmp / "slotted_barrel.kicad_pcb"
+        slot_board.write_text(pcb2.read_text().replace(
+            '(via (at 5.0 0.3) (size 0.6) (drill 0.30) (layers "F.Cu" "B.Cu") (net 1))',
+            '(footprint "slot" (layer "F.Cu") (at 5 0.3) (property "Reference" "P1")'
+            ' (pad "1" thru_hole oval (at 0 0 90) (size 0.6 1.2) (drill oval 0.3 0.9)'
+            ' (layers "*.Cu") (net 1 "VDD")))',
+        ))
+        slot_ir = extract_board_ir(slot_board)
+        slot_result = run_dc_ir_audit(slot_ir, spec2)
+        barrel = slot_result["rails"][0]["top_vias"][0]
+        area = math.pi * 0.025 * (0.30 - 0.025) + 2 * 0.025 * (0.90 - 0.30)
+        expected = DEFAULT_RHO_20C_OHM_M * 1.60 * 1e6 / area
+        ok = (slot_result["exit_code"] == EXIT_PASS and barrel["kind"] == "pth_pad"
+              and abs(barrel["current_a"] - 1.0) < 1e-4
+              and abs(barrel["barrel_r_mohm"] - expected) < 1e-5)
+        checks.append({"name": "plated_slot_barrel", "pass": ok, "barrel_r_mohm": barrel["barrel_r_mohm"]})
+        all_ok = all_ok and ok
+
         # Test 3: Thin-Neck Violation (0.2 mm neck) + Narrow GND Return Drop
         # ------------------------------------------------------------------
         pcb3 = tmp / "thin_neck.kicad_pcb"
@@ -1732,6 +1777,18 @@ def _run_self_test() -> dict[str, Any]:
             }
         )
         all_ok = all_ok and ok5
+
+        # A sub-resolution neck joins both islands in the polygon graph.
+        narrow = tmp / "narrow_neck.kicad_pcb"
+        narrow.write_text(pcb5.read_text().replace(
+            '(filled_polygon (layer "F.Cu")',
+            '(filled_polygon (layer "F.Cu") (pts (xy 8 2) (xy 12 2)'
+            ' (xy 12 2.0000005) (xy 8 2.0000005))) (filled_polygon (layer "F.Cu")', 1))
+        unresolved = run_dc_ir_audit(extract_board_ir(narrow), spec1)
+        codes = {f["code"] for f in unresolved["findings"]}
+        ok = unresolved["exit_code"] == EXIT_VALIDATION_INCOMPLETE and codes == {"DC_IR_MESH_RESOLUTION_DISCONNECTED"}
+        checks.append({"name": "sub_resolution_neck_is_incomplete", "pass": ok})
+        all_ok = all_ok and ok
 
         # ------------------------------------------------------------------
         # Test 6: Missing pad / NaN input / Missing stackup thickness -> exit 4

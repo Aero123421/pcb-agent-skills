@@ -77,6 +77,7 @@ RECOGNIZED_FINDING_KEYS = (
 )
 
 NON_WAIVABLE_SOURCE_ARRAYS = {
+    "sentinel_summary",
     "tamper_findings",
     "unconnected_items",
     "schematic_parity",
@@ -240,7 +241,7 @@ def _is_waivable_rule(rule_id: str) -> bool:
         return False
     if rl in NON_WAIVABLE_HARD_RULES or any(rl.startswith(p) for p in NON_WAIVABLE_PREFIXES):
         return False
-    return rl in WAIVABLE_HEURISTIC_ALLOWLIST or rl.startswith("heur-")
+    return rl in WAIVABLE_HEURISTIC_ALLOWLIST
 
 
 def _is_non_waivable(rule_id: str) -> bool:
@@ -306,7 +307,30 @@ def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | No
         source_entries = [("root", e) for e in raw]
     elif isinstance(raw, dict):
         matched_keys = [k for k in RECOGNIZED_FINDING_KEYS if k in raw]
-        if not matched_keys:
+        if "sentinel_fired" in raw and "summary" in raw:
+            summary = raw["summary"]
+            if raw["sentinel_fired"] is not True or not isinstance(summary, dict):
+                return None, "Malformed sentinel DRC summary: expected a fired sentinel and a summary object"
+            blocking = ("errors", "unconnected_items", "schematic_parity_errors", "pad_net_mismatches")
+            for key in (*blocking, "warnings"):
+                if type(summary.get(key)) is not int or summary[key] < 0:
+                    return None, f"Malformed sentinel DRC summary: '{key}' must be a nonnegative integer"
+            status = raw.get("status")
+            if status not in ("PASS", "DESIGN_VIOLATION", "VALIDATION_INCOMPLETE"):
+                return None, "Malformed sentinel DRC summary: unrecognized status"
+            categories = [key for key in blocking if summary[key]]
+            if status == "PASS" and categories:
+                return None, "Malformed sentinel DRC summary: PASS with blocking findings"
+            if status == "DESIGN_VIOLATION" and not categories:
+                if not summary["warnings"]:
+                    return None, "Malformed sentinel DRC summary: DESIGN_VIOLATION with zero findings"
+                # Sentinel can promote warnings to design violations with --fail-on-warning.
+                categories = ["warnings"]
+            for key in categories:
+                source_entries.append(("sentinel_summary", {
+                    "code": key, "severity": "error", "message": f"Sentinel DRC reported {summary[key]} {key}",
+                }))
+        elif not matched_keys:
             return None, (
                 f"Unrecognized report schema: expected list or dict containing one of "
                 f"{list(RECOGNIZED_FINDING_KEYS)}, got keys={sorted(raw.keys())}"
@@ -341,9 +365,8 @@ def _normalize_findings(raw: Any) -> tuple[list[dict[str, Any]] | None, str | No
         target = str(
             entry.get("ref")
             or entry.get("component")
-            or entry.get("rule")
-            or entry.get("net")
             or entry.get("target")
+            or entry.get("net")
             or ""
         ).strip()
         net = str(entry.get("net") or "").strip()
@@ -468,12 +491,12 @@ def _validate_waivers(waivers: Any) -> list[dict[str, Any]]:
 
 
 def _match_waiver(finding: dict[str, Any], waivers: list[dict[str, Any]]) -> dict[str, Any] | None:
-    haystack = f"{finding['target']} {finding['net']} {finding['message']}"
+    rule_id = finding["rule_id"].strip().lower()
     for w in waivers:
-        if str(w.get("rule_id", "")).strip() != finding["rule_id"]:
+        if str(w.get("rule_id", "")).strip().lower() != rule_id:
             continue
         pat = str(w["target_pattern"]).strip()
-        if re.search(pat, haystack, re.IGNORECASE):
+        if any(value and re.fullmatch(pat, value, re.IGNORECASE) for value in (finding["target"], finding["net"])):
             return w
     return None
 
@@ -803,6 +826,20 @@ def run_self_test() -> int:
     rc_up_inc, _ = triage_findings(
         {"status": "VALIDATION_INCOMPLETE", "violations": [], "incomplete": [{"code": "PART_LOCK_UNVERIFIABLE_ENTRY", "ref": "X1"}]}
     )
+    unknown_waiver = {**good_waivers[0], "rule_id": "HEUR-UNLISTED"}
+    rc_unlisted, _ = triage_findings([{"rule_id": "HEUR-UNLISTED", "ref": "U1"}], waivers=[unknown_waiver])
+    normalized_waiver = {**good_waivers[0], "rule_id": " vp-001 "}
+    rc_exact, _ = triage_findings([{"rule_id": "VP-001", "ref": "U1"}], waivers=[normalized_waiver])
+    rc_description, _ = triage_findings(
+        [{"rule_id": "VP-001", "ref": "U11", "description": "Near U1"}], waivers=[normalized_waiver]
+    )
+    sentinel = {
+        "sentinel_fired": True, "status": "DESIGN_VIOLATION",
+        "summary": {"errors": 0, "unconnected_items": 2, "schematic_parity_errors": 0,
+                    "pad_net_mismatches": 0, "warnings": 0},
+    }
+    rc_sentinel, _ = triage_findings(sentinel)
+    rc_bad_summary, _ = triage_findings({**sentinel, "summary": {**sentinel["summary"], "errors": False}})
 
     fp_refs = {x["target"] for x in out_triage["false_positive"]}
     conf_refs = {x["target"] for x in out_triage["confirmed"]}
@@ -826,6 +863,11 @@ def run_self_test() -> int:
         and rc_tamper_caret == EXIT_UNSOUND_TAMPER
         and rc_up_conf == EXIT_EXTERNAL_CONFIRMATION
         and rc_up_inc == EXIT_VALIDATION_INCOMPLETE
+        and rc_unlisted == EXIT_UNSOUND_TAMPER
+        and rc_exact == EXIT_PASS
+        and rc_description == EXIT_VALIDATION_INCOMPLETE
+        and rc_sentinel == EXIT_DESIGN_VIOLATION
+        and rc_bad_summary == EXIT_VALIDATION_INCOMPLETE
     )
     print(
         json.dumps(
@@ -847,6 +889,11 @@ def run_self_test() -> int:
                 "tamper_caret_regex_rc": rc_tamper_caret,
                 "upstream_confirmation_rc": rc_up_conf,
                 "upstream_incomplete_rc": rc_up_inc,
+                "unlisted_heuristic_waiver_rc": rc_unlisted,
+                "normalized_exact_waiver_rc": rc_exact,
+                "description_only_match_rc": rc_description,
+                "sentinel_summary_rc": rc_sentinel,
+                "malformed_sentinel_summary_rc": rc_bad_summary,
             },
             indent=2,
         )

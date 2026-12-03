@@ -583,6 +583,9 @@ def _compare_drc_pair(best_drc: dict[str, Any], cand_drc: dict[str, Any]) -> dic
     )
     if added_types or (cand_drc.get("drc_errors") or 0) > (best_drc.get("drc_errors") or 0):
         no_new: bool | str = False
+    elif isinstance(c_raw, dict) and all(c_raw.get(key) == [] for key in ("violations", "unconnected_items", "schematic_parity")):
+        no_new = True
+        unresolved = []
     elif b_trunc or c_trunc:
         no_new = "unknown"
     else:
@@ -633,6 +636,7 @@ def run_kicad_drc(
             save_board=save_board,
             schematic_parity=False,
             severity_all=True,
+            all_track_errors=True,
             kicad_python=kicad_python,
             cwd=pcb_path.parent,
             timeout_s=timeout,
@@ -659,9 +663,10 @@ def run_kicad_drc(
             }
         rc = int(ad_res["rc"])
         data = ad_res["drc_data"]
+        trunc = ad_res["truncation"]
         refill_method = str(ad_res.get("refill_method") or refill_method)
     else:
-        cmd = [kicad_cli, "pcb", "drc", "--format", "json", "--severity-all"]
+        cmd = [kicad_cli, "pcb", "drc", "--format", "json", "--severity-all", "--all-track-errors"]
         if _kicad_cli_supports_refill_zones(kicad_cli):
             cmd.append("--refill-zones")
             if save_board and _kicad_cli_supports_save_board(kicad_cli):
@@ -688,6 +693,12 @@ def run_kicad_drc(
             }
         try:
             data = json.loads(out_json.read_text(encoding="utf-8"))
+            for key in ("violations", "unconnected_items", "schematic_parity"):
+                if not isinstance(data, dict) or not isinstance(data.get(key), list):
+                    raise ValueError(f"DRC JSON requires an array named '{key}'")
+                if any(not isinstance(item, dict) for item in data[key]):
+                    raise ValueError(f"DRC JSON '{key}' entries must be objects")
+            trunc = _fallback_analyze_drc_truncation(data)
         except Exception as exc:
             return {
                 "ok": False,
@@ -702,24 +713,6 @@ def run_kicad_drc(
                 "truncation": None,
             }
 
-    if (
-        not isinstance(data, dict)
-        or not isinstance(data.get("violations"), list)
-        or not isinstance(data.get("unconnected_items"), list)
-    ):
-        return {
-            "ok": False,
-            "rc": rc,
-            "error": "DRC JSON missing required list keys 'violations' and/or 'unconnected_items'",
-            "drc_errors": None,
-            "drc_warnings": None,
-            "unconnected_count": None,
-            "unconnected_nets": [],
-            "unconnected_terminal_pairs": [],
-            "per_net_open_counts": {},
-            "truncation": None,
-        }
-
     violations = data["violations"]
     unconnected = data["unconnected_items"]
     err_cnt = sum(
@@ -730,11 +723,11 @@ def run_kicad_drc(
     )
     per_net = Counter(_extract_unconnected_net_name(u) for u in unconnected if isinstance(u, dict))
     term_pairs = sorted(_extract_terminal_pair_key(u) for u in unconnected if isinstance(u, dict))
-    trunc = _DRC_ADAPTER.analyze_drc_report(data) if _DRC_ADAPTER is not None else _fallback_analyze_drc_truncation(data)
     return {
         "ok": True,
         "rc": rc,
         "refill_method": refill_method,
+        "all_track_errors": True,
         "drc_errors": err_cnt,
         "drc_warnings": warn_cnt,
         "unconnected_count": len(unconnected),
@@ -1043,7 +1036,7 @@ def _accept_candidate(
             reasons.append(
                 f"Rejected new DRC violation(s) detected by multiset diff (added_count={diff.get('added_count')}, added_types={atypes}, added_critical={crit})"
             )
-    elif no_new == "unknown":
+    elif no_new is not True:
         capped = diff.get("unresolved_truncated_types") or (cand_drc.get("truncation") or {}).get("capped_types") or []
         reasons.append(
             f"Rejected unproven candidate: DRC saturation prevents proving no_new_violations (capped_types={capped})"
@@ -1282,9 +1275,9 @@ def _run_bulk_tracemaker(
         "4",
         "--seed",
         str(seed),
-        "--time",
-        str(router_time),
     ]
+    if not any(arg.split("=", 1)[0] in ("--time", "-t") or re.fullmatch(r"-t\d+", arg) for arg in extra_args):
+        cmd.extend(["--time", str(router_time)])
     if keep_vias_off_pads:
         cmd.append("--keep-vias-off-pads")
     if has_diff_pairs:
@@ -1651,15 +1644,12 @@ def run_staged_route(
             consecutive_same_terms = 0
             last_drc_for_congestion = best_drc
             any_pass_corrupt = False
-            all_passes_budget_starved = True
-            passes_executed = 0
+            evaluated_candidate = False
 
             for pass_idx in range(1, max(1, max_passes) + 1):
                 if best_drc["ok"] and best_drc["unconnected_count"] == 0 and best_drc["drc_errors"] == 0:
-                    all_passes_budget_starved = False
                     break
 
-                passes_executed += 1
                 p_mirror_dir = work_dir / f"pass_{pass_idx}_proj"
                 p_iso_pcb, p_iso_pro, p_iso_dru = _mirror_project_dir(iso_pcb, p_mirror_dir)
                 shutil.copy2(best_pcb_snap, p_iso_pcb)
@@ -1686,6 +1676,9 @@ def run_staged_route(
                     p_info = _run_bulk_freerouting(
                         kce_bin, freerouting_bin, p_iso_pcb, p_iso_pro, cand_pcb, fr_work, timeout=timeout
                     )
+
+                if p_info["budget_starved"] or p_info.get("expansions") == 0:
+                    report["budget_starved"] = True
 
                 # Anti-tamper check after every pass
                 ok_m, m_reasons = _check_rule_file_invariance(
@@ -1744,7 +1737,7 @@ def run_staged_route(
                         # Skip if budget-starved OR if unconnected_items is saturated (>= 499)!
                         unc_saturated = bool((p_drc.get("truncation") or {}).get("unconnected_possibly_truncated"))
                         if not starved_this_pass:
-                            all_passes_budget_starved = False
+                            evaluated_candidate = True
                             if unc_saturated:
                                 p_info["two_strike_suppressed_due_to_saturation"] = True
                                 consecutive_same_terms = 0
@@ -1763,7 +1756,6 @@ def run_staged_route(
                 else:
                     p_info["accepted"] = False
 
-                p_info["budget_starved"] = starved_this_pass
                 pass_history.append(p_info)
 
                 # True 2-strike anti-churn cutoff (only when non-starved passes stall on identical terminal pairs!)
@@ -1784,8 +1776,6 @@ def run_staged_route(
                     break
 
             report["stages"]["stage2_bulk_passes"] = pass_history
-            if passes_executed > 0 and all_passes_budget_starved:
-                report["budget_starved"] = True
 
             # Stage 3: Mandatory Zone Refill & SAVE inside isolated mirror (ZERO .kicad_pro mutation!)
             shutil.copy2(best_pcb_snap, iso_pcb)
@@ -1837,7 +1827,7 @@ def run_staged_route(
                 "drc": _public_drc_dict(final_drc),
                 "structure": final_sig,
                 "check_weird": cw_res,
-                "return_paths": rp_res,
+                "return_paths": {**rp_res, "advisory_only": True},
             }
 
             if not final_drc["ok"]:
@@ -1857,11 +1847,12 @@ def run_staged_route(
                 report["elapsed_s"] = round(time.monotonic() - t_start, 2)
                 return EXIT_VALIDATION_INCOMPLETE, report
 
-            if report["budget_starved"] and not any(p.get("accepted") for p in pass_history):
+            if pass_history and not evaluated_candidate:
                 report["rolled_back"] = True
-                report["status"] = "BUDGET_STARVED"
+                report["status"] = "BUDGET_STARVED" if report["budget_starved"] else "VALIDATION_INCOMPLETE"
                 report["exit_code"] = EXIT_VALIDATION_INCOMPLETE
-                report["error"] = "Bulk router exhausted time budget with 0 search expansions / no valid candidate"
+                report["error"] = ("Bulk router exhausted its budget without a usable candidate"
+                                   if report["budget_starved"] else "Bulk router produced no usable candidate")
                 report["elapsed_s"] = round(time.monotonic() - t_start, 2)
                 return EXIT_VALIDATION_INCOMPLETE, report
 
@@ -1875,11 +1866,17 @@ def run_staged_route(
                 "unresolved_truncated_types": final_diff["unresolved_truncated_types"],
             }
             if (
-                final_drc["drc_errors"] > base_drc["drc_errors"]
+                final_diff["no_new_violations"] is not True
+                or final_drc["drc_errors"] > base_drc["drc_errors"]
                 or final_drc["unconnected_count"] > base_drc["unconnected_count"]
-                or final_diff["no_new_violations"] is False
             ):
                 report["rolled_back"] = True
+                if not isinstance(final_diff["no_new_violations"], bool):
+                    report["rollback_reason"] = "Final DRC comparison could not establish zero new violations"
+                    report["status"] = "VALIDATION_INCOMPLETE"
+                    report["exit_code"] = EXIT_VALIDATION_INCOMPLETE
+                    report["elapsed_s"] = round(time.monotonic() - t_start, 2)
+                    return EXIT_VALIDATION_INCOMPLETE, report
                 report["rollback_reason"] = (
                     f"Final metrics regressed vs baseline "
                     f"(errors {base_drc['drc_errors']}->{final_drc['drc_errors']}, "
@@ -1998,8 +1995,9 @@ import json, re, sys
 from pathlib import Path
 args = sys.argv[1:]
 if "--help" in args:
-    print("Usage: pcb drc [--refill-zones] [--save-board] [--output FILE] INPUT")
+    print("Usage: pcb drc [--refill-zones] [--save-board] [--all-track-errors] [--output FILE] INPUT")
     sys.exit(0)
+assert "--all-track-errors" in args
 out = Path(args[args.index("--output") + 1])
 pcb_p = Path(args[-1])
 pcb = pcb_p.read_text(encoding="utf-8")
@@ -2029,6 +2027,7 @@ for token in unc_list:
 data = {{
     "violations": [{{"severity": "error", "type": "clearance"}} for _ in range(drc_errs)],
     "unconnected_items": items,
+    "schematic_parity": [],
 }}
 out.write_text(json.dumps(data), encoding="utf-8")
 sys.exit(0)
@@ -2162,7 +2161,7 @@ if "MOCK_UNCONNECTED=" in txt:
 else:
     txt = txt.replace('(kicad_pcb ', '(kicad_pcb ; MOCK_UNCONNECTED=NET_A:p1,NET_B:p2\\n ')
 out_pcb.write_text(txt, encoding="utf-8")
-print("45000 expansions")
+print("0 expansions" if "MOCK_FIRST_PASS_STARVED" in txt and args[args.index("--seed") + 1] == "1" else "45000 expansions")
 sys.exit(0)
 """,
             )
@@ -2325,13 +2324,16 @@ sys.exit(0)
             t6 = td / "t6"
             t6.mkdir()
             pcb6, pro6 = t6 / "board.kicad_pcb", t6 / "board.kicad_pro"
-            pcb6.write_text(_mini_pcb(extra_comment="MOCK_UNCONNECTED=NET_A:p1,NET_B:p2,NET_C:p3"), encoding="utf-8")
+            pcb6.write_text(_mini_pcb(extra_comment="MOCK_FIRST_PASS_STARVED MOCK_UNCONNECTED=NET_A:p1,NET_B:p2,NET_C:p3"), encoding="utf-8")
             pro6.write_text('{"board":{}}', encoding="utf-8")
             os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_stall)
-            rc6, rep6 = run_staged_route(pcb6, critical_nets=[], diff_pairs=[], router="tracemaker", max_passes=5, timeout=60)
+            rc6, rep6 = run_staged_route(pcb6, critical_nets=[], diff_pairs=[], router="tracemaker", max_passes=5, timeout=60, router_args=["-t", "42"])
+            bulk6 = rep6["stages"]["stage2_bulk_passes"]
             tests.append({
                 "name": "anti_churn_two_strike_terminal_pairs",
-                "passed": (rc6 == EXIT_DESIGN_VIOLATION and rep6["two_strike_triggered"] is True and len(rep6["stages"]["stage2_bulk_passes"]) == 2),
+                "passed": (rc6 == EXIT_DESIGN_VIOLATION and rep6["two_strike_triggered"] is True and len(bulk6) == 2
+                           and rep6["budget_starved"] and bulk6[0]["budget_starved"] and not bulk6[1]["budget_starved"]
+                           and all("-t" in p["cmd"] and "--time" not in p["cmd"] for p in bulk6)),
                 "rc": rc6,
             })
 
@@ -2554,12 +2556,17 @@ sys.exit(0)
             (t14 / "sat_unc.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
             os.environ["PCB_KICAD_CLI"] = str(mock_kicad_unc499)
             os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_stall)
+            original_bytes = pcb14.read_bytes()
             rc14, rep14 = run_staged_route(pcb14, critical_nets=[], diff_pairs=[], router="tracemaker", max_passes=3, timeout=60)
             passes14 = rep14.get("stages", {}).get("stage2_bulk_passes") or []
             tests.append({
                 "name": "saturated_unconnected_499_suppresses_two_strike",
                 "passed": (
-                    rep14.get("two_strike_triggered") is False
+                    rc14 == EXIT_VALIDATION_INCOMPLETE
+                    and rep14.get("rolled_back") is True
+                    and pcb14.read_bytes() == original_bytes
+                    and rep14["stages"]["stage4_audit"]["drc_diff_vs_baseline"]["no_new_violations"] == "unknown"
+                    and rep14.get("two_strike_triggered") is False
                     and len(passes14) == 3
                     and all(p.get("two_strike_suppressed_due_to_saturation") is True for p in passes14)
                 ),
