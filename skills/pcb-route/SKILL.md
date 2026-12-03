@@ -1,25 +1,28 @@
 ---
 name: pcb-route
-description: "Route KiCad PCBs in an isolated project mirror with staged_route.py. Diagnose pre-locked differential pairs, low coupling and remaining DRC endpoints. Verify saved copper, return-plane continuity, via current and mechanical EMC/SI before fabrication."
+description: "Route KiCad 9/10 PCBs via pcbx in isolated BoardTransactions: layer-enforced routing, coupled diff-pair chains, 2oz fanout, copper cleanup, polylabel GND stitching, via-banks, DC-IR, return-path, and EMC/SI."
 ---
 
-# PCB routing and copper checks · v6.2.1
+# PCB Routing & Copper Repair · v7.0.0
 
-**Before routing**, size each power-rail layer transition for its load. Use `N_vias >= ceil(I_rail / 0.8 A)` as the initial via count for each parallel bank. Place off-pad vias and confirm the actual stackup, barrel geometry, current sharing and drop with the DC gate. Complete the placement thermal check before bulk routing. On 2 oz outer copper with `<= 0.5 mm` pitch QFN/LQFP packages, reserve clean outward fanout corridors on outer layers (never block escape lanes with nearby passives/vias, because 2 oz outer track/space rules prevent routing between adjacent pins).
+**Anti-abort rule:** Stop ONLY on exit 1 (no fallback), exit 5 (tamper/unsound), exit 6 (needs external/host signoff), or contradictory requirements; exit 3/4 means localized work remains — follow `CONTINUE:` / `next_actions`.
 
-For JSON keys, run `<script> --example-spec` or read [SCHEMAS.md](references/SCHEMAS.md). Never read Python source to guess a spec. Remove `"_example_template": true` after customizing any `--example-spec` output (unmodified templates exit 4 with `EXAMPLE_SPEC_UNMODIFIED`). Check [TOOLCHAIN_GOTCHAS.md](../pcb-floorplan/references/TOOLCHAIN_GOTCHAS.md) for KiCad 10, OCCT 8 and `kce` pitfalls.
-
-1. **Declare the pair before Stage 1 and unify thresholds with `--emc-spec`.** Never hand-route and `SetLocked(True)` uncoupled P/N traces before `staged_route.py --diff-pairs`. Pass `--emc-spec emc.json` to `staged_route.py` so Stage-1 and final diagnostics use the exact `target_gap_mm` and `min_coupling` checked by `emc_si_gate.py`. Never inflate `target_gap_mm` above the board `.kicad_pro` `diff_pair_gap` to game coupling (`DIFF_PAIR_TARGET_GAP_INFLATED`). Supply exact, distinct board net names (missing nets or `P == N` exit 4). Route the declared pair together and put only the other critical nets in `--critical-nets`.
-2. **Read the Stage 1 and final pair diagnostics.** The router streams Stage 1 `diff_pair_diagnostics` to stderr before bulk routing and recomputes them on the final promoted board. If Stage 1 defers pairs to Stage 2, unlocked pairs report `DEFERRED` instead of a false warning. Below `min_coupling` (default `0.50`, or per-pair from `--emc-spec`), inspect `DIFF_PAIR_PRELOCKED_LOW_COUPLING` (locked before Stage 1), `DIFF_PAIR_LOCKED_POST_STAGE1_LOW_COUPLING` (locked only after Stage 1), or `DIFF_PAIR_LOW_COUPLING_POST_STAGE1` / `DIFF_PAIR_LOW_COUPLING` (unlocked). Check segment counts and `skew_mm` (which includes multi-layer via Z-barrel span). Correct pair geometry or release offending locks before retrying.
-3. **Use the stalled endpoints.** On remaining opens, inspect `unrouted_blockers` (top 10 are also printed to stderr on non-zero exit) for ref, pin, XY, nearby foreign nets and isolated ground pads (generic zone anchors on `GND`/zone nets are expanded to the actual disconnected pads; bus names such as `BUS[0]` are preserved intact). A two-strike cutoff includes witnesses for the stalled candidate in `congestion_report`. Clear the specific escape or add a ground connection. A zero-expansion budget stall exits 4. Identical terminal pairs on two evaluated passes trigger the congestion cutoff.
-4. **Preserve the routing contract.** The orchestrator mirrors the PCB, PRO and DRU, guards rule hashes, rejects regressive candidates and DRC type swaps, and detects capped DRC enumeration. It keeps vias off pads by default and can rescue improved timeout candidates. Inspect the final DRC and copper-hygiene reports. Refill and save zone polygons before promotion or export.
-5. **Immediately after routing**, run both commands below, before silkscreen or Gerbers. Typical small-board checks take about 3 s for DC IR and 0.1 s for return paths. Use the actual rail loads and routed signals. Repair excessive drop, overcurrent, plane splits and missing return transitions. Do not relax thresholds to fit measured defects (`SPEC_RELAXED`, `THRESHOLD_FIT_TO_MEASUREMENT`); `return_path_gate.py` already excludes terminal pad launch antipads within `launch_pad_exclusion_mm` (default `0.75 mm`; `> 0.75 mm` logs `SPEC_RELAXED`, `> 2.5 mm` fails with exit 3 `LAUNCH_EXCLUSION_EXCESSIVE`).
+**Contract:** Use `pcbx route` and `pcbx check` (underlying `scripts/*.py` remain callable directly). Never read internal skill script source unless debugging a tool bug (`pcbx explain <CODE>`, `--help`, `--example-spec`). Never write bespoke router/cleaner/stitcher/via-bank scripts — `pcbx route` runs atomically inside `BoardTransaction` mirrors with `.pcbx-tx.lock` / `.pcb-route.lock`.
 
 ```sh
-pcb-python ../pcb-verify-sim/scripts/dc_ir_gate.py --pcb board.kicad_pcb --spec dc.json --out dc-report.json
-pcb-python scripts/return_path_gate.py --pcb board.kicad_pcb --spec return.json --out return-report.json
+pcbx route fanout --pcb board.kicad_pcb --fanout-refs U1
+pcbx route run --pcb board.kicad_pcb --layers auto --diff-pairs DP,DN --emc-spec verify/emc_spec.json --lock-coupled-diff-pairs
+pcbx route clean --pcb board.kicad_pcb
+pcbx route stitch --pcb board.kicad_pcb --stitch-nets GND
+pcbx route via-bank --pcb board.kicad_pcb --net VBUS --target-a 6.0 --near U2
+pcbx check dc-ir --pcb board.kicad_pcb --spec verify/dc_ir_spec.json --out verify/dc_ir.json
+pcbx check return --pcb board.kicad_pcb --spec verify/return_spec.json --out verify/return.json
+pcbx check emc --pcb board.kicad_pcb --spec verify/emc_spec.json --parts-lock parts.lock.json --out verify/emc.json
 ```
 
-Run `emc_si_gate.py --pcb board.kicad_pcb --spec emc.json --parts-lock parts.lock.json --out emc-report.json` (`--spec` is required by default; omitting it exits 4 `MISSING_EMC_SPEC` unless `--allow-empty-spec` is passed) for TVS pass-through, Kelvin/SW overlap, differential coupling (`max_gap = 1.5 * target_gap_mm`) and skew, switching copper, return stitches, crystal nets, analog isolation, clock spacing and broadside coupling. Keep reference planes continuous and return vias connected to both reference components. Preserve galvanic isolation clearances. Reports include `tool_sha256`, `spec_sha256` (for spec gates), `summary`, and `findings`.
+1. **Power vias & 2 oz fanout.** Size off-pad via banks (`N >= ceil(I / 0.8 A)`) and run `pcbx check dc-ir --pcb board.kicad_pcb --plan` for `power_path_nets` and `single_via_bottlenecks`. On 2 oz outer copper with `<= 0.5 mm` pitch ICs, run `pcbx route fanout` first.
+2. **Layers & coupled diff chains.** Pass `--layers auto` (or `F.Cu,B.Cu`) so plane layers stay track-free (`FORBIDDEN_LAYER_TRACKS` / `VIPPO_INCREASE`). Never pre-lock uncoupled P/N traces. `--diff-pairs` + `--emc-spec` + `--lock-coupled-diff-pairs` infers `Connector -> TVS -> Series -> IC`, routes octilinear pairs + trombone skew, and locks passing spans.
+3. **Stagnation ladder & repair.** `pcbx route run` escalates backends on `--stagnation-timeout-s`, enforces 2-strike anti-churn, refills/saves zones, and ranks `unrouted_blockers`. Use `pcbx route clean` (stubs/loops/dead vias), `stitch` (`polylabel` GND islands), and `via-bank` (parallel vias + dual-layer straps).
+4. **Post-route gates.** Run `dc-ir` (multi-net `series_bridges`/`commutation_paths` + min-cut), `return` (`launch_pad_exclusion_mm` `0.75 mm`, cap `2.5 mm`), and `emc` before silkscreen/Gerbers. Never relax thresholds.
 
-See the backend commands, extended EMC spec example, and geometry checks in [COMMANDS.md](references/COMMANDS.md).
+Refs: [COMMANDS.md](references/COMMANDS.md), [SCHEMAS.md](references/SCHEMAS.md), [TOOLCHAIN_GOTCHAS.md](references/TOOLCHAIN_GOTCHAS.md).

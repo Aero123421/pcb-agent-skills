@@ -21,5 +21,7 @@ __all__ = [
     "design_ir",
     "kicad_cache",
     "transaction",
+    "intent",
+    "verify_runner",
     "BoardTransaction",
 ]

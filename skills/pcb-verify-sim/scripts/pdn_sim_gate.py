@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -29,11 +30,59 @@ from pathlib import Path
 from typing import Any
 
 
+def _load_v7_defaults() -> dict[str, Any]:
+    """Pinned 3-tier lookup for core/pcbkit/defaults.v7.json."""
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    candidates = [
+        Path(__file__).resolve().parents[3] / "core",
+        xdg_home / "pcb-agent-skills" / "core",
+        Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None,
+    ]
+    for core_dir in candidates:
+        if core_dir is None:
+            continue
+        p = core_dir / "pcbkit" / "defaults.v7.json"
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return {"pdn": {"f_start_hz": 100.0, "f_stop_hz": 100000000.0, "points_per_decade": 50}}
+
+
+def _load_pcbkit_sexpr():
+    """3-tier import for pcbkit.sexpr."""
+    try:
+        from pcbkit import sexpr  # type: ignore
+        return sexpr
+    except ImportError:
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+        candidates = [
+            Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None,
+            Path(__file__).resolve().parents[3] / "core",
+            xdg_home / "pcb-agent-skills" / "core",
+        ]
+        for core_dir in candidates:
+            if core_dir and (core_dir / "pcbkit" / "sexpr.py").is_file():
+                s_core = str(core_dir.resolve())
+                if s_core not in sys.path:
+                    sys.path.insert(0, s_core)
+                try:
+                    from pcbkit import sexpr  # type: ignore
+                    return sexpr
+                except ImportError:
+                    pass
+    return None
+
+
 EXAMPLE_SPEC = r"""{
   "_example_template": true,
   "rail_name": "VDD",
   "v_nom_v": 3.3,
-  "f_max_hz": 1000000,
+  "f_min_hz": 100,
+  "f_max_hz": 100000000,
   "z_target_ohm": 0.25,
   "capacitors": [
     {"ref": "C1", "c_uf": 22, "esr_ohm": 0.02, "esl_nh": 1.0}
@@ -90,6 +139,9 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 ALLOWED_TOP_KEYS = {
     "rail_name",
     "rail",
+    "rail_net",
+    "return_net",
+    "gnd_net",
     "description",
     "notes",
     "v_nom_v",
@@ -103,12 +155,27 @@ ALLOWED_TOP_KEYS = {
     "vrm",
     "plane",
     "capacitors",
+    "shared_via_groups",
     "load_step",
 }
 
-ALLOWED_SOURCE_KEYS = {"r_ohm", "r_mohm", "l_nh", "description", "notes"}
+ALLOWED_SOURCE_KEYS = {"r_ohm", "r_mohm", "l_nh", "description", "notes", "evidence"}
 ALLOWED_PLANE_KEYS = {"c_pf", "c_nf", "esr_ohm", "l_nh", "description"}
-ALLOWED_CAP_KEYS = {"label", "ref", "qty", "c_uf", "dc_bias_factor", "esr_ohm", "esl_nh", "l_mount_nh", "notes"}
+ALLOWED_CAP_KEYS = {
+    "label",
+    "ref",
+    "refs",
+    "qty",
+    "c_uf",
+    "dc_bias_factor",
+    "esr_ohm",
+    "esl_nh",
+    "l_mount_nh",
+    "shared_via_group",
+    "shared_via_l_nh",
+    "via_l_nh",
+    "notes",
+}
 ALLOWED_BAND_KEYS = {"f_min_hz", "f_max_hz", "z_max_ohm", "label"}
 ALLOWED_LOAD_STEP_KEYS = {
     "i_low_a",
@@ -199,16 +266,24 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
     raw_rail = spec.get("rail_name", spec.get("rail", "VDD"))
     if not isinstance(raw_rail, str):
         return None, "rail_name must be a string."
-    rail = raw_rail.strip()
-    if not SAFE_NAME_RE.fullmatch(rail):
-        return None, f"Invalid rail_name {rail!r}; only [A-Za-z0-9_.-] (max 48 chars) allowed."
+    raw_rail_stripped = raw_rail.strip()
+    if not raw_rail_stripped or any(ord(ch) < 32 for ch in raw_rail_stripped):
+        return None, f"Invalid rail_name {raw_rail!r}; must be a non-empty printable string."
+    # Auto-sanitize KiCad net names like '/3V3', '+3V3', '+5V_SYS' for internal/SPICE labels while preserving raw rail_net
+    rail_sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_rail_stripped).strip("_")[:48]
+    if not rail_sanitized or not re.search(r"[A-Za-z0-9]", rail_sanitized):
+        return None, f"Invalid rail_name {raw_rail!r}; must contain at least one alphanumeric character."
+    rail = rail_sanitized
 
     v_nom = _pos(spec.get("v_nom_v"))
     if v_nom is None:
         return None, "v_nom_v must be a finite positive number."
 
-    f_min = _pos(spec.get("f_min_hz", 100.0))
-    f_max = _pos(spec.get("f_max_hz", 100e6))
+    v7_pdn = (_load_v7_defaults().get("pdn") or {})
+    default_f_min = float(v7_pdn.get("f_start_hz", 100.0))
+    default_f_max = float(v7_pdn.get("f_stop_hz", 100e6))
+    f_min = _pos(spec.get("f_min_hz", default_f_min))
+    f_max = _pos(spec.get("f_max_hz", default_f_max))
     pts_dec = _strict_int(spec.get("points_per_decade", 60))
     if f_min is None or f_max is None or f_max <= f_min:
         return None, "f_min_hz and f_max_hz must be finite positive with f_max_hz > f_min_hz."
@@ -267,6 +342,12 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
     l_src_nh = _nonneg(src.get("l_nh", 20.0))
     if r_src is None or l_src_nh is None:
         return None, "source.r_ohm/r_mohm (>0) and source.l_nh (>=0) must be finite."
+    vrm_evidence = src.get("evidence")
+    has_vrm_evidence = bool(
+        (isinstance(vrm_evidence, str) and vrm_evidence.strip())
+        or (isinstance(vrm_evidence, dict) and len(vrm_evidence) > 0)
+    )
+    vrm_idealized = (not has_vrm_evidence) and (r_src < 1e-3 - 1e-12 or l_src_nh < 5.0 - 1e-12)
 
     # Optional power/ground plane inter-plane capacitance
     plane_cfg: dict[str, float] | None = None
@@ -317,17 +398,66 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
         if c_uf is None or dcb is None or dcb > 1.0 or esr is None or esl is None or l_mnt is None:
             return None, f"Invalid numeric values in capacitors[{i}] (c_uf>0, 0<dc_bias_factor<=1, esr/esl/l_mount>=0)."
         c_eff_uf = c_uf * dcb
+        raw_ref = c.get("ref")
+        raw_refs = c.get("refs")
+        cap_refs: list[str] = []
+        if isinstance(raw_ref, str) and raw_ref.strip():
+            cap_refs.append(raw_ref.strip())
+        if isinstance(raw_refs, list):
+            for r_item in raw_refs:
+                if isinstance(r_item, str) and r_item.strip():
+                    cap_refs.append(r_item.strip())
+        elif raw_refs is not None:
+            return None, f"capacitors[{i}].refs must be a list of RefDes strings."
+        sh_grp_raw = c.get("shared_via_group")
+        sh_grp = str(sh_grp_raw).strip() if sh_grp_raw is not None and str(sh_grp_raw).strip() else None
+        sh_l_raw = c.get("shared_via_l_nh", c.get("via_l_nh"))
+        sh_l_nh = _nonneg(sh_l_raw) if sh_l_raw is not None else None
+        if sh_l_raw is not None and sh_l_nh is None:
+            return None, f"capacitors[{i}].shared_via_l_nh/via_l_nh must be finite non-negative."
         caps.append(
             {
                 "label": re.sub(r"[^A-Za-z0-9_]", "_", str(c.get("label", c.get("ref", f"C{i+1}"))))[:24],
+                "refs": cap_refs,
                 "qty": qty,
                 "c_uf": c_uf,
                 "dc_bias_factor": dcb,
                 "c_eff_uf": c_eff_uf,
                 "esr_ohm": max(esr, 1e-6),
+                "esl_pkg_nh": max(esl, 1e-3),
+                "l_mount_nh": l_mnt,
                 "esl_nh": max(esl + l_mnt, 1e-3),
+                "shared_via_group": sh_grp,
+                "shared_via_l_nh": sh_l_nh,
             }
         )
+
+    raw_sh_groups = spec.get("shared_via_groups")
+    shared_via_groups_cfg: dict[str, dict[str, Any]] = {}
+    if raw_sh_groups is not None:
+        if isinstance(raw_sh_groups, dict):
+            for gk, gv in raw_sh_groups.items():
+                if isinstance(gv, dict):
+                    lv = _nonneg(gv.get("l_nh", gv.get("shared_via_l_nh", 0.6)))
+                    if lv is None:
+                        return None, f"shared_via_groups[{gk}].l_nh must be finite non-negative."
+                    shared_via_groups_cfg[str(gk).strip()] = {"l_nh": lv, "refs": [str(r).strip() for r in (gv.get("refs") or []) if str(r).strip()]}
+                else:
+                    lv = _nonneg(gv)
+                    if lv is None:
+                        return None, f"shared_via_groups[{gk}] must be a finite non-negative number or object."
+                    shared_via_groups_cfg[str(gk).strip()] = {"l_nh": lv, "refs": []}
+        elif isinstance(raw_sh_groups, list):
+            for gidx, gv in enumerate(raw_sh_groups):
+                if not isinstance(gv, dict):
+                    return None, f"shared_via_groups[{gidx}] must be an object."
+                gname = str(gv.get("group") or gv.get("id") or f"G{gidx+1}").strip()
+                lv = _nonneg(gv.get("l_nh", gv.get("shared_via_l_nh", 0.6)))
+                if lv is None:
+                    return None, f"shared_via_groups[{gidx}].l_nh must be finite non-negative."
+                shared_via_groups_cfg[gname] = {"l_nh": lv, "refs": [str(r).strip() for r in (gv.get("refs") or []) if str(r).strip()]}
+        else:
+            return None, "shared_via_groups must be a dict or list when specified."
 
     ls = spec.get("load_step")
     if not isinstance(ls, dict):
@@ -389,15 +519,24 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
 
     return {
         "rail_name": rail,
+        "rail_net": str(spec.get("rail_net") or raw_rail_stripped).strip(),
+        "return_net": str(spec.get("return_net") or spec.get("gnd_net") or "").strip() or None,
         "v_nom_v": v_nom,
         "f_min_hz": f_min,
         "f_max_hz": f_max,
         "points_per_decade": pts_dec,
         "z_target_bands": bands,
-        "source": {"r_ohm": r_src, "r_mohm": round(r_src * 1e3, 3), "l_nh": l_src_nh},
+        "source": {
+            "r_ohm": r_src,
+            "r_mohm": round(r_src * 1e3, 3),
+            "l_nh": l_src_nh,
+            "has_evidence": has_vrm_evidence,
+            "idealized": vrm_idealized,
+        },
         "vrm_defaults_used": vrm_defaults_used,
         "plane": plane_cfg,
         "capacitors": caps,
+        "shared_via_groups_cfg": shared_via_groups_cfg,
         "load_step": {
             "i_low_a": i_low,
             "i_high_a": i_high,
@@ -412,10 +551,498 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
     }, None
 
 
-def _cap_bank_netlist_lines(caps: list[dict[str, Any]], plane: dict[str, float] | None = None) -> list[str]:
-    """Emit parallel RLC branches (one equivalent branch per bank group: C*N, ESR/N, ESL/N)."""
+def _norm_net(name: str) -> str:
+    return name.strip().lstrip("/").upper()
+
+
+_LOCAL_GND_NETS: frozenset[str] = frozenset({
+    "0",
+    "GND",
+    "VSS",
+    "AGND",
+    "DGND",
+    "PGND",
+    "GNDA",
+    "GNDD",
+    "VSSA",
+    "VSSD",
+    "AVSS",
+    "DVSS",
+    "0V",
+})
+
+
+def _is_gnd_net(name: str, explicit_return: str | None = None) -> bool:
+    n = _norm_net(name)
+    if not n:
+        return False
+    if explicit_return:
+        return n == _norm_net(explicit_return)
+    # Never accept isolated grounds (GND_ISO, ISO_GND, SEC_GND, COM_TX, etc.) as default return!
+    return n in _LOCAL_GND_NETS
+
+
+_CAP_SI_UF: dict[str, float] = {
+    "f": 1e-9,
+    "p": 1e-6,
+    "n": 1e-3,
+    "u": 1.0,
+    "µ": 1.0,
+    "μ": 1.0,
+    "m": 1e3,
+}
+
+
+def _parse_kicad_cap_uf(raw: str) -> float | None:
+    """Parse KiCad capacitor Value strings (e.g. '100nF', '10uF', '4u7', '22pF', '0.1uF/50V') into uF."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    tok = s.split()[0].split("/")[0].strip()
+    if not tok or tok.upper() in ("DNP", "DNI", "NC", "NM", "C", "C_SMALL", "CP", "CAP"):
+        return None
+    s_clean = re.sub(r"F$", "", tok, flags=re.IGNORECASE)
+    # Radix notation like 4u7, 100n, 2p2
+    m_rad = re.fullmatch(r"(\d+)([pPnNuUµμmMfF])(\d+)", s_clean)
+    if m_rad:
+        num = float(f"{m_rad.group(1)}.{m_rad.group(3)}")
+        mult = _CAP_SI_UF.get(m_rad.group(2).lower())
+        return (num * mult) if (mult is not None and num > 0.0) else None
+    m_std = re.fullmatch(r"((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([fpnuµμm])", s_clean, re.IGNORECASE)
+    if m_std:
+        num = float(m_std.group(1))
+        mult = _CAP_SI_UF.get(m_std.group(2).lower())
+        return (num * mult) if (mult is not None and math.isfinite(num) and num > 0.0) else None
+    # Bare Farads only if trailing 'F' was explicitly present (e.g. '1e-7F')
+    if tok.lower().endswith("f"):
+        try:
+            v = float(s_clean)
+            return (v * 1e6) if (math.isfinite(v) and v > 0.0) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_pcb_caps_and_vias(pcb_path: Path) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], float, str | None]:
+    """Parse footprint pad nets, footprint positions, and via coordinates from a .kicad_pcb."""
+    if not pcb_path.is_file():
+        return {}, [], 1.6, f"--pcb file not found: {pcb_path}"
+    try:
+        txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        return {}, [], 1.6, f"Failed to read --pcb '{pcb_path}': {exc}"
+    if "(kicad_pcb" not in txt:
+        return {}, [], 1.6, f"Invalid .kicad_pcb file (missing '(kicad_pcb'): {pcb_path}"
+
+    sexpr_mod = _load_pcbkit_sexpr()
+    if sexpr_mod is not None:
+        try:
+            trees = sexpr_mod.parse_sexpr_all(txt, strict=False)
+            root = trees[0] if trees and isinstance(trees[0], list) else []
+        except Exception as exc:
+            return {}, [], 1.6, f"Failed to parse .kicad_pcb S-expressions: {exc}"
+    else:
+        return {}, [], 1.6, "pcbkit.sexpr unavailable to parse .kicad_pcb"
+
+    id_to_net: dict[int, str] = {}
+    board_thickness_mm = 1.6
+    for child in root[1:]:
+        if not isinstance(child, list) or not child:
+            continue
+        tag = str(child[0])
+        if tag == "net" and len(child) >= 3:
+            try:
+                id_to_net[int(str(child[1]))] = str(child[2])
+            except ValueError:
+                pass
+        elif tag == "general":
+            for gc in child[1:]:
+                if isinstance(gc, list) and len(gc) >= 2 and str(gc[0]) == "thickness":
+                    try:
+                        board_thickness_mm = float(str(gc[1]))
+                    except ValueError:
+                        pass
+
+    def _net_from_node(node: list[Any]) -> str:
+        for ch in node[1:]:
+            if isinstance(ch, list) and ch and str(ch[0]) == "net":
+                if len(ch) >= 3:
+                    return str(ch[2])
+                if len(ch) == 2:
+                    raw = str(ch[1])
+                    if raw.isdigit() and int(raw) in id_to_net:
+                        return id_to_net[int(raw)]
+                    return raw
+        return ""
+
+    vias: list[dict[str, Any]] = []
+    footprints: dict[str, dict[str, Any]] = {}
+
+    for child in root[1:]:
+        if not isinstance(child, list) or not child:
+            continue
+        tag = str(child[0])
+        if tag == "via":
+            vx = vy = None
+            drill = 0.3
+            for vc in child[1:]:
+                if not isinstance(vc, list) or not vc:
+                    continue
+                vt = str(vc[0])
+                if vt == "at" and len(vc) >= 3:
+                    try:
+                        vx, vy = float(str(vc[1])), float(str(vc[2]))
+                    except ValueError:
+                        pass
+                elif vt == "drill" and len(vc) >= 2:
+                    try:
+                        drill = float(str(vc[1]))
+                    except ValueError:
+                        pass
+            if vx is not None and vy is not None:
+                vias.append({"x": vx, "y": vy, "drill_mm": drill, "net": _net_from_node(child)})
+        elif tag in ("footprint", "module"):
+            fx = fy = frot = 0.0
+            ref = ""
+            value = ""
+            is_dnp = False
+            pads: list[dict[str, Any]] = []
+            for fc in child[1:]:
+                if not isinstance(fc, list) or not fc:
+                    continue
+                ft = str(fc[0])
+                if ft == "at" and len(fc) >= 3:
+                    try:
+                        fx, fy = float(str(fc[1])), float(str(fc[2]))
+                        if len(fc) >= 4:
+                            frot = float(str(fc[3]))
+                    except ValueError:
+                        pass
+                elif ft == "attr":
+                    attr_toks = {str(a).strip().lower() for a in fc[1:]}
+                    if attr_toks & {"dnp", "exclude_from_bom", "board_only", "virtual"}:
+                        is_dnp = True
+                elif ft in ("dnp", "exclude_from_bom") and len(fc) >= 2:
+                    if str(fc[1]).strip().lower() in ("yes", "true", "1"):
+                        is_dnp = True
+                elif ft == "property" and len(fc) >= 3:
+                    k = str(fc[1])
+                    k_low = k.strip().lower()
+                    if k == "Reference":
+                        ref = str(fc[2]).strip()
+                    elif k == "Value":
+                        value = str(fc[2]).strip()
+                    elif k_low in ("dnp", "dni", "exclude_from_bom", "do not populate"):
+                        pv = str(fc[2]).strip().lower()
+                        if pv in ("", "yes", "true", "1", "dnp", "dni"):
+                            is_dnp = True
+                elif ft == "fp_text" and len(fc) >= 3:
+                    k = str(fc[1])
+                    if k == "reference" and not ref:
+                        ref = str(fc[2]).strip()
+                    elif k == "value" and not value:
+                        value = str(fc[2]).strip()
+                elif ft == "pad":
+                    px = py = 0.0
+                    for pc in fc[1:]:
+                        if isinstance(pc, list) and len(pc) >= 3 and str(pc[0]) == "at":
+                            try:
+                                px, py = float(str(pc[1])), float(str(pc[2]))
+                            except ValueError:
+                                pass
+                    rad = math.radians(-frot)
+                    gx = fx + px * math.cos(rad) - py * math.sin(rad)
+                    gy = fy + px * math.sin(rad) + py * math.cos(rad)
+                    pads.append({"x": gx, "y": gy, "net": _net_from_node(fc)})
+            if value.strip().upper() in ("DNP", "DNI", "NC", "NM", "NF"):
+                is_dnp = True
+            if ref:
+                footprints[ref] = {
+                    "ref": ref,
+                    "value": value,
+                    "c_uf_parsed": _parse_kicad_cap_uf(value),
+                    "dnp": is_dnp,
+                    "x": fx,
+                    "y": fy,
+                    "pads": pads,
+                    "nets": sorted({p["net"] for p in pads if p["net"]}),
+                }
+
+    return footprints, vias, board_thickness_mm, None
+
+
+def _verify_pcb_caps_and_shared_vias(
+    cfg: dict[str, Any],
+    pcb_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
+    """Verify declared decoupling capacitors exist on target rail & detect shared vias from .kicad_pcb."""
+    footprints, vias, board_t_mm, err = _parse_pcb_caps_and_vias(pcb_path)
+    if err:
+        return [], {}, err
+
+    rail_norm = _norm_net(cfg["rail_net"])
+    explicit_ret = cfg.get("return_net")
+
+    # All populated (non-DNP) PCB capacitors connected between target rail and valid return/GND
+    pcb_caps_on_rail: list[str] = []
+    for ref, fp in sorted(footprints.items()):
+        if fp.get("dnp"):
+            continue
+        if not re.match(r"^C\d+", ref, re.IGNORECASE):
+            continue
+        net_norms = {_norm_net(n) for n in fp["nets"]}
+        has_rail = rail_norm in net_norms
+        has_ret = any(_is_gnd_net(n, explicit_ret) for n in fp["nets"])
+        if has_rail and has_ret:
+            pcb_caps_on_rail.append(ref)
+
+    violations: list[dict[str, Any]] = []
+    checked_refs: list[str] = []
+    verified_explicit_refs: set[str] = set()
+    missing_or_wrong: list[dict[str, Any]] = []
+    value_mismatches: list[dict[str, Any]] = []
+    refless_qty_total = 0
+
+    for c in cfg["capacitors"]:
+        refs_for_entry = list(c.get("refs") or [])
+        if not refs_for_entry and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
+            refs_for_entry = [c["label"]]
+        if refs_for_entry:
+            # Enforce exact qty == len(refs) whenever refs are specified
+            if int(c["qty"]) != len(refs_for_entry):
+                missing_or_wrong.append({
+                    "ref": ",".join(refs_for_entry),
+                    "reason": "qty_mismatch_refs",
+                    "declared_qty": int(c["qty"]),
+                    "refs_count": len(refs_for_entry),
+                    "detail": f"Capacitor entry '{c['label']}' declares qty={c['qty']} but specifies {len(refs_for_entry)} ref(s) {refs_for_entry}.",
+                })
+            for ref in refs_for_entry:
+                checked_refs.append(ref)
+                fp = footprints.get(ref)
+                if fp is None:
+                    missing_or_wrong.append({"ref": ref, "reason": "missing_on_pcb", "actual_nets": []})
+                    continue
+                if fp.get("dnp"):
+                    missing_or_wrong.append({
+                        "ref": ref,
+                        "reason": "footprint_dnp",
+                        "actual_nets": fp["nets"],
+                        "detail": f"Capacitor '{ref}' is marked DNP / exclude_from_bom on PCB.",
+                    })
+                    continue
+                if ref in verified_explicit_refs:
+                    missing_or_wrong.append({
+                        "ref": ref,
+                        "reason": "duplicate_ref_counted_twice",
+                        "actual_nets": fp["nets"],
+                    })
+                    continue
+                net_norms = {_norm_net(n) for n in fp["nets"]}
+                has_rail = rail_norm in net_norms
+                has_ret = any(_is_gnd_net(n, explicit_ret) for n in fp["nets"])
+                if not (has_rail and has_ret):
+                    missing_or_wrong.append(
+                        {
+                            "ref": ref,
+                            "reason": "not_connected_between_rail_and_return",
+                            "expected_rail": cfg["rail_net"],
+                            "expected_return": explicit_ret or "local_GND",
+                            "actual_nets": fp["nets"],
+                        }
+                    )
+                    continue
+                verified_explicit_refs.add(ref)
+                # Verify footprint Value against declared c_uf (>25% mismatch -> PDN_CAP_VALUE_MISMATCH)
+                pcb_c_uf = fp.get("c_uf_parsed")
+                if pcb_c_uf is not None and pcb_c_uf > 0.0:
+                    rel_err = abs(float(c["c_uf"]) - float(pcb_c_uf)) / float(pcb_c_uf)
+                    if rel_err > 0.25 + 1e-9:
+                        value_mismatches.append({
+                            "ref": ref,
+                            "spec_c_uf": float(c["c_uf"]),
+                            "pcb_c_uf": round(float(pcb_c_uf), 6),
+                            "pcb_value_str": fp.get("value"),
+                            "rel_error_pct": round(rel_err * 100.0, 2),
+                        })
+        else:
+            refless_qty_total += int(c["qty"])
+
+    # Enforce that ref-less capacitor entries NEVER exceed actual remaining verified caps on that rail
+    remaining_pcb_caps = len(set(pcb_caps_on_rail) - verified_explicit_refs)
+    if refless_qty_total > remaining_pcb_caps:
+        missing_or_wrong.append({
+            "ref": "<refless_entries>",
+            "reason": "refless_qty_exceeds_pcb_caps",
+            "declared_refless_qty": refless_qty_total,
+            "remaining_pcb_caps_on_rail": remaining_pcb_caps,
+            "pcb_caps_on_rail": pcb_caps_on_rail,
+        })
+
+    if missing_or_wrong:
+        bad_refs = [m["ref"] for m in missing_or_wrong]
+        violations.append(
+            {
+                "rule_id": "PDN_CAP_NOT_ON_RAIL",
+                "code": "PDN_CAP_NOT_ON_RAIL",
+                "severity": "error",
+                "rail_net": cfg["rail_net"],
+                "mismatched_capacitors": missing_or_wrong,
+                "detail": (
+                    f"Declared decoupling capacitor(s) {bad_refs} failed PCB verification "
+                    f"(missing, DNP, wrong rail/return net, or qty exceeds real PCB caps on '{cfg['rail_net']}')."
+                ),
+            }
+        )
+    if value_mismatches:
+        vm_refs = [m["ref"] for m in value_mismatches]
+        violations.append(
+            {
+                "rule_id": "PDN_CAP_VALUE_MISMATCH",
+                "code": "PDN_CAP_VALUE_MISMATCH",
+                "severity": "error",
+                "rail_net": cfg["rail_net"],
+                "value_mismatches": value_mismatches,
+                "detail": (
+                    f"Capacitor value mismatch (>25%) between PDN spec and --pcb footprint Value for {vm_refs}."
+                ),
+            }
+        )
+
+    # Auto-detect shared vias on PCB per physical RefDes (expanding multi-ref entries to per-ref branches!)
+    via_to_cap_entries: dict[tuple[str, float, float], list[tuple[int, str, float]]] = {}
+    for cidx, c in enumerate(cfg["capacitors"]):
+        refs_for_entry = list(c.get("refs") or [])
+        if not refs_for_entry and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
+            refs_for_entry = [c["label"]]
+        for ref in refs_for_entry:
+            fp = footprints.get(ref)
+            if not fp or fp.get("dnp"):
+                continue
+            for pad in fp["pads"]:
+                pnet = pad["net"]
+                if not pnet:
+                    continue
+                is_rail_pad = _norm_net(pnet) == rail_norm
+                is_ret_pad = _is_gnd_net(pnet, explicit_ret)
+                if not (is_rail_pad or is_ret_pad):
+                    continue
+                best_v = None
+                best_d = 2.5  # max 2.5 mm local decoupling via capture radius
+                for v in vias:
+                    if _norm_net(v["net"]) != _norm_net(pnet):
+                        continue
+                    d = math.hypot(v["x"] - pad["x"], v["y"] - pad["y"])
+                    if d <= best_d:
+                        best_d = d
+                        best_v = v
+                if best_v is not None:
+                    vkey = (_norm_net(best_v["net"]), round(best_v["x"], 3), round(best_v["y"], 3))
+                    via_to_cap_entries.setdefault(vkey, []).append((cidx, ref, best_v["drill_mm"]))
+
+    auto_shared_groups: dict[str, dict[str, Any]] = {}
+    ref_shared_vias: dict[str, list[tuple[str, float]]] = {}
+    for (vnet, vx, vy), members in sorted(via_to_cap_entries.items()):
+        unique_refs = sorted({m[1] for m in members})
+        if len(unique_refs) >= 2:
+            drill = max(0.15, min(m[2] for m in members))
+            # Standard via barrel partial self-inductance (nH) for effective half-board via length
+            h_eff = max(0.2, board_t_mm * 0.5)
+            l_via_nh = round(0.2 * h_eff * (math.log(max(4.0 * h_eff / drill, 1.5)) + 1.0), 4)
+            gid = f"pcb_via_{vnet}_{vx:.2f}_{vy:.2f}".replace(".", "p").replace("-", "m")
+            auto_shared_groups[gid] = {
+                "via_xy_mm": [vx, vy],
+                "net": vnet,
+                "refs": unique_refs,
+                "l_nh": l_via_nh,
+                "source": "pcb_shared_via_detected",
+            }
+            for r in unique_refs:
+                ref_shared_vias.setdefault(r, []).append((gid, l_via_nh))
+
+    # Split multi-ref entries into per-ref entries whenever any ref belongs to a shared via group
+    all_grouped_refs = set(ref_shared_vias.keys())
+    for gdef in (cfg.get("shared_via_groups_cfg") or {}).values():
+        all_grouped_refs.update(gdef.get("refs") or [])
+    if all_grouped_refs:
+        expanded_caps: list[dict[str, Any]] = []
+        for c in cfg["capacitors"]:
+            crefs = list(c.get("refs") or [])
+            if len(crefs) > 1 and (set(crefs) & all_grouped_refs):
+                for r in crefs:
+                    item = dict(c)
+                    item["label"] = re.sub(r"[^A-Za-z0-9_]", "_", r)[:24]
+                    item["refs"] = [r]
+                    item["qty"] = 1
+                    expanded_caps.append(item)
+            else:
+                expanded_caps.append(c)
+        cfg["capacitors"] = expanded_caps
+
+    for c in cfg["capacitors"]:
+        crefs = list(c.get("refs") or [])
+        if not crefs and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
+            crefs = [c["label"]]
+        for r in crefs:
+            if r in ref_shared_vias:
+                gids = [g for g, _ in ref_shared_vias[r]]
+                l_sum = sum(lv for _, lv in ref_shared_vias[r])
+                if not c.get("shared_via_group"):
+                    c["shared_via_group"] = "__".join(sorted(gids))
+                if c.get("shared_via_l_nh") is None:
+                    c["shared_via_l_nh"] = round(l_sum, 4)
+
+    # Apply any ref-based shared_via_groups_cfg mappings
+    for gname, gdef in (cfg.get("shared_via_groups_cfg") or {}).items():
+        grefs = set(gdef.get("refs") or [])
+        if not grefs:
+            continue
+        for c in cfg["capacitors"]:
+            if grefs & set(c.get("refs") or []):
+                c["shared_via_group"] = gname
+                if c.get("shared_via_l_nh") is None:
+                    c["shared_via_l_nh"] = gdef["l_nh"]
+
+    pcb_audit = {
+        "pcb_verified": True,
+        "rail_net": cfg["rail_net"],
+        "pcb_caps_on_rail_count": len(pcb_caps_on_rail),
+        "pcb_caps_on_rail": pcb_caps_on_rail,
+        "checked_refs": checked_refs,
+        "auto_shared_via_groups": auto_shared_groups,
+    }
+    return violations, pcb_audit, None
+
+
+def _cap_bank_netlist_lines(
+    caps: list[dict[str, Any]],
+    plane: dict[str, float] | None = None,
+    shared_via_groups_cfg: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Emit parallel RLC branches, placing shared via inductance in series with shared groups (no 1/N double-counting)."""
     lines: list[str] = []
+    sh_cfg = shared_via_groups_cfg or {}
+
+    # Also apply explicit shared_via_groups_cfg ref memberships even without --pcb
+    for gname, gdef in sh_cfg.items():
+        grefs = set(gdef.get("refs") or [])
+        if grefs:
+            for c in caps:
+                if grefs & set(c.get("refs") or []):
+                    c["shared_via_group"] = gname
+                    if c.get("shared_via_l_nh") is None:
+                        c["shared_via_l_nh"] = gdef["l_nh"]
+
+    grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    ungrouped: list[tuple[int, dict[str, Any]]] = []
     for idx, c in enumerate(caps, 1):
+        grp = c.get("shared_via_group")
+        if grp:
+            grouped.setdefault(str(grp), []).append((idx, c))
+        else:
+            ungrouped.append((idx, c))
+
+    for idx, c in ungrouped:
         n = c["qty"]
         c_eq_f = (c["c_eff_uf"] * 1e-6) * n
         esr_eq = c["esr_ohm"] / n
@@ -425,11 +1052,54 @@ def _cap_bank_netlist_lines(caps: list[dict[str, Any]], plane: dict[str, float] 
         lines.append(f"Lcap{idx} rail {n_l} {esl_eq_h:.9e}")
         lines.append(f"Rcap{idx} {n_l} {n_r} {esr_eq:.9e}")
         lines.append(f"Ccap{idx} {n_r} 0 {c_eq_f:.9e}")
+
+    shared_summary: list[dict[str, Any]] = []
+    for g_idx, (grp_name, members) in enumerate(sorted(grouped.items()), 1):
+        # Determine shared via inductance in series with all branches in this group (NOT divided by N!)
+        l_vals: list[float] = []
+        if grp_name in sh_cfg and sh_cfg[grp_name].get("l_nh") is not None:
+            l_vals.append(float(sh_cfg[grp_name]["l_nh"]))
+        for _, c in members:
+            if c.get("shared_via_l_nh") is not None:
+                l_vals.append(float(c["shared_via_l_nh"]))
+            elif c.get("l_mount_nh", 0.0) > 0.0:
+                l_vals.append(float(c["l_mount_nh"]))
+        l_shared_nh = max(l_vals) if l_vals else 0.6
+        sh_node = f"shv_{g_idx}"
+        lines.append(f"Lshv_{g_idx} rail {sh_node} {max(l_shared_nh, 1e-3) * 1e-9:.9e}")
+        member_labels: list[str] = []
+        total_n = 0
+        for idx, c in members:
+            n = c["qty"]
+            total_n += n
+            member_labels.append(c["label"])
+            c_eq_f = (c["c_eff_uf"] * 1e-6) * n
+            esr_eq = c["esr_ohm"] / n
+            # Preserve each branch's own non-shared mounting inductance (trace+pad+unshared via) plus package ESL:
+            # l_own_branch = esl_pkg_nh + max(0, l_mount_nh - l_shared_nh), so sharing a via ALWAYS increases Z!
+            l_pkg = float(c.get("esl_pkg_nh", c["esl_nh"]))
+            l_mnt = float(c.get("l_mount_nh", 0.0))
+            branch_esl_nh = max(l_pkg + max(0.0, l_mnt - l_shared_nh), 1e-3)
+            esl_eq_h = (branch_esl_nh * 1e-9) / n
+            n_r = f"c{idx}_r"
+            n_l = f"c{idx}_l"
+            lines.append(f"Lcap{idx} {sh_node} {n_l} {esl_eq_h:.9e}")
+            lines.append(f"Rcap{idx} {n_l} {n_r} {esr_eq:.9e}")
+            lines.append(f"Ccap{idx} {n_r} 0 {c_eq_f:.9e}")
+        shared_summary.append(
+            {
+                "group": grp_name,
+                "shared_via_l_nh": round(l_shared_nh, 4),
+                "total_caps_sharing_via": total_n,
+                "members": member_labels,
+            }
+        )
+
     if plane is not None:
         lines.append(f"Lplane rail pl_l {plane['l_nh'] * 1e-9:.9e}")
         lines.append(f"Rplane pl_l pl_r {plane['esr_ohm']:.9e}")
         lines.append(f"Cplane pl_r 0 {plane['c_f']:.9e}")
-    return lines
+    return lines, shared_summary
 
 
 def _z_limit_at_freq(f_hz: float, bands: list[dict[str, float]]) -> float | None:
@@ -556,7 +1226,13 @@ def run_pdn_gate(
     ngspice_bin: str | None = None,
     plot_path: Path | None = None,
     timeout_s: int = 120,
+    pcb_path: Path | None = None,
+    strict: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    pcb_sha256: str | None = None
+    if pcb_path is not None and pcb_path.is_file():
+        pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+
     # Validate spec BEFORE tool check so invalid inputs always return EXIT_INCOMPLETE (4)
     cfg, err = validate_spec(spec)
     if err or cfg is None:
@@ -565,18 +1241,49 @@ def run_pdn_gate(
             "exit_code": EXIT_INCOMPLETE,
             "error": err,
         }
+        if pcb_sha256 is not None:
+            rep["pcb_sha256"] = pcb_sha256
         if err and "EXAMPLE_SPEC_UNMODIFIED" in err:
             rep["reason"] = "EXAMPLE_SPEC_UNMODIFIED"
             rep["code"] = "EXAMPLE_SPEC_UNMODIFIED"
         return EXIT_INCOMPLETE, rep
 
+    pcb_cap_violations: list[dict[str, Any]] = []
+    pcb_audit: dict[str, Any] | None = None
+    if pcb_path is not None:
+        pcb_cap_violations, pcb_audit, pcb_err = _verify_pcb_caps_and_shared_vias(cfg, pcb_path)
+        if pcb_err:
+            rep_err: dict[str, Any] = {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": pcb_err,
+            }
+            if pcb_sha256 is not None:
+                rep_err["pcb_sha256"] = pcb_sha256
+            return EXIT_INCOMPLETE, rep_err
+        if pcb_cap_violations:
+            return EXIT_VIOLATION, {
+                "schema_version": "1.3",
+                "tool": "pdn_sim_gate.py",
+                "rail_name": cfg["rail_name"],
+                "status": "DESIGN_VIOLATION",
+                "exit_code": EXIT_VIOLATION,
+                "pcb_sha256": pcb_sha256,
+                "pcb_audit": pcb_audit,
+                "warnings": [],
+                "findings": pcb_cap_violations,
+            }
+
     ng = find_ngspice(ngspice_bin)
     if not ng:
-        return EXIT_TOOL_MISSING, {
+        rep_tm: dict[str, Any] = {
             "status": "TOOL_MISSING",
             "exit_code": EXIT_TOOL_MISSING,
             "error": "ngspice executable not found on PATH.",
         }
+        if pcb_sha256 is not None:
+            rep_tm["pcb_sha256"] = pcb_sha256
+        return EXIT_TOOL_MISSING, rep_tm
 
     with tempfile.TemporaryDirectory(prefix="pdn_sim_gate_") as td:
         tdir = Path(td)
@@ -586,11 +1293,16 @@ def run_pdn_gate(
         # 1. Initial AC Impedance Sweep (0V DC source + 1A AC current probe on rail)
         r_src = cfg["source"]["r_ohm"]
         l_src_h = cfg["source"]["l_nh"] * 1e-9
+        cap_lines, shared_via_summary = _cap_bank_netlist_lines(
+            cfg["capacitors"],
+            plane=cfg["plane"],
+            shared_via_groups_cfg=cfg.get("shared_via_groups_cfg"),
+        )
         base_circuit = [
             "Vsrc src_in 0 DC 0",
             f"Rsrc src_in src_mid {r_src:.9e}",
             f"Lsrc src_mid rail {max(l_src_h, 1e-12):.9e}",
-            *_cap_bank_netlist_lines(cfg["capacitors"], plane=cfg["plane"]),
+            *cap_lines,
             "Iprobe 0 rail AC 1",
         ]
         ac_lines = [
@@ -683,7 +1395,7 @@ def run_pdn_gate(
             f"Vsrc src_in 0 DC {cfg['v_nom_v']:.9e}",
             f"Rsrc src_in src_mid {r_src:.9e}",
             f"Lsrc src_mid rail {max(l_src_h, 1e-12):.9e}",
-            *_cap_bank_netlist_lines(cfg["capacitors"], plane=cfg["plane"]),
+            *cap_lines,
             (
                 f"Iload rail 0 PULSE({ls['i_low_a']:.9e} {ls['i_high_a']:.9e} "
                 f"{t_dly_s:.9e} {t_r_s:.9e} {t_f_s:.9e} {t_pw_s:.9e} {t_per_s:.9e})"
@@ -776,6 +1488,24 @@ def run_pdn_gate(
 
         findings: list[dict[str, Any]] = []
         warnings: list[dict[str, Any]] = []
+        if cfg["source"].get("idealized"):
+            vrm_id_entry = {
+                "code": "PDN_VRM_IDEALIZED",
+                "rule_id": "PDN_VRM_IDEALIZED",
+                "severity": "error" if (strict or pcb_path is not None) else "warning",
+                "r_ohm": round(r_src, 6),
+                "l_nh": round(cfg["source"]["l_nh"], 3),
+                "min_r_ohm": 1e-3,
+                "min_l_nh": 5.0,
+                "detail": (
+                    f"VRM source (r_ohm={r_src:.6g} Ohm, l_nh={cfg['source']['l_nh']:.3g} nH) is below "
+                    "physical floor (r>=1 mOhm, L>=5 nH) without source.evidence."
+                ),
+            }
+            if strict or pcb_path is not None:
+                findings.append(vrm_id_entry)
+            else:
+                warnings.append(vrm_id_entry)
         if cfg["vrm_defaults_used"]:
             warnings.append(
                 {
@@ -809,6 +1539,56 @@ def run_pdn_gate(
                     ),
                 }
             )
+
+        # Distinguish VRM-loop-dominated low-frequency peak vs bulk/ceramic anti-resonance vs high-freq ESL
+        c_total_f = sum((c["c_eff_uf"] * 1e-6) * c["qty"] for c in cfg["capacitors"])
+        f_vrm_bulk_hz = (
+            1.0 / (2.0 * math.pi * math.sqrt(max(l_src_h, 1e-12) * max(c_total_f, 1e-12)))
+            if c_total_f > 0.0 and l_src_h > 0.0
+            else 0.0
+        )
+        omega_pk = 2.0 * math.pi * max(f_at_z_max, 1e-6)
+        z_vrm_at_pk = math.hypot(r_src, omega_pk * l_src_h)
+        y_caps_at_pk = 0.0j
+        for c in cfg["capacitors"]:
+            n = c["qty"]
+            c_eq = (c["c_eff_uf"] * 1e-6) * n
+            r_eq = c["esr_ohm"] / n
+            l_eq = (c["esl_nh"] * 1e-9) / n
+            z_br = complex(r_eq, omega_pk * l_eq - 1.0 / max(omega_pk * c_eq, 1e-18))
+            y_caps_at_pk += 1.0 / z_br
+        z_caps_at_pk = (1.0 / abs(y_caps_at_pk)) if abs(y_caps_at_pk) > 1e-18 else float("inf")
+        vrm_dominated = (
+            at_lo_edge
+            or (
+                f_vrm_bulk_hz > 0.0
+                and f_at_z_max <= max(3.0 * f_vrm_bulk_hz, 2.0 * cfg["f_min_hz"])
+                and z_vrm_at_pk <= 1.5 * z_caps_at_pk
+            )
+        )
+        if vrm_dominated:
+            z_max_contributor = "vrm_output_loop"
+            vrm_diag = {
+                "code": "Z_MAX_VRM_DOMINATED",
+                "rule_id": "Z_MAX_VRM_DOMINATED",
+                "severity": "warning",
+                "f_at_z_max_hz": round(f_at_z_max, 2),
+                "z_max_ohm": round(z_max, 6),
+                "z_vrm_at_peak_ohm": round(z_vrm_at_pk, 6),
+                "z_caps_at_peak_ohm": round(z_caps_at_pk, 6) if math.isfinite(z_caps_at_pk) else None,
+                "f_vrm_bulk_hz": round(f_vrm_bulk_hz, 2),
+                "dominant_contributor": "vrm_output_loop",
+                "detail": (
+                    f"Peak |Z_PDN|={z_max:.5f} Ω at {f_at_z_max:.1f} Hz is dominated by the VRM output loop "
+                    f"(|Z_VRM|={z_vrm_at_pk:.5f} Ω, f_vrm_bulk≈{f_vrm_bulk_hz:.1f} Hz) rather than capacitor anti-resonance."
+                ),
+            }
+            warnings.append(vrm_diag)
+            findings.append(vrm_diag)
+        elif at_hi_edge:
+            z_max_contributor = "high_freq_mounting_esl"
+        else:
+            z_max_contributor = "cap_antiresonance"
         if worst_exceed is not None:
             findings.append(
                 {
@@ -863,13 +1643,14 @@ def run_pdn_gate(
             ok_p, p_err = _maybe_plot(plot_path, cfg, ac_pts, peaks, tr_pts, tr_summary)
             plot_info = {"path": str(plot_path), "generated": ok_p, "error": p_err}
 
-        exit_code = EXIT_VIOLATION if findings else EXIT_PASS
-        report = {
-            "schema_version": "1.2",
+        error_findings = [f for f in findings if f.get("severity", "error") == "error"]
+        exit_code = EXIT_VIOLATION if error_findings else EXIT_PASS
+        report: dict[str, Any] = {
+            "schema_version": "1.3",
             "tool": "pdn_sim_gate.py",
             "solver": ng,
             "rail_name": cfg["rail_name"],
-            "status": "DESIGN_VIOLATION" if findings else "PASS",
+            "status": "DESIGN_VIOLATION" if error_findings else "PASS",
             "exit_code": exit_code,
             "vrm": {
                 "r_ohm": round(r_src, 6),
@@ -885,6 +1666,8 @@ def run_pdn_gate(
                 "f_max_hz": cfg["f_max_hz"],
                 "z_max_ohm": round(z_max, 6),
                 "f_at_z_max_hz": round(f_at_z_max, 2),
+                "f_vrm_bulk_hz": round(f_vrm_bulk_hz, 2),
+                "z_max_dominant_contributor": z_max_contributor,
                 "worst_z_to_target_ratio": round(worst_ratio, 3),
                 "antiresonance_peaks": peaks[:8],
                 "violation_point_count": len(ac_violations),
@@ -896,14 +1679,20 @@ def run_pdn_gate(
                     "qty": c["qty"],
                     "c_eff_total_uf": round(c["c_eff_uf"] * c["qty"], 4),
                     "esr_eq_ohm": round(c["esr_ohm"] / c["qty"], 6),
-                    "esl_eq_nh": round(c["esl_nh"] / c["qty"], 4),
+                    "esl_eq_nh": round((c.get("esl_pkg_nh", c["esl_nh"]) if c.get("shared_via_group") else c["esl_nh"]) / c["qty"], 4),
+                    "shared_via_group": c.get("shared_via_group"),
                 }
                 for c in cfg["capacitors"]
             ],
+            "shared_via_groups": shared_via_summary,
+            "shared_via_parasitic_mode": "series_shared_inductance" if shared_via_summary else "independent_vias",
+            "pcb_audit": pcb_audit,
             "warnings": warnings,
             "findings": findings,
             "plot": plot_info if plot_path is not None else None,
         }
+        if pcb_sha256 is not None:
+            report["pcb_sha256"] = pcb_sha256
         return exit_code, report
 
 
@@ -1053,8 +1842,10 @@ def run_self_test(ngspice_bin: str | None = None, out: Path | None = None) -> in
 
 def main() -> int:
     try:
-        ap = argparse.ArgumentParser(description="ngspice PDN AC impedance & load-step transient gate (v6.1).")
+        ap = argparse.ArgumentParser(description="ngspice PDN AC impedance & load-step transient gate (v7.0).")
         ap.add_argument("--spec", type=Path, help="Path to pdn_spec.json")
+        ap.add_argument("--pcb", type=Path, default=None, help="Optional .kicad_pcb to verify decoupling caps on target rail and detect shared vias")
+        ap.add_argument("--strict", action="store_true", help="Enforce strict VRM physical floor (PDN_VRM_IDEALIZED -> exit 3)")
         ap.add_argument("--plot", type=Path, default=None, help="Optional PNG output path for AC + transient plot")
         ap.add_argument("--ngspice", default=None, help="Explicit ngspice binary path")
         ap.add_argument("--timeout", type=int, default=120, help="Per-run ngspice timeout in seconds")
@@ -1082,8 +1873,10 @@ def main() -> int:
             _emit_report({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}, EXIT_INCOMPLETE, args.out)
             return EXIT_INCOMPLETE
 
-        rc, report = run_pdn_gate(spec, ngspice_bin=args.ngspice, plot_path=args.plot, timeout_s=args.timeout)
+        rc, report = run_pdn_gate(spec, ngspice_bin=args.ngspice, plot_path=args.plot, timeout_s=args.timeout, pcb_path=args.pcb, strict=args.strict)
         report["spec_sha256"] = spec_sha256
+        if args.pcb is not None and args.pcb.is_file() and "pcb_sha256" not in report:
+            report["pcb_sha256"] = hashlib.sha256(args.pcb.read_bytes()).hexdigest()
         _emit_report(report, rc, args.out)
         return rc
     except Exception as exc:

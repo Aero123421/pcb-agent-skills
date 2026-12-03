@@ -219,10 +219,11 @@ _DIFF_SUFFIX_PAIRS = (
     ("+", "-"),
     ("_TXP", "_TXN"),
     ("_RXP", "_RXN"),
-    ("_H", "_L"),
     ("_HI", "_LO"),
 )
 _RS485_AB_PREFIX_RE = re.compile(r"(^|[/_-])(rs485|rs-485|485|modbus|dmx|profibus)([/_-]|$|\d)", re.IGNORECASE)
+_CAN_HL_PREFIX_RE = re.compile(r"(^|[/_-])can(?:fd|_fd|-fd)?\d*$", re.IGNORECASE)
+_CAN_COMPACT_RE = re.compile(r"^(.*(?:^|[/_-])can(?:fd|_fd|-fd)?\d*)([HL])$", re.IGNORECASE)
 
 
 def is_gnd_net(name: str) -> bool:
@@ -237,6 +238,15 @@ def _match_diff_suffix(name: str) -> tuple[str, str, str] | None:
             return ("p", name[: len(name) - len(sp)], sn)
         if len(name) > len(sn) and up.endswith(sn):
             return ("n", name[: len(name) - len(sn)], sp)
+    # Restrict _H/_L strictly to CAN bus nets (e.g. CAN_H/CAN_L, CAN1_H/CAN1_L, CANH/CANL — NEVER gate drives A1_H/A1_L!)
+    if len(name) > 2 and (up.endswith("_H") or up.endswith("_L")):
+        prefix = name[:-2]
+        if _CAN_HL_PREFIX_RE.search(prefix):
+            return ("p", prefix, "_L") if up.endswith("_H") else ("n", prefix, "_H")
+    m_can = _CAN_COMPACT_RE.match(name)
+    if m_can:
+        prefix, side_ch = m_can.group(1), m_can.group(2).upper()
+        return ("p", prefix, "L") if side_ch == "H" else ("n", prefix, "H")
     # Only treat _A/_B as differential for explicit RS-485 / industrial serial bus prefixes (never ENC_A/ENC_B!)
     if len(name) > 2 and (up.endswith("_A") or up.endswith("_B")):
         prefix = name[:-2]
@@ -280,6 +290,39 @@ def infer_isolation_domain(net_name: str) -> str:
     return "default"
 
 
+_IC_ISOLATOR_RE = re.compile(r"(?:^|[^a-z0-9])(isolator|optocoupler|opto|digital_iso|galvanic|adum\d|isow?\d|si86\d|pc817)", re.IGNORECASE)
+_IC_OPAMP_RE = re.compile(r"(?:^|[^a-z0-9])(opamp|op-amp|op_amp|inamp|instrumentation|tia|amplifier|preamp|opa\d|ina\d|mcp6\d|ad8\d|tlv(?:0|2|3|9)\d|lm358|lm324|ne553|tl07|tl08)", re.IGNORECASE)
+_IC_ADC_RE = re.compile(r"(?:^|[^a-z0-9])(adc|pcm18\d|ads1\d|ads8\d|ad7\d\d)", re.IGNORECASE)
+_IC_DAC_RE = re.compile(r"(?:^|[^a-z0-9])(dac|pcm5\d|mcp4\d\d)", re.IGNORECASE)
+_IC_VREF_RE = re.compile(r"(?:^|[^a-z0-9])(vref|voltage_ref|ref[235]\d|adr4\d|lm404\d)", re.IGNORECASE)
+_IC_DRIVER_RE = re.compile(r"(?:^|[^a-z0-9])(drv8\d|gate_drv|gatedrv|half_bridge|hbridge|ucc27|ir21\d)", re.IGNORECASE)
+_IC_REG_RE = re.compile(r"(?:^|[^a-z0-9])(ldo|buck|boost|dcdc|dc-dc|regulator|vreg|pmic|lt30\d|tps7\w*|tps5\w*|tps6\w*|tlv7\w*|ap21\d|lm5\d|lm25\d|lmr\d|lm1117|ams1117|tcpp\d)", re.IGNORECASE)
+_IC_MCU_RE = re.compile(r"(?:^|[^a-z0-9])(mcu|microcontroller|stm32\w*|espressif|xtensa|nrf5\w*|atmega\w*|attiny\w*|samd\w*|msp430\w*|ch32\w*|gd32\w*|pic\d+\w*|lpc\d+\w*)", re.IGNORECASE)
+_TVS_KW_RE = re.compile(r"(?:^|[^a-z0-9])(tvs|esd|varistor|mov|smbj|smaj|smcj|pesd|usblc|prtr|tpd\d)", re.IGNORECASE)
+_SHUNT_KW_RE = re.compile(r"(?:^|[^a-z0-9])(shunt|current_sense|kelvin|cs_res)", re.IGNORECASE)
+_ANALOG_DIFF_RE = re.compile(r"(?:^|[/_-])(mic|aud|audio|amp|preamp|fb|aaf|adc|dac|sense|shunt|ain|kelvin|isns|vsns|vref|inamp)(?:[/_-]|$|\d)", re.IGNORECASE)
+
+
+def infer_diff_preset(prefix: str, net_p: str, net_n: str) -> str:
+    """Infer generic differential pair preset from net naming."""
+    blob = f"{prefix} {net_p} {net_n}".lower()
+    if any(k in blob for k in ("usb2_hs", "usb_hs", "ulpi", "hs_d")):
+        return "usb2_hs"
+    if "usb" in blob:
+        return "usb2_fs"
+    if "can" in blob:
+        return "can_fd"
+    if any(k in blob for k in ("rs485", "rs-485", "485", "modbus", "profibus")):
+        return "rs485"
+    if any(k in blob for k in ("eth", "rgmii", "rmii", "mdi")):
+        return "ethernet_100"
+    if "pcie" in blob:
+        return "pcie_gen1"
+    if _ANALOG_DIFF_RE.search(prefix) or _ANALOG_DIFF_RE.search(net_p) or _ANALOG_DIFF_RE.search(net_n):
+        return "analog_balanced"
+    return "default_hs"
+
+
 def infer_component_category(
     ref: str,
     value: str,
@@ -287,59 +330,85 @@ def infer_component_category(
     lib_id: str,
     lock_entry: dict[str, Any] | None = None,
 ) -> str:
-    """Classify a component generically from lock metadata, ref prefix, value, footprint, lib_id."""
+    """Classify a component generically from lock metadata, authoritative RefDes prefix, value, and stripped names."""
     if lock_entry and lock_entry.get("category"):
         return str(lock_entry["category"]).strip().lower()
 
     ref_up = re.sub(r"\d+$", "", ref.strip().upper())
-    blob = f"{value} {footprint} {lib_id}".lower()
+    # Strip KiCad library nickname prefixes so custom library names (e.g. `CustomPwr:...`,
+    # `Connector_Generic_MountingPin:...`) NEVER contaminate component classification!
+    fp_name = footprint.split(":", 1)[-1] if ":" in footprint else footprint
+    lib_name = lib_id.split(":", 1)[-1] if ":" in lib_id else lib_id
+    blob = f"{value} {fp_name} {lib_name}".lower()
 
-    if any(k in blob for k in ("isolator", "optocoupler", "opto", "digital_iso", "galvanic")):
-        return "isolator"
-    if any(k in blob for k in ("tvs", "esd", "varistor", "mov")):
-        return "tvs"
-    if any(k in blob for k in ("shunt", "current_sense", "kelvin")) or (
-        ref_up in ("R", "RS", "SH") and parse_resistance_ohm(value) is not None and (parse_resistance_ohm(value) or 1.0) <= 0.2
-    ):
-        return "shunt"
-    if any(k in blob for k in ("opamp", "op-amp", "op_amp", "inamp", "instrumentation", "tia", "amplifier")):
-        return "opamp"
-    if any(k in blob for k in ("adc", "vref", "voltage_ref")):
-        return "adc" if "adc" in blob else "vref"
-    if any(k in blob for k in ("ldo", "buck", "boost", "dcdc", "regulator", "vreg", "pmic")):
-        return "regulator"
-    if any(k in blob for k in ("mosfet", "nfet", "pfet", "fet", "pmos", "nmos")):
-        return "mosfet"
-    if "mounting" in blob or ref_up in ("H", "MH", "MTG"):
+    # 1. Authoritative RefDes prefixes FIRST (passives, connectors, mounting holes, discretes)
+    if ref_up == "C":
+        return "capacitor"
+    if ref_up in ("L", "FB"):
+        return "inductor"
+    if ref_up in ("F", "PTC"):
+        return "fuse"
+    if ref_up in ("J", "P", "CN", "CON"):
+        return "connector"
+    if ref_up in ("H", "MH", "MTG"):
         return "mounting_hole"
-    if "testpoint" in blob or ref_up in ("TP",):
+    if ref_up == "TP":
         return "testpoint"
+    if ref_up in ("Q", "M"):
+        return "mosfet"
+    if ref_up in ("D", "CR", "TVS"):
+        if ref_up == "TVS" or _TVS_KW_RE.search(blob):
+            return "tvs"
+        return "diode"
+    if ref_up in ("RS", "SH"):
+        return "shunt"
+    if ref_up == "R":
+        r_ohm = parse_resistance_ohm(value)
+        if _SHUNT_KW_RE.search(blob) or (r_ohm is not None and 0.0 < r_ohm <= 0.5):
+            return "shunt"
+        return "resistor"
+    if ref_up == "RN":
+        return "resistor"
+    if ref_up in ("X", "Y"):
+        return "crystal"
+    if ref_up in ("SW", "S"):
+        return "switch"
+    if ref_up == "T":
+        return "transformer"
+    if ref_up == "K":
+        return "relay"
 
-    prefix_map = {
-        "C": "capacitor",
-        "R": "resistor",
-        "RN": "resistor",
-        "L": "inductor",
-        "FB": "inductor",
-        "Q": "mosfet",
-        "M": "mosfet",
-        "D": "diode",
-        "CR": "diode",
-        "F": "fuse",
-        "PTC": "fuse",
-        "J": "connector",
-        "P": "connector",
-        "CN": "connector",
-        "X": "crystal",
-        "Y": "crystal",
-        "U": "ic",
-        "IC": "ic",
-        "SW": "switch",
-        "S": "switch",
-        "T": "transformer",
-        "K": "relay",
-    }
-    return prefix_map.get(ref_up, "other")
+    # 2. IC family & keyword matching strictly restricted to IC prefixes (U/IC/VR) or unknown ref prefix
+    if ref_up in ("U", "IC", "VR", ""):
+        if _IC_ISOLATOR_RE.search(blob):
+            return "isolator"
+        if _IC_OPAMP_RE.search(blob):
+            return "opamp"
+        if _IC_ADC_RE.search(blob):
+            return "adc"
+        if _IC_DAC_RE.search(blob):
+            return "dac"
+        if _IC_VREF_RE.search(blob):
+            return "vref"
+        if _IC_DRIVER_RE.search(blob):
+            return "driver"
+        if _IC_REG_RE.search(blob) or ref_up == "VR":
+            return "regulator"
+        if _IC_MCU_RE.search(blob):
+            return "mcu"
+        if _TVS_KW_RE.search(blob):
+            return "tvs"
+        if ref_up in ("U", "IC"):
+            return "ic"
+
+    # 3. Fallback keyword matching only for unrecognized RefDes prefixes
+    if "mounting" in blob:
+        return "mounting_hole"
+    if "testpoint" in blob:
+        return "testpoint"
+    if any(k in blob for k in ("mosfet", "nfet", "pfet", "pmos", "nmos")):
+        return "mosfet"
+    return "other"
 
 
 def _rotate_pt(x: float, y: float, deg: float) -> tuple[float, float]:
@@ -464,7 +533,9 @@ def _discover_schematic_tree(project_dir: Path, pro_path: Path | None, pcb_path:
             if not sheetfile:
                 continue
             sub = (sf.parent / sheetfile).resolve()
-            if sub.is_file() and sub.is_relative_to(pdir) and sub not in seen:
+            if not sub.is_relative_to(pdir):
+                raise ValueError(f"Schematic sub-sheet '{sheetfile}' resolves outside project directory: {sub}")
+            if sub.is_file() and sub not in seen:
                 queue.append(sub)
     return discovered
 
@@ -858,9 +929,9 @@ def _derive_views(
     comp_by_ref = {c["ref"]: c for c in components if c.get("ref")}
     net_by_name = {n["name"]: n for n in nets if n.get("name")}
 
-    power_cats = {"mosfet", "shunt", "inductor", "connector", "fuse", "regulator", "diode"}
+    power_cats = {"mosfet", "shunt", "inductor", "connector", "fuse", "regulator", "diode", "driver"}
     series_cats = {"mosfet", "shunt", "inductor", "fuse"}
-    analog_cats = {"opamp", "adc", "vref"}
+    analog_cats = {"opamp", "adc", "dac", "vref"}
 
     # 1. power_path_nets: non-GND nets connecting >= 2 power component terminals
     power_path_nets: list[str] = []
@@ -948,6 +1019,7 @@ def _derive_views(
                         "prefix": prefix.rstrip("_-"),
                         "net_p": nname,
                         "net_n": mate,
+                        "preset": infer_diff_preset(prefix.rstrip("_-"), nname, mate),
                         "order": chain_nodes,
                     }
                 )
@@ -1037,6 +1109,7 @@ def _derive_views(
                     "ref": comp["ref"],
                     "category": comp["category"],
                     "domains": domains,
+                    "galvanic": bool(len(domains) >= 2 or comp["category"] == "isolator"),
                     "reasons": reasons,
                 }
             )
@@ -1128,8 +1201,8 @@ def _compute_input_hashes(inputs: dict[str, Any]) -> dict[str, str | None]:
 
 
 def _compute_ir_digest(ir_dict: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 over IR contents excluding `hashes.ir` and private `_` keys."""
-    body = {k: v for k, v in ir_dict.items() if not str(k).startswith("_")}
+    """Compute canonical SHA-256 over IR contents excluding `project_dir`, `hashes.ir`, and private `_` keys."""
+    body = {k: v for k, v in ir_dict.items() if not str(k).startswith("_") and k != "project_dir"}
     hashes_copy = dict(body.get("hashes") or {})
     hashes_copy["ir"] = None
     body["hashes"] = hashes_copy
@@ -1538,6 +1611,18 @@ def self_test() -> dict[str, Any]:
     assert infer_isolation_domain("SPI1_MISO") == "default"
     assert infer_isolation_domain("GND_ISO") == "iso"
     assert infer_net_role("ENC_A") == "signal" and infer_net_role("ENC_B") == "signal"
+    # RefDes precedence & stripped library nickname assertions
+    assert infer_component_category("C1", "22uF", "CustomPwr:CP_Radial", "CustomPwr:C_Pol") == "capacitor"
+    assert infer_component_category("H1", "M3 NPTH", "CustomPwr:MountingHole_3.2mm", "CustomPwr:MH") == "mounting_hole"
+    assert infer_component_category("J3", "CAN_CONN", "Connector_Generic_MountingPin:Conn_01x03_MountingPin", "Connector_Generic_MountingPin:Conn_01x03_MountingPin") == "connector"
+    assert infer_component_category("U1", "OPA2365A", "Package_SO:SOIC-8", "CustomAnalog:OPA2365A") == "opamp"
+    assert infer_component_category("U3", "PCM1821", "Package_SO:TSSOP-20", "CustomAnalog:PCM1821") == "adc"
+    assert infer_component_category("U5", "LT3042", "Package_DFN:DFN-10", "CustomAnalog:LT3042") == "regulator"
+    assert infer_component_category("U5", "STM32G071", "CustomPwr:LQFP-32", "CustomPwr:STM32G071") == "mcu"
+    assert _match_diff_suffix("A1_H") is None and _match_diff_suffix("A1_L") is None
+    assert _match_diff_suffix("CAN_H") == ("p", "CAN", "_L")
+    assert _match_diff_suffix("CANH") == ("p", "CAN", "L")
+    assert infer_diff_preset("MIC_L", "MIC_L_P", "MIC_L_N") == "analog_balanced"
 
     with tempfile.TemporaryDirectory(prefix="pcbkit_ir_test_") as td:
         proj = Path(td)
@@ -1616,6 +1701,18 @@ def self_test() -> dict[str, Any]:
         ir2 = build_design_ir(proj)
         assert ir2["_cache_hit"] is True
         assert ir2["hashes"]["ir"] == ir1["hashes"]["ir"]
+
+        # Relocation invariance check (Fable P0-5 / Carbon P0-2): copy workspace to another path -> identical hashes.ir!
+        proj_copy = proj.parent / (proj.name + "_relocated")
+        proj_copy.mkdir()
+        try:
+            for fname in ("board.kicad_pcb", "board.kicad_pro", "parts.lock.json"):
+                (proj_copy / fname).write_bytes((proj / fname).read_bytes())
+            ir_reloc = build_design_ir(proj_copy)
+            assert ir_reloc["hashes"]["ir"] == ir1["hashes"]["ir"], "hashes.ir must not depend on project_dir path!"
+        finally:
+            import shutil as _shutil
+            _shutil.rmtree(proj_copy, ignore_errors=True)
 
         # Tampered design.ir.json (empty components with old hash) must invalidate cache and rebuild!
         ir_file = proj / "verify" / "design.ir.json"

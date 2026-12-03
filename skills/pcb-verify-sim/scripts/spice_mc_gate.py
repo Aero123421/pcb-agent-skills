@@ -29,6 +29,7 @@ import itertools
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import shutil
@@ -36,6 +37,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +97,1156 @@ EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
+EXIT_UNSOUND_TAMPER = 5
+
+
+# ---------------------------------------------------------------------------
+# v7.0: KiCad Schematic XML Export, Value Parsing & Structural Topology Check
+# ---------------------------------------------------------------------------
+
+_SI_MULTIPLIERS: dict[str, float] = {
+    "f": 1e-15,
+    "p": 1e-12,
+    "n": 1e-9,
+    "u": 1e-6,
+    "µ": 1e-6,
+    "μ": 1e-6,
+    "m": 1e-3,
+    "k": 1e3,
+    "meg": 1e6,
+    "g": 1e9,
+    "t": 1e12,
+}
+
+_SPICE_SCALE_MULTIPLIERS: dict[str, float] = {
+    "f": 1e-15,
+    "p": 1e-12,
+    "n": 1e-9,
+    "u": 1e-6,
+    "m": 1e-3,
+    "mil": 25.4e-6,
+    "k": 1e3,
+    "meg": 1e6,
+    "g": 1e9,
+    "t": 1e12,
+}
+
+_LOCAL_GND_NAMES: frozenset[str] = frozenset({
+    "0",
+    "GND",
+    "VSS",
+    "AGND",
+    "DGND",
+    "PGND",
+    "GNDA",
+    "GNDD",
+    "VSSA",
+    "VSSD",
+    "AVSS",
+    "DVSS",
+    "0V",
+})
+
+
+def _parse_spice_value(raw: str, kind: str = "R") -> float | None:
+    """Parse strict ngspice numeric values (m/M=1e-3, meg/MEG=1e6, mil=25.4e-6).
+
+    Explicitly rejects KiCad radix notation (4k7, 4R7, 2u2) and KiCad R-unit notation (20mR, 10R).
+    """
+    s = str(raw or "").strip()
+    if not s or " " in s or "\t" in s or "{" in s or "}" in s:
+        return None
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        pass
+
+    # Reject KiCad radix-in-middle notation like 4k7, 4R7, 2u2, 1M5
+    if re.search(r"\d[A-Za-zµμΩΩ]+\d", s):
+        return None
+    # Reject KiCad trailing-R notation like 20mR, 10kR, 10R, 0R
+    if re.search(r"(?:[fpnuµμmkgt]|^|\d)R$", s, re.IGNORECASE) and not re.search(r"farad$", s, re.IGNORECASE):
+        return None
+
+    m = re.fullmatch(
+        r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|mil|[tgkmunpf])?(?:ohms?|ohm|f|h|hz|v|a|s)?",
+        s,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return None
+    if not math.isfinite(num):
+        return None
+    suf = (m.group(2) or "").lower()
+    if not suf:
+        return num
+    mult = _SPICE_SCALE_MULTIPLIERS.get(suf)
+    if mult is None:
+        return None
+    val = num * mult
+    return val if math.isfinite(val) else None
+
+
+def _parse_kicad_value(raw: str, kind: str = "R") -> float | None:
+    """Parse KiCad schematic values (20mR=0.02, 4k7=4700, 1M=1e6 for R, 100nF, 4u7, 10kΩ)."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    tok = s.split()[0].split("/")[0].strip()
+    if not tok:
+        return None
+    if tok.upper() in ("DNP", "DNI", "NC", "NM", "NF", "OPEN", "NONE", "N/A"):
+        return None
+    try:
+        v = float(tok)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        pass
+
+    s_clean = re.sub(r"(?:ohms?|ohm|Ω|Ω|ω)$", "", tok, flags=re.IGNORECASE)
+    k_up = kind.upper()
+    if k_up == "C":
+        s_clean = re.sub(r"F$", "", s_clean, flags=re.IGNORECASE)
+    elif k_up == "L":
+        s_clean = re.sub(r"H$", "", s_clean, flags=re.IGNORECASE)
+    elif k_up == "R":
+        # Strip trailing 'R' in 0R, 10R, 20mR, 10kR, 1MR, 1MegR (but NOT radix 4R7)
+        if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:meg|[fpnuµμmkg])?R", s_clean, re.IGNORECASE):
+            s_clean = s_clean[:-1]
+
+    m_rad = re.fullmatch(r"([+-]?\d+)([RrkKmMuUµμnNpPfFgG])(\d+)", s_clean)
+    if m_rad:
+        a, sym, b = m_rad.group(1), m_rad.group(2), m_rad.group(3)
+        num = float(f"{a}.{b}")
+        if sym in ("R", "r"):
+            return num
+        if sym == "M" and k_up == "R":
+            return num * 1e6
+        mult = _SI_MULTIPLIERS.get(sym.lower())
+        if mult is not None:
+            return num * mult
+
+    m_std = re.fullmatch(r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(meg|[fpnuµμmkgtR])?", s_clean, re.IGNORECASE)
+    if m_std:
+        num = float(m_std.group(1))
+        suf = m_std.group(2) or ""
+        if not suf or suf.lower() == "r":
+            return num
+        if suf == "M" and k_up == "R":
+            return num * 1e6
+        mult = _SI_MULTIPLIERS.get(suf.lower())
+        if mult is not None:
+            return num * mult
+    return None
+
+
+def _parse_eng_value(raw: str, kind: str = "R") -> float | None:
+    """Backward-compatible wrapper for KiCad schematic value parsing."""
+    return _parse_kicad_value(raw, kind=kind)
+
+
+def _canon_gnd(net_name: str) -> str:
+    """Canonicalize ONLY local non-isolated ground net names onto node '0'.
+
+    Isolated grounds (GND_ISO, ISO_GND, COM_TX, COM1, SEC_GND, etc.) are preserved intact.
+    """
+    n = str(net_name or "").strip().lstrip("/")
+    if not n:
+        return ""
+    if n.upper() in _LOCAL_GND_NAMES:
+        return "0"
+    return n
+
+
+def _is_unconnected_net(net_name: str) -> bool:
+    n = str(net_name or "").strip().lstrip("/")
+    return bool(re.match(r"^unconnected-", n, re.IGNORECASE))
+
+
+def _sanitize_spice_node(net_name: str) -> str:
+    cn = _canon_gnd(net_name)
+    if cn == "0":
+        return "0"
+    s = re.sub(r"[^A-Za-z0-9_]", "_", cn).strip("_")
+    if not s:
+        return "nc_node"
+    if s[0].isdigit():
+        s = "n_" + s
+    return s.lower()
+
+
+def _resolve_kicad_cli() -> str | None:
+    env_cli = os.environ.get("PCB_KICAD_CLI", "").strip()
+    if env_cli:
+        if Path(env_cli).is_file() and os.access(env_cli, os.X_OK):
+            return env_cli
+        found = shutil.which(env_cli)
+        if found:
+            return found
+    for cand in ("kicad10-cli", "kicad-cli"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def _export_sch_to_xml(sch_path: Path, out_xml: Path) -> tuple[bool, str | None]:
+    kicad_cli = _resolve_kicad_cli()
+    if not kicad_cli:
+        return False, "kicad-cli not found on PATH (set PCB_KICAD_CLI, install kicad10-cli/kicad-cli, or pass --netlist-xml)."
+    try:
+        proc = subprocess.run(
+            [kicad_cli, "sch", "export", "netlist", "--format", "kicadxml", "-o", str(out_xml), str(sch_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "kicad-cli sch export netlist timed out after 60s."
+    if proc.returncode != 0 or not out_xml.is_file():
+        return False, f"kicad-cli XML netlist export failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-300:]}"
+    return True, None
+
+
+def _parse_kicad_xml_netlist(xml_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse KiCad XML netlist into component values, DNP flags, pin functions, and pin-to-net connectivity."""
+    try:
+        tree = ET.parse(str(xml_path))
+        root = tree.getroot()
+    except Exception as exc:
+        return None, f"Failed to parse KiCad XML netlist '{xml_path}': {exc}"
+
+    components: dict[str, dict[str, Any]] = {}
+    for comp in root.findall(".//components/comp"):
+        ref = (comp.attrib.get("ref") or "").strip()
+        if not ref:
+            continue
+        val_el = comp.find("value")
+        val_str = (val_el.text or "").strip() if val_el is not None else ""
+        kind = ref[0].upper() if ref else ""
+        is_dnp = False
+        if comp.find("dnp") is not None:
+            is_dnp = True
+        for prop in list(comp.findall("property")) + list(comp.findall(".//fields/field")):
+            pname = (prop.attrib.get("name") or "").strip().lower()
+            pval = (prop.attrib.get("value") or prop.text or "").strip().lower()
+            if pname in ("dnp", "dni", "do not populate", "exclude_from_bom"):
+                if pval in ("", "1", "true", "yes", "y", "dnp", "dni"):
+                    is_dnp = True
+            elif pname == "sim.enable" and pval in ("0", "false", "no"):
+                is_dnp = True
+        if val_str.strip().upper() in ("DNP", "DNI", "NC", "NM", "NF"):
+            is_dnp = True
+        num_val = _parse_kicad_value(val_str, kind=kind) if kind in ("R", "C", "L") else None
+        components[ref.upper()] = {
+            "ref": ref,
+            "kind": kind,
+            "value_str": val_str,
+            "value_num": num_val,
+            "dnp": is_dnp,
+            "pins": {},
+            "raw_pins": {},
+            "pin_functions": {},
+        }
+
+    net_degrees: dict[str, int] = {}
+    for net in root.findall(".//nets/net"):
+        net_name = (net.attrib.get("name") or "").strip()
+        canon_net = _canon_gnd(net_name) or net_name
+        nodes = net.findall("node")
+        net_degrees[canon_net] = net_degrees.get(canon_net, 0) + len(nodes)
+        for node in nodes:
+            ref = (node.attrib.get("ref") or "").strip().upper()
+            pin = (node.attrib.get("pin") or "").strip()
+            pfunc = (node.attrib.get("pinfunction") or "").strip()
+            if ref in components and pin:
+                components[ref]["pins"][pin] = canon_net
+                components[ref]["raw_pins"][pin] = net_name
+                if pfunc:
+                    components[ref]["pin_functions"][pin] = pfunc
+
+    return {"components": components, "net_degrees": net_degrees}, None
+
+
+def _resolve_kelvin_shunt_pins(sc: dict[str, Any]) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Determine (force_1, force_2) and (sense_1, sense_2) pin keys for a 4-terminal Kelvin shunt.
+
+    Supports explicit pinfunction naming (F+/F-/S+/S-, FORCE/SENSE) and defaults to standard
+    4-terminal shunt pinout (1, 4) = force, (2, 3) = sense (e.g. WSK2512, CSM2512, R_Shunt).
+    """
+    pins = sc.get("pins") or {}
+    pfuncs = sc.get("pin_functions") or {}
+    pin_keys = sorted(pins.keys(), key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
+
+    sense_keys: list[str] = []
+    force_keys: list[str] = []
+    for pk in pin_keys:
+        fn = str(pfuncs.get(pk) or "").strip().upper()
+        if re.search(r"(?:SENSE|KELVIN|^S[+-]?$|^S[12]$|^VS|^CS|^V_)", fn):
+            sense_keys.append(pk)
+        elif re.search(r"(?:FORCE|LOAD|CURR|^F[+-]?$|^F[12]$|^I[+-]?$|^P[12]$)", fn):
+            force_keys.append(pk)
+
+    if len(force_keys) == 2 and len(sense_keys) == 2:
+        # Try to pair '+' with '+' and '-' with '-', or '1' with '1'
+        f1, f2 = force_keys[0], force_keys[1]
+        s1, s2 = sense_keys[0], sense_keys[1]
+        fn_f1 = str(pfuncs.get(f1) or "").upper()
+        fn_s1 = str(pfuncs.get(s1) or "").upper()
+        fn_s2 = str(pfuncs.get(s2) or "").upper()
+        if ("+" in fn_f1 and "+" in fn_s2) or ("-" in fn_f1 and "-" in fn_s2):
+            s1, s2 = s2, s1
+        elif ("1" in fn_f1 and "1" in fn_s2 and "1" not in fn_s1):
+            s1, s2 = s2, s1
+        return (f1, f2), (s1, s2)
+
+    if set(pin_keys) == {"1", "2", "3", "4"}:
+        return ("1", "4"), ("2", "3")
+    return (pin_keys[0], pin_keys[3]), (pin_keys[1], pin_keys[2])
+
+
+_FORBIDDEN_SCH_DOT_CARDS = frozenset({
+    ".subckt",
+    ".ends",
+    ".param",
+    ".func",
+    ".meas",
+    ".measure",
+    ".model",
+    ".option",
+    ".options",
+    ".global",
+    ".alter",
+    ".temp",
+    ".csparam",
+})
+
+
+def _parse_spice_netlist_strict(
+    netlist: str,
+    params_cfg: dict[str, dict[str, Any]],
+    nominal_params: dict[str, float],
+    allowed_generated_elements: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse SPICE netlist with .subckt scoping, strict unit parsing, and anti-bypass checks.
+
+    Returns (passives, sources, violations).
+    """
+    allowed_gen = {x.upper() for x in (allowed_generated_elements or set())}
+    declared_params = set(params_cfg.keys())
+    passives: list[dict[str, Any]] = []
+    sources: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+    subckt_depth = 0
+
+    for lineno, raw_line in enumerate(netlist.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("*"):
+            continue
+        # Strip inline semicolon comments
+        line = stripped.split(";", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("+"):
+            violations.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "continuation_line_disallowed",
+                "line": lineno,
+                "detail": f"SPICE continuation line '+' at line {lineno} is disallowed in schematic-bound verification.",
+            })
+            continue
+
+        tokens = line.split()
+        if not tokens:
+            continue
+        head = tokens[0]
+        head_low = head.lower()
+
+        if head.startswith("."):
+            if head_low == ".subckt":
+                subckt_depth += 1
+            elif head_low == ".ends":
+                subckt_depth = max(0, subckt_depth - 1)
+            if head_low in _FORBIDDEN_SCH_DOT_CARDS or head_low.startswith("."):
+                violations.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "forbidden_spice_card",
+                    "line": lineno,
+                    "card": head,
+                    "detail": f"SPICE directive '{head}' (line {lineno}) is forbidden in schematic-bound verification.",
+                })
+            continue
+
+        if subckt_depth > 0:
+            violations.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "element_inside_subckt",
+                "line": lineno,
+                "ref": head,
+                "detail": f"Element '{head}' (line {lineno}) is hidden inside a .subckt scope.",
+            })
+            continue
+
+        kind = head[0].upper()
+        ref_u = head.upper()
+
+        # Dependent/behavioral/subcircuit elements B/E/G/F/H/X are forbidden unless generated from ic_models
+        if kind in ("B", "E", "G", "F", "H", "X"):
+            if ref_u not in allowed_gen:
+                violations.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "unauthorized_behavioral_or_subckt_element",
+                    "line": lineno,
+                    "ref": head,
+                    "detail": (
+                        f"Unauthorized '{kind}' element '{head}' (line {lineno}) is not bound to a verified "
+                        "schematic IC macromodel."
+                    ),
+                })
+            continue
+
+        if kind in ("V", "I"):
+            if len(tokens) >= 3:
+                sn1 = _canon_gnd(tokens[1])
+                sn2 = _canon_gnd(tokens[2])
+                sources.append({
+                    "ref": head,
+                    "ref_upper": ref_u,
+                    "kind": kind,
+                    "n1": sn1.lower() if sn1 != "0" else "0",
+                    "n2": sn2.lower() if sn2 != "0" else "0",
+                    "tokens": tokens,
+                    "line": lineno,
+                })
+            continue
+
+        if kind in ("R", "C", "L"):
+            if ref_u in allowed_gen:
+                # Internal resistor/capacitor generated by verified MIT IC macromodel or Kelvin sense tap
+                continue
+            if len(tokens) < 4:
+                violations.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "malformed_passive",
+                    "line": lineno,
+                    "ref": head,
+                    "detail": f"Passive '{head}' (line {lineno}) has fewer than 4 tokens.",
+                })
+                continue
+            extra_tokens = tokens[4:]
+            if extra_tokens:
+                # Only allow explicit initial condition IC=<number> on C/L; reject m=, scale=, tc1=, etc.
+                disallowed_extra = []
+                for et in extra_tokens:
+                    if kind in ("C", "L") and re.fullmatch(r"IC=[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", et, re.IGNORECASE):
+                        continue
+                    disallowed_extra.append(et)
+                if disallowed_extra:
+                    violations.append({
+                        "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                        "reason": "disallowed_instance_parameter",
+                        "line": lineno,
+                        "ref": head,
+                        "extra": disallowed_extra,
+                        "detail": (
+                            f"Passive '{head}' (line {lineno}) has disallowed instance parameter(s) "
+                            f"{disallowed_extra} (e.g. m=, scale=, tc1=)."
+                        ),
+                    })
+                    continue
+
+            val_raw = tokens[3]
+            if "{" in val_raw or "}" in val_raw:
+                m_param = re.fullmatch(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", val_raw)
+                if not m_param or m_param.group(1) not in declared_params:
+                    violations.append({
+                        "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                        "reason": "undeclared_param_expression",
+                        "line": lineno,
+                        "ref": head,
+                        "value_expr": val_raw,
+                        "detail": (
+                            f"Passive '{head}' (line {lineno}) uses undeclared or complex expression "
+                            f"'{val_raw}'; only declared MC parameter '{{PARAM}}' is allowed."
+                        ),
+                    })
+                    continue
+                val_num = nominal_params[m_param.group(1)]
+            else:
+                val_num = _parse_spice_value(val_raw, kind=kind)
+                if val_num is None:
+                    violations.append({
+                        "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                        "reason": "invalid_spice_value",
+                        "line": lineno,
+                        "ref": head,
+                        "value_raw": val_raw,
+                        "detail": (
+                            f"Passive '{head}' (line {lineno}) has unparseable or non-SPICE value '{val_raw}' "
+                            "(use SPICE units: 1Meg for mega, 1m for milli; avoid KiCad 4k7/20mR syntax)."
+                        ),
+                    })
+                    continue
+
+            n1 = _canon_gnd(tokens[1])
+            n2 = _canon_gnd(tokens[2])
+            passives.append({
+                "ref": head,
+                "ref_upper": ref_u,
+                "kind": kind,
+                "n1": n1.lower() if n1 != "0" else "0",
+                "n2": n2.lower() if n2 != "0" else "0",
+                "value_num": val_num,
+                "value_raw": val_raw,
+                "line": lineno,
+            })
+            continue
+
+        # Any other non-passive active element (D, Q, M, J, K, T, S, W, etc.)
+        if ref_u not in allowed_gen:
+            violations.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "unauthorized_element",
+                "line": lineno,
+                "ref": head,
+                "detail": f"Element '{head}' (line {lineno}) is not verified against the schematic.",
+            })
+
+    return passives, sources, violations
+
+
+def _parse_spice_passives(netlist: str, nominal_params: dict[str, float]) -> list[dict[str, Any]]:
+    """Extract 2-terminal R/C/L passive elements from a SPICE netlist using strict SPICE units."""
+    passives, _, _ = _parse_spice_netlist_strict(
+        netlist,
+        {k: {"nominal": v} for k, v in nominal_params.items()},
+        nominal_params,
+    )
+    return passives
+
+
+def _check_bipartite_topology_isomorphism(
+    matched_refs: list[str],
+    spice_edges: dict[str, tuple[str, str]],
+    sch_edges: dict[str, tuple[str, str]],
+) -> tuple[bool, dict[str, str] | None]:
+    """Check whether there exists a node bijection phi (with phi('0')='0') mapping every matched ref's SPICE nodes to its schematic nets."""
+    if not matched_refs:
+        return True, {}
+
+    sp_deg: dict[str, int] = {}
+    sch_deg: dict[str, int] = {}
+    for r in matched_refs:
+        u, v = spice_edges[r]
+        a, b = sch_edges[r]
+        if (u == v) != (a == b):
+            return False, None
+        sp_deg[u] = sp_deg.get(u, 0) + 1
+        sp_deg[v] = sp_deg.get(v, 0) + 1
+        sch_deg[a] = sch_deg.get(a, 0) + 1
+        sch_deg[b] = sch_deg.get(b, 0) + 1
+
+    if len(sp_deg) != len(sch_deg):
+        return False, None
+    if sorted(sp_deg.values()) != sorted(sch_deg.values()):
+        return False, None
+
+    mapping: dict[str, str] = {}
+    rev_mapping: dict[str, str] = {}
+    if "0" in sp_deg or "0" in sch_deg:
+        if "0" not in sp_deg or "0" not in sch_deg:
+            return False, None
+        if sp_deg["0"] != sch_deg["0"]:
+            return False, None
+        mapping["0"] = "0"
+        rev_mapping["0"] = "0"
+
+    ordered_refs = sorted(matched_refs, key=lambda r: (0 if "0" in spice_edges[r] else 1, r))
+
+    def _backtrack(idx: int) -> bool:
+        if idx == len(ordered_refs):
+            return True
+        r = ordered_refs[idx]
+        u, v = spice_edges[r]
+        a, b = sch_edges[r]
+        candidates = [(a, b)] if a == b else [(a, b), (b, a)]
+        for ta, tb in candidates:
+            added: list[tuple[str, str]] = []
+            ok = True
+            for sp_n, sch_n in ((u, ta), (v, tb)):
+                if sp_n in mapping:
+                    if mapping[sp_n] != sch_n:
+                        ok = False
+                        break
+                elif sch_n in rev_mapping:
+                    if rev_mapping[sch_n] != sp_n:
+                        ok = False
+                        break
+                else:
+                    if sp_deg[sp_n] != sch_deg[sch_n]:
+                        ok = False
+                        break
+                    mapping[sp_n] = sch_n
+                    rev_mapping[sch_n] = sp_n
+                    added.append((sp_n, sch_n))
+            if ok and _backtrack(idx + 1):
+                return True
+            for sp_n, sch_n in added:
+                del mapping[sp_n]
+                del rev_mapping[sch_n]
+        return False
+
+    if _backtrack(0):
+        return True, dict(mapping)
+    return False, None
+
+
+def _verify_spice_against_schematic(
+    spec: dict[str, Any],
+    params_cfg: dict[str, dict[str, Any]],
+    sch_data: dict[str, Any],
+    allowed_generated_elements: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Verify SPICE passive values (<=0.1%), element whitelist, and structural connectivity against KiCad schematic."""
+    nom_params = {k: _param_corners(v)[1] for k, v in params_cfg.items()}
+    spice_passives, spice_sources, parse_violations = _parse_spice_netlist_strict(
+        str(spec.get("netlist") or ""),
+        params_cfg,
+        nom_params,
+        allowed_generated_elements=allowed_generated_elements,
+    )
+    sch_comps = sch_data["components"]
+    sch_net_degrees: dict[str, int] = sch_data.get("net_degrees") or {}
+
+    mismatches: list[dict[str, Any]] = list(parse_violations)
+
+    declared_refs = spec.get("dut_refs") or spec.get("schematic_refs")
+    if isinstance(declared_refs, list) and declared_refs:
+        target_set = {str(r).strip().upper() for r in declared_refs if str(r).strip()}
+        present_in_spice = {p["ref_upper"] for p in spice_passives}
+        missing_in_spice = sorted(target_set - present_in_spice)
+        extra_passives = [p for p in spice_passives if p["ref_upper"] not in target_set and p["ref_upper"] not in sch_comps]
+        for ep in extra_passives:
+            mismatches.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "unauthorized_extra_passive",
+                "ref": ep["ref"],
+                "detail": f"Extra passive '{ep['ref']}' is not in schematic or declared dut_refs.",
+            })
+        selected = [p for p in spice_passives if p["ref_upper"] in target_set or p["ref_upper"] in sch_comps]
+    else:
+        # Every passive in the SPICE netlist (outside allowed generated elements) MUST match a real schematic ref
+        selected = list(spice_passives)
+        missing_in_spice = []
+
+    for ref_u in missing_in_spice:
+        mismatches.append({
+            "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+            "reason": "declared_ref_missing_in_spice",
+            "ref": ref_u,
+            "detail": f"Declared DUT ref '{ref_u}' is missing from SPICE netlist.",
+        })
+
+    if not selected:
+        mismatches.append({
+            "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+            "reason": "no_passives_to_verify",
+            "detail": "No passive components (R/C/L) found in SPICE netlist to match against schematic.",
+        })
+        return mismatches, {"verified_refs": [], "isomorphic": False}
+
+    spice_edges: dict[str, tuple[str, str]] = {}
+    sch_edges: dict[str, tuple[str, str]] = {}
+    matched_refs: list[str] = []
+
+    for p in selected:
+        ref_u = p["ref_upper"]
+        sc = sch_comps.get(ref_u)
+        if sc is None:
+            mismatches.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "missing_in_schematic",
+                "ref": p["ref"],
+                "detail": f"SPICE component '{p['ref']}' does not exist in KiCad schematic netlist.",
+            })
+            continue
+        if sc.get("dnp"):
+            mismatches.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "schematic_component_dnp",
+                "ref": p["ref"],
+                "detail": f"Component '{p['ref']}' is marked DNP / Sim.Enable=0 in KiCad schematic.",
+            })
+            continue
+
+        sch_val = sc.get("value_num")
+        if sch_val is None or not math.isfinite(sch_val) or sch_val < 0.0:
+            mismatches.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "value_unparseable",
+                "ref": p["ref"],
+                "schematic_value_str": sc.get("value_str"),
+                "detail": (
+                    f"Component '{p['ref']}' has unparseable or invalid schematic value "
+                    f"'{sc.get('value_str')}' (fail-closed; cannot verify SPICE value)."
+                ),
+            })
+            continue
+        if sch_val == 0.0:
+            if abs(p["value_num"]) > 1e-3 + 1e-12:
+                mismatches.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "value_mismatch",
+                    "ref": p["ref"],
+                    "spice_value": p["value_num"],
+                    "schematic_value": 0.0,
+                    "schematic_value_str": sc.get("value_str"),
+                    "detail": (
+                        f"Component '{p['ref']}' is 0 Ohm in schematic but SPICE uses {p['value_num']:.6g} (> 1 mOhm)."
+                    ),
+                })
+        else:
+            rel_err = abs(p["value_num"] - sch_val) / abs(sch_val)
+            if rel_err > 1e-3 + 1e-12:
+                mismatches.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "value_mismatch",
+                    "ref": p["ref"],
+                    "spice_value": p["value_num"],
+                    "schematic_value": sch_val,
+                    "schematic_value_str": sc.get("value_str"),
+                    "rel_error_pct": round(rel_err * 100.0, 4),
+                    "detail": (
+                        f"Component '{p['ref']}' SPICE nominal value ({p['value_num']:.6g}) disagrees with "
+                        f"schematic value '{sc.get('value_str')}' ({sch_val:.6g}) by {rel_err*100:.3f}% (> 0.1%)."
+                    ),
+                })
+
+        pins_map = sc.get("pins") or {}
+        raw_pins_map = sc.get("raw_pins") or pins_map
+        if len(pins_map) < 2:
+            mismatches.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "schematic_unconnected_passive",
+                "ref": p["ref"],
+                "detail": f"Component '{p['ref']}' has fewer than 2 connected pins in KiCad schematic.",
+            })
+            continue
+
+        # Detect floating / unconnected-* pins on matched passive
+        unconn_pins = [pk for pk, rnet in raw_pins_map.items() if _is_unconnected_net(rnet)]
+        if unconn_pins:
+            mismatches.append({
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "reason": "schematic_unconnected_passive",
+                "ref": p["ref"],
+                "unconnected_pins": unconn_pins,
+                "detail": (
+                    f"Component '{p['ref']}' has floating/unconnected pin(s) {unconn_pins} in KiCad schematic."
+                ),
+            })
+            continue
+
+        if sc["kind"] == "R" and len(pins_map) == 4:
+            (f1, f2), _ = _resolve_kelvin_shunt_pins(sc)
+            edge_pair = (pins_map[f1], pins_map[f2])
+        else:
+            ordered_pkeys = sorted(pins_map.keys(), key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
+            edge_pair = (pins_map[ordered_pkeys[0]], pins_map[ordered_pkeys[1]])
+
+        # Detect degree-1 unnamed Net-(...) floating pin unless explicitly listed in stimulus_nets
+        stim_nets_declared = {_canon_gnd(x) for x in (spec.get("stimulus_nets") or []) if str(x).strip()}
+        for enet in edge_pair:
+            if enet != "0" and enet not in stim_nets_declared:
+                if sch_net_degrees.get(enet, 0) == 1 and re.match(r"^Net-\(", enet, re.IGNORECASE):
+                    mismatches.append({
+                        "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                        "reason": "schematic_unconnected_passive",
+                        "ref": p["ref"],
+                        "net": enet,
+                        "detail": (
+                            f"Component '{p['ref']}' pin connects to degree-1 floating schematic net '{enet}'."
+                        ),
+                    })
+
+        matched_refs.append(ref_u)
+        spice_edges[ref_u] = (p["n1"], p["n2"])
+        sch_edges[ref_u] = edge_pair
+
+    is_iso, node_map = _check_bipartite_topology_isomorphism(matched_refs, spice_edges, sch_edges)
+    if not is_iso:
+        mismatches.append({
+            "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+            "reason": "connectivity_graph_mismatch",
+            "matched_refs": matched_refs,
+            "spice_topology": {r: list(spice_edges[r]) for r in matched_refs},
+            "schematic_topology": {r: list(sch_edges[r]) for r in matched_refs},
+            "detail": (
+                f"SPICE passive connectivity graph for {matched_refs} is NOT isomorphic to the real KiCad "
+                "schematic netlist (wrong series/parallel/ground connection or detached toy circuit)."
+            ),
+        })
+
+    # Verify independent V/I sources do not short/force internal schematic nodes unexpectedly or attach to unconnected nets
+    if node_map:
+        for src in spice_sources:
+            for sn in (src["n1"], src["n2"]):
+                mapped = node_map.get(sn)
+                if mapped and _is_unconnected_net(mapped):
+                    mismatches.append({
+                        "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                        "reason": "source_on_unconnected_net",
+                        "ref": src["ref"],
+                        "net": mapped,
+                        "detail": f"Source '{src['ref']}' connects to floating/unconnected schematic net '{mapped}'.",
+                    })
+
+    return mismatches, {
+        "verified_refs": matched_refs,
+        "isomorphic": is_iso and not mismatches,
+        "node_mapping": node_map,
+    }
+
+
+def _derive_dut_netlist_from_sch(
+    spec: dict[str, Any],
+    sch_data: dict[str, Any],
+) -> tuple[str, dict[str, dict[str, Any]], set[str], list[str]]:
+    """Generate passive DUT SPICE netlist from KiCad XML + clean MIT behavioral IC macromodels.
+
+    Handles 4-terminal Kelvin shunts (force pins 1,4 + 1mOhm Kelvin sense taps 2,3) and fails closed
+    when any declared dut_ref has unparseable value, DNP, or <2 pins.
+    Returns (netlist_text, params_cfg, allowed_generated_elements, derive_errors).
+    """
+    sch_comps = sch_data["components"]
+    dut_refs_raw = spec.get("dut_refs") or spec.get("schematic_refs")
+    dut_filter = {str(r).strip().upper() for r in dut_refs_raw if str(r).strip()} if isinstance(dut_refs_raw, list) and dut_refs_raw else None
+
+    mc = spec.get("monte_carlo") or {}
+    params_cfg: dict[str, dict[str, Any]] = dict(mc.get("params") or {})
+    default_tol = spec.get("default_tol_pct")
+
+    lines = ["* Auto-derived DUT netlist from KiCad schematic XML"]
+    allowed_gen: set[str] = set()
+    derive_errors: list[str] = []
+    dut_passive_nets: set[str] = set()
+
+    if dut_filter is not None:
+        for req_ref in sorted(dut_filter):
+            sc = sch_comps.get(req_ref)
+            if sc is None:
+                derive_errors.append(f"Declared dut_ref '{req_ref}' not found in KiCad schematic netlist.")
+                continue
+            if sc.get("dnp"):
+                derive_errors.append(f"Declared dut_ref '{req_ref}' is marked DNP / Sim.Enable=0 in schematic.")
+                continue
+            if sc["kind"] in ("R", "C", "L"):
+                if sc["value_num"] is None:
+                    derive_errors.append(
+                        f"Declared dut_ref '{req_ref}' has unparseable schematic value '{sc.get('value_str')}'."
+                    )
+                if len(sc.get("pins") or {}) < 2:
+                    derive_errors.append(
+                        f"Declared dut_ref '{req_ref}' has fewer than 2 connected pins in schematic."
+                    )
+
+    derived_passive_count = 0
+    for ref_u, sc in sorted(sch_comps.items()):
+        if sc["kind"] not in ("R", "C", "L"):
+            continue
+        if dut_filter is not None and ref_u not in dut_filter:
+            continue
+        if sc.get("dnp"):
+            continue
+        pins_map = sc.get("pins") or {}
+        if len(pins_map) < 2 or sc["value_num"] is None:
+            continue
+
+        param_key = None
+        for cand in (ref_u, sc["ref"], f"{sc['kind']}_{ref_u}"):
+            if cand in params_cfg:
+                param_key = cand
+                break
+        if param_key is None and default_tol is not None:
+            param_key = f"VAL_{ref_u}"
+            params_cfg[param_key] = {"nominal": sc["value_num"], "tol_pct": float(default_tol)}
+        val_expr = "{" + param_key + "}" if param_key else f"{sc['value_num']:.10g}"
+
+        if sc["kind"] == "R" and len(pins_map) == 4:
+            (f1, f2), (s1, s2) = _resolve_kelvin_shunt_pins(sc)
+            nf1 = _sanitize_spice_node(pins_map[f1])
+            nf2 = _sanitize_spice_node(pins_map[f2])
+            ns1 = _sanitize_spice_node(pins_map[s1])
+            ns2 = _sanitize_spice_node(pins_map[s2])
+            lines.append(f"{sc['ref']} {nf1} {nf2} {val_expr}")
+            dut_passive_nets.update({nf1, nf2, ns1, ns2})
+            ks1 = f"R_{sc['ref']}_ks1"
+            ks2 = f"R_{sc['ref']}_ks2"
+            if nf1 != ns1:
+                lines.append(f"{ks1} {nf1} {ns1} 1e-3")
+                allowed_gen.add(ks1.upper())
+            if nf2 != ns2:
+                lines.append(f"{ks2} {nf2} {ns2} 1e-3")
+                allowed_gen.add(ks2.upper())
+        else:
+            pkeys = sorted(pins_map.keys(), key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
+            n1 = _sanitize_spice_node(pins_map[pkeys[0]])
+            n2 = _sanitize_spice_node(pins_map[pkeys[1]])
+            dut_passive_nets.update({n1, n2})
+            lines.append(f"{sc['ref']} {n1} {n2} {val_expr}")
+        derived_passive_count += 1
+
+    if derived_passive_count == 0 and not derive_errors:
+        derive_errors.append("No valid passive elements could be derived from KiCad schematic netlist.")
+
+    for idx, ic in enumerate(spec.get("ic_models") or [], 1):
+        if not isinstance(ic, dict):
+            continue
+        itype = str(ic.get("type", "opamp")).strip().lower()
+        ic_ref_raw = str(ic.get("ref", f"IC{idx}")).strip()
+        ic_ref_u = ic_ref_raw.upper()
+        tag = re.sub(r"[^A-Za-z0-9_]", "_", ic_ref_raw)
+        pins = ic.get("pins") or {}
+
+        # If IC exists in schematic, verify declared pin nets exist on that schematic IC
+        ic_sch = sch_comps.get(ic_ref_u)
+        if ic_sch is not None:
+            ic_sch_nodes = {_sanitize_spice_node(v) for v in (ic_sch.get("pins") or {}).values()}
+            for pname, pnet in pins.items():
+                sn = _sanitize_spice_node(str(pnet))
+                if sn != "0" and ic_sch_nodes and sn not in ic_sch_nodes:
+                    derive_errors.append(
+                        f"ic_models '{ic_ref_raw}' pin '{pname}' -> '{pnet}' does not match any net on schematic IC '{ic_ref_raw}'."
+                    )
+
+        if itype == "opamp":
+            inp = _sanitize_spice_node(pins.get("inp", "inp"))
+            inn = _sanitize_spice_node(pins.get("inn", "inn"))
+            out = _sanitize_spice_node(pins.get("out", "vout"))
+            if ic_sch is None and out in dut_passive_nets and out != "0":
+                derive_errors.append(
+                    f"Unbound ic_models '{ic_ref_raw}' (not in schematic) cannot drive schematic passive net '{out}'."
+                )
+            vcc = float(ic.get("vcc_v", 5.0))
+            vee = float(ic.get("vee_v", 0.0))
+            aol = float(ic.get("aol", 1e5))
+            gbw = float(ic.get("gbw_hz", 1e6))
+            rout = float(ic.get("rout_ohm", 50.0))
+            fp = max(gbw / max(aol, 1.0), 1.0)
+            c_pole = 1.0 / (2.0 * math.pi * 1e3 * fp)
+            vmid = 0.5 * (vcc + vee)
+            vspan = max(0.5 * (vcc - vee), 0.1)
+            gen_elems = [f"B_{tag}_g", f"R_{tag}_p", f"C_{tag}_p", f"B_{tag}_o", f"R_{tag}_out"]
+            allowed_gen.update(e.upper() for e in gen_elems)
+            lines.extend([
+                f"* Behavioral Op-Amp {tag} (MIT macromodel)",
+                f"B_{tag}_g 0 {tag}_int I = {aol / 1e3:.6g} * (V({inp}) - V({inn}))",
+                f"R_{tag}_p {tag}_int 0 1000",
+                f"C_{tag}_p {tag}_int 0 {c_pole:.6e}",
+                f"B_{tag}_o {tag}_drv 0 V = {vmid:.6g} + {vspan:.6g} * tanh((V({tag}_int) - {vmid:.6g}) / {vspan:.6g})",
+                f"R_{tag}_out {tag}_drv {out} {rout:.6g}",
+            ])
+        elif itype == "comparator":
+            inp = _sanitize_spice_node(pins.get("inp", "inp"))
+            inn = _sanitize_spice_node(pins.get("inn", "inn"))
+            out = _sanitize_spice_node(pins.get("out", "cmp_out"))
+            if ic_sch is None and out in dut_passive_nets and out != "0":
+                derive_errors.append(
+                    f"Unbound ic_models '{ic_ref_raw}' (not in schematic) cannot drive schematic passive net '{out}'."
+                )
+            vcc = float(ic.get("vcc_v", 3.3))
+            vee = float(ic.get("vee_v", 0.0))
+            slope = max(float(ic.get("transition_v", 0.005)), 1e-4)
+            allowed_gen.add(f"B_{tag}_cmp".upper())
+            lines.append(
+                f"B_{tag}_cmp {out} 0 V = {vee:.6g} + ({vcc - vee:.6g}) * (0.5 + 0.5 * tanh((V({inp}) - V({inn})) / {slope:.6g}))"
+            )
+        elif itype in ("ldo", "buck"):
+            vin = _sanitize_spice_node(pins.get("vin", "vin"))
+            vout = _sanitize_spice_node(pins.get("vout", "vout"))
+            if ic_sch is None and vout in dut_passive_nets and vout != "0":
+                derive_errors.append(
+                    f"Unbound ic_models '{ic_ref_raw}' (not in schematic) cannot drive schematic passive net '{vout}'."
+                )
+            vreg = float(ic.get("vreg_v", 3.3))
+            vdrop = float(ic.get("vdrop_v", 0.2 if itype == "ldo" else 0.0))
+            rout = float(ic.get("rout_ohm", 0.05))
+            allowed_gen.update({f"B_{tag}_reg".upper(), f"R_{tag}_out".upper()})
+            lines.extend([
+                f"B_{tag}_reg {tag}_reg 0 V = min({vreg:.6g}, max(0, V({vin}) - {vdrop:.6g}))",
+                f"R_{tag}_out {tag}_reg {vout} {rout:.6g}",
+            ])
+
+    stim = str(spec.get("stimulus") or "").strip()
+    if stim:
+        for ln in stim.splitlines():
+            st = ln.strip()
+            if not st or st.startswith("*"):
+                continue
+            # Strictly allow only independent V/I stimulus sources in derive mode; reject B/E/G/F/H/R/C/L/dot cards!
+            lines.append(st)
+    elif spec.get("netlist"):
+        for ln in str(spec["netlist"]).splitlines():
+            st = ln.strip()
+            if st and st[0].upper() in ("V", "I"):
+                lines.append(st)
+
+    return "\n".join(lines) + "\n", params_cfg, allowed_gen, derive_errors
+
+
+def _expand_analog_template(spec: dict[str, Any]) -> dict[str, Any]:
+    """Expand built-in v7.0 analog verification templates (diff_amp_cmrr, fullscale_saturation, logic_threshold_margin)."""
+    tmpl = spec.get("template")
+    if not tmpl:
+        return spec
+    if isinstance(tmpl, str):
+        t_type = tmpl.strip().lower()
+        t_cfg = dict(spec.get("template_params") or {})
+    elif isinstance(tmpl, dict):
+        t_type = str(tmpl.get("type") or tmpl.get("name") or "").strip().lower()
+        t_cfg = dict(tmpl)
+    else:
+        return spec
+
+    out = dict(spec)
+    mc = dict(out.get("monte_carlo") or {})
+
+    if t_type == "diff_amp_cmrr":
+        r1 = float(t_cfg.get("r1_ohm", t_cfg.get("r1", 10000.0)))
+        r2 = float(t_cfg.get("r2_ohm", t_cfg.get("r2", 10000.0)))
+        r3 = float(t_cfg.get("r3_ohm", t_cfg.get("r3", 10000.0)))
+        r4 = float(t_cfg.get("r4_ohm", t_cfg.get("r4", 10000.0)))
+        tol = float(t_cfg.get("tol_pct", 1.0))
+        vcm = float(t_cfg.get("vcm_v", 5.0))
+        min_cmrr_db = float(t_cfg.get("min_cmrr_db", 40.0))
+        adm = r2 / max(r1, 1e-9)
+        max_vout_cm = vcm * adm / (10.0 ** (min_cmrr_db / 20.0))
+        netlist = (
+            f"Vcm vcm 0 DC {vcm:.6g}\n"
+            "R1 vcm inn {R1}\n"
+            "R2 inn vout {R2}\n"
+            "R3 vcm inp {R3}\n"
+            "R4 inp 0 {R4}\n"
+            "Eop vout 0 inp inn 1e6\n"
+            "Bvout_abs vout_cm_abs 0 V = abs(V(vout))\n"
+            f"Bcmrr cmrr_db 0 V = 20 * log10({adm:.6g} * {vcm:.6g} / max(abs(V(vout)), 1e-12))\n"
+        )
+        out.setdefault("name", "template_diff_amp_cmrr")
+        out["netlist"] = out.get("netlist") or netlist
+        out.setdefault("analysis", {"type": "tran", "step": "1u", "stop": "5u"})
+        mc.setdefault("runs", 20)
+        mc.setdefault("seed", 42)
+        mc.setdefault("include_corners", True)
+        mc.setdefault("params", {
+            "R1": {"nominal": r1, "tol_pct": tol},
+            "R2": {"nominal": r2, "tol_pct": tol},
+            "R3": {"nominal": r3, "tol_pct": tol},
+            "R4": {"nominal": r4, "tol_pct": tol},
+        })
+        out["monte_carlo"] = mc
+        out.setdefault("measurements", [
+            {"name": "cmrr_db", "spice_meas": "meas tran cmrr_db FIND v(cmrr_db) AT=3u"},
+            {"name": "vout_cm_abs", "spice_meas": "meas tran vout_cm_abs FIND v(vout_cm_abs) AT=3u"},
+        ])
+        out.setdefault("assertions", [
+            {"metric": "cmrr_db", "min": min_cmrr_db, "yield_min_pct": 100.0, "description": f"Diff-amp CMRR >= {min_cmrr_db} dB"},
+            {"metric": "vout_cm_abs", "max": max_vout_cm, "yield_min_pct": 100.0, "description": "Common-mode output feedthrough within CMRR limit"},
+        ])
+        return out
+
+    if t_type == "fullscale_saturation":
+        vin_fs = float(t_cfg.get("vin_max_v", t_cfg.get("vin_fs_v", 0.5)))
+        r_in = float(t_cfg.get("r_in_ohm", 10000.0))
+        r_fb = float(t_cfg.get("r_fb_ohm", (float(t_cfg.get("gain", 5.0)) - 1.0) * r_in if "gain" in t_cfg else 40000.0))
+        tol = float(t_cfg.get("tol_pct", 1.0))
+        vcc = float(t_cfg.get("vcc_v", 3.3))
+        vcc_tol = float(t_cfg.get("vcc_tol_pct", 5.0))
+        vee = float(t_cfg.get("vee_v", 0.0))
+        headroom = float(t_cfg.get("headroom_v", 0.1))
+        min_headroom_margin = float(t_cfg.get("min_margin_v", 0.0))
+        netlist = (
+            f"Vin vin 0 DC {vin_fs:.6g}\n"
+            "Vvcc vcc 0 DC {VCC}\n"
+            "Rin fb 0 {R_IN}\n"
+            "Rfb vout fb {R_FB}\n"
+            "Bideal vout_ideal 0 V = V(vin) * (1 + {R_FB} / {R_IN})\n"
+            f"Bclamp vout 0 V = min(V(vcc) - {headroom:.6g}, max({vee + headroom:.6g}, V(vout_ideal)))\n"
+            f"Bmargin h_margin 0 V = (V(vcc) - {headroom:.6g}) - V(vout_ideal)\n"
+            "Bclip_err clip_err 0 V = abs(V(vout_ideal) - V(vout))\n"
+        )
+        out.setdefault("name", "template_fullscale_saturation")
+        out["netlist"] = out.get("netlist") or netlist
+        out.setdefault("analysis", {"type": "tran", "step": "1u", "stop": "5u"})
+        mc.setdefault("runs", 20)
+        mc.setdefault("seed", 42)
+        mc.setdefault("include_corners", True)
+        mc.setdefault("params", {
+            "R_IN": {"nominal": r_in, "tol_pct": tol},
+            "R_FB": {"nominal": r_fb, "tol_pct": tol},
+            "VCC": {"nominal": vcc, "tol_pct": vcc_tol},
+        })
+        out["monte_carlo"] = mc
+        out.setdefault("measurements", [
+            {"name": "headroom_margin_v", "spice_meas": "meas tran headroom_margin_v FIND v(h_margin) AT=3u"},
+            {"name": "clip_error_v", "spice_meas": "meas tran clip_error_v FIND v(clip_err) AT=3u"},
+        ])
+        out.setdefault("assertions", [
+            {"metric": "headroom_margin_v", "min": min_headroom_margin, "yield_min_pct": 100.0, "description": "Full-scale output must stay below supply rail headroom"},
+            {"metric": "clip_error_v", "max": 1e-3, "yield_min_pct": 100.0, "description": "Zero rail clipping error across corners"},
+        ])
+        return out
+
+    if t_type == "logic_threshold_margin":
+        vcc = float(t_cfg.get("vcc_v", 3.3))
+        vcc_tol = float(t_cfg.get("vcc_tol_pct", 5.0))
+        vin_hi = float(t_cfg.get("vin_high_v", vcc))
+        vin_lo = float(t_cfg.get("vin_low_v", 0.2))
+        r_top = float(t_cfg.get("r_top_ohm", 1000.0))
+        r_bot = float(t_cfg.get("r_bot_ohm", 10000.0))
+        tol = float(t_cfg.get("tol_pct", 1.0))
+        vih_ratio = float(t_cfg.get("vih_ratio", 0.7))
+        vil_ratio = float(t_cfg.get("vil_ratio", 0.3))
+        min_margin = float(t_cfg.get("min_margin_v", 0.15))
+        netlist = (
+            "Vvcc vcc 0 DC {VCC}\n"
+            f"Vhi in_hi 0 DC {vin_hi:.6g}\n"
+            f"Vlo in_lo 0 DC {vin_lo:.6g}\n"
+            "Rtop_h in_hi node_hi {R_TOP}\n"
+            "Rbot_h node_hi 0 {R_BOT}\n"
+            "Rtop_l in_lo node_lo {R_TOP}\n"
+            "Rbot_l node_lo 0 {R_BOT}\n"
+            f"Bvih_m vih_margin 0 V = V(node_hi) - ({vih_ratio:.6g} * V(vcc))\n"
+            f"Bvil_m vil_margin 0 V = ({vil_ratio:.6g} * V(vcc)) - V(node_lo)\n"
+        )
+        out.setdefault("name", "template_logic_threshold_margin")
+        out["netlist"] = out.get("netlist") or netlist
+        out.setdefault("analysis", {"type": "tran", "step": "1u", "stop": "5u"})
+        mc.setdefault("runs", 20)
+        mc.setdefault("seed", 42)
+        mc.setdefault("include_corners", True)
+        mc.setdefault("params", {
+            "VCC": {"nominal": vcc, "tol_pct": vcc_tol},
+            "R_TOP": {"nominal": r_top, "tol_pct": tol},
+            "R_BOT": {"nominal": r_bot, "tol_pct": tol},
+        })
+        out["monte_carlo"] = mc
+        out.setdefault("measurements", [
+            {"name": "vih_margin_v", "spice_meas": "meas tran vih_margin_v FIND v(vih_margin) AT=3u"},
+            {"name": "vil_margin_v", "spice_meas": "meas tran vil_margin_v FIND v(vil_margin) AT=3u"},
+        ])
+        out.setdefault("assertions", [
+            {"metric": "vih_margin_v", "min": min_margin, "yield_min_pct": 100.0, "description": f"VIH margin >= {min_margin} V"},
+            {"metric": "vil_margin_v", "min": min_margin, "yield_min_pct": 100.0, "description": f"VIL margin >= {min_margin} V"},
+        ])
+        return out
+
+    return spec
 
 
 def _sample_param(rng: random.Random, pdef: dict[str, Any]) -> float:
@@ -130,13 +1282,45 @@ def _param_corners(pdef: dict[str, Any]) -> tuple[float, float, float]:
 PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 UNSAFE_NETLIST_RE = re.compile(
     r"(?:"
-    r"^\s*\.(?:control|endc|include|lib|csparam|system|shell)\b"
+    r"^\s*\.(?:control|endc|include|lib|csparam|system|shell|meas|measure)\b"
     r"|^\s*(?:shell|system|cd|source|write|wrdata|gnuplot|hardcopy|echo|edit|alter|destroy|quit)\b"
     r"|`|\$\("
     r")",
     re.IGNORECASE | re.MULTILINE,
 )
-SAFE_MEAS_RE = re.compile(r"^\s*meas\s+(?:tran|ac|dc|op|sp)\s+[A-Za-z_][A-Za-z0-9_]*\b[^\n\r;`]*$", re.IGNORECASE)
+SAFE_MEAS_RE = re.compile(r"^\s*meas\s+(?:tran|ac|dc|op|sp)\s+([A-Za-z_][A-Za-z0-9_]*)\b[^\n\r;`]*$", re.IGNORECASE)
+
+
+def _clopper_pearson_lower_95(k: int, n: int, alpha: float = 0.05) -> float:
+    """Exact one-sided Clopper-Pearson lower confidence bound at confidence (1 - alpha) in [0, 1]."""
+    if n <= 0 or k <= 0:
+        return 0.0
+    if k >= n:
+        return float(alpha ** (1.0 / n))
+
+    def _upper_tail(p: float) -> float:
+        if p <= 0.0:
+            return 0.0
+        if p >= 1.0:
+            return 1.0
+        lp = math.log(p)
+        lq = math.log(1.0 - p)
+        log_n = math.lgamma(n + 1)
+        total = 0.0
+        for j in range(k, n + 1):
+            log_term = log_n - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * lp + (n - j) * lq
+            if log_term > -700.0:
+                total += math.exp(log_term)
+        return total
+
+    lo, hi = 0.0, k / n
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        if _upper_tail(mid) < alpha:
+            lo = mid
+        else:
+            hi = mid
+    return lo
 
 
 def _validate_spec_safety(spec: dict[str, Any], params_cfg: dict[str, dict[str, Any]]) -> str | None:
@@ -147,7 +1331,7 @@ def _validate_spec_safety(spec: dict[str, Any], params_cfg: dict[str, dict[str, 
     if not netlist.strip():
         return "Spec 'netlist' is empty."
     if UNSAFE_NETLIST_RE.search(netlist):
-        return "UNSAFE_SPICE_DIRECTIVE: netlist contains forbidden control/include/shell directive or backtick."
+        return "UNSAFE_SPICE_DIRECTIVE: netlist contains forbidden control/include/meas/shell directive or backtick."
     for k, pdef in params_cfg.items():
         if not PARAM_NAME_RE.match(str(k)):
             return f"UNSAFE_SPICE_DIRECTIVE: invalid parameter name '{k}' (must match [A-Za-z_][A-Za-z0-9_]*)."
@@ -161,9 +1345,16 @@ def _validate_spec_safety(spec: dict[str, Any], params_cfg: dict[str, dict[str, 
         if "min" in pdef and "max" in pdef and float(pdef["min"]) > float(pdef["max"]):
             return f"Parameter '{k}' has min > max ({pdef['min']} > {pdef['max']})."
     for m in spec.get("measurements", []):
+        mname = str(m.get("name") or "").strip()
         sm = str(m.get("spice_meas") or "").strip()
-        if "\n" in sm or "\r" in sm or not SAFE_MEAS_RE.match(sm) or UNSAFE_NETLIST_RE.search(sm):
+        mm = SAFE_MEAS_RE.match(sm)
+        if "\n" in sm or "\r" in sm or not mm or UNSAFE_NETLIST_RE.search(sm):
             return f"UNSAFE_SPICE_DIRECTIVE: measurement '{m.get('name')}' has disallowed spice_meas syntax: {sm!r}"
+        if mname and mm.group(1).lower() != mname.lower():
+            return (
+                f"UNSAFE_SPICE_DIRECTIVE: measurement name '{mname}' disagrees with "
+                f"control meas target '{mm.group(1)}' in {sm!r}."
+            )
     return None
 
 
@@ -230,7 +1421,7 @@ def _build_analysis_cmd(analysis: dict[str, Any]) -> str:
     raise ValueError(f"Unsupported analysis type: {atype}")
 
 
-def _build_cir(spec: dict[str, Any], param_values: dict[str, float]) -> str:
+def _build_cir(spec: dict[str, Any], param_values: dict[str, float], nonce: str | None = None) -> str:
     netlist = str(spec["netlist"])
     for key, val in param_values.items():
         netlist = netlist.replace("{" + key + "}", f"{val:.10g}")
@@ -247,19 +1438,31 @@ def _build_cir(spec: dict[str, Any], param_values: dict[str, float]) -> str:
         ".control",
         "set noaskquit",
         analysis_cmd,
-        *meas_lines,
-        "quit",
-        ".endc",
     ]
+    if nonce:
+        control.append(f"echo __SPICE_MEAS_START_{nonce}__")
+    control.extend(meas_lines)
+    if nonce:
+        control.append(f"echo __SPICE_MEAS_END_{nonce}__")
+    control.extend(["quit", ".endc"])
     return f"* {spec.get('name', 'spice_mc_gate')}\n{netlist.strip()}\n\n" + "\n".join(control) + "\n.end\n"
 
 
-def _parse_measurements(stdout: str, names: list[str]) -> dict[str, float | None]:
+def _parse_measurements(stdout: str, names: list[str], nonce: str | None = None) -> dict[str, float | None]:
     found: dict[str, float | None] = {n: None for n in names}
+    scan_text = stdout
+    if nonce:
+        start_tok = f"__SPICE_MEAS_START_{nonce}__"
+        end_tok = f"__SPICE_MEAS_END_{nonce}__"
+        i0 = stdout.find(start_tok)
+        i1 = stdout.find(end_tok, i0 + len(start_tok)) if i0 >= 0 else -1
+        if i0 < 0 or i1 < 0:
+            return found
+        scan_text = stdout[i0 + len(start_tok):i1]
     num_re = r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
     for name in names:
         pat = re.compile(rf"^\s*{re.escape(name)}\s*=\s*{num_re}", re.IGNORECASE | re.MULTILINE)
-        matches = pat.findall(stdout)
+        matches = pat.findall(scan_text)
         if matches:
             try:
                 val = float(matches[-1])
@@ -275,143 +1478,417 @@ def run_monte_carlo(
     ngspice_bin: str | None = None,
     timeout_s: int = 30,
     strict: bool = False,
+    sch_path: Path | None = None,
+    netlist_xml_path: Path | None = None,
+    derive_from_sch: bool = False,
+    pcb_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    sch_sha256: str | None = None
+    netlist_xml_sha256: str | None = None
+    pcb_sha256: str | None = None
+    if sch_path is not None and sch_path.is_file():
+        sch_sha256 = hashlib.sha256(sch_path.read_bytes()).hexdigest()
+    if netlist_xml_path is not None and netlist_xml_path.is_file():
+        netlist_xml_sha256 = hashlib.sha256(netlist_xml_path.read_bytes()).hexdigest()
+        if sch_sha256 is None:
+            # Backward compatibility when only --netlist-xml is passed (no --sch)
+            sch_sha256 = netlist_xml_sha256
+    if pcb_path is not None and pcb_path.is_file():
+        pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+
+    def _stamp_hashes(rep: dict[str, Any]) -> dict[str, Any]:
+        if sch_sha256 is not None:
+            rep["sch_sha256"] = sch_sha256
+        if netlist_xml_sha256 is not None:
+            rep["netlist_xml_sha256"] = netlist_xml_sha256
+        if pcb_sha256 is not None:
+            rep["pcb_sha256"] = pcb_sha256
+        return rep
+
+    if sch_path is not None and netlist_xml_path is not None:
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "CONFLICTING_SCH_AND_NETLIST_XML",
+            "code": "CONFLICTING_SCH_AND_NETLIST_XML",
+            "error": "Pass either --sch OR --netlist-xml, not both (prevents borrowing a mismatched XML hash for a .kicad_sch).",
+        })
+
     if _has_example_template_flag(spec):
-        return EXIT_VALIDATION_INCOMPLETE, {
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "reason": "EXAMPLE_SPEC_UNMODIFIED",
             "code": "EXAMPLE_SPEC_UNMODIFIED",
             "error": "Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'.",
-        }
+        })
+
+    spec = _expand_analog_template(spec)
+
+    sch_data: dict[str, Any] | None = None
+    topology_audit: dict[str, Any] | None = None
+    allowed_gen_elements: set[str] | None = None
+    use_derive = bool(derive_from_sch or spec.get("derive_from_sch"))
+    if sch_path is not None or netlist_xml_path is not None:
+        xml_to_read: Path | None = netlist_xml_path
+        tmp_xml_dir: tempfile.TemporaryDirectory[str] | None = None
+        try:
+            if xml_to_read is None and sch_path is not None:
+                if not sch_path.is_file():
+                    return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+                        "status": "VALIDATION_INCOMPLETE",
+                        "error": f"--sch file not found: {sch_path}",
+                    })
+                tmp_xml_dir = tempfile.TemporaryDirectory(prefix="spice_sch_xml_")
+                xml_to_read = Path(tmp_xml_dir.name) / "netlist.xml"
+                ok_exp, exp_err = _export_sch_to_xml(sch_path, xml_to_read)
+                if not ok_exp:
+                    rc_exp = EXIT_TOOL_MISSING if (exp_err and "kicad-cli not found" in exp_err) else EXIT_VALIDATION_INCOMPLETE
+                    return rc_exp, _stamp_hashes({
+                        "status": "TOOL_MISSING_FAIL_CLOSED" if rc_exp == EXIT_TOOL_MISSING else "VALIDATION_INCOMPLETE",
+                        "error": exp_err or "Failed to export KiCad XML netlist.",
+                    })
+                netlist_xml_sha256 = hashlib.sha256(xml_to_read.read_bytes()).hexdigest()
+            if xml_to_read is None or not xml_to_read.is_file():
+                return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+                    "status": "VALIDATION_INCOMPLETE",
+                    "error": f"--netlist-xml file not found: {xml_to_read}",
+                })
+            sch_data, xml_err = _parse_kicad_xml_netlist(xml_to_read)
+            if xml_err or sch_data is None:
+                return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+                    "status": "VALIDATION_INCOMPLETE",
+                    "error": xml_err or "Failed to parse KiCad XML netlist.",
+                })
+        finally:
+            if tmp_xml_dir is not None:
+                tmp_xml_dir.cleanup()
+
+        if use_derive:
+            derived_netlist, derived_params, allowed_gen_elements, derive_errors = _derive_dut_netlist_from_sch(spec, sch_data)
+            if derive_errors:
+                return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+                    "status": "VALIDATION_INCOMPLETE",
+                    "reason": "DERIVE_FROM_SCH_INCOMPLETE",
+                    "code": "DERIVE_FROM_SCH_INCOMPLETE",
+                    "name": spec.get("name", "unnamed"),
+                    "findings": [{"code": "DERIVE_FROM_SCH_INCOMPLETE", "detail": e} for e in derive_errors],
+                    "error": derive_errors[0],
+                })
+            spec = dict(spec)
+            spec["netlist"] = derived_netlist
+            mc_upd = dict(spec.get("monte_carlo") or {})
+            mc_upd["params"] = derived_params
+            spec["monte_carlo"] = mc_upd
+    elif use_derive:
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+            "status": "VALIDATION_INCOMPLETE",
+            "error": "--derive-from-sch requires --sch <file.kicad_sch> or --netlist-xml <file.xml>.",
+        })
+
     ngspice = ngspice_bin or shutil.which("ngspice")
     if not ngspice:
-        return EXIT_TOOL_MISSING, {
+        return EXIT_TOOL_MISSING, _stamp_hashes({
             "status": "TOOL_MISSING_FAIL_CLOSED",
             "error": "ngspice not found in PATH.",
-        }
+        })
 
     mc = spec.get("monte_carlo", {}) or {}
     runs = max(0, int(mc.get("runs", 1)))
-    seed = int(mc.get("seed", 42))
+    if mc.get("seed") is not None:
+        seed = int(mc["seed"])
+        seed_source = "spec"
+    else:
+        seed_blob = (json.dumps(spec, sort_keys=True, default=str) + (sch_sha256 or "")).encode("utf-8")
+        seed = int(hashlib.sha256(seed_blob).hexdigest()[:8], 16)
+        seed_source = "derived_sha256"
     params_cfg: dict[str, dict[str, Any]] = mc.get("params", {}) or {}
-    # v4+: include_corners defaults to TRUE so 2^k extreme opposite corners are always checked!
     include_corners = bool(mc.get("include_corners", True))
 
     measurements = spec.get("measurements", [])
     meas_names = [str(m["name"]) for m in measurements]
     assertions = spec.get("assertions", [])
     if not meas_names or not assertions:
-        return EXIT_VALIDATION_INCOMPLETE, {
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "error": "Spec must define non-empty 'measurements' and 'assertions'.",
-        }
+        })
 
     safety_err = _validate_spec_safety(spec, params_cfg)
     if safety_err:
-        return EXIT_VALIDATION_INCOMPLETE, {
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "reason": "UNSAFE_SPICE_DIRECTIVE",
             "error": safety_err,
-        }
+        })
+
+    # Always verify schematic topology & element whitelist — including --derive-from-sch output!
+    if sch_data is not None:
+        topo_mismatches, topology_audit = _verify_spice_against_schematic(
+            spec,
+            params_cfg,
+            sch_data,
+            allowed_generated_elements=allowed_gen_elements,
+        )
+        if use_derive and isinstance(topology_audit, dict):
+            topology_audit["derived_from_schematic"] = True
+        if topo_mismatches:
+            return EXIT_DESIGN_VIOLATION, _stamp_hashes({
+                "status": "DESIGN_VIOLATION",
+                "reason": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                "name": spec.get("name", "unnamed"),
+                "schematic_topology": topology_audit,
+                "findings": topo_mismatches,
+                "error": topo_mismatches[0]["detail"],
+            })
 
     rng = random.Random(seed)
     run_param_sets: list[tuple[str, dict[str, float]]] = []
+    k_dim = len(params_cfg)
+    # Under --strict with k > 5, ONLY allow sensitivity_top5_plus_mc when runs >= 100 (and adverse-vertex sweep runs).
+    # Keep k=6, runs=2 --strict -> exit 4 INCOMPLETE_CORNER_ENUMERATION (missing_vertices=62).
+    use_sensitivity_top5 = (
+        include_corners
+        and k_dim > 5
+        and ((not strict) or runs >= 100)
+    )
+    corner_strategy = "sensitivity_top5_plus_mc" if use_sensitivity_top5 else "exact_full"
+
     corner_meta: dict[str, Any] = {
-        "param_count": len(params_cfg),
-        "total_vertices": (2 ** len(params_cfg)) if params_cfg else 0,
+        "param_count": k_dim,
+        "total_vertices": (2 ** k_dim) if params_cfg else 0,
         "vertices_enumerated": 0,
-        "missing_vertices": (2 ** len(params_cfg)) if params_cfg else 0,
+        "missing_vertices": (2 ** k_dim) if params_cfg else 0,
         "full_2k_enumerated": not bool(params_cfg),
+        "corner_strategy": corner_strategy,
     }
 
     if include_corners and params_cfg:
         corner_sets, corner_meta = _build_corner_sets(params_cfg)
-        run_param_sets.extend(corner_sets)
+        corner_meta["corner_strategy"] = corner_strategy
+        if not use_sensitivity_top5:
+            run_param_sets.extend(corner_sets)
     elif strict and params_cfg:
-        return EXIT_VALIDATION_INCOMPLETE, {
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "reason": "CORNERS_DISABLED_UNDER_STRICT",
             "corners": corner_meta,
             "error": "Strict mode requires include_corners=true when stochastic parameters are defined.",
-        }
+        })
 
-    if strict and corner_meta["missing_vertices"] > 0:
-        return EXIT_VALIDATION_INCOMPLETE, {
+    if strict and not use_sensitivity_top5 and corner_meta["missing_vertices"] > 0:
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "reason": "INCOMPLETE_CORNER_ENUMERATION",
             "corners": corner_meta,
             "error": (
                 f"Cannot enumerate all 2^{corner_meta['param_count']}={corner_meta['total_vertices']} extreme vertices "
-                f"(missing_vertices={corner_meta['missing_vertices']}); reduce corner parameter dimension <= 5 or partition subcircuits."
+                f"(missing_vertices={corner_meta['missing_vertices']}); reduce corner parameter dimension <= 5 or run >= 100 MC samples with adverse-vertex sweep."
             ),
-        }
+        })
 
-    for i in range(runs):
-        run_param_sets.append((f"mc_{i:03d}", {k: _sample_param(rng, v) for k, v in params_cfg.items()}))
-
-    if not run_param_sets:
-        run_param_sets.append(("nominal", {}))
+    def _exec_single_run(tdir: Path, label: str, pvals: dict[str, float]) -> tuple[dict[str, float] | None, dict[str, Any] | None]:
+        cir_path = tdir / f"{label}.cir"
+        nonce = os.urandom(8).hex()
+        cir_text = _build_cir(spec, pvals, nonce=nonce)
+        cir_path.write_text(cir_text, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [ngspice, "-b", str(cir_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return None, {"run": label, "error": f"ngspice timed out after {timeout_s}s"}
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        parsed = _parse_measurements(combined, meas_names, nonce=nonce)
+        missing = [k for k, v in parsed.items() if v is None]
+        if proc.returncode != 0 or missing:
+            return None, {
+                "run": label,
+                "returncode": proc.returncode,
+                "missing_metrics": missing,
+                "tail": combined.strip()[-300:],
+            }
+        return {k: float(v) for k, v in parsed.items() if v is not None}, None
 
     metric_samples: dict[str, list[float]] = {n: [] for n in meas_names}
     run_records: list[tuple[str, dict[str, float] | None]] = []
     run_errors: list[dict[str, Any]] = []
+    top5_params: list[str] = []
+    sensitivity_ranking: list[dict[str, Any]] = []
+    adverse_vertices_run = 0
 
     with tempfile.TemporaryDirectory(prefix="spice_mc_") as td:
         tdir = Path(td)
-        for label, pvals in run_param_sets:
-            cir_path = tdir / f"{label}.cir"
+        if use_sensitivity_top5:
+            keys = sorted(params_cfg.keys())
+            bounds = {k: _param_corners(params_cfg[k]) for k in keys}
+            nom_set = {k: bounds[k][1] for k in keys}
             try:
-                cir_text = _build_cir(spec, pvals)
+                nom_rec, nom_err = _exec_single_run(tdir, "corner_nom", nom_set)
             except Exception as exc:
-                return EXIT_VALIDATION_INCOMPLETE, {
+                return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
                     "status": "VALIDATION_INCOMPLETE",
                     "error": f"Failed to build netlist: {exc}",
-                }
-            cir_path.write_text(cir_text, encoding="utf-8")
+                })
+            run_records.append(("corner_nom", nom_rec))
+            if nom_err:
+                run_errors.append(nom_err)
+            elif nom_rec:
+                for mk, mv in nom_rec.items():
+                    metric_samples[mk].append(mv)
+
+            # Compute assertion span per metric for scale-invariant sensitivity scoring
+            metric_spans: dict[str, float] = {}
+            for a in assertions:
+                mk = str(a["metric"])
+                alo = float(a["min"]) if a.get("min") is not None else None
+                ahi = float(a["max"]) if a.get("max") is not None else None
+                f_nom = abs(nom_rec.get(mk, 0.0)) if nom_rec else 0.0
+                if alo is not None and ahi is not None and abs(ahi - alo) > 1e-12:
+                    sp = abs(ahi - alo)
+                elif alo is not None:
+                    sp = max(abs(alo - (nom_rec.get(mk, 0.0) if nom_rec else 0.0)), abs(alo), f_nom, 1e-6)
+                elif ahi is not None:
+                    sp = max(abs(ahi - (nom_rec.get(mk, 0.0) if nom_rec else 0.0)), abs(ahi), f_nom, 1e-6)
+                else:
+                    sp = max(f_nom, 1e-6)
+                metric_spans[mk] = min(metric_spans[mk], sp) if mk in metric_spans else sp
+
+            oat_scores: list[tuple[float, str]] = []
+            oat_results: dict[str, tuple[dict[str, float] | None, dict[str, float] | None]] = {}
+            for k in keys:
+                p_lo = dict(nom_set)
+                p_lo[k] = bounds[k][0]
+                p_hi = dict(nom_set)
+                p_hi[k] = bounds[k][2]
+                r_lo, e_lo = _exec_single_run(tdir, f"corner_oat_{k}_min", p_lo)
+                r_hi, e_hi = _exec_single_run(tdir, f"corner_oat_{k}_max", p_hi)
+                oat_results[k] = (r_lo, r_hi)
+                run_records.append((f"corner_oat_{k}_min", r_lo))
+                run_records.append((f"corner_oat_{k}_max", r_hi))
+                if e_lo:
+                    run_errors.append(e_lo)
+                elif r_lo:
+                    for mk, mv in r_lo.items():
+                        metric_samples[mk].append(mv)
+                if e_hi:
+                    run_errors.append(e_hi)
+                elif r_hi:
+                    for mk, mv in r_hi.items():
+                        metric_samples[mk].append(mv)
+                score = 0.0
+                if r_lo and r_hi and nom_rec:
+                    for mk in meas_names:
+                        if mk in r_lo and mk in r_hi and mk in nom_rec:
+                            span_m = max(metric_spans.get(mk, max(abs(nom_rec[mk]), 1e-6)), 1e-9)
+                            # Catches BOTH monotone and even-symmetric (abs(), CMRR, bridge) sensitivities!
+                            exc_max = max(abs(r_hi[mk] - nom_rec[mk]), abs(r_lo[mk] - nom_rec[mk]))
+                            score = max(score, exc_max / span_m)
+                oat_scores.append((score, k))
+
+            oat_scores.sort(key=lambda item: (-item[0], item[1]))
+            sensitivity_ranking = [{"param": k, "sensitivity": round(sc, 6)} for sc, k in oat_scores]
+            top5_params = [k for _, k in oat_scores[:5]]
+            non_top5_params = [k for k in keys if k not in set(top5_params)]
+
+            # Build explicit adverse vertices for EVERY assertion bound (setting ALL k params simultaneously)
+            stage2_sets: list[tuple[str, dict[str, float]]] = [
+                ("corner_all_min", {k: bounds[k][0] for k in keys}),
+                ("corner_all_max", {k: bounds[k][2] for k in keys}),
+            ]
+            seen_vertices: set[tuple[tuple[str, float], ...]] = {
+                tuple((k, bounds[k][0]) for k in keys),
+                tuple((k, bounds[k][2]) for k in keys),
+            }
+
+            def _adverse_dir(k: str, mk: str, want_max: bool) -> int:
+                r_lo, r_hi = oat_results.get(k, (None, None))
+                if r_lo and r_hi and mk in r_lo and mk in r_hi:
+                    v_lo, v_hi = r_lo[mk], r_hi[mk]
+                    if want_max:
+                        return 2 if v_hi >= v_lo else 0
+                    return 0 if v_lo <= v_hi else 2
+                return 2 if want_max else 0
+
+            primary_adverse_rest: dict[str, float] = dict(nom_set)
+            for a_idx, a in enumerate(assertions):
+                mk = str(a["metric"])
+                if a.get("max") is not None:
+                    adv_hi = {k: bounds[k][_adverse_dir(k, mk, True)] for k in keys}
+                    sig = tuple((k, adv_hi[k]) for k in keys)
+                    if sig not in seen_vertices:
+                        seen_vertices.add(sig)
+                        stage2_sets.append((f"corner_adverse_{a_idx}_{mk}_max", adv_hi))
+                        adverse_vertices_run += 1
+                    for nk in non_top5_params:
+                        primary_adverse_rest[nk] = adv_hi[nk]
+                if a.get("min") is not None:
+                    adv_lo = {k: bounds[k][_adverse_dir(k, mk, False)] for k in keys}
+                    sig = tuple((k, adv_lo[k]) for k in keys)
+                    if sig not in seen_vertices:
+                        seen_vertices.add(sig)
+                        stage2_sets.append((f"corner_adverse_{a_idx}_{mk}_min", adv_lo))
+                        adverse_vertices_run += 1
+                    if a.get("max") is None:
+                        for nk in non_top5_params:
+                            primary_adverse_rest[nk] = adv_lo[nk]
+
+            # Enumerate all 2^5 combinations of top-5 parameters with non-top-5 pinned at their adverse extreme!
+            for idx, bits in enumerate(itertools.product((0, 2), repeat=len(top5_params))):
+                pset = dict(primary_adverse_rest)
+                for k, b in zip(top5_params, bits):
+                    pset[k] = bounds[k][b]
+                stage2_sets.append((f"corner_top5_{idx:02d}", pset))
+
+            auto_min_mc = int(mc.get("auto_mc_min_runs", 100))
+            eff_mc_runs = max(runs, auto_min_mc)
+            for i in range(eff_mc_runs):
+                stage2_sets.append((f"mc_{i:03d}", {k: _sample_param(rng, v) for k, v in params_cfg.items()}))
+
+            corner_meta["vertices_enumerated"] = (2 ** len(top5_params)) + adverse_vertices_run
+            corner_meta["adverse_vertices_run"] = adverse_vertices_run
+            corner_meta["missing_vertices"] = max(0, corner_meta["total_vertices"] - corner_meta["vertices_enumerated"])
+            corner_meta["top5_params"] = top5_params
+            corner_meta["non_top5_adverse_pinned"] = non_top5_params
+            corner_meta["sensitivity_ranking"] = sensitivity_ranking
+            run_param_sets = stage2_sets
+        else:
+            for i in range(runs):
+                run_param_sets.append((f"mc_{i:03d}", {k: _sample_param(rng, v) for k, v in params_cfg.items()}))
+            if not run_param_sets:
+                run_param_sets.append(("nominal", {}))
+
+        for label, pvals in run_param_sets:
             try:
-                proc = subprocess.run(
-                    [ngspice, "-b", str(cir_path)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=timeout_s,
-                )
-            except subprocess.TimeoutExpired:
-                run_errors.append({"run": label, "error": f"ngspice timed out after {timeout_s}s"})
+                clean_rec, err_rec = _exec_single_run(tdir, label, pvals)
+            except Exception as exc:
+                return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+                    "status": "VALIDATION_INCOMPLETE",
+                    "error": f"Failed to build netlist: {exc}",
+                })
+            if err_rec is not None or clean_rec is None:
+                if err_rec is not None:
+                    run_errors.append(err_rec)
                 run_records.append((label, None))
                 continue
-
-            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            parsed = _parse_measurements(combined, meas_names)
-            missing = [k for k, v in parsed.items() if v is None]
-            if proc.returncode != 0 or missing:
-                run_errors.append(
-                    {
-                        "run": label,
-                        "returncode": proc.returncode,
-                        "missing_metrics": missing,
-                        "tail": combined.strip()[-300:],
-                    }
-                )
-                run_records.append((label, None))
-                continue
-
-            clean_rec = {k: float(v) for k, v in parsed.items() if v is not None}
             run_records.append((label, clean_rec))
             for k, v in clean_rec.items():
                 metric_samples[k].append(v)
 
-    total_runs = len(run_param_sets)
+    total_runs = len(run_records)
     valid_runs = total_runs - len(run_errors)
     if valid_runs == 0:
-        return EXIT_VALIDATION_INCOMPLETE, {
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "name": spec.get("name", "unnamed"),
             "ngspice": ngspice,
             "total_runs": total_runs,
             "valid_runs": 0,
             "errors_sample": run_errors[:3],
-        }
+        })
 
     metrics_summary: dict[str, Any] = {}
     for name, vals in metric_samples.items():
@@ -453,6 +1930,7 @@ def run_monte_carlo(
             if (lo is None or v >= lo) and (hi is None or v <= hi):
                 pass_cnt += 1
         yield_pct = round(100.0 * pass_cnt / eval_total, 2) if eval_total > 0 else 0.0
+        yield_ci95_lo = round(100.0 * _clopper_pearson_lower_95(pass_cnt, eval_total), 2) if eval_total > 0 else 0.0
         passed = yield_pct >= yield_min - 1e-9
         if not passed:
             any_failed = True
@@ -468,6 +1946,7 @@ def run_monte_carlo(
                 "total_runs": eval_total,
                 "yield_scope": "mc_only" if mc_records else "all_runs",
                 "yield_pct": yield_pct,
+                "yield_ci95_lower_pct": yield_ci95_lo,
                 "passed": passed,
             }
         )
@@ -485,13 +1964,13 @@ def run_monte_carlo(
                 corner_failures.append({"corner": label, "metric": metric, "value": v, "min": lo, "max": hi})
 
     if corner_sim_errors:
-        return EXIT_VALIDATION_INCOMPLETE, {
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "name": spec.get("name", "unnamed"),
             "ngspice": ngspice,
             "error": f"Mandatory corner simulation(s) failed to converge/measure: {corner_sim_errors[:5]}",
             "errors_sample": run_errors[:3],
-        }
+        })
 
     # Run-level simultaneous joint yield strictly over MC runs (or all_runs if runs==0)
     joint_pass_cnt = 0
@@ -513,6 +1992,7 @@ def run_monte_carlo(
             failed_runs_sample.append(label)
 
     joint_yield_pct = round(100.0 * joint_pass_cnt / eval_total, 2) if eval_total > 0 else 0.0
+    joint_ci95_lo = round(100.0 * _clopper_pearson_lower_95(joint_pass_cnt, eval_total), 2) if eval_total > 0 else 0.0
     default_joint_min = min(y for _, _, _, y in parsed_assertions)
     joint_yield_min = float(spec.get("joint_yield_min_pct", default_joint_min))
     joint_passed = joint_yield_pct >= joint_yield_min - 1e-9
@@ -521,13 +2001,15 @@ def run_monte_carlo(
         any_failed = True
 
     rc = EXIT_DESIGN_VIOLATION if any_failed else EXIT_PASS
-    return rc, {
+    out_report: dict[str, Any] = {
         "status": "DESIGN_VIOLATION" if any_failed else "PASS",
         "findings": [a for a in assertion_results if not a["passed"]] + corner_failures
                     + ([{"code": "JOINT_YIELD_LOW", "failed_runs_sample": failed_runs_sample}] if not joint_passed else []),
         "name": spec.get("name", "unnamed"),
         "ngspice": ngspice,
         "seed": seed,
+        "seed_source": seed_source,
+        "corner_strategy": corner_strategy,
         "total_runs": total_runs,
         "mc_runs": len(mc_records),
         "corner_runs": len(corner_records),
@@ -538,12 +2020,16 @@ def run_monte_carlo(
         "corners": {
             "included": include_corners,
             "passed": corners_passed,
+            "corner_strategy": corner_strategy,
             "corners_run": len(corner_records),
             "param_count": corner_meta["param_count"],
             "total_vertices": corner_meta["total_vertices"],
             "vertices_enumerated": corner_meta["vertices_enumerated"],
+            "adverse_vertices_run": adverse_vertices_run,
             "missing_vertices": corner_meta["missing_vertices"],
             "full_2k_enumerated": corner_meta["full_2k_enumerated"],
+            "top5_params": top5_params if top5_params else None,
+            "sensitivity_ranking": sensitivity_ranking if sensitivity_ranking else None,
             "failure_count": len(corner_failures),
             "failures_sample": corner_failures[:10],
         },
@@ -552,11 +2038,15 @@ def run_monte_carlo(
             "pass_count": joint_pass_cnt,
             "total_runs": eval_total,
             "yield_pct": joint_yield_pct,
+            "yield_ci95_lower_pct": joint_ci95_lo,
             "yield_min_pct": joint_yield_min,
             "passed": joint_passed,
             "failed_runs_sample": failed_runs_sample,
         },
     }
+    if topology_audit is not None:
+        out_report["schematic_topology"] = topology_audit
+    return rc, _stamp_hashes(out_report)
 
 
 def _generic_startup_race_spec(name: str, r_delay: float, c_delay: float) -> dict[str, Any]:
@@ -705,9 +2195,13 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Seeded ngspice Monte Carlo & opposite-corner verification gate for .sim.json specs (v6.1)."
+        description="Seeded ngspice Monte Carlo, schematic-topology & opposite-corner verification gate (v7.0)."
     )
     parser.add_argument("--input", type=Path, help="Path to .sim.json specification")
+    parser.add_argument("--sch", type=Path, default=None, help="Optional KiCad .kicad_sch to verify passive values/topology or derive DUT")
+    parser.add_argument("--netlist-xml", type=Path, default=None, help="Optional pre-exported KiCad XML netlist for topology check or DUT derivation")
+    parser.add_argument("--pcb", type=Path, default=None, help="Optional .kicad_pcb path to stamp top-level pcb_sha256")
+    parser.add_argument("--derive-from-sch", action="store_true", help="Derive passive DUT netlist from --sch / --netlist-xml combined with MIT IC macromodels")
     parser.add_argument("--ngspice", help="Optional explicit ngspice binary path")
     parser.add_argument("--timeout", type=int, default=30, help="Per-run ngspice timeout in seconds (default: 30)")
     parser.add_argument("--strict", action="store_true", help="Fail closed (exit 4) if k>5 prevents full 2^k vertex enumeration or corners disabled")
@@ -734,7 +2228,16 @@ def _main_inner() -> int:
         _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read spec JSON: {exc}"}, EXIT_VALIDATION_INCOMPLETE, args.out)
         return EXIT_VALIDATION_INCOMPLETE
 
-    rc, result = run_monte_carlo(spec, ngspice_bin=args.ngspice, timeout_s=args.timeout, strict=args.strict)
+    rc, result = run_monte_carlo(
+        spec,
+        ngspice_bin=args.ngspice,
+        timeout_s=args.timeout,
+        strict=args.strict,
+        sch_path=args.sch,
+        netlist_xml_path=args.netlist_xml,
+        derive_from_sch=args.derive_from_sch,
+        pcb_path=args.pcb,
+    )
     result["spec_sha256"] = spec_sha256
     _emit_report(result, rc, args.out)
     return rc

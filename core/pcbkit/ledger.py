@@ -21,6 +21,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -309,6 +310,48 @@ def archive_paths(
     }
 
 
+def _is_finite_float(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def extract_spec_thresholds(spec_path: str | Path | None) -> tuple[str | None, dict[str, float]]:
+    """Extract canonical numeric thresholds and SHA-256 from a JSON verification spec file."""
+    if not spec_path:
+        return None, {}
+    p = Path(spec_path)
+    if not p.is_file():
+        return None, {}
+    spec_hash = sha256_file(p)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return spec_hash, {}
+    if not isinstance(raw, dict):
+        return spec_hash, {}
+
+    thresholds: dict[str, float] = {}
+    all_known = set(_UPPER_BOUND_KEYS) | set(_LOWER_BOUND_KEYS)
+
+    def _walk(obj: Any, prefix: str = "") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                sk = str(k)
+                lk = sk.lower()
+                path = f"{prefix}.{sk}" if prefix else sk
+                if _is_finite_float(v):
+                    if lk in all_known or lk.startswith("min_") or lk.startswith("max_") or lk in ("h_top", "h_bot", "z_target_ohm", "yield_min_pct", "joint_yield_min_pct"):
+                        thresholds[path] = float(v)
+                elif isinstance(v, (dict, list)):
+                    _walk(v, path)
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                if isinstance(item, (dict, list)):
+                    _walk(item, f"{prefix}[{idx}]")
+
+    _walk(raw)
+    return spec_hash, thresholds
+
+
 def _is_threshold_loosened(prev_t: dict[str, Any], curr_t: dict[str, Any]) -> list[dict[str, Any]]:
     """Detect any numeric threshold loosened between consecutive attempts."""
     loosened: list[dict[str, Any]] = []
@@ -316,12 +359,12 @@ def _is_threshold_loosened(prev_t: dict[str, Any], curr_t: dict[str, Any]) -> li
         if key not in prev_t:
             continue
         prev_val = prev_t[key]
-        if not isinstance(curr_val, (int, float)) or not isinstance(prev_val, (int, float)):
+        if not _is_finite_float(curr_val) or not _is_finite_float(prev_val):
             continue
-        if curr_val == prev_val:
+        if float(curr_val) == float(prev_val):
             continue
-        lk = key.lower()
-        if any(tok in lk for tok in _LOWER_BOUND_KEYS) or lk.startswith("min_"):
+        lk = key.rsplit(".", 1)[-1].lower()
+        if any(tok in lk for tok in _LOWER_BOUND_KEYS) or lk.startswith("min_") or lk in ("yield_min_pct", "joint_yield_min_pct"):
             if float(curr_val) < float(prev_val):
                 loosened.append({"key": key, "previous": prev_val, "current": curr_val, "direction": "lowered_min"})
         elif any(tok in lk for tok in _UPPER_BOUND_KEYS) or lk.startswith("max_"):
@@ -436,6 +479,61 @@ def check_streak_and_threshold_fit(
         "streak_triggered": streak_count >= streak_limit,
         "threshold_fit_detected": threshold_fit_witness is not None,
         "findings": findings,
+    }
+
+
+def record_attempt(
+    project_dir: str | Path,
+    verb: str,
+    *,
+    script_path: str | Path | None = None,
+    script_sha256: str | None = None,
+    args: list[str] | None = None,
+    pre: dict[str, Any] | None = None,
+    post: dict[str, Any] | None = None,
+    exit_code: int = 0,
+    failure_fingerprint: str | None = None,
+    intent_hash: str | None = None,
+    thresholds: dict[str, float] | None = None,
+    extra: dict[str, Any] | None = None,
+    streak_limit: int = 3,
+) -> dict[str, Any]:
+    """Check streak/threshold-fit against prior attempts and append the new attempt to the ledger."""
+    curr_pcb = None
+    if isinstance(post, dict) and post.get("pcb"):
+        curr_pcb = str(post["pcb"])
+    elif isinstance(pre, dict) and pre.get("pcb"):
+        curr_pcb = str(pre["pcb"])
+
+    check_res = check_streak_and_threshold_fit(
+        project_dir,
+        verb,
+        failure_fingerprint if int(exit_code) != 0 else None,
+        intent_hash=intent_hash,
+        current_pcb_sha256=curr_pcb,
+        current_thresholds=thresholds,
+        streak_limit=streak_limit,
+    )
+    entry = append_entry(
+        project_dir,
+        verb,
+        script_path=script_path,
+        script_sha256=script_sha256,
+        args=args,
+        pre=pre,
+        post=post,
+        exit_code=exit_code,
+        failure_fingerprint=failure_fingerprint,
+        intent_hash=intent_hash,
+        thresholds=thresholds,
+        extra=extra,
+    )
+    return {
+        "entry": entry,
+        "check": check_res,
+        "findings": check_res.get("findings") or [],
+        "streak_triggered": bool(check_res.get("streak_triggered")),
+        "threshold_fit_detected": bool(check_res.get("threshold_fit_detected")),
     }
 
 

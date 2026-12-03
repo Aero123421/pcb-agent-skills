@@ -11,6 +11,11 @@ Pure-stdlib cross-harness launcher providing:
   - `pcbx edit --pcb FILE --ops FILE [--out FILE] [--dry-run]`
   - `pcbx run|gate <tool_name> [args...]`
   - Verb aliases:
+      `pcbx intent init|check [args...]`
+      `pcbx verify [--project-dir DIR] [--tier fast|milestone|release] [--no-cache] [args...]`
+      `pcbx next [--project-dir DIR] [--json]`
+      `pcbx status [--project-dir DIR] [--write] [--json]`
+      `pcbx audit --workspace DIR [--isolation uid|container|none] [--out FILE]`
       `pcbx fetch-datasheet`
       `pcbx datasheet facts|attest`
       `pcbx lock check`
@@ -105,6 +110,24 @@ def _discover_adapter_script(filename: str) -> Path | None:
     return None
 
 
+def _discover_host_script(filename: str) -> Path | None:
+    self_path = Path(__file__).resolve()
+    which_hit = shutil.which(filename)
+    candidates = [
+        (Path(os.environ["PCBX_HOST_DIR"]).expanduser() / filename)
+        if os.environ.get("PCBX_HOST_DIR")
+        else None,
+        self_path.parent.parent / "host" / filename,
+        CORE_DIR.parent / "host" / filename,
+        _xdg_data_home() / "pcb-agent-skills" / "host" / filename,
+        Path(which_hit) if which_hit else None,
+    ]
+    for c in candidates:
+        if c and c.is_file():
+            return c.resolve()
+    return None
+
+
 CORE_DIR = _discover_core_dir()
 if str(CORE_DIR) not in sys.path:
     sys.path.insert(0, str(CORE_DIR))
@@ -112,7 +135,7 @@ if str(CORE_DIR.parent) not in sys.path:
     sys.path.insert(0, str(CORE_DIR.parent))
 
 import pcbkit  # noqa: E402
-from pcbkit import design_ir, kicad_cache, ledger, report  # noqa: E402
+from pcbkit import design_ir, intent as intent_mod, kicad_cache, ledger, report, verify_runner  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -273,11 +296,12 @@ def _sentinel(
     scope: str | None = None,
     report_path: str | Path | None = None,
     json_stdout: bool = False,
+    status_override: str | None = None,
 ) -> int:
     """Emit unified single-line PCBX_RESULT sentinel (stderr when stdout is JSON)."""
     norm_rc = report.normalize_exit_code(int(rc))
     norm_verb = re.sub(r"\s+", "-", str(verb).strip()) or "unknown"
-    status = report.EXIT_STATUS_NAMES.get(
+    status = status_override or report.EXIT_STATUS_NAMES.get(
         norm_rc, "PASS" if norm_rc == 0 else "VALIDATION_INCOMPLETE"
     )
     if scope is None:
@@ -905,6 +929,31 @@ def _write_stream_bytes(stream: Any, data: bytes) -> None:
         stream.flush()
 
 
+def _extract_spec_path_from_args(args_list: list[str]) -> Path | None:
+    """Extract `--spec` or `--input` JSON file path from passthrough CLI args for ledger threshold tracking."""
+    n = len(args_list)
+    i = 0
+    while i < n:
+        tok = args_list[i]
+        if tok in ("--spec", "--input") and i + 1 < n:
+            val = args_list[i + 1].strip()
+            if val and val.lower().endswith(".json"):
+                p = Path(val).resolve()
+                if p.is_file():
+                    return p
+            i += 2
+            continue
+        for flag in ("--spec=", "--input="):
+            if tok.startswith(flag):
+                val = tok.split("=", 1)[1].strip()
+                if val and val.lower().endswith(".json"):
+                    p = Path(val).resolve()
+                    if p.is_file():
+                        return p
+        i += 1
+    return None
+
+
 def _dispatch_tool(
     verb_label: str,
     tool_name: str,
@@ -946,6 +995,8 @@ def _dispatch_tool(
     pdir = _infer_project_dir_from_args(passthrough_args)
     explicit_pcb = _extract_explicit_pcb_from_args(passthrough_args)
     pre_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb)) if pdir else None
+    spec_path = _extract_spec_path_from_args(passthrough_args)
+    spec_hash, spec_thresholds = ledger.extract_spec_thresholds(spec_path) if spec_path else (None, {})
 
     proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
     _write_stream_bytes(sys.stdout, proc.stdout or b"")
@@ -958,23 +1009,8 @@ def _dispatch_tool(
         if pdir is not None and pdir.is_dir() and not _has_help_flag(passthrough_args):
             post_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb))
             fp = f"{norm_verb}:rc{rc}" if rc != 0 else None
-            if rc != 0:
-                try:
-                    streak_chk = ledger.check_streak_and_threshold_fit(
-                        pdir,
-                        norm_verb,
-                        fp,
-                        current_pcb_sha256=post_pcb,
-                    )
-                    for sf in streak_chk.get("findings") or []:
-                        print(
-                            f"WARNING [{sf.get('code')}]: {sf.get('repair')}",
-                            file=sys.stderr,
-                        )
-                except Exception:
-                    pass
             try:
-                ledger.append_entry(
+                rec = ledger.record_attempt(
                     pdir,
                     verb=norm_verb,
                     script_sha256=report.sha256_file(script_path),
@@ -983,15 +1019,282 @@ def _dispatch_tool(
                     post={"pcb": post_pcb},
                     exit_code=rc,
                     failure_fingerprint=fp,
+                    intent_hash=spec_hash,
+                    thresholds=(spec_thresholds or None),
                 )
+                for sf in rec.get("findings") or []:
+                    print(
+                        f"WARNING [{sf.get('code')}]: {sf.get('repair')}",
+                        file=sys.stderr,
+                    )
             except Exception as exc:
-                print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
+                print(f"WARNING: pcbx ledger record_attempt failed (child exit preserved): {exc}", file=sys.stderr)
     finally:
         # Always emit PCBX_RESULT to stderr so child JSON stdout is never corrupted,
         # and suppress duplicate parent emission if the child already emitted a sentinel.
         if not child_has_sentinel:
             _sentinel(norm_verb, rc, json_stdout=True)
     return rc
+
+
+def cmd_intent(args: argparse.Namespace) -> int:
+    if args.intent_cmd == "init":
+        pdir = Path(args.project_dir).resolve()
+        ir_path = Path(args.ir).resolve() if args.ir else (pdir / "verify" / "design.ir.json")
+        out_path = Path(args.out).resolve() if args.out else (pdir / "design.intent.json")
+        if not ir_path.is_file():
+            if pdir.is_dir():
+                try:
+                    design_ir.build_design_ir(pdir, out_path=ir_path)
+                except Exception as exc:
+                    rep = report.build_report(
+                        verb="intent-init",
+                        exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                        findings=[
+                            report.make_finding(
+                                "VALIDATION_INCOMPLETE",
+                                scope="board",
+                                message=f"Cannot build Design IR before intent init: {exc}",
+                                repair=f"Run `pcbx ir build --project-dir {pdir}` first.",
+                            )
+                        ],
+                    )
+                    print(json.dumps(rep, indent=2, ensure_ascii=False))
+                    return _sentinel("intent-init", rep["exit_code"], scope="board", json_stdout=True)
+            else:
+                rep = report.build_report(
+                    verb="intent-init",
+                    exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                    findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=f"IR not found: {ir_path}")],
+                )
+                print(json.dumps(rep, indent=2, ensure_ascii=False))
+                return _sentinel("intent-init", rep["exit_code"], scope="board", json_stdout=True)
+        try:
+            doc = intent_mod.init_intent(ir_path, output_path=out_path, force=bool(getattr(args, "force", False)))
+        except Exception as exc:
+            rep = report.build_report(
+                verb="intent-init",
+                exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=str(exc))],
+            )
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return _sentinel("intent-init", rep["exit_code"], scope="board", json_stdout=True)
+
+        todos = intent_mod._collect_todos(doc)
+        payload = {
+            "schema": "pcbx.intent_init.v7",
+            "status": "PASS",
+            "exit_code": 0,
+            "intent_path": str(out_path),
+            "ir_path": str(ir_path),
+            "schema_version": doc.get("schema_version"),
+            "todo_count": len(todos),
+            "sections": list(intent_mod.REQUIRED_SECTIONS),
+            "intent": doc,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return _sentinel("intent-init", 0, scope="none", report_path=out_path, json_stdout=True)
+
+    if args.intent_cmd == "check":
+        pdir = Path(args.project_dir).resolve()
+        intent_path = Path(args.intent).resolve() if args.intent else None
+        if intent_path is None:
+            for cand in (pdir / "design.intent.json", pdir / "verify" / "design.intent.json"):
+                if cand.is_file():
+                    intent_path = cand.resolve()
+                    break
+            if intent_path is None:
+                intent_path = (pdir / "design.intent.json").resolve()
+        ir_path = Path(args.ir).resolve() if args.ir else None
+        if ir_path is None and (pdir / "verify" / "design.ir.json").is_file():
+            ir_path = (pdir / "verify" / "design.ir.json").resolve()
+        rep = intent_mod.check_intent(intent_path, ir_path=ir_path, strict=bool(args.strict))
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        cont = verify_runner.format_continue_directive(rep)
+        if cont:
+            print(cont, file=sys.stderr, flush=True)
+        return _sentinel("intent-check", rep["exit_code"], scope=rep["blocking_scope"], report_path=intent_path, json_stdout=True)
+
+    return _sentinel("intent", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    pdir = Path(args.project_dir).resolve()
+    try:
+        rep = verify_runner.run_verify(
+            pdir,
+            pcb=args.pcb,
+            tier=args.tier,
+            intent_path=args.intent,
+            parts_lock=args.parts_lock,
+            placement_spec=args.placement_spec,
+            mcad_enclosure=args.mcad_enclosure,
+            mcad_spec=args.mcad_spec,
+            dc_ir_spec=args.dc_ir_spec,
+            pdn_spec=args.pdn_spec,
+            return_path_spec=args.return_path_spec,
+            emc_spec=args.emc_spec,
+            thermal_spec=args.thermal_spec,
+            thermal_fidelity=args.thermal_fidelity,
+            sim_spec=args.sim_spec,
+            fab_gerber=args.fab_gerber,
+            jlc_order=args.jlc_order,
+            board_only=bool(args.board_only),
+            skip_erc=bool(args.skip_erc),
+            no_cache=bool(args.no_cache),
+            max_workers=int(args.workers),
+            out_path=args.out,
+            write_status=not bool(args.no_status_md),
+        )
+    except Exception as exc:
+        rep = report.build_report(
+            verb="verify",
+            exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+            findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=f"pcbx verify error: {exc}")],
+        )
+
+    if args.brief:
+        print(report._format_brief(rep, out_path=args.out))
+    else:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+
+    rc = int(rep["exit_code"])
+    cont = verify_runner.format_continue_directive(rep)
+    if cont:
+        print(cont, file=sys.stderr, flush=True)
+
+    if pdir.is_dir():
+        try:
+            pcb_sha = rep.get("pcb_sha256")
+            ledger.append_entry(
+                pdir,
+                verb="verify",
+                args=[f"--tier={args.tier}"],
+                pre={"pcb": pcb_sha},
+                post={"pcb": pcb_sha},
+                exit_code=rc,
+                failure_fingerprint=(rep.get("summary") or {}).get("failure_fingerprint"),
+            )
+        except Exception:
+            pass
+
+    rep_path = Path(args.out).resolve() if args.out else (pdir / "verify" / "verify_report.json")
+    _sentinel("verify", rc, scope=rep.get("blocking_scope"), report_path=rep_path, json_stdout=True)
+    if getattr(args, "claude_hook", False) and rc != 0:
+        print(
+            f"PCB verification gate FAILED (semantic exit={rc}). Fix violations/tampering/incomplete checks before stopping.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    return rc
+
+
+def cmd_next(args: argparse.Namespace) -> int:
+    pdir = Path(args.project_dir).resolve()
+    info = verify_runner.compute_next_actions(pdir)
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        b = info["budget"]
+        b_str = (
+            f" | budget={b['elapsed_s']}s/{b['budget_s']}s (rem={b['remaining_s']}s)"
+            if b.get("budget_s") is not None
+            else ""
+        )
+        print(f"pcbx next — project={pdir.name} blockers={info['blocker_count']}{b_str}")
+        for idx, act in enumerate(info["top_actions"], start=1):
+            print(f"  {idx}. {act['cmd']}")
+            print(f"     ({act['reason']})")
+    return _sentinel("next", 0, scope="none", json_stdout=True)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    pdir = Path(args.project_dir).resolve()
+    info = verify_runner.write_status_md(pdir, write=bool(args.write), out_path=args.out)
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(info["markdown"], end="")
+    board_status = str(info.get("overall_status") or "UNVERIFIED")
+    board_rc = int(info.get("exit_code", 4))
+    _sentinel(
+        "status",
+        board_rc,
+        scope=("none" if board_rc == 0 else "board"),
+        report_path=(info["status_md_path"] if args.write else None),
+        json_stdout=True,
+        status_override=board_status,
+    )
+    return 0
+
+
+def _dispatch_audit(passthrough_args: list[str]) -> int:
+    audit_bin = _discover_host_script("pcbx-release-audit")
+    if audit_bin is None:
+        rep = report.build_report(
+            verb="release-audit",
+            exit_code=report.EXIT_TOOL_MISSING,
+            findings=[
+                report.make_finding(
+                    "TOOL_MISSING",
+                    scope="release",
+                    message="Host release auditor (`host/pcbx-release-audit`) not found.",
+                    repair="Re-run `scripts/install.sh --with-tools` or set `PCBX_HOST_DIR`.",
+                )
+            ],
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return _sentinel("release-audit", report.EXIT_TOOL_MISSING, scope="release", json_stdout=True)
+
+    env = _build_child_env()
+    proc = subprocess.run([sys.executable, str(audit_bin), *passthrough_args], env=env, capture_output=True, check=False)
+    _write_stream_bytes(sys.stdout, proc.stdout or b"")
+    _write_stream_bytes(sys.stderr, proc.stderr or b"")
+    rc = report.normalize_exit_code(int(proc.returncode))
+    child_has_sentinel = _has_sentinel_bytes(proc.stderr or b"") or _has_sentinel_bytes(proc.stdout or b"")
+    if not child_has_sentinel:
+        _sentinel("release-audit", rc, scope=("none" if rc == 0 else "release"), json_stdout=True)
+    return rc
+
+
+def _parse_thermal_fidelity(rest: list[str]) -> tuple[str | None, list[str], str | None]:
+    """Extract optional `--fidelity fast|fem` from `pcbx check thermal` args."""
+    fidelity: str | None = None
+    cleaned: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        tok = rest[i]
+        if tok == "--fidelity":
+            if i + 1 >= n:
+                return None, [], "Missing value for --fidelity (expected fast|fem)."
+            fidelity = rest[i + 1].strip().lower()
+            i += 2
+            continue
+        if tok.startswith("--fidelity="):
+            fidelity = tok.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    if fidelity is not None and fidelity not in ("fast", "fem"):
+        return None, [], f"Invalid --fidelity '{fidelity}' (expected fast|fem)."
+    return fidelity, cleaned, None
+
+
+def _remap_flag(args_list: list[str], src: str, dst: str) -> list[str]:
+    if dst in args_list or any(t.startswith(dst + "=") for t in args_list):
+        return args_list
+    out: list[str] = []
+    for tok in args_list:
+        if tok == src:
+            out.append(dst)
+        elif tok.startswith(src + "="):
+            out.append(dst + "=" + tok.split("=", 1)[1])
+        else:
+            out.append(tok)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1087,6 +1390,87 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk = sub.add_parser("silk", help="CP-SAT global silkscreen placer (`pcbx silk place [args...]`)")
     p_sk.add_argument("silk_args", nargs=argparse.REMAINDER)
 
+    # intent (Phase 7C)
+    p_int = sub.add_parser("intent", help="Initialize or validate unified 7-section design.intent.json")
+    int_sub = p_int.add_subparsers(dest="intent_cmd", required=True)
+    p_ii = int_sub.add_parser("init", help="Populate design.intent.json from verify/design.ir.json")
+    p_ii.add_argument("--project-dir", default=".")
+    p_ii.add_argument("--ir", default=None)
+    p_ii.add_argument("--out", default=None)
+    p_ii.add_argument("--force", action="store_true", help="Overwrite existing design.intent.json")
+    p_ii.add_argument("--json", action="store_true")
+
+    p_ic = int_sub.add_parser("check", help="Validate design.intent.json schema, _todo, bounds & IR consistency")
+    p_ic.add_argument("--project-dir", default=".")
+    p_ic.add_argument("--intent", default=None)
+    p_ic.add_argument("--ir", default=None)
+    p_ic.add_argument("--strict", action="store_true")
+    p_ic.add_argument("--json", action="store_true")
+
+    # verify (Phase 7C 12-stage parallel cached DAG)
+    p_vf = sub.add_parser("verify", help="Run 12-stage parallel cached verification DAG")
+    p_vf.add_argument("--project-dir", default=".")
+    p_vf.add_argument("--pcb", default=None)
+    p_vf.add_argument("--tier", default="milestone", choices=["fast", "milestone", "release"])
+    p_vf.add_argument("--intent", default=None)
+    p_vf.add_argument("--parts-lock", default=None)
+    p_vf.add_argument("--placement-spec", default=None)
+    p_vf.add_argument("--mcad-enclosure", default=None)
+    p_vf.add_argument("--mcad-spec", default=None)
+    p_vf.add_argument("--dc-ir-spec", default=None)
+    p_vf.add_argument("--pdn-spec", default=None)
+    p_vf.add_argument("--return-path-spec", default=None)
+    p_vf.add_argument("--emc-spec", default=None)
+    p_vf.add_argument("--thermal-spec", default=None)
+    p_vf.add_argument("--thermal-fidelity", default="fast", choices=["fast", "fem"])
+    p_vf.add_argument("--sim-spec", default=None)
+    p_vf.add_argument("--fab-gerber", default=None)
+    p_vf.add_argument("--jlc-order", default=None)
+    p_vf.add_argument("--board-only", action="store_true")
+    p_vf.add_argument("--skip-erc", action="store_true")
+    p_vf.add_argument("--no-cache", action="store_true")
+    p_vf.add_argument("--workers", type=int, default=5)
+    p_vf.add_argument("--out", default=None)
+    p_vf.add_argument("--no-status-md", action="store_true")
+    p_vf.add_argument("--brief", action="store_true")
+    p_vf.add_argument("--json", action="store_true")
+    p_vf.add_argument("--claude-hook", action="store_true", help="Exit 2 on failure for Claude Code Stop/PostToolUse hooks")
+
+    # next (Phase 7C)
+    p_nx = sub.add_parser("next", help="Show top 3 concrete next CLI commands + phase budget tracking")
+    p_nx.add_argument("--project-dir", default=".")
+    p_nx.add_argument("--json", action="store_true")
+
+    # status (Phase 7C)
+    p_st = sub.add_parser("status", help="Render or write concise STATUS.md dashboard")
+    p_st.add_argument("--project-dir", default=".")
+    p_st.add_argument("--write", action="store_true")
+    p_st.add_argument("--out", default=None)
+    p_st.add_argument("--json", action="store_true")
+
+    # audit (Phase 7C host release auditor passthrough)
+    p_au = sub.add_parser("audit", help="Run standalone host/pcbx-release-audit release auditor")
+    p_au.add_argument("audit_args", nargs=argparse.REMAINDER)
+
+    # Passthrough verbs registered in parser so `pcbx --help` is complete (Carbon P1-4)
+    p_chk = sub.add_parser("check", help="Run a domain verification gate (`pcbx check <gate> [args...]`)")
+    p_chk.add_argument("check_args", nargs=argparse.REMAINDER)
+
+    p_lck = sub.add_parser("lock", help="Check parts.lock.json (`pcbx lock check [args...]`)")
+    p_lck.add_argument("lock_args", nargs=argparse.REMAINDER)
+
+    p_ds = sub.add_parser("datasheet", help="Extract or attest datasheet facts (`pcbx datasheet facts|attest [args...]`)")
+    p_ds.add_argument("datasheet_args", nargs=argparse.REMAINDER)
+
+    p_fds = sub.add_parser("fetch-datasheet", help="Bounded vendor datasheet downloader (`pcbx fetch-datasheet [args...]`)")
+    p_fds.add_argument("fetch_args", nargs=argparse.REMAINDER)
+
+    p_run = sub.add_parser("run", help="Run a skill script by name or path (`pcbx run <tool> [args...]`)")
+    p_run.add_argument("run_args", nargs=argparse.REMAINDER)
+
+    p_gate = sub.add_parser("gate", help="Alias for `pcbx run` (`pcbx gate <tool> [args...]`)")
+    p_gate.add_argument("gate_args", nargs=argparse.REMAINDER)
+
     return ap
 
 
@@ -1098,38 +1482,90 @@ def main(argv: list[str] | None = None) -> int:
 
     head = raw[0]
 
-    # Passthrough dispatchers (preserve all flags for target scripts cleanly!)
+    # Passthrough dispatchers (preserve all flags for target scripts cleanly; intercept -h/--help with exit 0!)
     if head in ("run", "gate"):
-        if len(raw) < 2:
-            print("Usage: pcbx run|gate <tool_name> [args...]", file=sys.stderr)
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
+            print(f"Usage: pcbx {head} <tool_name> [args...]", file=stream)
+            if is_help:
+                return 0
             return _sentinel(head, report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         return _dispatch_tool(f"{head}-{raw[1]}", raw[1], raw[2:], allow_direct_path=True)
 
     if head == "fetch-datasheet":
+        if len(raw) >= 2 and raw[1] in ("-h", "--help"):
+            return _dispatch_tool("fetch-datasheet", "fetch-datasheet", ["--help"])
         return _dispatch_tool("fetch-datasheet", "fetch-datasheet", raw[1:])
 
     if head == "datasheet":
-        if len(raw) < 2 or raw[1] not in ("facts", "attest"):
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
+            print(
+                "Usage: pcbx datasheet <facts|attest> [args...]\n"
+                "  facts   Extract bounded datasheet facts/pinouts from PDF\n"
+                "  attest  Attest extracted facts against datasheet PDF/PNG pages",
+                file=stream,
+            )
+            if is_help:
+                return 0
+            return _sentinel("datasheet", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        if raw[1] not in ("facts", "attest"):
             print("Usage: pcbx datasheet <facts|attest> [args...]", file=sys.stderr)
             return _sentinel("datasheet", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         sub_verb = raw[1]
         return _dispatch_tool(f"datasheet-{sub_verb}", f"datasheet-{sub_verb}", raw[2:])
 
     if head == "lock":
-        if len(raw) < 2 or raw[1] != "check":
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
+            print("Usage: pcbx lock check --lock <parts.lock.json> [args...]", file=stream)
+            if is_help:
+                return 0
+            return _sentinel("lock", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        if raw[1] != "check":
             print("Usage: pcbx lock check [args...]", file=sys.stderr)
             return _sentinel("lock", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         return _dispatch_tool("lock-check", "lock", raw[2:])
 
     if head == "check":
-        if len(raw) < 2:
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
             print(
-                "Usage: pcbx check <dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir> [args...]",
-                file=sys.stderr,
+                "Usage: pcbx check <gate> [args...]\n"
+                "Available gates:\n"
+                "  dc-ir | fab | emc | return | mcad | thermal | thermal-3d |\n"
+                "  pdn | spice | eye | stencil | dfm | silk | jlc | drc | unsat | ir\n"
+                "Run `pcbx check <gate> --help` for gate-specific options.",
+                file=stream,
             )
+            if is_help:
+                return 0
             return _sentinel("check", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         gate_key = raw[1]
-        return _dispatch_tool(f"check-{gate_key}", gate_key, raw[2:])
+        rest = raw[2:]
+        if gate_key == "thermal":
+            fidelity, cleaned, err = _parse_thermal_fidelity(rest)
+            if err:
+                rep = report.build_report(
+                    verb="check-thermal",
+                    exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                    findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=err)],
+                )
+                print(json.dumps(rep, indent=2, ensure_ascii=False))
+                return _sentinel("check-thermal", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+            if fidelity == "fem":
+                return _dispatch_tool("check-thermal-fem", "thermal-3d", _remap_flag(cleaned, "--input", "--spec"))
+            if fidelity == "fast":
+                return _dispatch_tool("check-thermal-fast", "thermal", _remap_flag(cleaned, "--spec", "--input"))
+            return _dispatch_tool("check-thermal", "thermal", cleaned)
+        return _dispatch_tool(f"check-{gate_key}", gate_key, rest)
+
+    if head == "audit":
+        return _dispatch_audit(raw[1:])
 
     if head == "place":
         if len(raw) < 2 or raw[1] in ("-h", "--help"):
@@ -1249,6 +1685,14 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_py(args)
     if args.cmd == "edit":
         return cmd_edit(args)
+    if args.cmd == "intent":
+        return cmd_intent(args)
+    if args.cmd == "verify":
+        return cmd_verify(args)
+    if args.cmd == "next":
+        return cmd_next(args)
+    if args.cmd == "status":
+        return cmd_status(args)
 
     ap.print_help()
     return 0

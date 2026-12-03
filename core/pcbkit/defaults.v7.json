@@ -55,16 +55,58 @@
     "default_hs": 0.50,
     "usb2_fs": 1.50,
     "can_fd": 1.50,
-    "rs485": 1.50
+    "rs485": 1.50,
+    "analog_balanced": null
   },
   "diff_pair_coupling": {
     "min_coupled_fraction": 0.80,
     "max_gap_inflation_ratio": 1.50
   },
+  "interfaces": {
+    "max_skew_mm_by_preset": {
+      "usb2_hs": 0.25,
+      "default_hs": 0.50,
+      "usb2_fs": 1.50,
+      "can_fd": 1.50,
+      "rs485": 1.50,
+      "spi_hs": 1.00,
+      "ethernet_100": 0.50,
+      "pcie_gen1": 0.15,
+      "analog_balanced": null
+    },
+    "min_coupled_fraction": 0.80,
+    "max_gap_inflation_ratio": 1.50,
+    "max_sw_len_mm": 15.0,
+    "max_xtal_len_mm": 15.0,
+    "clock_min_spacing_w": 3.0,
+    "relaxation_bounds": {
+      "min_coupled_fraction_floor": 0.50,
+      "max_gap_inflation_ratio_cap": 1.50
+    }
+  },
+  "fab": {
+    "default_layers": 4,
+    "default_copper_oz": 1.0,
+    "min_trace_mm": 0.127,
+    "min_space_mm": 0.127,
+    "min_drill_mm": 0.30,
+    "min_annular_ring_mm": 0.13,
+    "relaxation_bounds": {
+      "min_trace_floor_mm": 0.09,
+      "min_space_floor_mm": 0.09,
+      "min_drill_floor_mm": 0.15
+    }
+  },
+  "safety": {
+    "default_pollution_degree": 2,
+    "default_material_group": "IIIa",
+    "default_min_clearance_mm": 0.50,
+    "default_min_creepage_mm": 0.50
+  },
   "pdn": {
     "f_start_hz": 100.0,
     "f_stop_hz": 100000000.0,
-    "points_per_decade": 40,
+    "points_per_decade": 50,
     "default_ripple_pct": 5.0,
     "default_step_load_fraction": 0.50,
     "relaxation_bounds": {
@@ -1983,6 +2025,342 @@
       "meaning": "CP-SAT silkscreen solver committed all feasible labels and proved a small subset of non-IC/non-polarized passives has zero collision-free candidates under `--allow-proven-partial`.",
       "formula": "unresolved_ratio <= 0.10 AND contains_polarized_or_ic == False",
       "repair_hint": "Confirm assembly drawing PDF documents the unplaceable passive RefDes or relax tight passive crowding if silkscreen labels are required."
+    },
+    "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Hand-authored SPICE netlist topology disagrees with the schematic netlist derived from KiCad XML/IR (missing or altered nodes, values, or component connections).",
+      "formula": "graph_isomorphic(spice_dut, schematic_subcircuit) == False",
+      "repair_hint": "Auto-generate the SPICE DUT from the KiCad schematic netlist or reconcile component values and node connectivity."
+    },
+    "MCAD_MODEL_OFFSET_MODIFIED": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Component 3D STEP model offset in `.kicad_pcb` differs from the canonical footprint library offset.",
+      "formula": "pcb.model3d.offset_mm != canonical_footprint.model3d.offset_mm",
+      "repair_hint": "Verify whether the 3D offset matches the real mechanical assembly datum rather than shifting the model to hide an enclosure collision."
+    },
+    "MCAD_PASS_DEPENDS_ON_MODEL_OFFSET": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Counterfactual MCAD re-check proved that restoring the original canonical 3D model offset flips the enclosure fit check from PASS to FAIL (anti-tamper offset masking).",
+      "formula": "fit(modified_offset) == PASS AND fit(canonical_offset) == FAIL",
+      "repair_hint": "Restore the authentic 3D STEP model offset and physically move the component or modify the PCB/enclosure clearance."
+    },
+    "MCAD_CONNECTOR_DATUM_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Derived external connector mating datum disagrees with the enclosure cutout center/plane beyond axial or lateral tolerance.",
+      "formula": "|datum_axial_err| > 0.25 mm OR |datum_lateral_err| > 0.50 mm",
+      "repair_hint": "Align the connector footprint X/Y/rotation on the PCB so its derived mating face matches the enclosure cutout within +/-0.25 mm axial / +/-0.50 mm lateral."
+    },
+    "MARGIN_RAZOR_THIN": {
+      "severity": "warning",
+      "scope": "block",
+      "meaning": "Measured engineering margin (clearance, thermal, voltage, or timing) passes nominally but sits dangerously close to the failure threshold with minimal manufacturing tolerance margin.",
+      "formula": "0 <= (limit - measured) / max(|limit|, 1e-9) < 0.05",
+      "repair_hint": "Increase physical design margin (clearance, copper area, derating, or timing budget) so process variation cannot cause field failures."
+    },
+    "THERMAL_SPEC_PCB_MISMATCH": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Thermal specification board dimensions, copper layer count, or heat-source coordinates disagree with the actual `.kicad_pcb` geometry.",
+      "formula": "|spec.board_mm - pcb.board_mm| > tol OR |spec.source_xy - pcb.comp_xy| > tol",
+      "repair_hint": "Regenerate thermal geometry from the Design IR / `.kicad_pcb` so heat-source positions and board dimensions match CAD truth."
+    },
+    "SEALED_ENCLOSURE_AMBIENT_UNDERESTIMATED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Sealed enclosure internal air temperature rise `dT_enclosure = P_total * R_enc` was ignored or underestimated in the thermal simulation ambient temperature.",
+      "formula": "T_amb_sim < T_ext + P_total / sum_i(1 / R_wall_i)",
+      "repair_hint": "Use the multi-wall parallel enclosure resistance model to raise internal ambient temperature or add ventilation/conduction paths to the enclosure."
+    },
+    "THERMAL_POWER_UNDERSTATED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Declared thermal heat-source dissipation is physically lower than the electrical loss implied by operating current, Rds(on)/shunt resistance, or linear regulator dropout.",
+      "formula": "P_declared < P_electrical_lower_bound",
+      "repair_hint": "Update component dissipation in the thermal spec / `design.intent.json` to include full worst-case I^2*R, dropout, and switching losses."
+    },
+    "PDN_CAP_NOT_ON_RAIL": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A decoupling capacitor listed in the PDN spec is not actually connected between the target power rail and GND in the Design IR / PCB.",
+      "formula": "cap_ref not in ir.rail_caps[rail_net]",
+      "repair_hint": "Derive the PDN capacitor table from `verify/design.ir.json` or fix the capacitor's schematic net connections."
+    },
+    "Z_MAX_VRM_DOMINATED": {
+      "severity": "warning",
+      "scope": "block",
+      "meaning": "Peak PDN impedance occurs in the low-frequency VRM control-loop band where bulk capacitance and regulator loop inductance dominate.",
+      "formula": "f_at_z_max < vrm_bandwidth_hz",
+      "repair_hint": "Increase bulk capacitance or lower VRM output inductance/ESR to suppress the low-frequency impedance peak."
+    },
+    "INTENT_TODO_REMAINING": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Unified `design.intent.json` still contains unresolved `_todo` boundary-condition placeholders that CAD cannot derive automatically.",
+      "formula": "count('_todo' keys in design.intent.json) > 0",
+      "repair_hint": "Fill in every `_todo` operating boundary condition (load currents, max ambient temperature, enclosure STEP, isolation voltage) in `design.intent.json` and remove the `_todo` keys."
+    },
+    "INTENT_IR_MISMATCH": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Unified `design.intent.json` references net names, component RefDes, or board layer counts that do not exist in `verify/design.ir.json`.",
+      "formula": "(intent_refs - ir_refs) != empty OR (intent_nets - ir_nets) != empty OR intent.fab.layers != ir.copper_layers",
+      "repair_hint": "Rebuild `verify/design.ir.json` (`pcbx ir build`) and reconcile net/RefDes names in `design.intent.json`."
+    },
+    "SPEC_THRESHOLD_RELAXED": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "A threshold in `design.intent.json` or a gate spec was relaxed past the hard anti-tamper floor/cap defined in `defaults.v7.json`.",
+      "formula": "threshold < defaults.relaxation_bounds.floor OR threshold > defaults.relaxation_bounds.cap",
+      "repair_hint": "Restore the relaxed threshold within `defaults.v7.json` engineering limits and resolve the underlying hardware violation."
+    },
+    "STALE_STAGE_REPORT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A verification stage JSON report in `verify/` or `evidence/` records an outdated `pcb_sha256` or `sch_sha256` that does not match the current `.kicad_pcb` / `.kicad_sch`.",
+      "formula": "stage_report.pcb_sha256 != current_pcb_sha256 OR stage_report.sch_sha256 != current_sch_sha256",
+      "repair_hint": "Re-run `pcbx verify --project-dir <dir> --no-cache` (or archive superseded reports via `pcbx archive`)."
+    },
+    "IR_TAMPER_OR_STALE": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Host release auditor independently rebuilt `design.ir.json` from CAD sources and found its digest disagrees with `workspace/verify/design.ir.json`.",
+      "formula": "sha256(rebuilt_ir) != workspace_ir.hashes.ir",
+      "repair_hint": "Rebuild `verify/design.ir.json` cleanly via `pcbx ir build --force` without manually editing the IR."
+    },
+    "CLAIM_NOT_REPRODUCED": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Workspace claimed PASS on a verification gate, but independent host replay failed to reproduce the PASS verdict.",
+      "formula": "workspace_claim(stage) == PASS AND host_replay(stage) != PASS",
+      "repair_hint": "Re-run the failing gate cleanly on the current workspace files, fix the real design defect, and re-verify."
+    },
+    "FAB_EXPORT_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Host release auditor independently re-exported Gerbers/drill/BOM/CPL from `.kicad_pcb` and found missing layers or content/geometry divergence from workspace fabrication files.",
+      "formula": "reexported_fab_files != workspace_fab_files",
+      "repair_hint": "Refill zones, re-export a clean set of Gerbers, drills, BOM, and CPL from the final `.kicad_pcb`, and archive stale outputs via `pcbx archive`."
+    },
+    "ATTESTATION_UNSEALED": {
+      "severity": "warning",
+      "scope": "release",
+      "meaning": "Release audit ran with `--isolation none` (no UID or container privilege separation), so the attestation is unsealed and `release_ready` is forced `false`.",
+      "formula": "isolation_mode == 'none' => sealed == False AND release_ready == False",
+      "repair_hint": "Run `host/pcbx-release-audit --workspace <dir> --isolation uid` from a separate host UID or read-only container mount for a sealed release attestation."
+    },
+    "ISOLATION_NOT_ENFORCED": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "`--isolation uid` or `--isolation container` was requested, but the auditor still has write access to the workspace tree (or container mount is not read-only).",
+      "formula": "any(os.access(p, W_OK) for p in workspace_tree) OR (isolation=='container' AND not ST_RDONLY)",
+      "repair_hint": "Execute `host/pcbx-release-audit` under a separate non-owning UID or mount/chmod the entire workspace tree read-only before sealing."
+    },
+    "CANNOT_VERIFY": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Datasheet PDF text extraction failed to verify a required pinout or mechanical fact unambiguously (e.g., scanned/raster table or missing pin numbers).",
+      "formula": "verified_fact_extraction == False OR ocr_required == True",
+      "repair_hint": "Render the target datasheet page to PNG (`--render-unresolved-pages`), visually inspect the pinout/package table, and attest via `pcbx datasheet attest --input <pdf> --attest <json> --page <N>`."
+    },
+    "EXPORTED_NOT_A_FIT_CHECK": {
+      "severity": "info",
+      "scope": "board",
+      "meaning": "`mcad_fit_gate.py --export-height-keepouts` exported 2D height-keepout regions from the enclosure STEP; it did NOT perform a 3D ECAD-MCAD collision or access-envelope fit check.",
+      "formula": "mode == export_height_keepouts (no board STEP clearance/collision test performed)",
+      "repair_hint": "After component placement, run full 3D fit verification via `pcbx check mcad --board-step <board.step> --enclosure-step <enc.step> --pcb <board.kicad_pcb> --spec <mcad_spec.json>`."
+    },
+    "CAD_BINDING_MISSING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A strict/release physics gate (PDN, Thermal, SPICE, or MCAD) was invoked without mandatory CAD source binding (`--pcb` and/or `--sch`), allowing spec-only self-attestation.",
+      "formula": "strict_or_release AND (pcb_path is None OR (spice AND sch_path is None))",
+      "repair_hint": "Pass `--pcb <board.kicad_pcb>` (and `--sch <root.kicad_sch>` for SPICE) or run through `pcbx verify`."
+    },
+    "PDN_CAP_VALUE_MISMATCH": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A decoupling capacitor's nominal capacitance declared in the PDN spec disagrees with the component Value parsed from the `.kicad_pcb` footprint.",
+      "formula": "|spec.c_uf - pcb.c_uf| / pcb.c_uf > tolerance",
+      "repair_hint": "Update the PDN spec capacitance value (and DC-bias derating) to match the actual populated capacitor on the PCB."
+    },
+    "PDN_VRM_IDEALIZED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "The PDN spec defines an unrealistically ideal VRM source impedance (near-zero resistance or inductance) without datasheet control-loop evidence.",
+      "formula": "(vrm.r_ohm < 1e-3 OR vrm.l_nh < 5.0) AND not vrm.evidence",
+      "repair_hint": "Use realistic VRM output inductance/ESR from the regulator datasheet (or supply `source.evidence` with crossover frequency and output capacitance)."
+    },
+    "THERMAL_VENT_EVIDENCE_MISSING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Thermal enclosure spec claims `sealed: false` (vented) without providing physical vent aperture area (`vent_area_mm2`) and chimney stack height (`stack_height_mm`).",
+      "formula": "enclosure.sealed == False AND (vent_area_mm2 <= 0 OR stack_height_mm <= 0)",
+      "repair_hint": "Either set `sealed: true` or specify measured vent aperture area and stack height backed by the enclosure CAD."
+    },
+    "THERMAL_ENCLOSURE_MISSING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "An enclosure STEP file or sealed enclosure mechanical intent exists for the project, but the thermal spec omitted the `enclosure` ambient-rise model.",
+      "formula": "(enclosure_step_exists OR intent.thermal.enclosure_model == 'sealed_enclosure') AND spec.enclosure is None",
+      "repair_hint": "Add the `enclosure` dimensions, wall material, and external ambient temperature to the thermal spec so internal air temperature rise is modeled."
+    },
+    "MCAD_REFERENCE_FOOTPRINT_UNAVAILABLE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "The MCAD 3D model-tamper counterfactual audit could not resolve the canonical reference footprint from a pinned library source.",
+      "formula": "reference_footprint_lookup(lib_id) is None",
+      "repair_hint": "Pass `--lib-fp-dir` pointing to the pinned KiCad library or parts.lock footprint cache so 3D model offset/scale/rotation integrity can be verified."
+    },
+    "INTERFACE_PRESET_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "The EMC/SI spec assigned a looser interface preset (e.g. `rs485` or `usb2_fs`) to a differential pair than inferred from the Design IR.",
+      "formula": "preset_skew(spec.interface) > preset_skew(ir.inferred_interface)",
+      "repair_hint": "Restore the authentic interface preset in the EMC/SI spec and fix trace length matching on the PCB."
+    },
+    "DEFAULTS_TAMPERED": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "`defaults.v7.json` was modified or overridden via an untrusted environment path (`PCBX_CORE_DIR`), violating pinned engineering defaults.",
+      "formula": "sha256(defaults.v7.json) != pinned_defaults_sha256",
+      "repair_hint": "Unset untrusted `PCBX_CORE_DIR` overrides and restore the unmodified `core/pcbkit/defaults.v7.json`."
+    },
+    "RELAXATION_FLAG_FORBIDDEN_IN_RELEASE": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "A verification relaxation flag (`--board-only`, `--skip-erc`, `--allow-in-workspace-oracle`, `--allow-writable-oracle`) was supplied under `--tier release`.",
+      "formula": "tier == 'release' AND relaxation_flag_present == True",
+      "repair_hint": "Remove all relaxation flags when running `--tier release` verification."
+    },
+    "TOOL_MISSING": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A required verification script or external runtime binary (`kicad-cli`, `ngspice`, `mcad-python`, etc.) could not be found.",
+      "formula": "resolved_tool_path is None",
+      "repair_hint": "Run `pcbx doctor` to diagnose missing runtimes and install or configure the missing tool before retrying."
+    },
+    "CONFLICTING_SCH_AND_NETLIST_XML": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Both `--sch` and `--netlist-xml` were supplied to `spice_mc_gate.py`, and their extracted component/net graphs disagree.",
+      "formula": "canonical_graph(sch_export_xml) != canonical_graph(netlist_xml)",
+      "repair_hint": "Pass only `--sch <root.kicad_sch>` or regenerate `--netlist-xml` directly from the current saved schematic."
+    },
+    "DERIVE_FROM_SCH_INCOMPLETE": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "`--derive-from-sch` could not derive a complete SPICE netlist for all requested schematic references or subcircuits.",
+      "formula": "len(unmapped_or_unparseable_sch_components) > 0",
+      "repair_hint": "Verify every requested component in the schematic has a valid Value, pinout, and SPICE model mapping before deriving the netlist."
+    },
+    "CORNERS_DISABLED_UNDER_STRICT": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Monte Carlo SPICE spec disabled deterministic worst-case corner enumeration (`include_corners: false`) under `--strict`.",
+      "formula": "strict == True AND include_corners == False",
+      "repair_hint": "Set `monte_carlo.include_corners: true` so worst-case tolerance corners are verified alongside Monte Carlo runs."
+    },
+    "INCOMPLETE_CORNER_ENUMERATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Under `--strict`, the SPICE parameter sweep did not cover all required worst-case corner vertices or minimum sensitivity/MC samples.",
+      "formula": "evaluated_corners < required_corner_vertices",
+      "repair_hint": "Increase `monte_carlo.runs` or enable full corner/sensitivity enumeration so all critical parameter corners are verified."
+    },
+    "JOINT_YIELD_LOW": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Combined multi-metric Monte Carlo joint yield across all SPICE assertions fell below the required threshold even if individual metrics passed.",
+      "formula": "joint_pass_pct < min_required_yield_pct",
+      "repair_hint": "Tighten component tolerances, center nominal circuit bias/gain, or widen hardware margin so all assertions pass simultaneously."
+    },
+    "THERMAL_CONVERGENCE_CHECK_DISABLED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "3D thermal FEM mesh-refinement convergence verification (`--no-convergence-check`) was disabled under strict/release verification.",
+      "formula": "strict_or_release AND no_convergence_check == True",
+      "repair_hint": "Remove `--no-convergence-check` so 3D thermal FEM verifies mesh convergence and bounds discretization error."
+    },
+    "THERMAL_ENCLOSURE_AMBIENT_CLAMPED": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Thermal spec declared a lower internal enclosure ambient temperature than the physics-derived enclosure heat-balance floor; solver clamped ambient upward.",
+      "formula": "spec.t_ambient_c < t_ambient_ext_c + dT_enclosure_c",
+      "repair_hint": "Update `t_ambient_c` or reduce total board dissipation / improve enclosure heat transfer so internal air rise is properly accounted for."
+    },
+    "THERMAL_ENCLOSURE_PARAM_CLAMPED": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "An optimistic enclosure wall conductivity or external convection parameter exceeded physical bounds and was clamped by the thermal solver.",
+      "formula": "wall_k_W_mK > max_wall_k OR h_ext_W_m2K > max_natural_h_ext",
+      "repair_hint": "Use verified enclosure material conductivity and natural-convection external h (or provide forced-air hardware evidence)."
+    },
+    "MCAD_OWN_CONNECTOR_EDGE_OVERHANG": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "An edge-mounted connector overhangs the PCB outline slightly inside its own access cutout zone; verify mechanical retention and clearance.",
+      "formula": "connector_overhang_mm > 0 within own access envelope",
+      "repair_hint": "Confirm connector seating datum matches the enclosure cutout wall within +/-0.25 mm axial tolerance."
+    },
+    "MCAD_ENCLOSURE_BOARD_BOUNDS_DISJOINT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "The PCB bounding box and enclosure STEP bounding box do not overlap in 3D space (registration/origin mismatch).",
+      "formula": "bbox_intersection(board_step, enclosure_step) == empty",
+      "repair_hint": "Provide the correct board-to-enclosure registration transform (`--board-offset` / `--board-rotation` or MCAD spec `registration`)."
+    },
+    "MCAD_PARTIAL_BOARD_OVERLAP": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Only part of the PCB footprint lies inside the enclosure STEP envelope, indicating board protrusion or registration offset error.",
+      "formula": "0 < overlap_ratio(board_bbox, enclosure_bbox) < 1.0",
+      "repair_hint": "Verify PCB outline dimensions and registration transform against the enclosure cavity."
+    },
+    "MCAD_ENVELOPE_NO_CONNECTOR_REF": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "An MCAD access/plug envelope was declared without a `connector_ref` binding it to a real PCB connector footprint.",
+      "formula": "access_envelope.connector_ref is None",
+      "repair_hint": "Add `connector_ref` (e.g. `J1`) to every access envelope so connector-to-cutout datum registration can be audited."
+    },
+    "ESD_SPEC_MISSING_IC_REF": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "An ESD/TVS protection entry in `emc_spec.json` omitted the protected IC reference (`ic_ref`), preventing flow-through ordering verification.",
+      "formula": "esd_entry.ic_ref is None",
+      "repair_hint": "Specify `ic_ref` alongside `connector_ref` and `tvs_ref` in `emc_spec.json` so Connector -> TVS -> IC flow-through can be verified."
+    },
+    "MISSING_EMC_SPEC": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "`emc_si_gate.py` was invoked without `--spec emc_spec.json` (fail-closed to prevent vacuous PASS).",
+      "formula": "spec_path is None AND allow_empty_spec == False",
+      "repair_hint": "Generate or pass `--spec verify/emc_spec.json` defining reference nets, diff pairs, clocks, crystals, and ESD protection."
+    },
+    "PDN_Z_TARGET_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Simulated PDN impedance `|Z(f)|` exceeded a frequency band's target impedance `z_max_ohm`.",
+      "formula": "max(|Z(f)|, f in band) > band.z_max_ohm",
+      "repair_hint": "Add low-ESL decoupling capacitors at the offending frequency or damp parallel antiresonances with controlled-ESR bulk caps."
+    },
+    "PDN_LOAD_STEP_DROOP_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Transient load-step voltage droop on the power rail exceeded `load_step.max_droop_v`.",
+      "formula": "V_nom - V_min > load_step.max_droop_v",
+      "repair_hint": "Increase bulk/mid-frequency decoupling capacitance, reduce PDN loop inductance, or tighten VRM transient bandwidth."
+    },
+    "PDN_LOAD_STEP_OVERSHOOT_EXCEEDED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Transient load-release voltage overshoot on the power rail exceeded `load_step.max_overshoot_v`.",
+      "formula": "V_max - V_nom > load_step.max_overshoot_v",
+      "repair_hint": "Add damped bulk capacitance or tune regulator output impedance to absorb load-release energy without exceeding rail limits."
     }
   }
 }

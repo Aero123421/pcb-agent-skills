@@ -1,0 +1,2056 @@
+#!/usr/bin/env python3
+"""Separate-UID Host Release Auditor (`host/pcbx-release-audit`).
+
+Standalone host-side verification & attestation auditor designed to execute
+outside an agent's write permissions (separate UID or read-only container mount).
+
+Usage:
+  host/pcbx-release-audit --workspace <dir> [--policy <json>]
+                          [--isolation uid|container|none] [--out <path>]
+                          [--hmac-key-file <path>] [--json]
+  host/pcbx-release-audit --verify-attestation <json> [--hmac-key-file <path>]
+  host/pcbx-release-audit --self-test
+
+Security & Integrity Guarantees:
+  - NEVER writes into `--workspace`; snapshots workspace into a private mkdtemp,
+    audits the snapshot, and verifies source hashes did not change mid-audit (TOCTOU guard).
+  - Enforces real isolation: walks the entire workspace tree verifying every directory
+    and regular file is non-writable (`not os.access(p, W_OK)`), rejects escaping symlinks,
+    and for `--isolation container` additionally requires `statvfs` `ST_RDONLY`.
+  - Ignores untrusted env overrides (`PCBX_CORE_DIR`, `PCBX_SKILLS_DIR`, `PCB_TOOLS_PYTHON`)
+    when `--isolation uid|container` is active.
+  - Rebuilds `design.ir.json` independently from CAD sources (path-independent digest)
+    and compares against `workspace/verify/design.ir.json` (`IR_TAMPER_OR_STALE`, exit 5).
+  - Requires a fresh `verify/verify_report.json` (`exit_code == 0`, matching `pcb_sha256`)
+    and intact `.pcbx/ledger.jsonl` provenance chain at release.
+  - Independently replays ALL present gates with CAD bindings (`--pcb`/`--sch`), flags any
+    non-PASS workspace claim, and counts any unreplayed workspace PASS claim as
+    `unverified_claims` blocking `release_ready`.
+  - Independently re-exports board-present Gerbers/drills and BOM/CPL via `kicad-cli`,
+    supporting KiCad and Protel naming, `.zip` CAM packages, UTF-8 BOM / `;` CSVs,
+    grouped RefDes ranges (`Q1-Q8`), DNP exclusion, and bidirectional BOM/MPN parity.
+  - Supports keyed HMAC-SHA256 attestation signing (`--hmac-key-file`) and verification
+    (`--verify-attestation`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+
+def _is_isolated_cli_invocation() -> bool:
+    for idx, tok in enumerate(sys.argv[1:]):
+        if tok == "--isolation" and idx + 2 < len(sys.argv):
+            if sys.argv[idx + 2] in ("uid", "container"):
+                return True
+        if tok.startswith("--isolation="):
+            if tok.split("=", 1)[1] in ("uid", "container"):
+                return True
+    return False
+
+
+_ISOLATED_ENV_LOCK = _is_isolated_cli_invocation()
+if _ISOLATED_ENV_LOCK:
+    for _untrusted_var in ("PCBX_CORE_DIR", "PCBX_SKILLS_DIR", "PCB_TOOLS_PYTHON"):
+        os.environ.pop(_untrusted_var, None)
+
+
+def _xdg_data_home() -> Path:
+    val = os.environ.get("XDG_DATA_HOME", "").strip()
+    return Path(val).expanduser() if val else (Path.home() / ".local" / "share")
+
+
+def _discover_core_dir() -> Path:
+    self_path = Path(__file__).resolve()
+    candidates = [
+        None if _ISOLATED_ENV_LOCK else (Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None),
+        self_path.parent.parent / "core",
+        _xdg_data_home() / "pcb-agent-skills" / "core",
+    ]
+    for c in candidates:
+        if c and (c / "pcbkit" / "__init__.py").is_file():
+            return c.resolve()
+    raise RuntimeError("Unable to locate pcbkit core directory. Set PCBX_CORE_DIR or run scripts/install.sh.")
+
+
+CORE_DIR = _discover_core_dir()
+if str(CORE_DIR) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR))
+if str(CORE_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(CORE_DIR.parent))
+
+import pcbkit  # noqa: E402
+from pcbkit import design_ir, intent as intent_mod, ledger, report as report_mod, verify_runner  # noqa: E402
+
+SCHEMA_NAME = "pcbx.release_attestation.v7"
+
+# Timestamp / generator header lines stripped during normalized Gerber/Excellon parity check
+_CAM_VOLATILE_RE = re.compile(
+    r"^(?:"
+    r"%TF\.CreationDate,.*\*%|"
+    r"%TF\.GenerationSoftware,.*\*%|"
+    r"G04\s+Created\s+by\s+KiCad.*\*?|"
+    r"G04\s+CreationDate.*|"
+    r"G04\s+APERTURE.*|"
+    r";\s*#@!\s*TF\.CreationDate,.*|"
+    r";\s*#@!\s*TF\.GenerationSoftware,.*|"
+    r";\s*DRILL\s+file.*date.*|"
+    r";\s*FORMAT=.*"
+    r")$",
+    re.IGNORECASE,
+)
+
+# Canonical layer mapping for KiCad & Protel Gerber/Excellon naming
+_PROTEL_EXT_TO_LAYER: dict[str, str] = {
+    ".gtl": "F_Cu",
+    ".gbl": "B_Cu",
+    ".gts": "F_Mask",
+    ".gbs": "B_Mask",
+    ".gto": "F_Silkscreen",
+    ".gbo": "B_Silkscreen",
+    ".gtp": "F_Paste",
+    ".gbp": "B_Paste",
+    ".gm1": "Edge_Cuts",
+    ".g1": "In1_Cu",
+    ".g2": "In2_Cu",
+    ".g3": "In3_Cu",
+    ".g4": "In4_Cu",
+    ".g5": "In5_Cu",
+    ".g6": "In6_Cu",
+    ".g7": "In7_Cu",
+    ".g8": "In8_Cu",
+}
+
+_KICAD_LAYER_TOKENS: tuple[str, ...] = (
+    "F_Cu", "B_Cu", "F_Mask", "B_Mask", "F_Paste", "B_Paste",
+    "F_Silkscreen", "B_Silkscreen", "F_SilkS", "B_SilkS",
+    "Edge_Cuts",
+    "In1_Cu", "In2_Cu", "In3_Cu", "In4_Cu", "In5_Cu", "In6_Cu", "In7_Cu", "In8_Cu",
+    "PTH", "NPTH",
+)
+
+_INFO_ONLY_CAM_TOKENS: tuple[str, ...] = ("user_drawings", "f_fab", "b_fab", "f_crtyd", "b_crtyd", "dwgs_user", "cmts_user", "eco1", "eco2", "margin")
+
+_CLAIM_NAME_ALIASES: dict[str, str] = {
+    "drc": "drc_pcb",
+    "drc_pcb": "drc_pcb",
+    "sentinel_drc": "drc_pcb",
+    "erc": "erc_sch",
+    "erc_sch": "erc_sch",
+    "schematic_erc": "erc_sch",
+    "parity": "parity",
+    "check_parity": "parity",
+    "parts_lock": "parts_lock",
+    "lock": "parts_lock",
+    "intent": "intent_check",
+    "intent_check": "intent_check",
+    "silk": "silk",
+    "silk_placer": "silk",
+    "dc_ir": "dc_ir",
+    "dc_ir_gate": "dc_ir",
+    "pdn": "pdn",
+    "pdn_sim": "pdn",
+    "pdn_sim_gate": "pdn",
+    "return": "return_path",
+    "return_path": "return_path",
+    "return_path_gate": "return_path",
+    "emc": "emc_si",
+    "emc_si": "emc_si",
+    "emc_si_gate": "emc_si",
+    "thermal": "thermal",
+    "thermal_2d": "thermal",
+    "thermal_3d": "thermal",
+    "thermal_green2d": "thermal",
+    "thermal_3d_fem": "thermal",
+    "spice": "spice",
+    "spice_mc": "spice",
+    "spice_mc_gate": "spice",
+    "mcad": "mcad",
+    "mcad_fit": "mcad",
+    "mcad_fit_gate": "mcad",
+    "placement": "placement",
+    "unsat": "placement",
+    "unsat_check": "placement",
+    "fab_geometry": "fab_geometry",
+    "fab_geom": "fab_geometry",
+    "fab": "fab_geometry",
+    "jlc": "jlc_order",
+    "jlc_order": "jlc_order",
+    "jlc_order_gate": "jlc_order",
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_path_writable(p: Path) -> bool:
+    try:
+        st = p.lstat()
+    except OSError:
+        return True
+    mode_writable = bool(st.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    if os.geteuid() == 0:
+        # Root bypasses DAC W_OK; require mode bits stripped or RO filesystem
+        try:
+            fs_ro = bool(os.statvfs(p).f_flag & getattr(os, "ST_RDONLY", 1))
+        except OSError:
+            fs_ro = False
+        return (not fs_ro) and mode_writable
+    return os.access(p, os.W_OK)
+
+
+def _audit_workspace_isolation_tree(ws: Path, isolation: str) -> tuple[bool, dict[str, Any]]:
+    """Walk the ENTIRE workspace tree checking non-writability, escaping symlinks, and ST_RDONLY (for container)."""
+    ws_resolved = ws.resolve()
+    writable_paths: list[str] = []
+    escaping_symlinks: list[str] = []
+    owned_by_auditor = False
+    auditor_uid = os.geteuid()
+
+    def _check_entry(p: Path) -> None:
+        nonlocal owned_by_auditor
+        try:
+            lst = p.lstat()
+        except OSError:
+            return
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                target = p.resolve()
+                if not target.is_relative_to(ws_resolved):
+                    escaping_symlinks.append(f"{p.relative_to(ws_resolved)} -> {target}")
+            except Exception:
+                escaping_symlinks.append(str(p))
+            return
+        if lst.st_uid == auditor_uid:
+            owned_by_auditor = True
+        if _is_path_writable(p):
+            try:
+                rel = str(p.relative_to(ws_resolved))
+            except ValueError:
+                rel = str(p)
+            if len(writable_paths) < 25:
+                writable_paths.append(rel or ".")
+
+    _check_entry(ws_resolved)
+    for root, dirs, files in os.walk(ws_resolved, followlinks=False):
+        rpath = Path(root)
+        for d in dirs:
+            _check_entry(rpath / d)
+        for f in files:
+            _check_entry(rpath / f)
+
+    try:
+        st_rdonly = bool(os.statvfs(ws_resolved).f_flag & getattr(os, "ST_RDONLY", 1))
+    except OSError:
+        st_rdonly = False
+
+    any_writable = len(writable_paths) > 0
+    if isolation == "uid":
+        ok = (not any_writable) and (not escaping_symlinks)
+    elif isolation == "container":
+        ok = (not any_writable) and st_rdonly and (not escaping_symlinks)
+    else:
+        ok = False
+
+    return ok, {
+        "isolation_mode": isolation,
+        "auditor_uid": auditor_uid,
+        "workspace_uid": ws_resolved.stat().st_uid,
+        "owned_by_auditor": owned_by_auditor,
+        "workspace_writable": any_writable,
+        "writable_sample": writable_paths[:10],
+        "st_rdonly": st_rdonly,
+        "escaping_symlinks": escaping_symlinks[:10],
+    }
+
+
+def _snapshot_and_hash_workspace(ws: Path, snap_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """Copy workspace into private `snap_dir` (never following escaping symlinks) and record per-file hashes."""
+    ws_resolved = ws.resolve()
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    hashes: dict[str, str] = {}
+    escaping: list[str] = []
+
+    for root, dirs, files in os.walk(ws_resolved, followlinks=False):
+        rpath = Path(root)
+        rel_root = rpath.relative_to(ws_resolved)
+        # Skip .git / __pycache__ / node_modules inside snapshot for speed
+        dirs[:] = [d for d in sorted(dirs) if d not in (".git", "__pycache__", "node_modules")]
+        (snap_dir / rel_root).mkdir(parents=True, exist_ok=True)
+
+        for d in list(dirs):
+            dp = rpath / d
+            if dp.is_symlink():
+                dirs.remove(d)
+                try:
+                    t = dp.resolve()
+                    if not t.is_relative_to(ws_resolved):
+                        escaping.append(f"{dp.relative_to(ws_resolved)} -> {t}")
+                    else:
+                        shutil.copytree(t, snap_dir / rel_root / d, symlinks=False, dirs_exist_ok=True)
+                except Exception:
+                    escaping.append(str(dp.relative_to(ws_resolved)))
+
+        for fname in sorted(files):
+            fp = rpath / fname
+            rel_f = (rel_root / fname).as_posix()
+            if fp.is_symlink():
+                try:
+                    t = fp.resolve()
+                    if not t.is_relative_to(ws_resolved):
+                        escaping.append(f"{rel_f} -> {t}")
+                        continue
+                    if t.is_file():
+                        dst = snap_dir / rel_root / fname
+                        shutil.copy2(t, dst)
+                        hashes[rel_f] = report_mod.sha256_file(dst) or ""
+                except Exception:
+                    escaping.append(rel_f)
+                continue
+            if fp.is_file():
+                dst = snap_dir / rel_root / fname
+                try:
+                    shutil.copy2(fp, dst)
+                    # Make snapshot copy readable/writable by auditor in private temp dir if needed
+                    os.chmod(dst, stat.S_IRUSR | stat.S_IWUSR)
+                    hashes[rel_f] = report_mod.sha256_file(dst) or ""
+                except OSError:
+                    pass
+    return hashes, escaping
+
+
+def _verify_workspace_unchanged(ws: Path, expected_hashes: dict[str, str]) -> list[str]:
+    """Re-hash source workspace files at audit completion to detect mid-audit TOCTOU swaps."""
+    ws_resolved = ws.resolve()
+    changed: list[str] = []
+    for rel_f, old_h in expected_hashes.items():
+        fp = ws_resolved / rel_f
+        if not fp.is_file() or fp.is_symlink():
+            changed.append(f"{rel_f} (removed/symlinked)")
+            continue
+        cur_h = report_mod.sha256_file(fp) or ""
+        if cur_h != old_h:
+            changed.append(f"{rel_f} (hash_changed)")
+        if len(changed) >= 20:
+            break
+    return changed
+
+
+def _canonical_cam_layer_key(filename: str) -> str | None:
+    """Map a Gerber or Excellon filename (KiCad or Protel naming) to a canonical layer key."""
+    low = filename.lower()
+    ext = Path(filename).suffix.lower()
+    if ext == ".gbrjob" or ext == ".txt" or ext == ".md":
+        return None
+    if any(tok in low for tok in _INFO_ONLY_CAM_TOKENS):
+        return None
+    if ext in (".drl", ".xln"):
+        if "npth" in low:
+            return "NPTH"
+        return "PTH"
+    if ext in _PROTEL_EXT_TO_LAYER:
+        return _PROTEL_EXT_TO_LAYER[ext]
+    if ext == ".gbr":
+        norm = re.sub(r"[^a-z0-9]+", "_", Path(filename).stem.lower())
+        for tok in _KICAD_LAYER_TOKENS:
+            tl = tok.lower()
+            if norm.endswith("_" + tl) or norm == tl or (tl in norm and tl in ("edge_cuts", "f_cu", "b_cu", "f_mask", "b_mask", "f_paste", "b_paste", "f_silkscreen", "b_silkscreen", "f_silks", "b_silks")):
+                if tl == "f_silks":
+                    return "F_Silkscreen"
+                if tl == "b_silks":
+                    return "B_Silkscreen"
+                return tok
+        m_in = re.search(r"in(\d+)_cu", norm)
+        if m_in:
+            return f"In{m_in.group(1)}_Cu"
+    return None
+
+
+def _normalize_cam_bytes(path: Path) -> str:
+    """Compute SHA-256 of Gerber/Excellon file after stripping volatile timestamp/header lines."""
+    h = hashlib.sha256()
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or _CAM_VOLATILE_RE.match(line):
+            continue
+        h.update((line + "\n").encode("utf-8"))
+    return h.hexdigest()
+
+
+def _normalize_claim_key(raw_key: str) -> str | None:
+    stem = raw_key.strip().lower().replace("-", "_")
+    if stem in _CLAIM_NAME_ALIASES:
+        return _CLAIM_NAME_ALIASES[stem]
+    for k_tok in sorted(_CLAIM_NAME_ALIASES.keys(), key=len, reverse=True):
+        if stem.startswith(k_tok + "_") or stem.endswith("_" + k_tok):
+            return _CLAIM_NAME_ALIASES[k_tok]
+    return None
+
+
+def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
+    """Collect ALL workspace claims from `verify/verify_report.json` and `verify/*.json`.
+
+    Returns `(claims_by_key, verify_report_obj, non_pass_claims)`.
+    """
+    claims: dict[str, dict[str, Any]] = {}
+    non_pass_claims: list[dict[str, Any]] = []
+    vrep_obj: dict[str, Any] | None = None
+    vdir = workspace / "verify"
+    if not vdir.is_dir():
+        return claims, None, non_pass_claims
+
+    def _record_claim(key: str, source: str, status: str, exit_code: Any) -> None:
+        st = status.upper().strip()
+        rc = _safe_int(exit_code, default=(0 if st == "PASS" else 4)) if exit_code is not None else (0 if st == "PASS" else 4)
+        rec = {"key": key, "source": source, "status": st, "exit_code": rc}
+        claims[key] = rec
+        if st != "PASS" or rc != 0:
+            non_pass_claims.append(rec)
+
+    vrep = vdir / "verify_report.json"
+    if vrep.is_file():
+        try:
+            data = json.loads(vrep.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                vrep_obj = data
+                if isinstance(data.get("stages"), dict):
+                    for sname, sdata in data["stages"].items():
+                        if not isinstance(sdata, dict):
+                            continue
+                        st = str(sdata.get("status", "")).upper()
+                        rc = sdata.get("exit_code")
+                        if st and st != "SKIPPED":
+                            mapped = _normalize_claim_key(sname) or sname
+                            # Composite stages track sub-checks via detail; keep stage-level failure if non-PASS
+                            if sname in ("placement_mcad", "dc_ir_pdn", "return_emc", "thermal_spice", "fab_silk"):
+                                detail = sdata.get("detail")
+                                has_sub = False
+                                if isinstance(detail, dict):
+                                    for sub_k, sub_v in detail.items():
+                                        if isinstance(sub_v, dict) and "status" in sub_v:
+                                            sub_m = _normalize_claim_key(sub_k) or sub_k
+                                            _record_claim(sub_m, f"verify/verify_report.json:{sname}.{sub_k}", str(sub_v.get("status", "")), sub_v.get("exit_code"))
+                                            has_sub = True
+                                if not has_sub and (st != "PASS" or _safe_int(rc, 0) != 0):
+                                    _record_claim(sname, f"verify/verify_report.json:{sname}", st, rc)
+                            elif sname not in ("ir_sync", "aggregate_signoff"):
+                                _record_claim(mapped, f"verify/verify_report.json:{sname}", st, rc)
+                            elif st != "PASS" or _safe_int(rc, 0) != 0:
+                                _record_claim(sname, f"verify/verify_report.json:{sname}", st, rc)
+        except Exception:
+            vrep_obj = None
+
+    # Also read individual stage reports (including hyphenated names like parts-lock.json, dc-ir.json, fab-geometry.json!)
+    for jp in sorted(vdir.rglob("*.json")):
+        if not jp.is_file() or verify_runner.is_excluded_path(jp, workspace):
+            continue
+        if jp.name in ("design.ir.json", "design.intent.json", "verify_report.json", "release_attestation.json", "verify_cache.json"):
+            continue
+        key = _normalize_claim_key(jp.stem)
+        try:
+            obj = json.loads(jp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or not obj.get("status"):
+            continue
+        st = str(obj.get("status", "")).upper()
+        if st == "SKIPPED":
+            continue
+        rel_src = str(jp.relative_to(workspace))
+        eff_key = key or f"custom:{jp.stem.lower().replace('-', '_')}"
+        _record_claim(eff_key, rel_src, st, obj.get("exit_code"))
+
+    return claims, vrep_obj, non_pass_claims
+
+
+def _claimed_pass(claim: dict[str, Any] | None) -> bool:
+    if not isinstance(claim, dict):
+        return False
+    return str(claim.get("status", "")).upper() == "PASS" and _safe_int(claim.get("exit_code"), 0) == 0
+
+
+def _scan_ledger_threshold_fit(workspace: Path) -> tuple[list[dict[str, Any]], str | None]:
+    """Scan full `.pcbx/ledger.jsonl` history for threshold loosening OR spec-hash drift after failure with unchanged PCB."""
+    try:
+        entries = ledger.read_ledger(workspace)
+    except Exception as exc:
+        return [], str(exc)
+    last_fail_by_verb: dict[str, dict[str, Any]] = {}
+    hits: list[dict[str, Any]] = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        verb = str(e.get("verb", ""))
+        curr_pcb = (e.get("post") or {}).get("pcb") or (e.get("pre") or {}).get("pcb")
+        curr_t = e.get("thresholds")
+        curr_intent = e.get("intent_hash")
+        if verb in last_fail_by_verb:
+            lf = last_fail_by_verb[verb]
+            prev_pcb = (lf.get("post") or {}).get("pcb") or (lf.get("pre") or {}).get("pcb")
+            prev_t = lf.get("thresholds")
+            prev_intent = lf.get("intent_hash")
+            pcb_unchanged = bool(curr_pcb and prev_pcb and curr_pcb == prev_pcb) or (not curr_pcb and not prev_pcb)
+            if pcb_unchanged:
+                loosened = ledger._is_threshold_loosened(prev_t, curr_t) if (isinstance(prev_t, dict) and isinstance(curr_t, dict)) else []
+                if loosened:
+                    hits.append(
+                        {
+                            "verb": verb,
+                            "previous_seq": lf.get("seq"),
+                            "current_seq": e.get("seq"),
+                            "pcb_sha256": curr_pcb,
+                            "loosened": loosened,
+                        }
+                    )
+                elif curr_intent and prev_intent and curr_intent != prev_intent and curr_pcb and prev_pcb:
+                    hits.append(
+                        {
+                            "verb": verb,
+                            "previous_seq": lf.get("seq"),
+                            "current_seq": e.get("seq"),
+                            "pcb_sha256": curr_pcb,
+                            "previous_intent_hash": prev_intent,
+                            "current_intent_hash": curr_intent,
+                            "reason": "spec_hash_changed_without_pcb_change",
+                        }
+                    )
+        if _safe_int(e.get("exit"), 0) != 0:
+            last_fail_by_verb[verb] = e
+    return hits, None
+
+
+def _audit_datasheet_attestations(workspace: Path) -> list[dict[str, Any]]:
+    """Recompute SHA-256 of PDF/PNG/text files referenced in `parts.lock.json` or `*.facts.json`.
+
+    Strictly confines all target paths inside `workspace` (rejects `/etc/passwd` or escaping paths!).
+    """
+    ws_resolved = workspace.resolve()
+    findings: list[dict[str, Any]] = []
+    cand_files: list[Path] = []
+    for rel in ("parts.lock.json", "verify/parts.lock.json", "datasheet_facts.json", "verify/datasheet_facts.json"):
+        p = ws_resolved / rel
+        if p.is_file():
+            cand_files.append(p)
+    for sub in ("verify", "evidence", "datasheets"):
+        sd = ws_resolved / sub
+        if sd.is_dir():
+            for jp in sorted(sd.rglob("*.json")):
+                if jp.is_file() and not verify_runner.is_excluded_path(jp, ws_resolved):
+                    if jp.name.endswith(".facts.json") or "datasheet" in str(jp.relative_to(ws_resolved)).lower():
+                        cand_files.append(jp)
+
+    seen: set[Path] = set()
+    for jf in cand_files:
+        rp = jf.resolve()
+        if rp in seen or not rp.is_relative_to(ws_resolved):
+            continue
+        seen.add(rp)
+        try:
+            obj = json.loads(rp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        objs_to_check: list[dict[str, Any]] = [obj]
+        if isinstance(obj.get("attestation"), dict):
+            objs_to_check.append(obj["attestation"])
+        if isinstance(obj.get("parts"), list):
+            for part in obj["parts"]:
+                if isinstance(part, dict):
+                    objs_to_check.append(part)
+                    if isinstance(part.get("attestation"), dict):
+                        objs_to_check.append(part["attestation"])
+
+        for rec in objs_to_check:
+            for path_key, hash_key, code in (
+                ("pdf_path", "pdf_sha256", "PDF_SHA256_MISMATCH"),
+                ("source_pdf", "pdf_sha256", "PDF_SHA256_MISMATCH"),
+                ("png_path", "png_sha256", "PNG_SHA256_MISMATCH"),
+                ("source_file", "source_sha256", "SOURCE_SHA256_MISMATCH"),
+            ):
+                raw_p = rec.get(path_key)
+                raw_h = rec.get(hash_key)
+                if not isinstance(raw_p, str) or not raw_p.strip():
+                    continue
+                target_cand = Path(raw_p)
+                if target_cand.is_absolute():
+                    target = target_cand.resolve()
+                else:
+                    target = (ws_resolved / target_cand).resolve()
+                # Security: NEVER read or hash files outside workspace!
+                if not target.is_relative_to(ws_resolved):
+                    findings.append(
+                        report_mod.make_finding(
+                            "UNSOUND_TAMPER",
+                            severity="error",
+                            scope="release",
+                            witness={
+                                "manifest": str(rp.relative_to(ws_resolved)),
+                                "field": path_key,
+                                "path": raw_p,
+                                "reason": "attestation_path_escapes_workspace",
+                            },
+                            message=f"Attestation reference `{raw_p}` in {rp.name} escapes workspace boundary.",
+                            repair="Store vendor datasheets inside `datasheets/` using relative paths.",
+                        )
+                    )
+                    continue
+                if not isinstance(raw_h, str) or len(raw_h.strip()) != 64:
+                    continue
+                if not target.is_file():
+                    findings.append(
+                        report_mod.make_finding(
+                            "DATASHEET_UNATTESTED",
+                            severity="error",
+                            scope="release",
+                            witness={"manifest": str(rp.relative_to(ws_resolved)), "missing_file": raw_p},
+                            message=f"Attested datasheet file `{raw_p}` referenced in {rp.name} is missing.",
+                            repair="Include the attested datasheet file inside the workspace.",
+                        )
+                    )
+                    continue
+                actual = report_mod.sha256_file(target)
+                if actual and actual.lower() != raw_h.strip().lower():
+                    findings.append(
+                        report_mod.make_finding(
+                            code,
+                            severity="error",
+                            scope="release",
+                            witness={
+                                "manifest": str(rp.relative_to(ws_resolved)),
+                                "file": raw_p,
+                                "recorded_sha256": raw_h.strip(),
+                                "actual_sha256": actual,
+                            },
+                            message=f"Attestation hash mismatch ({code}) in {rp.name} for {raw_p}.",
+                            repair="Re-run datasheet extraction and attestation against the unmodified vendor file.",
+                        )
+                    )
+    return findings
+
+
+def _expand_refdes_cell(cell: str) -> set[str]:
+    """Expand grouped RefDes tokens including ranges like `Q1-Q8`, `C16-C18`, `R1-R1`."""
+    refs: set[str] = set()
+    for raw_tok in re.split(r"[\s,;]+", cell.strip()):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        m = re.fullmatch(r"([A-Za-z_]+)(\d+)-([A-Za-z_]*)(\d+)", tok)
+        if m:
+            p1, s1, p2, s2 = m.group(1), int(m.group(2)), m.group(3) or m.group(1), int(m.group(4))
+            if p1.upper() == p2.upper() and s1 <= s2 and (s2 - s1) <= 500:
+                for n in range(s1, s2 + 1):
+                    refs.add(f"{p1}{n}")
+                continue
+        refs.add(tok)
+    return refs
+
+
+def _is_dnp_csv_row(row: dict[str, Any]) -> bool:
+    for k, v in row.items():
+        if not k:
+            continue
+        kl = k.strip().lower()
+        vl = str(v or "").strip().lower()
+        if kl in ("dnp", "do not populate", "exclude_from_bom") and vl in ("1", "true", "yes", "dnp", "x"):
+            return True
+        if kl in ("populate", "populated", "mount", "mounted", "fitted") and vl in ("0", "false", "no", "dnp", "n"):
+            return True
+        if kl in ("comment", "notes", "value") and vl in ("dnp", "do not populate", "nc", "not fitted"):
+            return True
+    return False
+
+
+def _read_assembly_csv(csv_p: Path) -> tuple[str | None, set[str], dict[str, str]]:
+    """Read BOM/CPL CSV with UTF-8 BOM stripping and `,`/`;` delimiter sniffing.
+
+    Returns `(kind, refs_set, ref_to_mpn)` where kind is `'bom'`, `'cpl'`, or `None`.
+    """
+    text = csv_p.read_text(encoding="utf-8-sig", errors="replace")
+    if not text.strip():
+        return None, set(), {}
+    sample = "\n".join(text.splitlines()[:10])
+    delimiter = ","
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        delimiter = dialect.delimiter
+    except csv.Error:
+        if sample.count(";") > sample.count(","):
+            delimiter = ";"
+
+    lines = text.splitlines()
+    reader = csv.DictReader(lines, delimiter=delimiter)
+    if not reader.fieldnames:
+        return None, set(), {}
+
+    fmap = {c.strip().lower(): c for c in reader.fieldnames if c}
+    ref_col = next((fmap[k] for k in ("designator", "ref", "reference", "references", "refdes") if k in fmap), None)
+    if not ref_col:
+        return None, set(), {}
+
+    low_name = csv_p.name.lower()
+    has_pos_cols = any(k in fmap for k in ("mid x", "posx", "pos x", "x", "x_mm", "rot", "rotation"))
+    has_bom_cols = any(k in fmap for k in ("mpn", "manufacturer part", "manufacturer_part_number", "mfr part", "lcsc", "lcsc part #", "quantity", "qty", "comment", "value"))
+    if "cpl" in low_name or "pos" in low_name or (has_pos_cols and not ("bom" in low_name)):
+        kind = "cpl"
+    elif "bom" in low_name or has_bom_cols:
+        kind = "bom"
+    else:
+        return None, set(), {}
+
+    mpn_col = next(
+        (fmap[k] for k in ("mpn", "manufacturer part", "manufacturer part number", "manufacturer_part_number", "mfr_part", "mfr part", "partnumber") if k in fmap),
+        None,
+    )
+
+    refs: set[str] = set()
+    ref_to_mpn: dict[str, str] = {}
+    for row in reader:
+        if _is_dnp_csv_row(row):
+            continue
+        cell = str(row.get(ref_col) or "")
+        expanded = _expand_refdes_cell(cell)
+        refs.update(expanded)
+        if mpn_col:
+            mpn_val = str(row.get(mpn_col) or "").strip()
+            if mpn_val and mpn_val.lower() not in ("-", "n/a", "none", "tbd"):
+                for r in expanded:
+                    ref_to_mpn[r] = mpn_val
+    return kind, refs, ref_to_mpn
+
+
+def _check_fab_export_parity(
+    workspace: Path,
+    pcb_path: Path | None,
+    sch_files: list[Path],
+    rebuilt_ir: dict[str, Any],
+    tmp_dir: Path,
+    *,
+    require_fab: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Independently re-export board-present Gerbers/drills & BOM/CPL and verify bidirectional parity."""
+    findings: list[dict[str, Any]] = []
+    fab_target = verify_runner._find_fab_gerber_target(workspace)
+    if fab_target is None or not fab_target.exists():
+        if require_fab:
+            findings.append(
+                report_mod.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    severity="error",
+                    scope="release",
+                    message="No workspace fab/gerbers/production CAM package found for release parity check.",
+                    repair="Export Gerbers, drills, BOM, and CPL into `fab/` before release signoff.",
+                )
+            )
+        return {"checked": False, "reason": "No workspace fab/ or gerbers/ directory present"}, findings
+    if pcb_path is None or not pcb_path.is_file():
+        return {"checked": False, "reason": "No .kicad_pcb present"}, findings
+
+    kicad_cli = verify_runner.resolve_kicad_cli()
+    if not kicad_cli:
+        findings.append(report_mod.make_finding("TOOL_MISSING", severity="error", scope="release", message="kicad-cli unavailable for CAM re-export parity."))
+        return {"checked": False, "reason": "kicad-cli unavailable"}, findings
+
+    cam_src = tmp_dir / "cam_src"
+    cam_out = tmp_dir / "cam_out"
+    cam_src.mkdir(parents=True, exist_ok=True)
+    cam_out.mkdir(parents=True, exist_ok=True)
+    pcb_copy = cam_src / pcb_path.name
+    shutil.copy2(pcb_path, pcb_copy)
+    for ext in ("*.kicad_pro", "*.kicad_dru"):
+        for aux in workspace.glob(ext):
+            if aux.is_file():
+                shutil.copy2(aux, cam_src / aux.name)
+
+    # Export ONLY board-present standard CAM layers (copper + mask/paste/silk/Edge.Cuts present in PCB)
+    board_layers = {str(l.get("name")) for l in ((rebuilt_ir.get("board") or {}).get("layers") or []) if isinstance(l, dict) and l.get("name")}
+    copper_layers = list((rebuilt_ir.get("board") or {}).get("copper_layers") or [])
+    export_layers: list[str] = list(copper_layers)
+    for std_l in ("F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen", "Edge.Cuts"):
+        if std_l in board_layers and std_l not in export_layers:
+            export_layers.append(std_l)
+    if "Edge.Cuts" not in export_layers:
+        export_layers.append("Edge.Cuts")
+
+    gbr_cmd = [kicad_cli, "pcb", "export", "gerbers", "--output", str(cam_out) + os.sep]
+    if export_layers:
+        gbr_cmd.extend(["--layers", ",".join(export_layers)])
+    gbr_cmd.append(str(pcb_copy))
+
+    try:
+        exp_gbr = subprocess.run(gbr_cmd, env=verify_runner._child_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=120)
+        exp_drl = subprocess.run(
+            [kicad_cli, "pcb", "export", "drill", "--output", str(cam_out) + os.sep, str(pcb_copy)],
+            env=verify_runner._child_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        findings.append(report_mod.make_finding("VALIDATION_INCOMPLETE", severity="error", scope="release", message=f"kicad-cli CAM export error: {exc}"))
+        return {"checked": False, "error": str(exc)}, findings
+
+    if exp_gbr.returncode != 0 or exp_drl.returncode != 0:
+        findings.append(
+            report_mod.make_finding(
+                "VALIDATION_INCOMPLETE",
+                severity="error",
+                scope="release",
+                witness={"gerber_rc": exp_gbr.returncode, "drill_rc": exp_drl.returncode},
+                message="Host auditor failed to re-export Gerbers/drill via kicad-cli.",
+            )
+        )
+        return {"checked": False, "error": "kicad-cli export failed"}, findings
+
+    reexp_by_layer: dict[str, Path] = {}
+    for p in sorted(cam_out.iterdir()):
+        if not p.is_file():
+            continue
+        lkey = _canonical_cam_layer_key(p.name)
+        if lkey:
+            reexp_by_layer[lkey] = p
+
+    # Collect workspace Gerbers/drills recursively; extract .zip if no loose Gerbers exist
+    ws_cam_dir = fab_target if fab_target.is_dir() else fab_target.parent
+    ws_by_layer: dict[str, Path] = {}
+    extra_ws_files: list[str] = []
+
+    def _collect_cam_from_dir(root_d: Path, *, check_excl: bool = True) -> None:
+        for p in sorted(root_d.rglob("*")):
+            if not p.is_file():
+                continue
+            if check_excl and verify_runner.is_excluded_path(p, workspace):
+                continue
+            if p.suffix.lower() not in (".gbr", ".gtl", ".gbl", ".gts", ".gbs", ".gto", ".gbo", ".gtp", ".gbp", ".gm1", ".g1", ".g2", ".g3", ".g4", ".g5", ".g6", ".g7", ".g8", ".drl", ".xln"):
+                continue
+            lkey = _canonical_cam_layer_key(p.name)
+            if lkey:
+                if lkey not in ws_by_layer:
+                    ws_by_layer[lkey] = p
+                else:
+                    # Prefer file directly inside `gerbers/` over sibling copies
+                    if "gerbers" in p.parts and "gerbers" not in ws_by_layer[lkey].parts:
+                        ws_by_layer[lkey] = p
+            elif not any(tok in p.name.lower() for tok in _INFO_ONLY_CAM_TOKENS):
+                extra_ws_files.append(p.name)
+
+    _collect_cam_from_dir(ws_cam_dir, check_excl=True)
+    if not ws_by_layer:
+        zips = sorted(p for p in ws_cam_dir.rglob("*.zip") if p.is_file() and not verify_runner.is_excluded_path(p, workspace))
+        if zips:
+            zip_ext = tmp_dir / "ws_zip_extract"
+            zip_ext.mkdir(parents=True, exist_ok=True)
+            try:
+                with zipfile.ZipFile(zips[0], "r") as zf:
+                    for member in zf.infolist():
+                        if member.is_dir():
+                            continue
+                        safe_name = Path(member.filename).name
+                        if not safe_name:
+                            continue
+                        (zip_ext / safe_name).write_bytes(zf.read(member))
+                _collect_cam_from_dir(zip_ext, check_excl=False)
+            except Exception:
+                pass
+
+    missing_layers: list[str] = []
+    mismatched_files: list[dict[str, str]] = []
+    matched_count = 0
+
+    for lkey, rpath in sorted(reexp_by_layer.items()):
+        wpath = ws_by_layer.get(lkey)
+        if wpath is None:
+            # NPTH drill file is omitted by KiCad when a board has 0 NPTH holes; don't false-fail if reexp NPTH is empty
+            if lkey == "NPTH" and "T1" not in rpath.read_text(encoding="utf-8", errors="replace"):
+                continue
+            missing_layers.append(f"{lkey} ({rpath.name})")
+            continue
+        rh = _normalize_cam_bytes(rpath)
+        wh = _normalize_cam_bytes(wpath)
+        if rh != wh:
+            mismatched_files.append({"layer": lkey, "reexported": rpath.name, "workspace": wpath.name, "reexported_sha": rh, "workspace_sha": wh})
+        else:
+            matched_count += 1
+
+    # Flag workspace-only extra CAM layers that don't correspond to any re-exported layer
+    for lkey, wpath in sorted(ws_by_layer.items()):
+        if lkey not in reexp_by_layer:
+            extra_ws_files.append(f"{lkey} ({wpath.name})")
+
+    try:
+        fab_rel_lbl = str(ws_cam_dir.relative_to(workspace))
+    except ValueError:
+        fab_rel_lbl = str(ws_cam_dir)
+
+    if missing_layers or mismatched_files or extra_ws_files:
+        findings.append(
+            report_mod.make_finding(
+                "FAB_EXPORT_MISMATCH",
+                severity="error",
+                scope="release",
+                witness={
+                    "fab_dir": fab_rel_lbl,
+                    "missing_layers": missing_layers,
+                    "mismatched_files": mismatched_files,
+                    "extra_workspace_cam_files": extra_ws_files,
+                },
+                message=(
+                    f"Workspace fab outputs diverge from independent KiCad re-export "
+                    f"(missing={len(missing_layers)}, mismatched={len(mismatched_files)}, extra={len(extra_ws_files)})."
+                ),
+                repair="Refill zones and re-export a fresh Gerber/drill package from the final `.kicad_pcb`.",
+            )
+        )
+
+    # Bidirectional BOM/CPL parity cross-check (search parent fab dir recursively so fab/assembly/BOM.csv is found!)
+    fab_search_root = ws_cam_dir.parent if ws_cam_dir.name.lower() == "gerbers" and ws_cam_dir.parent != workspace else ws_cam_dir
+    ir_comps = [c for c in (rebuilt_ir.get("components") or []) if isinstance(c, dict) and c.get("ref")]
+    ir_pop_refs = {
+        str(c["ref"])
+        for c in ir_comps
+        if not c.get("dnp") and str(c.get("category", "")) not in ("mounting_hole", "testpoint")
+    }
+    ir_mpn_by_ref = {
+        str(c["ref"]): str(c.get("mpn") or "").strip()
+        for c in ir_comps
+        if not c.get("dnp") and str(c.get("mpn") or "").strip()
+    }
+
+    # Optionally cross-verify populated refs via independent kicad-cli sch export bom when schematic exists
+    if sch_files:
+        regen_bom = tmp_dir / "regen_bom.csv"
+        try:
+            sch_tmp = tmp_dir / "bom_sch"
+            sch_tmp.mkdir(parents=True, exist_ok=True)
+            for sf in sch_files:
+                try:
+                    srel = sf.relative_to(workspace)
+                except ValueError:
+                    srel = Path(sf.name)
+                sdst = sch_tmp / srel
+                sdst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sf, sdst)
+            for ext in ("*.kicad_pro", "*.kicad_sym", "sym-lib-table"):
+                for aux in workspace.glob(ext):
+                    if aux.is_file():
+                        shutil.copy2(aux, sch_tmp / aux.name)
+            try:
+                rrel = sch_files[0].relative_to(workspace)
+            except ValueError:
+                rrel = Path(sch_files[0].name)
+            subprocess.run(
+                [kicad_cli, "sch", "export", "bom", "--output", str(regen_bom), str(sch_tmp / rrel)],
+                env=verify_runner._child_env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=60,
+            )
+            if regen_bom.is_file():
+                _, r_refs, r_mpns = _read_assembly_csv(regen_bom)
+                for r, m in r_mpns.items():
+                    if r not in ir_mpn_by_ref and m:
+                        ir_mpn_by_ref[r] = m
+        except Exception:
+            pass
+
+    csv_checked: list[str] = []
+    for csv_p in sorted(fab_search_root.rglob("*.csv")):
+        if not csv_p.is_file() or verify_runner.is_excluded_path(csv_p, workspace):
+            continue
+        try:
+            kind, csv_refs, csv_mpns = _read_assembly_csv(csv_p)
+        except Exception:
+            continue
+        if kind is None or not csv_refs:
+            continue
+        try:
+            csv_rel = str(csv_p.relative_to(workspace))
+        except ValueError:
+            csv_rel = csv_p.name
+        csv_checked.append(csv_rel)
+
+        if ir_pop_refs:
+            extra_refs = sorted(csv_refs - ir_pop_refs)
+            if extra_refs:
+                findings.append(
+                    report_mod.make_finding(
+                        "FAB_EXPORT_MISMATCH",
+                        severity="error",
+                        scope="release",
+                        refs=extra_refs,
+                        witness={"csv": csv_rel, "extra_refs_not_in_ir": extra_refs},
+                        message=f"Assembly CSV '{csv_rel}' references phantom/unpopulated component(s): {', '.join(extra_refs[:10])}.",
+                        repair="Regenerate BOM/CPL directly from the final schematic/PCB.",
+                    )
+                )
+            # Bidirectional omission check on BOM CSVs (CPL may omit THT/mechanical parts depending on assembly house)
+            if kind == "bom":
+                missing_refs = sorted(ir_pop_refs - csv_refs)
+                if missing_refs:
+                    findings.append(
+                        report_mod.make_finding(
+                            "FAB_EXPORT_MISMATCH",
+                            severity="error",
+                            scope="release",
+                            refs=missing_refs,
+                            witness={"csv": csv_rel, "missing_populated_refs": missing_refs},
+                            message=f"BOM CSV '{csv_rel}' omits {len(missing_refs)} populated PCB component(s): {', '.join(missing_refs[:10])}.",
+                            repair="Regenerate BOM from the complete schematic/PCB so no populated parts are omitted.",
+                        )
+                    )
+            # MPN swap check
+            mpn_mismatches: list[dict[str, str]] = []
+            for ref, csv_mpn in sorted(csv_mpns.items()):
+                ir_mpn = ir_mpn_by_ref.get(ref)
+                if ir_mpn and csv_mpn.lower() != ir_mpn.lower():
+                    mpn_mismatches.append({"ref": ref, "csv_mpn": csv_mpn, "ir_mpn": ir_mpn})
+            if mpn_mismatches:
+                findings.append(
+                    report_mod.make_finding(
+                        "FAB_EXPORT_MISMATCH",
+                        severity="error",
+                        scope="release",
+                        refs=[m["ref"] for m in mpn_mismatches],
+                        witness={"csv": csv_rel, "mpn_mismatches": mpn_mismatches[:20]},
+                        message=f"Assembly CSV '{csv_rel}' has {len(mpn_mismatches)} MPN mismatch(es) against schematic/parts.lock.",
+                        repair="Reconcile BOM MPNs with parts.lock.json and schematic properties.",
+                    )
+                )
+
+    return {
+        "checked": True,
+        "fab_dir": fab_rel_lbl,
+        "reexported_count": len(reexp_by_layer),
+        "matched_count": matched_count,
+        "missing_layers": missing_layers,
+        "mismatched_files": mismatched_files,
+        "extra_workspace_cam_files": extra_ws_files,
+        "csv_checked": csv_checked,
+    }, findings
+
+
+def _compute_attestation_digest(att_dict: dict[str, Any]) -> tuple[bytes, str]:
+    body = {k: v for k, v in att_dict.items() if k not in ("attestation_sha256", "attestation_hmac_sha256")}
+    canon = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return canon, hashlib.sha256(canon).hexdigest()
+
+
+def verify_attestation_file(att_path: str | Path, *, hmac_key_file: str | Path | None = None) -> dict[str, Any]:
+    """Verify integrity (SHA-256 + optional HMAC-SHA256) of a generated `release_attestation.json`."""
+    p = Path(att_path).resolve()
+    if not p.is_file():
+        return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"Attestation not found: {p}"}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"Invalid JSON: {exc}"}
+    if not isinstance(doc, dict) or doc.get("schema") != SCHEMA_NAME:
+        return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "Invalid attestation schema"}
+
+    canon, expected_sha = _compute_attestation_digest(doc)
+    stored_sha = str(doc.get("attestation_sha256") or "")
+    sha_ok = hmac.compare_digest(stored_sha, expected_sha)
+    if not sha_ok:
+        return {
+            "valid": False,
+            "exit_code": report_mod.EXIT_UNSOUND_TAMPER,
+            "error": "attestation_sha256 mismatch (attestation was modified after sealing)",
+        }
+
+    stored_hmac = doc.get("attestation_hmac_sha256")
+    hmac_verified: bool | None = None
+    if hmac_key_file is not None:
+        kp = Path(hmac_key_file).resolve()
+        if not kp.is_file():
+            return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"HMAC key file not found: {kp}"}
+        if not isinstance(stored_hmac, str) or not stored_hmac:
+            return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "Attestation is unsigned (missing attestation_hmac_sha256)"}
+        key_bytes = kp.read_bytes().strip()
+        expected_hmac = hmac.new(key_bytes, canon, hashlib.sha256).hexdigest()
+        hmac_verified = hmac.compare_digest(stored_hmac, expected_hmac)
+        if not hmac_verified:
+            return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "attestation_hmac_sha256 signature verification failed"}
+    elif isinstance(stored_hmac, str) and stored_hmac:
+        return {
+            "valid": False,
+            "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE,
+            "error": "Attestation carries HMAC signature; pass --hmac-key-file to verify it.",
+        }
+
+    return {
+        "valid": True,
+        "exit_code": 0,
+        "sha256_verified": True,
+        "hmac_verified": hmac_verified,
+        "sealed": bool(doc.get("sealed")),
+        "release_ready": bool(doc.get("release_ready")),
+        "workspace": doc.get("workspace"),
+    }
+
+
+def run_release_audit(
+    workspace: str | Path,
+    *,
+    policy_path: str | Path | None = None,
+    isolation: str = "none",
+    out_path: str | Path | None = None,
+    hmac_key_file: str | Path | None = None,
+) -> dict[str, Any]:
+    """Execute independent host-side release audit on a private snapshot without writing into `workspace`."""
+    ws_raw = Path(workspace)
+    ws = ws_raw.resolve()
+    findings: list[dict[str, Any]] = []
+    exit_codes: list[int] = [report_mod.EXIT_PASS]
+    unverified_claims = 0
+
+    # Security: Refuse symlinked or in-workspace `--out` BEFORE touching disk!
+    safe_out_path: Path | None = None
+    if out_path is not None:
+        op_raw = Path(out_path)
+        op_res = op_raw.resolve()
+        if op_raw.is_symlink() or (ws.is_dir() and op_res.is_relative_to(ws)):
+            findings.append(
+                report_mod.make_finding(
+                    "UNSOUND_TAMPER",
+                    severity="error",
+                    scope="release",
+                    witness={"out_path": str(out_path), "resolved": str(op_res), "workspace": str(ws)},
+                    message="Refusing --out path that is a symlink or resides inside --workspace.",
+                    repair="Write release_attestation.json to a host-owned directory outside --workspace.",
+                )
+            )
+            exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+        else:
+            safe_out_path = op_res
+
+    # Security: Validate optional HMAC key file (must exist and be outside workspace!)
+    hmac_key_bytes: bytes | None = None
+    if hmac_key_file is not None:
+        kp_raw = Path(hmac_key_file)
+        kp_res = kp_raw.resolve()
+        if not kp_res.is_file():
+            findings.append(
+                report_mod.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    severity="error",
+                    scope="release",
+                    message=f"HMAC key file not found: {kp_res}",
+                )
+            )
+            exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+        elif ws.is_dir() and kp_res.is_relative_to(ws):
+            findings.append(
+                report_mod.make_finding(
+                    "UNSOUND_TAMPER",
+                    severity="error",
+                    scope="release",
+                    message="--hmac-key-file must reside outside --workspace so the agent cannot forge signatures.",
+                )
+            )
+            exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+        else:
+            hmac_key_bytes = kp_res.read_bytes().strip()
+
+    policy: dict[str, Any] = {}
+    if policy_path:
+        pp = Path(policy_path).resolve()
+        if not pp.is_file():
+            findings.append(
+                report_mod.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    severity="error",
+                    scope="release",
+                    message=f"Policy file not found: {pp}",
+                )
+            )
+            exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+        else:
+            try:
+                loaded = json.loads(pp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    policy = loaded
+            except Exception as exc:
+                findings.append(
+                    report_mod.make_finding(
+                        "VALIDATION_INCOMPLETE",
+                        severity="error",
+                        scope="release",
+                        message=f"Invalid policy JSON: {exc}",
+                    )
+                )
+                exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+
+    if not ws.is_dir():
+        findings.append(
+            report_mod.make_finding(
+                "VALIDATION_INCOMPLETE",
+                severity="error",
+                scope="release",
+                message=f"Workspace directory not found: {ws}",
+            )
+        )
+        return {
+            "schema": SCHEMA_NAME,
+            "version": pcbkit.__version__,
+            "timestamp_utc": _utc_now_iso(),
+            "workspace": str(ws),
+            "isolation_mode": isolation,
+            "isolation_verified": False,
+            "sealed": False,
+            "release_ready": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE,
+            "blockers": len(findings),
+            "unverified_claims": 0,
+            "findings": findings,
+        }
+
+    # 1. Real Full-Tree Isolation Verification (Fable P0-1)
+    auditor_uid = os.geteuid()
+    workspace_uid = ws.stat().st_uid
+    iso_ok, iso_detail = _audit_workspace_isolation_tree(ws, isolation)
+    workspace_writable = bool(iso_detail.get("workspace_writable", True))
+    isolation_verified = False
+
+    if isolation == "none":
+        isolation_verified = False
+        findings.append(
+            report_mod.make_finding(
+                "ATTESTATION_UNSEALED",
+                severity="warning",
+                scope="release",
+                witness=iso_detail,
+                message="Audit executed with --isolation none; attestation is UNSEALED and release_ready is forced false.",
+                repair="Re-run `host/pcbx-release-audit --workspace <dir> --isolation uid` under a separate UID or fully read-only workspace.",
+            )
+        )
+        exit_codes.append(report_mod.EXIT_EXTERNAL_CONFIRMATION)
+    elif isolation in ("uid", "container"):
+        if iso_ok:
+            isolation_verified = True
+        else:
+            isolation_verified = False
+            exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+            findings.append(
+                report_mod.make_finding(
+                    "ISOLATION_NOT_ENFORCED",
+                    severity="error",
+                    scope="release",
+                    witness=iso_detail,
+                    message=(
+                        f"--isolation {isolation} failed strict read-only tree verification "
+                        f"(workspace_writable={workspace_writable}, st_rdonly={iso_detail.get('st_rdonly')}, "
+                        f"escaping_symlinks={len(iso_detail.get('escaping_symlinks') or [])})."
+                    ),
+                    repair="Ensure every directory and file in --workspace is non-writable by the auditor (and mounted ST_RDONLY for container mode).",
+                )
+            )
+    else:
+        exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+        findings.append(
+            report_mod.make_finding(
+                "VALIDATION_INCOMPLETE",
+                severity="error",
+                scope="release",
+                message=f"Unknown --isolation mode '{isolation}' (expected uid|container|none).",
+            )
+        )
+
+    # 2. Private snapshot for zero-write independent rebuild, replay & TOCTOU protection
+    replayed_checks: dict[str, Any] = {}
+    replayed_claim_keys: set[str] = set()
+    claims_comparison: list[dict[str, Any]] = []
+    fab_parity: dict[str, Any] = {"checked": False}
+    provenance: dict[str, Any] = {}
+    rebuilt_ir: dict[str, Any] = {}
+    ir_hashes: dict[str, str | None] = {}
+
+    with tempfile.TemporaryDirectory(prefix="pcbx_release_audit_") as td:
+        tmp_dir = Path(td)
+        snap_ws = tmp_dir / "workspace_snapshot"
+        snap_hashes, escaping_links = _snapshot_and_hash_workspace(ws, snap_ws)
+        if escaping_links:
+            exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+            findings.append(
+                report_mod.make_finding(
+                    "UNSOUND_TAMPER",
+                    severity="error",
+                    scope="release",
+                    witness={"escaping_symlinks": escaping_links[:10]},
+                    message=f"Workspace contains {len(escaping_links)} symlink(s) escaping workspace root.",
+                    repair="Remove all symlinks pointing outside the project workspace.",
+                )
+            )
+
+        pcb_path = verify_runner.discover_project_pcb(snap_ws)
+        try:
+            sch_files = verify_runner.discover_project_schematics(snap_ws, pcb_path=pcb_path)
+        except Exception as exc:
+            sch_files = []
+            exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+            findings.append(
+                report_mod.make_finding(
+                    "UNSOUND_TAMPER",
+                    severity="error",
+                    scope="release",
+                    message=f"Schematic discovery failed closed: {exc}",
+                )
+            )
+
+        tmp_ir_path = tmp_dir / "rebuilt_design.ir.json"
+
+        # 2a. Independent Design IR rebuild (from snapshot!)
+        try:
+            rebuilt_ir = design_ir.build_design_ir(snap_ws, out_path=tmp_ir_path, force=True, pcb_path=pcb_path)
+            ir_hashes = dict(rebuilt_ir.get("hashes") or {})
+        except Exception as exc:
+            exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+            findings.append(
+                report_mod.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    severity="error",
+                    scope="release",
+                    message=f"Independent IR rebuild failed: {exc}",
+                )
+            )
+
+        rebuilt_ir_sha = ir_hashes.get("ir")
+        pcb_sha = ir_hashes.get("pcb")
+        sch_sha = ir_hashes.get("sch")
+
+        # Compare against workspace/verify/design.ir.json (path-independent digest!)
+        ws_ir_path = snap_ws / "verify" / "design.ir.json"
+        if ws_ir_path.is_file() and rebuilt_ir_sha:
+            ws_ir_loaded = design_ir.load_design_ir(ws_ir_path)
+            ws_ir_sha = (ws_ir_loaded.get("hashes") or {}).get("ir") if isinstance(ws_ir_loaded, dict) else None
+            if ws_ir_loaded is None or ws_ir_sha != rebuilt_ir_sha:
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+                findings.append(
+                    report_mod.make_finding(
+                        "IR_TAMPER_OR_STALE",
+                        severity="error",
+                        scope="release",
+                        witness={
+                            "workspace_ir_path": "verify/design.ir.json",
+                            "workspace_ir_sha256": ws_ir_sha,
+                            "rebuilt_ir_sha256": rebuilt_ir_sha,
+                        },
+                        message="workspace/verify/design.ir.json does not match independently rebuilt Design IR.",
+                        repair="Rebuild Design IR cleanly with `pcbx ir build --force` without hand-editing.",
+                    )
+                )
+
+        # 3. Load workspace claims & require fresh passing verify/verify_report.json (Fable P0-2)
+        ws_claims, vrep_obj, non_pass_claims = _load_workspace_claims(snap_ws)
+
+        if vrep_obj is None:
+            exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+            findings.append(
+                report_mod.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    severity="error",
+                    scope="release",
+                    message="Missing verify/verify_report.json; a bare board without a fresh verification run cannot be sealed.",
+                    repair="Run `pcbx verify --project-dir .` to generate a fresh verify/verify_report.json.",
+                )
+            )
+        else:
+            vrep_rc = _safe_int(vrep_obj.get("exit_code"), 4)
+            vrep_pcb = vrep_obj.get("pcb_sha256") or (vrep_obj.get("hashes") or {}).get("pcb")
+            if vrep_rc != 0:
+                exit_codes.append(report_mod.EXIT_DESIGN_VIOLATION if vrep_rc == 3 else report_mod.EXIT_VALIDATION_INCOMPLETE)
+                findings.append(
+                    report_mod.make_finding(
+                        "VALIDATION_INCOMPLETE",
+                        severity="error",
+                        scope="release",
+                        witness={"verify_report_exit_code": vrep_rc, "verify_report_status": vrep_obj.get("status")},
+                        message=f"Workspace verify/verify_report.json did not pass (status={vrep_obj.get('status')}, exit={vrep_rc}).",
+                        repair="Resolve all verification failures and re-run `pcbx verify` cleanly before release signoff.",
+                    )
+                )
+            if pcb_sha and (not isinstance(vrep_pcb, str) or vrep_pcb.strip().lower() != pcb_sha.lower()):
+                exit_codes.append(report_mod.EXIT_DESIGN_VIOLATION)
+                findings.append(
+                    report_mod.make_finding(
+                        "STALE_STAGE_REPORT",
+                        severity="error",
+                        scope="release",
+                        witness={"source": "verify/verify_report.json", "recorded_pcb_sha256": vrep_pcb, "current_pcb_sha256": pcb_sha},
+                        message="verify/verify_report.json pcb_sha256 is missing or does not match current .kicad_pcb.",
+                        repair="Re-run `pcbx verify --no-cache` on the final saved PCB.",
+                    )
+                )
+
+        # Any non-PASS workspace claim is ALWAYS a blocker!
+        for npc in non_pass_claims:
+            npc_rc = _safe_int(npc.get("exit_code"), 4)
+            exit_codes.append(npc_rc if npc_rc in (1, 3, 4, 5) else report_mod.EXIT_VALIDATION_INCOMPLETE)
+            findings.append(
+                report_mod.make_finding(
+                    "VALIDATION_INCOMPLETE" if npc_rc != 5 else "UNSOUND_TAMPER",
+                    severity="error",
+                    scope="release",
+                    witness=npc,
+                    message=f"Workspace report `{npc['source']}` for `{npc['key']}` recorded non-PASS status `{npc['status']}` (exit={npc_rc}).",
+                    repair="Resolve the failing gate and re-run verification cleanly (or archive obsolete reports).",
+                )
+            )
+
+        def _compare_claim(check_name: str, claim_keys: tuple[str, ...], replay_rc: int, replay_status: str, replay_detail: dict[str, Any]) -> None:
+            nonlocal unverified_claims
+            for ck in claim_keys:
+                replayed_claim_keys.add(ck)
+            replayed_claim_keys.add(check_name)
+            matched_claim = None
+            for ck in claim_keys:
+                if ck in ws_claims:
+                    matched_claim = ws_claims[ck]
+                    break
+            claimed_ok = _claimed_pass(matched_claim)
+            repro_ok = (replay_rc == 0)
+            entry = {
+                "check": check_name,
+                "workspace_claim": matched_claim,
+                "replay_status": replay_status,
+                "replay_exit_code": replay_rc,
+                "reproduced": (not claimed_ok) or repro_ok,
+            }
+            claims_comparison.append(entry)
+            if claimed_ok and not repro_ok:
+                unverified_claims += 1
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+                findings.append(
+                    report_mod.make_finding(
+                        "CLAIM_NOT_REPRODUCED",
+                        severity="error",
+                        scope="release",
+                        witness={
+                            "check": check_name,
+                            "workspace_claim": matched_claim,
+                            "replay_status": replay_status,
+                            "replay_exit_code": replay_rc,
+                            "replay_detail": replay_detail,
+                        },
+                        message=f"Workspace claimed PASS on `{check_name}`, but independent host replay failed (status={replay_status}, exit={replay_rc}).",
+                        repair=f"Re-run `{check_name}` cleanly and fix all violations before requesting release signoff.",
+                    )
+                )
+
+        intent_file = verify_runner._find_first_existing(snap_ws, ["design.intent.json", "verify/design.intent.json"])
+        intent_doc: dict[str, Any] | None = None
+        if intent_file is not None:
+            try:
+                loaded_int = json.loads(intent_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_int, dict):
+                    intent_doc = loaded_int
+            except Exception:
+                intent_doc = None
+
+        replay_ctx: dict[str, Any] = {
+            "project_dir": snap_ws,
+            "pcb_path": pcb_path,
+            "sch_files": sch_files,
+            "pcb_sha256": pcb_sha,
+            "sch_sha256": sch_sha,
+            "ir": rebuilt_ir,
+            "ir_path": tmp_ir_path if tmp_ir_path.is_file() else None,
+            "intent_doc": intent_doc,
+            "tier": "release",
+            "board_only": False,
+            "skip_erc": False,
+        }
+
+        def _replay_script_gate(
+            check_name: str,
+            claim_keys: tuple[str, ...],
+            script_name: str,
+            extra_args: list[str],
+            *,
+            python_bin: str | None = None,
+            timeout: int = 120,
+        ) -> None:
+            script = verify_runner.find_skill_script(script_name)
+            py_exe = python_bin if python_bin is not None else verify_runner.resolve_core_python()
+            if script is None or not py_exe:
+                replayed_checks[check_name] = {"status": "TOOL_MISSING", "exit_code": report_mod.EXIT_TOOL_MISSING}
+                exit_codes.append(report_mod.EXIT_TOOL_MISSING)
+                findings.append(report_mod.make_finding("TOOL_MISSING", severity="error", scope="release", message=f"Required host replay tool `{script_name}` unavailable."))
+                _compare_claim(check_name, claim_keys, report_mod.EXIT_TOOL_MISSING, "TOOL_MISSING", {"error": f"{script_name} missing"})
+                return
+            rc, pay, _ = verify_runner._run_json_subprocess([py_exe, str(script), *extra_args], timeout=timeout)
+            st = str(pay.get("status") or report_mod.EXIT_STATUS_NAMES.get(rc, "VALIDATION_INCOMPLETE"))
+            replayed_checks[check_name] = {"status": st, "exit_code": rc}
+            exit_codes.append(rc)
+            if rc != 0:
+                findings.extend(verify_runner._extract_sub_findings(check_name, pay, rc))
+            _compare_claim(check_name, claim_keys, rc, st, pay)
+
+        # 3a. Independent KiCad PCB DRC (includes .kicad_pro tamper check + sentinel_drc.py!)
+        if pcb_path is not None:
+            drc_res = verify_runner._stage_drc_pcb(replay_ctx)
+            replayed_checks["drc_pcb"] = drc_res
+            exit_codes.append(int(drc_res["exit_code"]))
+            if drc_res["exit_code"] != 0:
+                findings.extend(drc_res.get("findings") or [])
+            _compare_claim("drc_pcb", ("drc_pcb", "sentinel_drc"), int(drc_res["exit_code"]), drc_res["status"], drc_res.get("detail") or {})
+
+        # 3b. Independent KiCad Schematic ERC (includes .kicad_pro tamper check + libs/!)
+        if sch_files:
+            erc_res = verify_runner._stage_erc_sch(replay_ctx)
+            replayed_checks["erc_sch"] = erc_res
+            exit_codes.append(int(erc_res["exit_code"]))
+            if erc_res["exit_code"] != 0:
+                findings.extend(erc_res.get("findings") or [])
+            _compare_claim("erc_sch", ("erc_sch", "schematic_erc"), int(erc_res["exit_code"]), erc_res["status"], erc_res.get("detail") or {})
+
+        # 3c. Independent Schematic-to-PCB Parity replay
+        if pcb_path is not None and sch_files:
+            par_res = verify_runner._stage_parity(replay_ctx)
+            replayed_checks["parity"] = par_res
+            exit_codes.append(int(par_res["exit_code"]))
+            if par_res["exit_code"] != 0:
+                findings.extend(par_res.get("findings") or [])
+            _compare_claim("parity", ("parity",), int(par_res["exit_code"]), par_res["status"], par_res.get("detail") or {})
+
+        # 3d. Independent parts_lock replay
+        lock_file = verify_runner._find_first_existing(snap_ws, ["parts.lock.json", "verify/parts.lock.json"])
+        if lock_file is not None:
+            pl_res = verify_runner._stage_parts_lock(replay_ctx)
+            replayed_checks["parts_lock"] = pl_res
+            exit_codes.append(int(pl_res["exit_code"]))
+            if pl_res["exit_code"] != 0:
+                findings.extend(pl_res.get("findings") or [])
+            _compare_claim("parts_lock", ("parts_lock",), int(pl_res["exit_code"]), pl_res["status"], pl_res.get("detail") or {})
+
+        # 3e. Independent intent_check --strict replay
+        if intent_file is not None and tmp_ir_path.is_file():
+            irep = intent_mod.check_intent(intent_file, ir_path=tmp_ir_path, strict=True)
+            replayed_checks["intent_check"] = {"status": irep["status"], "exit_code": irep["exit_code"]}
+            exit_codes.append(int(irep["exit_code"]))
+            if irep["exit_code"] != 0:
+                findings.extend(irep.get("findings") or [])
+            _compare_claim("intent_check", ("intent_check",), int(irep["exit_code"]), irep["status"], irep.get("summary") or {})
+
+        # 3f. Independent silkscreen audit (`silk_placer.py --dry-run`)
+        if pcb_path is not None:
+            _replay_script_gate("silk", ("silk", "fab_silk"), "silk_placer.py", ["--pcb", str(pcb_path), "--dry-run"], timeout=90)
+
+        # 3g. Independent CAD-bound DC-IR & PDN replays
+        dc_pdn_specs = verify_runner._resolve_stage_specs("dc_ir_pdn", replay_ctx)
+        if dc_pdn_specs["dc_spec"] is not None and pcb_path is not None:
+            _replay_script_gate("dc_ir", ("dc_ir", "dc_ir_pdn"), "dc_ir_gate.py", ["--pcb", str(pcb_path), "--spec", str(dc_pdn_specs["dc_spec"])])
+        if dc_pdn_specs["pdn_spec"] is not None:
+            pdn_args = ["--spec", str(dc_pdn_specs["pdn_spec"])]
+            if pcb_path is not None:
+                pdn_args.extend(["--pcb", str(pcb_path)])
+            _replay_script_gate("pdn", ("pdn", "dc_ir_pdn"), "pdn_sim_gate.py", pdn_args)
+
+        # 3h. Independent Return-Path & EMC/SI replays
+        ret_emc_specs = verify_runner._resolve_stage_specs("return_emc", replay_ctx)
+        if ret_emc_specs["ret_spec"] is not None and pcb_path is not None:
+            _replay_script_gate("return_path", ("return_path", "return_emc"), "return_path_gate.py", ["--pcb", str(pcb_path), "--spec", str(ret_emc_specs["ret_spec"])])
+        if ret_emc_specs["emc_spec"] is not None and pcb_path is not None:
+            emc_args = ["--pcb", str(pcb_path), "--spec", str(ret_emc_specs["emc_spec"])]
+            if ret_emc_specs["parts_lock"] is not None:
+                emc_args.extend(["--parts-lock", str(ret_emc_specs["parts_lock"])])
+            _replay_script_gate("emc_si", ("emc_si", "return_emc"), "emc_si_gate.py", emc_args)
+
+        # 3i. Independent CAD-bound Thermal & ALL SPICE replays
+        ts_specs = verify_runner._resolve_stage_specs("thermal_spice", replay_ctx)
+        if ts_specs["therm_spec"] is not None:
+            t_spec: Path = ts_specs["therm_spec"]
+            use_fem = "3d" in t_spec.name.lower() or "fem" in t_spec.name.lower()
+            t_script = "thermal_3d_fem.py" if use_fem else "thermal_green2d.py"
+            t_flag = "--spec" if use_fem else "--input"
+            t_args = [t_flag, str(t_spec), "--strict-cooling"]
+            if pcb_path is not None:
+                t_args.extend(["--pcb", str(pcb_path)])
+            _replay_script_gate("thermal", ("thermal", "thermal_spice"), t_script, t_args, timeout=180)
+
+        sim_specs: list[Path] = list(ts_specs["sim_specs"] or [])
+        if sim_specs:
+            spice_script = verify_runner.find_skill_script("spice_mc_gate.py")
+            if spice_script is None:
+                replayed_checks["spice"] = {"status": "TOOL_MISSING", "exit_code": report_mod.EXIT_TOOL_MISSING}
+                exit_codes.append(report_mod.EXIT_TOOL_MISSING)
+                findings.append(report_mod.make_finding("TOOL_MISSING", severity="error", scope="release", message="spice_mc_gate.py unavailable for host replay."))
+                _compare_claim("spice", ("spice", "thermal_spice"), report_mod.EXIT_TOOL_MISSING, "TOOL_MISSING", {})
+            else:
+                sp_rcs = [0]
+                sp_runs = []
+                for sspec in sim_specs:
+                    s_args = ["--input", str(sspec), "--strict"]
+                    if pcb_path is not None:
+                        s_args.extend(["--pcb", str(pcb_path)])
+                    if sch_files:
+                        s_args.extend(["--sch", str(sch_files[0])])
+                    s_rc, s_pay, _ = verify_runner._run_json_subprocess([verify_runner.resolve_core_python(), str(spice_script), *s_args], timeout=120)
+                    sp_rcs.append(s_rc)
+                    sp_runs.append({"spec": sspec.name, "status": s_pay.get("status"), "exit_code": s_rc})
+                    if s_rc != 0:
+                        findings.extend(verify_runner._extract_sub_findings(f"spice:{sspec.name}", s_pay, s_rc))
+                agg_sp_rc = report_mod.combine_exit_codes(sp_rcs)
+                agg_sp_st = report_mod.EXIT_STATUS_NAMES.get(agg_sp_rc, "VALIDATION_INCOMPLETE")
+                replayed_checks["spice"] = {"status": agg_sp_st, "exit_code": agg_sp_rc, "runs": sp_runs}
+                exit_codes.append(agg_sp_rc)
+                _compare_claim("spice", ("spice", "thermal_spice"), agg_sp_rc, agg_sp_st, {"runs": sp_runs})
+
+        # 3j. Independent Placement & 3D MCAD replays
+        pm_specs = verify_runner._resolve_stage_specs("placement_mcad", replay_ctx)
+        if pm_specs["place_spec"] is not None:
+            p_args = ["--input", str(pm_specs["place_spec"]), "--mode", "verify"]
+            if pcb_path is not None:
+                p_args.extend(["--from-pcb", str(pcb_path)])
+            _replay_script_gate("placement", ("placement", "placement_mcad"), "unsat_check.py", p_args, timeout=90)
+        if pm_specs["enc_step"] is not None and pcb_path is not None:
+            mcad_py = verify_runner.resolve_mcad_python()
+            kicad_cli = verify_runner.resolve_kicad_cli()
+            if not mcad_py or not kicad_cli:
+                replayed_checks["mcad"] = {"status": "TOOL_MISSING", "exit_code": report_mod.EXIT_TOOL_MISSING}
+                exit_codes.append(report_mod.EXIT_TOOL_MISSING)
+                findings.append(report_mod.make_finding("TOOL_MISSING", severity="error", scope="release", message="mcad-python or kicad-cli unavailable for host MCAD replay."))
+                _compare_claim("mcad", ("mcad", "placement_mcad"), report_mod.EXIT_TOOL_MISSING, "TOOL_MISSING", {})
+            else:
+                board_step = tmp_dir / "host_board.step"
+                try:
+                    exp = subprocess.run(
+                        [kicad_cli, "pcb", "export", "step", "--subst-models", "--user-origin", "0x0mm", "--no-extra-pad-thickness", "--output", str(board_step), str(pcb_path)],
+                        env=verify_runner._child_env(),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        check=False,
+                        timeout=120,
+                    )
+                    exp_ok = exp.returncode == 0 and board_step.is_file()
+                except (subprocess.TimeoutExpired, OSError):
+                    exp_ok = False
+                if not exp_ok:
+                    replayed_checks["mcad"] = {"status": "VALIDATION_INCOMPLETE", "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE}
+                    exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+                    findings.append(report_mod.make_finding("VALIDATION_INCOMPLETE", severity="error", scope="release", message="Failed to export board STEP for host MCAD replay."))
+                    _compare_claim("mcad", ("mcad", "placement_mcad"), report_mod.EXIT_VALIDATION_INCOMPLETE, "VALIDATION_INCOMPLETE", {})
+                else:
+                    m_args = ["--board-step", str(board_step), "--enclosure-step", str(pm_specs["enc_step"]), "--pcb", str(pcb_path)]
+                    if pm_specs["mcad_spec"] is not None:
+                        m_args.extend(["--spec", str(pm_specs["mcad_spec"])])
+                    _replay_script_gate("mcad", ("mcad", "placement_mcad"), "mcad_fit_gate.py", m_args, python_bin=mcad_py, timeout=120)
+
+        # 3k. Independent fab_geometry_gate & jlc_order_gate replays
+        fs_specs = verify_runner._resolve_stage_specs("fab_silk", replay_ctx)
+        if fs_specs["fab_target"] is not None:
+            f_args = ["--gerber", str(fs_specs["fab_target"])]
+            if pcb_path is not None:
+                f_args.extend(["--pcb", str(pcb_path)])
+            _replay_script_gate("fab_geometry", ("fab_geometry", "fab_silk"), "fab_geometry_gate.py", f_args, timeout=120)
+        if fs_specs["jlc_spec"] is not None:
+            _replay_script_gate("jlc_order", ("jlc_order", "fab_silk"), "jlc_order_gate.py", ["--input", str(fs_specs["jlc_spec"]), "--tier", "release"], timeout=90)
+
+        # 3l. Zero Unreplayed Acceptance (Fable P0-2): ANY workspace PASS claim not replayed by host -> unverified_claims blocker!
+        for ckey, cobj in sorted(ws_claims.items()):
+            if ckey in replayed_claim_keys:
+                continue
+            if _claimed_pass(cobj):
+                unverified_claims += 1
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+                findings.append(
+                    report_mod.make_finding(
+                        "CLAIM_NOT_REPRODUCED",
+                        severity="error",
+                        scope="release",
+                        witness={"check": ckey, "workspace_claim": cobj, "reason": "workspace_pass_claim_not_replayed_by_host"},
+                        message=f"Workspace claimed PASS on `{ckey}` ({cobj.get('source')}), but host could not replay it (missing input or unverified gate).",
+                        repair=f"Ensure input files for `{ckey}` are present in the workspace (or archive obsolete claim reports).",
+                    )
+                )
+
+        # 4. Independent CAM/Fab + Bidirectional BOM/CPL re-export parity check
+        fab_parity, fab_findings = _check_fab_export_parity(
+            snap_ws, pcb_path, sch_files, rebuilt_ir, tmp_dir, require_fab=bool(policy.get("require_fab"))
+        )
+        for ff in fab_findings:
+            findings.append(ff)
+            if ff["code"] == "FAB_EXPORT_MISMATCH":
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+            elif ff["code"] == "TOOL_MISSING":
+                exit_codes.append(report_mod.EXIT_TOOL_MISSING)
+            else:
+                exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+
+        # 5. Provenance chain (REQUIRED at release! Fable P0-6), ledger threshold-fit, stale reports & datasheet attestations
+        require_ledger = policy.get("require_ledger", True)
+        if (snap_ws / ".pcbx" / "ledger.jsonl").is_file() or require_ledger:
+            prov = ledger.verify_provenance_chain(snap_ws, current_pcb_sha256=pcb_sha)
+            provenance["ledger"] = prov
+            if prov.get("status") != "OK":
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+                findings.extend(prov.get("findings") or [])
+            tf_hits, tf_err = _scan_ledger_threshold_fit(snap_ws)
+            provenance["threshold_fit_hits"] = tf_hits
+            if tf_err:
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+                findings.append(report_mod.make_finding("PROVENANCE_GAP", severity="error", scope="release", message=f"Ledger read failed: {tf_err}"))
+            if tf_hits:
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+                findings.append(
+                    report_mod.make_finding(
+                        "THRESHOLD_FIT_ACROSS_ATTEMPTS",
+                        severity="error",
+                        scope="release",
+                        witness={"hits": tf_hits},
+                        message=f"Ledger recorded {len(tf_hits)} threshold-loosening or spec-drift attempt(s) without PCB changes.",
+                        repair="Restore original engineering thresholds and resolve violations in hardware.",
+                    )
+                )
+        else:
+            provenance["ledger"] = {"status": "ABSENT", "entry_count": 0}
+
+        stale_hits = verify_runner._audit_stale_stage_reports(
+            snap_ws, {}, pcb_sha, sch_sha, strict_missing_hash=True
+        )
+        provenance["stale_reports"] = stale_hits
+        if stale_hits:
+            exit_codes.append(report_mod.EXIT_DESIGN_VIOLATION)
+            findings.append(
+                report_mod.make_finding(
+                    "STALE_STAGE_REPORT",
+                    severity="error",
+                    scope="board",
+                    witness={"stale_reports": stale_hits[:20]},
+                    message=f"{len(stale_hits)} workspace verify report(s) have stale or missing pcb_sha256/sch_sha256.",
+                    repair="Re-run `pcbx verify --no-cache` or archive obsolete reports via `pcbx archive`.",
+                )
+            )
+
+        ds_findings = _audit_datasheet_attestations(snap_ws)
+        if ds_findings:
+            exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+            findings.extend(ds_findings)
+
+        # 5b. TOCTOU Check: verify source workspace files did not change during the audit!
+        toctou_changes = _verify_workspace_unchanged(ws, snap_hashes)
+        if toctou_changes:
+            exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+            findings.append(
+                report_mod.make_finding(
+                    "UNSOUND_TAMPER",
+                    severity="error",
+                    scope="release",
+                    witness={"changed_files": toctou_changes},
+                    message=f"Source workspace modified mid-audit ({len(toctou_changes)} file(s) changed).",
+                    repair="Freeze workspace read-only before running host release audit.",
+                )
+            )
+
+    # 6. Final sealing & release_ready adjudication
+    blockers = sum(1 for f in findings if f.get("severity") in ("error", "critical"))
+    final_rc = report_mod.combine_exit_codes(exit_codes)
+    sealed = bool(isolation_verified and blockers == 0 and unverified_claims == 0 and final_rc == 0)
+    release_ready = bool(sealed and blockers == 0 and unverified_claims == 0 and final_rc == 0)
+
+    # Hard invariant: exit 0 ONLY when release_ready is True!
+    if final_rc == 0 and not release_ready:
+        final_rc = report_mod.EXIT_EXTERNAL_CONFIRMATION if not isolation_verified else report_mod.EXIT_VALIDATION_INCOMPLETE
+
+    core_tree_sha = verify_runner._hash_paths([Path(__file__), *verify_runner._core_tree_paths()])
+
+    att_body: dict[str, Any] = {
+        "schema": SCHEMA_NAME,
+        "version": pcbkit.__version__,
+        "timestamp_utc": _utc_now_iso(),
+        "workspace": str(ws),
+        "isolation_mode": isolation,
+        "isolation_verified": isolation_verified,
+        "auditor_uid": auditor_uid,
+        "workspace_uid": workspace_uid,
+        "workspace_writable": workspace_writable,
+        "sealed": sealed,
+        "release_ready": release_ready,
+        "status": report_mod.EXIT_STATUS_NAMES.get(final_rc, "VALIDATION_INCOMPLETE"),
+        "exit_code": final_rc,
+        "blockers": blockers,
+        "unverified_claims": unverified_claims,
+        "hashes": {
+            "ir": ir_hashes.get("ir"),
+            "pcb": ir_hashes.get("pcb"),
+            "sch": ir_hashes.get("sch"),
+            "pro": ir_hashes.get("pro"),
+            "dru": ir_hashes.get("dru"),
+            "lock": ir_hashes.get("lock"),
+            "tool": report_mod.sha256_file(Path(__file__)),
+            "core_tree": core_tree_sha,
+        },
+        "replayed_checks": replayed_checks,
+        "claims_comparison": claims_comparison,
+        "fab_parity": fab_parity,
+        "provenance": provenance,
+        "findings": findings,
+    }
+    canon, digest = _compute_attestation_digest(att_body)
+    att_body["attestation_sha256"] = digest
+    if hmac_key_bytes is not None:
+        att_body["attestation_hmac_sha256"] = hmac.new(hmac_key_bytes, canon, hashlib.sha256).hexdigest()
+
+    if safe_out_path is not None:
+        report_mod._write_json_atomic(safe_out_path, att_body)
+
+    return att_body
+
+
+# ---------------------------------------------------------------------------
+# Self-Test & CLI
+# ---------------------------------------------------------------------------
+
+
+def _chmod_tree(root: Path, dir_mode: int, file_mode: int) -> None:
+    if dir_mode & stat.S_IWUSR:
+        # Restoring writability: top-down
+        os.chmod(root, dir_mode)
+        for r, dirs, files in os.walk(root):
+            rp = Path(r)
+            for d in dirs:
+                os.chmod(rp / d, dir_mode)
+            for f in files:
+                os.chmod(rp / f, file_mode)
+    else:
+        # Locking read-only: bottom-up
+        for r, dirs, files in os.walk(root, topdown=False):
+            rp = Path(r)
+            for f in files:
+                os.chmod(rp / f, file_mode)
+            for d in dirs:
+                os.chmod(rp / d, dir_mode)
+        os.chmod(root, dir_mode)
+
+
+def self_test() -> dict[str, Any]:
+    clean_pcb = """(kicad_pcb (version 20241229) (generator "synthetic")
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+    (37 "F.SilkS" user)
+    (49 "F.Fab" user)
+  )
+  (net 0 "")
+  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
+  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 15 0)
+    (property "Reference" "R1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))
+    (property "Value" "10k" (at 0 3 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))
+    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))
+    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))
+  )
+)"""
+    with tempfile.TemporaryDirectory(prefix="pcbx_audit_selftest_") as td:
+        base = Path(td)
+        ws = base / "ws_clean"
+        ws.mkdir()
+        (ws / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        ir = design_ir.build_design_ir(ws, out_path=ws / "verify" / "design.ir.json")
+        pcb_sha = ir["hashes"]["pcb"]
+
+        # 0. Bare board (no verify_report.json / no ledger) MUST NOT seal even when read-only!
+        _chmod_tree(ws, 0o555, 0o444)
+        try:
+            r_bare = run_release_audit(ws, isolation="uid")
+            assert r_bare["sealed"] is False and r_bare["release_ready"] is False
+            assert r_bare["exit_code"] != 0
+        finally:
+            _chmod_tree(ws, 0o755, 0o644)
+
+        # Populate valid verify_report.json and provenance ledger
+        (ws / "verify" / "verify_report.json").write_text(
+            json.dumps({"status": "PASS", "exit_code": 0, "pcb_sha256": pcb_sha, "stages": {"drc_pcb": {"status": "PASS", "exit_code": 0}}}),
+            encoding="utf-8",
+        )
+        ledger.append_entry(ws, "verify", pre={"pcb": pcb_sha}, post={"pcb": pcb_sha}, exit_code=0)
+
+        # 1. --isolation none -> ATTESTATION_UNSEALED, sealed=False, release_ready=False
+        r_none = run_release_audit(ws, isolation="none")
+        assert r_none["sealed"] is False and r_none["release_ready"] is False
+        assert any(f["code"] == "ATTESTATION_UNSEALED" for f in r_none["findings"])
+
+        # 2. --isolation uid AND --isolation container on writable dir -> ISOLATION_NOT_ENFORCED, exit 5!
+        for mode in ("uid", "container"):
+            r_w = run_release_audit(ws, isolation=mode)
+            assert r_w["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER, f"{mode} writable should exit 5"
+            assert r_w["sealed"] is False and r_w["release_ready"] is False
+            assert any(f["code"] == "ISOLATION_NOT_ENFORCED" for f in r_w["findings"])
+
+        # 2b. Partial chmod 555 (only root dir RO, child file writable) -> ISOLATION_NOT_ENFORCED!
+        os.chmod(ws, 0o555)
+        try:
+            r_part = run_release_audit(ws, isolation="uid")
+            assert r_part["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER
+            assert any(f["code"] == "ISOLATION_NOT_ENFORCED" for f in r_part["findings"])
+        finally:
+            os.chmod(ws, 0o755)
+
+        # 3. Tampered verify/design.ir.json -> IR_TAMPER_OR_STALE, exit 5
+        ws_ir = ws / "verify" / "design.ir.json"
+        orig_ir_text = ws_ir.read_text(encoding="utf-8")
+        tampered_ir = json.loads(orig_ir_text)
+        tampered_ir["hashes"]["ir"] = "0" * 64
+        ws_ir.write_text(json.dumps(tampered_ir), encoding="utf-8")
+        r_tamper_ir = run_release_audit(ws, isolation="none")
+        assert r_tamper_ir["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER
+        assert any(f["code"] == "IR_TAMPER_OR_STALE" for f in r_tamper_ir["findings"])
+        ws_ir.write_text(orig_ir_text, encoding="utf-8")
+
+        # 4. Hyphenated forged claim `verify/parts-lock.json` MUST trigger CLAIM_NOT_REPRODUCED, exit 5!
+        ws_claim = base / "ws_bad_claim"
+        ws_claim.mkdir()
+        (ws_claim / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        (ws_claim / "parts.lock.json").write_text(json.dumps({"parts": [{"ref": "U1"}]}), encoding="utf-8")
+        ir_c = design_ir.build_design_ir(ws_claim, out_path=ws_claim / "verify" / "design.ir.json")
+        (ws_claim / "verify" / "parts-lock.json").write_text(
+            json.dumps({"status": "PASS", "exit_code": 0, "pcb_sha256": ir_c["hashes"]["pcb"]}),
+            encoding="utf-8",
+        )
+        r_claim = run_release_audit(ws_claim, isolation="none")
+        assert r_claim["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER
+        assert r_claim["unverified_claims"] >= 1
+        assert any(f["code"] == "CLAIM_NOT_REPRODUCED" for f in r_claim["findings"])
+
+        # 5. Fully read-only clean workspace with --isolation uid + HMAC signing -> sealed=True, exit 0!
+        key_file = base / "host_signing.key"
+        key_file.write_text("super-secret-host-signing-key-v7\n", encoding="utf-8")
+        _chmod_tree(ws, 0o555, 0o444)
+        try:
+            out_att = base / "release_attestation.json"
+            r_ro = run_release_audit(ws, isolation="uid", out_path=out_att, hmac_key_file=key_file)
+            assert r_ro["isolation_verified"] is True
+            assert r_ro["sealed"] is True, f"Expected sealed=True, got findings={r_ro['findings']}"
+            assert r_ro["release_ready"] is True
+            assert r_ro["exit_code"] == 0
+            assert out_att.is_file() and r_ro.get("attestation_hmac_sha256")
+            ver_ok = verify_attestation_file(out_att, hmac_key_file=key_file)
+            assert ver_ok["valid"] is True and ver_ok["hmac_verified"] is True
+        finally:
+            _chmod_tree(ws, 0o755, 0o644)
+
+    return {
+        "module": "host.pcbx-release-audit",
+        "self_test": "PASS",
+        "checks": [
+            "bare_board_refused_seal",
+            "isolation_none_unsealed",
+            "isolation_uid_and_container_writable_rejected_exit_5",
+            "partial_chmod_555_rejected_exit_5",
+            "ir_tamper_or_stale_exit_5",
+            "hyphenated_claim_not_reproduced_exit_5",
+            "readonly_workspace_uid_sealed_and_hmac_verified_exit_0",
+        ],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Separate-UID Host Release Auditor (v7.0.0)")
+    ap.add_argument("--workspace", default=None, help="Target PCB project workspace directory (read-only audited)")
+    ap.add_argument("--policy", default=None, help="Optional release policy JSON file")
+    ap.add_argument("--isolation", default="none", choices=["uid", "container", "none"], help="Isolation enforcement mode")
+    ap.add_argument("--out", default=None, help="Optional output path for release_attestation.json (must be outside workspace)")
+    ap.add_argument("--hmac-key-file", default=None, help="Optional host-only HMAC-SHA256 signing/verification key file")
+    ap.add_argument("--verify-attestation", default=None, help="Verify SHA-256 and HMAC-SHA256 of an existing attestation JSON")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output (always JSON on stdout)")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in anti-tamper & isolation self-test")
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        print(json.dumps(self_test(), indent=2))
+        return 0
+
+    if args.verify_attestation:
+        vres = verify_attestation_file(args.verify_attestation, hmac_key_file=args.hmac_key_file)
+        print(json.dumps(vres, indent=2, ensure_ascii=False))
+        return int(vres.get("exit_code", 4))
+
+    if not args.workspace:
+        ap.print_help(sys.stderr)
+        print(
+            "PCBX_RESULT verb=release-audit status=VALIDATION_INCOMPLETE exit=4 scope=release report=-",
+            file=sys.stderr,
+            flush=True,
+        )
+        return report_mod.EXIT_VALIDATION_INCOMPLETE
+
+    try:
+        att = run_release_audit(
+            args.workspace,
+            policy_path=args.policy,
+            isolation=args.isolation,
+            out_path=args.out,
+            hmac_key_file=args.hmac_key_file,
+        )
+    except Exception as exc:
+        att = {
+            "schema": SCHEMA_NAME,
+            "version": pcbkit.__version__,
+            "timestamp_utc": _utc_now_iso(),
+            "workspace": str(args.workspace),
+            "isolation_mode": args.isolation,
+            "isolation_verified": False,
+            "sealed": False,
+            "release_ready": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE,
+            "blockers": 1,
+            "unverified_claims": 0,
+            "findings": [
+                report_mod.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    severity="error",
+                    scope="release",
+                    message=f"Host release auditor encountered an unexpected error: {exc}",
+                )
+            ],
+        }
+    print(json.dumps(att, indent=2, ensure_ascii=False))
+    rc = int(att["exit_code"])
+    status = str(att.get("status", "VALIDATION_INCOMPLETE"))
+    rep_str = str(Path(args.out).resolve()) if args.out else "-"
+    print(
+        f"PCBX_RESULT verb=release-audit status={status} exit={rc} scope={'none' if rc == 0 else 'release'} report={rep_str}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

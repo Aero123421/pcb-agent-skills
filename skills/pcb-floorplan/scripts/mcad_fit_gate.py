@@ -84,6 +84,33 @@ def _combine_exit_codes(*codes: int) -> int:
     return best
 
 
+def _load_v7_defaults() -> dict[str, Any]:
+    """Pinned 3-tier lookup for core/pcbkit/defaults.v7.json (co-located repo core before env override)."""
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    candidates = [
+        Path(__file__).resolve().parents[3] / "core",
+        xdg_home / "pcb-agent-skills" / "core",
+        Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None,
+    ]
+    for core_dir in candidates:
+        if core_dir is None:
+            continue
+        p = core_dir / "pcbkit" / "defaults.v7.json"
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return {
+        "mcad": {
+            "anchor_axial_tol_mm": 0.25,
+            "anchor_lateral_tol_mm": 0.50,
+            "min_clearance_mm": 0.50,
+        }
+    }
+
+
 def _maybe_reexec_mcad_python() -> None:
     """If OCP is unavailable in the current interpreter, transparently re-exec via mcad-python."""
     try:
@@ -127,7 +154,7 @@ try:
     from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
     from OCP.BRepBndLib import BRepBndLib
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_GTransform, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
     from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     from OCP.BRepGProp import BRepGProp
@@ -135,7 +162,7 @@ try:
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
     from OCP.collections import Sequence_TDF_Label
-    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+    from OCP.gp import gp_Ax2, gp_Dir, gp_GTrsf, gp_Mat, gp_Pnt, gp_Trsf, gp_Vec, gp_XYZ
     from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Plane
     from OCP.GProp import GProp_GProps
     from OCP.IFSelect import IFSelect_RetDone
@@ -406,6 +433,22 @@ def _build_oriented_extrusion_box(
         float(u[2]), float(w_dir[2]), float(h_dir[2]), cz,
     )
     return BRepBuilderAPI_Transform(local_box, trsf, True).Shape()
+
+
+def _connector_upper_body_bbox(
+    conn_bbox: tuple[float, float, float, float, float, float],
+    top_z: float,
+    bottom_z: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Clip THT pin tails below/above the PCB planes so mating datum derives from the connector body, not solder pins."""
+    x0, y0, z0, x1, y1, z1 = conn_bbox
+    above = z1 - top_z
+    below = bottom_z - z0
+    if z0 < top_z and z1 > top_z + 0.2 and above >= below:
+        return (x0, y0, top_z, x1, y1, z1)
+    if z1 > bottom_z and z0 < bottom_z - 0.2 and below > above:
+        return (x0, y0, z0, x1, y1, bottom_z)
+    return conn_bbox
 
 
 def _bbox_front_face_center(
@@ -741,6 +784,906 @@ def _extract_pcb_expected_refs(pcb_path: Path) -> tuple[set[str] | None, str | N
     return refs, None
 
 
+def _parse_models_in_block(block: str) -> list[dict[str, Any]]:
+    """Extract all (model "<path>" ... (hide yes) (offset ...) (scale ...) (rotate ...)) entries from a footprint block."""
+    models: list[dict[str, Any]] = []
+    idx = 0
+    n = len(block)
+    num_p = r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
+    while idx < n:
+        pos = block.find("(model ", idx)
+        if pos == -1:
+            pos = block.find("(model\n", idx)
+        if pos == -1:
+            break
+        depth = 0
+        j = pos
+        in_str = False
+        while j < n:
+            ch = block[j]
+            if ch == '"' and (j == 0 or block[j - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+            j += 1
+        mblk = block[pos:j]
+        idx = j
+
+        m_path = re.search(r'\(model\s+"([^"]+)"', mblk)
+        if not m_path:
+            m_path = re.search(r"\(model\s+([^\s()]+)", mblk)
+        path_str = m_path.group(1).strip() if m_path else ""
+
+        ox = oy = oz = 0.0
+        m_off = re.search(rf"\(offset\s+\(xyz\s+{num_p}\s+{num_p}\s+{num_p}\)", mblk)
+        if m_off:
+            ox, oy, oz = float(m_off.group(1)), float(m_off.group(2)), float(m_off.group(3))
+
+        sx = sy = sz = 1.0
+        m_scl = re.search(rf"\(scale\s+\(xyz\s+{num_p}\s+{num_p}\s+{num_p}\)", mblk)
+        if m_scl:
+            sx, sy, sz = float(m_scl.group(1)), float(m_scl.group(2)), float(m_scl.group(3))
+
+        rx = ry = rz = 0.0
+        m_rot = re.search(rf"\(rotate\s+\(xyz\s+{num_p}\s+{num_p}\s+{num_p}\)", mblk)
+        if m_rot:
+            rx, ry, rz = float(m_rot.group(1)), float(m_rot.group(2)), float(m_rot.group(3))
+
+        # KiCad 8/9/10 uses (hide yes); KiCad 7 also supports bare 'hide' token right after model path
+        is_hidden = bool(re.search(r"\(hide\s+yes\)", mblk, re.IGNORECASE))
+        if not is_hidden:
+            hdr_before_sub = mblk.split("(", 2)[1] if mblk.count("(") >= 2 else mblk
+            if re.search(r"\bhide\b", hdr_before_sub, re.IGNORECASE):
+                is_hidden = True
+
+        models.append({
+            "path": path_str,
+            "basename": Path(path_str.replace("\\", "/")).name.lower() if path_str else "",
+            "offset_mm": (ox, oy, oz),
+            "scale_xyz": (sx, sy, sz),
+            "rotate_deg": (rx, ry, rz),
+            "hide": is_hidden,
+            "raw_block": mblk,
+        })
+    return models
+
+
+def _extract_pcb_footprint_details(pcb_path: Path) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """Extract per-RefDes lib_id, placement (at x y rot), layer, and (model offset/rotate) from a .kicad_pcb."""
+    if not pcb_path.is_file():
+        return None, f"--pcb file not found: {pcb_path}"
+    try:
+        txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        return None, f"Failed to read --pcb '{pcb_path}': {exc}"
+    if "(kicad_pcb" not in txt:
+        return None, f"--pcb file does not contain (kicad_pcb ...): {pcb_path}"
+
+    details: dict[str, dict[str, Any]] = {}
+    idx = 0
+    n = len(txt)
+    while idx < n:
+        pos = txt.find("(footprint ", idx)
+        if pos == -1:
+            pos = txt.find("(footprint\n", idx)
+        if pos == -1:
+            break
+        depth = 0
+        j = pos
+        in_str = False
+        while j < n:
+            ch = txt[j]
+            if ch == '"' and (j == 0 or txt[j - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+            j += 1
+        block = txt[pos:j]
+        idx = j
+
+        m_lib = re.match(r'\(footprint\s+"([^"]+)"', block)
+        if not m_lib:
+            m_lib = re.match(r"\(footprint\s+([^\s()]+)", block)
+        lib_id = m_lib.group(1).strip() if m_lib else ""
+
+        ref: str | None = None
+        m_prop = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', block)
+        if m_prop:
+            ref = m_prop.group(1).strip()
+        else:
+            m_fpt = re.search(r'\(fp_text\s+reference\s+"([^"]+)"', block)
+            if m_fpt:
+                ref = m_fpt.group(1).strip()
+        if not ref or ref in ("REF**", "G***", "~"):
+            continue
+
+        m_lyr = re.search(r'\(layer\s+"?([^"\s)]+)"?\)', block)
+        layer = m_lyr.group(1).strip() if m_lyr else "F.Cu"
+
+        fx = fy = frot = 0.0
+        # Match top-level footprint (at x y [rot]) near header (before pads)
+        pad_pos = block.find("(pad ")
+        hdr = block[:pad_pos] if pad_pos != -1 else block
+        m_at = re.search(
+            r"\(at\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s+"
+            r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?:\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?))?\)",
+            hdr,
+        )
+        if m_at:
+            fx, fy = float(m_at.group(1)), float(m_at.group(2))
+            if m_at.group(3):
+                frot = float(m_at.group(3))
+
+        models = _parse_models_in_block(block)
+        details[ref] = {
+            "ref": ref,
+            "lib_id": lib_id,
+            "layer": layer,
+            "at_mm": (fx, fy, frot),
+            "models": models,
+        }
+    return details, None
+
+
+_STANDARD_KICAD_FP_LIB_PREFIXES = (
+    "Capacitor_",
+    "Resistor_",
+    "Connector_",
+    "Package_",
+    "Inductor_",
+    "Diode_",
+    "LED_",
+    "Crystal",
+    "MountingHole",
+    "Button_Switch_",
+    "Fuse",
+    "TerminalBlock",
+    "OptoDevice",
+    "Relay_",
+    "Transformer_",
+    "Audio_Module",
+    "Battery",
+    "Buzzer_Beeper",
+    "Converter_",
+    "Display",
+    "Filter",
+    "Heatsink",
+    "Jumper",
+    "Module",
+    "Oscillator",
+    "Potentiometer_",
+    "RF_",
+    "Rotary_Encoder",
+    "Sensor",
+    "Socket",
+    "Symbol",
+    "TestPoint",
+    "Valve",
+    "Varistor",
+)
+
+
+def _is_standard_kicad_fp_lib(lib_name: str) -> bool:
+    ln = (lib_name or "").strip()
+    if not ln:
+        return False
+    return any(ln == p or ln.startswith(p) for p in _STANDARD_KICAD_FP_LIB_PREFIXES)
+
+
+def _parse_sexpr_tree(text: str) -> list[Any]:
+    """Parse KiCad S-expressions using pcbkit.sexpr when available, with pure-Python fallback."""
+    core_dir = Path(__file__).resolve().parents[3] / "core"
+    if core_dir.is_dir() and str(core_dir) not in sys.path:
+        sys.path.insert(0, str(core_dir))
+    try:
+        from pcbkit import sexpr as _pk_sexpr  # type: ignore
+        return [_pk_sexpr.parse(text)]
+    except Exception:
+        pass
+    tokens: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch in "()":
+            tokens.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                elif text[j] == '"':
+                    j += 1
+                    break
+                else:
+                    buf.append(text[j])
+                    j += 1
+            tokens.append("".join(buf))
+            i = j
+            continue
+        j = i
+        while j < n and not text[j].isspace() and text[j] not in "()":
+            j += 1
+        tokens.append(text[i:j])
+        i = j
+
+    stack: list[list[Any]] = [[]]
+    for tok in tokens:
+        if tok == "(":
+            lst: list[Any] = []
+            stack[-1].append(lst)
+            stack.append(lst)
+        elif tok == ")":
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            stack[-1].append(tok)
+    return stack[0]
+
+
+def _parse_fp_lib_table(table_path: Path, project_dir: Path) -> dict[str, Path]:
+    mapping: dict[str, Path] = {}
+    if not table_path.is_file():
+        return mapping
+    txt = table_path.read_text(encoding="utf-8", errors="replace")
+    env_vars = {
+        "KIPRJMOD": str(project_dir),
+        "KICAD10_FOOTPRINT_DIR": os.environ.get("KICAD10_FOOTPRINT_DIR", "/usr/share/kicad/footprints"),
+        "KICAD9_FOOTPRINT_DIR": os.environ.get("KICAD9_FOOTPRINT_DIR", "/usr/share/kicad/footprints"),
+        "KICAD8_FOOTPRINT_DIR": os.environ.get("KICAD8_FOOTPRINT_DIR", "/usr/share/kicad/footprints"),
+        "KICAD_FOOTPRINT_DIR": os.environ.get("KICAD_FOOTPRINT_DIR", "/usr/share/kicad/footprints"),
+        "KICAD10_3DMODEL_DIR": os.environ.get("KICAD10_3DMODEL_DIR", "/usr/share/kicad/3dmodels"),
+        "KICAD9_3DMODEL_DIR": os.environ.get("KICAD9_3DMODEL_DIR", "/usr/share/kicad/3dmodels"),
+    }
+
+    def _expand_uri(uri: str) -> str:
+        def _repl(m: re.Match[str]) -> str:
+            key = m.group(1)
+            if key in env_vars:
+                return env_vars[key]
+            return os.environ.get(key, m.group(0))
+        return re.sub(r"\$\{([^}]+)\}", _repl, uri)
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, list) or not node:
+            return
+        if node[0] == "lib":
+            name = ""
+            uri = ""
+            for child in node[1:]:
+                if isinstance(child, list) and len(child) >= 2:
+                    if child[0] == "name":
+                        name = str(child[1]).strip()
+                    elif child[0] == "uri":
+                        uri = str(child[1]).strip()
+            if name and uri:
+                mapping[name] = Path(_expand_uri(uri))
+            return
+        for child in node:
+            if isinstance(child, list):
+                _walk(child)
+
+    for root_expr in _parse_sexpr_tree(txt):
+        _walk(root_expr)
+    return mapping
+
+
+def _is_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def _find_library_kicad_mod(
+    lib_id: str,
+    pcb_path: Path,
+    lib_fp_dirs: list[Path] | None = None,
+    fp_table_cache: dict[str, Path] | None = None,
+) -> Path | None:
+    if not lib_id:
+        return None
+    if ":" in lib_id:
+        lib_name, fp_name = lib_id.split(":", 1)
+    else:
+        lib_name, fp_name = "", lib_id
+    mod_file = f"{fp_name}.kicad_mod"
+
+    def _probe_base(base: Path) -> Path | None:
+        if not base.exists():
+            return None
+        cands = [base / mod_file]
+        if lib_name:
+            cands.insert(0, base / f"{lib_name}.pretty" / mod_file)
+            cands.insert(1, base / lib_name / mod_file)
+        for c in cands:
+            if c.is_file():
+                return c
+        return None
+
+    # 1. Explicit pinned --lib-fp-dir directories FIRST
+    for d in (lib_fp_dirs or []):
+        if d is not None:
+            hit = _probe_base(d)
+            if hit is not None:
+                return hit
+
+    # 2. Official system KiCad footprint directories SECOND (NEVER shadowed by project-local .pretty!)
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    sys_dirs: list[Path] = []
+    for env_key in ("KICAD10_FOOTPRINT_DIR", "KICAD9_FOOTPRINT_DIR", "KICAD8_FOOTPRINT_DIR", "KICAD_FOOTPRINT_DIR"):
+        if os.environ.get(env_key):
+            sys_dirs.append(Path(os.environ[env_key]).expanduser())
+    sys_dirs.extend([
+        xdg_home / "pcb-agent-skills" / "kicad-share" / "footprints",
+        Path("/usr/share/kicad/footprints"),
+        Path("/usr/local/share/kicad/footprints"),
+    ])
+    for base in sys_dirs:
+        hit = _probe_base(base)
+        if hit is not None:
+            return hit
+
+    # 3. Non-project-local fp-lib-table entries
+    proj_dir = pcb_path.parent
+    is_std_lib = _is_standard_kicad_fp_lib(lib_name)
+    if fp_table_cache and lib_name and lib_name in fp_table_cache:
+        tdir = fp_table_cache[lib_name]
+        if not _is_subpath(tdir, proj_dir):
+            cand = tdir / mod_file
+            if cand.is_file():
+                return cand
+
+    # 4. Project-local libraries ONLY for custom (non-standard) library names
+    if not is_std_lib:
+        if fp_table_cache and lib_name and lib_name in fp_table_cache:
+            cand = fp_table_cache[lib_name] / mod_file
+            if cand.is_file():
+                return cand
+        hit = _probe_base(proj_dir)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _shift_occurrence(occ: dict[str, Any], dx: float, dy: float, dz: float) -> dict[str, Any]:
+    """Return a translated copy of an OCCT occurrence for counterfactual clearance re-checking."""
+    tr = gp_Trsf()
+    tr.SetTranslation(gp_Vec(float(dx), float(dy), float(dz)))
+    moved_shp = BRepBuilderAPI_Transform(occ["shape"], tr, True).Shape()
+    bb = _shape_bbox(moved_shp)
+    return {
+        **occ,
+        "shape": moved_shp,
+        "solids": _extract_solids(moved_shp),
+        "bbox": bb if bb is not None else occ["bbox"],
+    }
+
+
+def _rot_mat_xyz_deg(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+    rx, ry, rz = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    mx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=float)
+    my = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=float)
+    mz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+    # KiCad applies rotations around X, Y, Z in local model coordinates
+    return mx @ my @ mz
+
+
+def _fp_frame_matrix(frot_deg: float, is_bot: bool) -> np.ndarray:
+    """Exact KiCad footprint-to-STEP rotation matrix: Rz(theta) on F.Cu, Rz(theta) @ Rx(pi) on B.Cu."""
+    rad = math.radians(frot_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+    if not is_bot:
+        return rz
+    rx_pi = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=float)
+    return rz @ rx_pi
+
+
+def _transform_occurrence_counterfactual(
+    occ: dict[str, Any],
+    fpd: dict[str, Any],
+    pm: dict[str, Any],
+    lm: dict[str, Any],
+    *,
+    top_z: float,
+    bottom_z: float,
+) -> dict[str, Any]:
+    """Revert PCB (offset, rotate, scale) back to unmodified library (offset, rotate, scale) analytically via OCCT."""
+    fx, fy, frot = fpd["at_mm"]
+    is_bot = fpd["layer"].lower().startswith("b.")
+    m_fp = _fp_frame_matrix(frot, is_bot)
+
+    pox, poy, poz = pm["offset_mm"]
+    lox, loy, loz = lm["offset_mm"]
+    prx, pry, prz = pm["rotate_deg"]
+    lrx, lry, lrz = lm["rotate_deg"]
+    psx, psy, psz = pm.get("scale_xyz", (1.0, 1.0, 1.0))
+    lsx, lsy, lsz = lm.get("scale_xyz", (1.0, 1.0, 1.0))
+
+    rot_changed = any(abs(((a - b + 180.0) % 360.0) - 180.0) > 1e-3 for a, b in zip((prx, pry, prz), (lrx, lry, lrz)))
+    scl_changed = any(abs(a - b) > 1e-3 for a, b in zip((psx, psy, psz), (lsx, lsy, lsz)))
+
+    d_off = np.array([pox - lox, poy - loy, poz - loz], dtype=float)
+    w_d_off = m_fp @ d_off  # exact bottom-side sign: wdx = dx*c + dy*s, wdy = dx*s - dy*c, wdz = -dz!
+
+    if not rot_changed and not scl_changed:
+        return _shift_occurrence(occ, -float(w_d_off[0]), -float(w_d_off[1]), -float(w_d_off[2]))
+
+    # General affine restoration about footprint PCB-face anchor p_anchor:
+    # M_pcb = m_fp @ R(p) @ diag(ps), M_lib = m_fp @ R(l) @ diag(ls)
+    # x_cur = p_anchor + w_off_pcb + M_pcb @ u  =>  x_cf = p_anchor + w_off_lib + M_lib @ inv(M_pcb) @ (x_cur - p_anchor - w_off_pcb)
+    eps_s = 1e-6
+    sp = np.diag([psx if abs(psx) > eps_s else eps_s, psy if abs(psy) > eps_s else eps_s, psz if abs(psz) > eps_s else eps_s])
+    sl = np.diag([lsx, lsy, lsz])
+    m_pcb = m_fp @ _rot_mat_xyz_deg(-prx, -pry, -prz) @ sp
+    m_lib = m_fp @ _rot_mat_xyz_deg(-lrx, -lry, -lrz) @ sl
+    a_mat = m_lib @ np.linalg.inv(m_pcb)
+
+    w_off_pcb = m_fp @ np.array([pox, poy, poz], dtype=float)
+    w_off_lib = m_fp @ np.array([lox, loy, loz], dtype=float)
+
+    bb = occ["bbox"]
+    z_face = float(bottom_z if is_bot else top_z)
+    p_kicad = np.array([float(fx), -float(fy), z_face], dtype=float)
+    bb_center = np.array([0.5 * (bb[0] + bb[3]), 0.5 * (bb[1] + bb[4]), z_face], dtype=float)
+    bb_diag = math.sqrt((bb[3] - bb[0]) ** 2 + (bb[4] - bb[1]) ** 2 + (bb[5] - bb[2]) ** 2)
+    # Use exact KiCad footprint origin (fx, -fy, z_face) when it aligns with STEP coordinates; fallback to bbox XY center on synthetic STEPs
+    if float(np.linalg.norm(p_kicad[:2] - bb_center[:2])) <= max(bb_diag, 10.0) + 10.0:
+        p_anchor = p_kicad
+    else:
+        p_anchor = bb_center
+
+    t_vec = p_anchor + w_off_lib - a_mat @ (p_anchor + w_off_pcb)
+    gtrsf = gp_GTrsf()
+    gtrsf.SetVectorialPart(
+        gp_Mat(
+            float(a_mat[0, 0]), float(a_mat[0, 1]), float(a_mat[0, 2]),
+            float(a_mat[1, 0]), float(a_mat[1, 1]), float(a_mat[1, 2]),
+            float(a_mat[2, 0]), float(a_mat[2, 1]), float(a_mat[2, 2]),
+        )
+    )
+    gtrsf.SetTranslationPart(gp_XYZ(float(t_vec[0]), float(t_vec[1]), float(t_vec[2])))
+    moved_shp = BRepBuilderAPI_GTransform(occ["shape"], gtrsf, True).Shape()
+    new_bb = _shape_bbox(moved_shp)
+    return {
+        **occ,
+        "shape": moved_shp,
+        "solids": _extract_solids(moved_shp),
+        "bbox": new_bb if new_bb is not None else occ["bbox"],
+    }
+
+
+def _resolve_kicad_cli_for_mcad() -> str | None:
+    env_cli = os.environ.get("PCB_KICAD_CLI", "").strip()
+    if env_cli:
+        if Path(env_cli).is_file() and os.access(env_cli, os.X_OK):
+            return env_cli
+        found = shutil.which(env_cli)
+        if found:
+            return found
+    for cand in ("kicad10-cli", "kicad-cli"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def _reexport_counterfactual_board_occs(
+    pcb_path: Path,
+    restored_models_by_ref: dict[str, list[str]],
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Best-effort exact KiCad STEP re-export with library (model ...) blocks restored for tampered refs."""
+    if not restored_models_by_ref:
+        return None
+    kicad_cli = _resolve_kicad_cli_for_mcad()
+    if not kicad_cli:
+        return None
+    try:
+        orig_txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+
+    # Replace (model ...) blocks inside tampered footprints only
+    out_parts: list[str] = []
+    idx = 0
+    n = len(orig_txt)
+    replaced_any = False
+    while idx < n:
+        pos = orig_txt.find("(footprint ", idx)
+        if pos == -1:
+            pos = orig_txt.find("(footprint\n", idx)
+        if pos == -1:
+            out_parts.append(orig_txt[idx:])
+            break
+        out_parts.append(orig_txt[idx:pos])
+        depth = 0
+        j = pos
+        in_str = False
+        while j < n:
+            ch = orig_txt[j]
+            if ch == '"' and (j == 0 or orig_txt[j - 1] != "\\"):
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+            j += 1
+        block = orig_txt[pos:j]
+        idx = j
+
+        m_prop = re.search(r'\(property\s+"Reference"\s+"([^"]+)"', block)
+        if not m_prop:
+            m_prop = re.search(r'\(fp_text\s+reference\s+"([^"]+)"', block)
+        ref = m_prop.group(1).strip() if m_prop else ""
+        if ref in restored_models_by_ref:
+            # Strip existing (model ...) blocks and inject reference library (model ...) blocks before closing ')'
+            new_blk_parts: list[str] = []
+            bi = 0
+            bn = len(block)
+            while bi < bn:
+                mpos = block.find("(model ", bi)
+                if mpos == -1:
+                    mpos = block.find("(model\n", bi)
+                if mpos == -1:
+                    new_blk_parts.append(block[bi:])
+                    break
+                new_blk_parts.append(block[bi:mpos])
+                md = 0
+                mj = mpos
+                m_str = False
+                while mj < bn:
+                    mc = block[mj]
+                    if mc == '"' and (mj == 0 or block[mj - 1] != "\\"):
+                        m_str = not m_str
+                    elif not m_str:
+                        if mc == "(":
+                            md += 1
+                        elif mc == ")":
+                            md -= 1
+                            if md == 0:
+                                mj += 1
+                                break
+                    mj += 1
+                bi = mj
+            stripped_blk = "".join(new_blk_parts).rstrip()
+            if stripped_blk.endswith(")"):
+                injected = "\n    ".join(restored_models_by_ref[ref])
+                block = stripped_blk[:-1] + f"\n    {injected}\n  )"
+                replaced_any = True
+        out_parts.append(block)
+
+    if not replaced_any:
+        return None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="mcad_cf_reexport_") as td:
+            tdir = Path(td)
+            tmp_pcb = tdir / pcb_path.name
+            tmp_step = tdir / "cf_board.step"
+            tmp_pcb.write_text("".join(out_parts), encoding="utf-8")
+            proc = subprocess.run(
+                [kicad_cli, "pcb", "export", "step", "--subst-models", "-o", str(tmp_step), str(tmp_pcb)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=90,
+            )
+            if proc.returncode != 0 or not tmp_step.is_file() or tmp_step.stat().st_size == 0:
+                return None
+            cf_occs, _, cf_err = read_step_xcaf(tmp_step, extra_trsf=None)
+            if cf_err or not cf_occs:
+                return None
+            by_ref: dict[str, list[dict[str, Any]]] = {}
+            for o in cf_occs:
+                by_ref.setdefault(o["ref_des"], []).append(o)
+            return by_ref
+    except Exception:
+        return None
+
+
+def _audit_model_offset_tamper(
+    pcb_path: Path,
+    board_occs: list[dict[str, Any]],
+    enc_occs: list[dict[str, Any]],
+    *,
+    ref_clr_overrides: dict[str, float],
+    eff_min_clr: float,
+    total_tol: float,
+    allowed_contact_refs: set[str],
+    existing_violation_refs: set[str],
+    lib_fp_dirs: list[Path] | None = None,
+    built_envelopes: list[dict[str, Any]] | None = None,
+    top_z: float = 1.6,
+    bottom_z: float = 0.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compare ALL PCB footprint (model ...) attributes (path, offset, rotate, scale, hide) against library .kicad_mod
+    defaults and run counterfactual checks against BOTH enclosure solids AND access envelopes.
+    """
+    fp_details, err = _extract_pcb_footprint_details(pcb_path)
+    if err or not fp_details:
+        return [], [], []
+
+    fp_table = _parse_fp_lib_table(pcb_path.parent / "fp-lib-table", pcb_path.parent)
+    occ_by_ref: dict[str, list[dict[str, Any]]] = {}
+    for occ in board_occs:
+        occ_by_ref.setdefault(occ["ref_des"], []).append(occ)
+
+    offset_warnings: list[dict[str, Any]] = []
+    tamper_findings: list[dict[str, Any]] = []
+    audit_records: list[dict[str, Any]] = []
+
+    # First pass: detect all modified refs & collect library blocks for optional batch kicad-cli re-export
+    tampered_items: list[dict[str, Any]] = []
+    restored_models_by_ref: dict[str, list[str]] = {}
+    needs_reexport = False
+
+    for ref, fpd in sorted(fp_details.items()):
+        mod_path = _find_library_kicad_mod(fpd["lib_id"], pcb_path, lib_fp_dirs=lib_fp_dirs, fp_table_cache=fp_table)
+        if mod_path is None:
+            continue
+        try:
+            lib_models = _parse_models_in_block(mod_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not lib_models:
+            continue
+
+        if not fpd["models"]:
+            # All library 3D models were stripped from the PCB footprint!
+            tampered_items.append({
+                "ref": ref,
+                "fpd": fpd,
+                "mod_path": mod_path,
+                "pm": {"path": "", "basename": "", "offset_mm": (0.0, 0.0, 0.0), "scale_xyz": (1.0, 1.0, 1.0), "rotate_deg": (0.0, 0.0, 0.0), "hide": True},
+                "lm": lib_models[0],
+                "model_removed": True,
+                "path_changed": True,
+                "hide_changed": True,
+                "offset_delta": (0.0, 0.0, 0.0),
+                "offset_norm": 0.0,
+                "rotate_delta": (0.0, 0.0, 0.0),
+                "scale_delta": (0.0, 0.0, 0.0),
+            })
+            restored_models_by_ref[ref] = [lm["raw_block"] for lm in lib_models if lm.get("raw_block")]
+            needs_reexport = True
+            continue
+
+        for m_idx, pm in enumerate(fpd["models"]):
+            lm = next((m for m in lib_models if pm["basename"] and m["basename"] == pm["basename"]), None)
+            if lm is None and m_idx < len(lib_models):
+                lm = lib_models[m_idx]
+            if lm is None:
+                continue
+
+            pox, poy, poz = pm["offset_mm"]
+            lox, loy, loz = lm["offset_mm"]
+            dx, dy, dz = pox - lox, poy - loy, poz - loz
+            delta_norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+            prx, pry, prz = pm["rotate_deg"]
+            lrx, lry, lrz = lm["rotate_deg"]
+            drx = ((prx - lrx + 180.0) % 360.0) - 180.0
+            dry = ((pry - lry + 180.0) % 360.0) - 180.0
+            drz = ((prz - lrz + 180.0) % 360.0) - 180.0
+            rot_diff = max(abs(drx), abs(dry), abs(drz))
+
+            psx, psy, psz = pm.get("scale_xyz", (1.0, 1.0, 1.0))
+            lsx, lsy, lsz = lm.get("scale_xyz", (1.0, 1.0, 1.0))
+            dsx, dsy, dsz = psx - lsx, psy - lsy, psz - lsz
+            scl_diff = max(abs(dsx), abs(dsy), abs(dsz))
+
+            path_changed = bool(lm["basename"]) and (pm["basename"] != lm["basename"])
+            hide_changed = bool(pm.get("hide", False)) != bool(lm.get("hide", False))
+
+            if delta_norm <= 1e-3 and rot_diff <= 1e-3 and scl_diff <= 1e-3 and not path_changed and not hide_changed:
+                continue
+
+            tampered_items.append({
+                "ref": ref,
+                "fpd": fpd,
+                "mod_path": mod_path,
+                "pm": pm,
+                "lm": lm,
+                "model_removed": False,
+                "path_changed": path_changed,
+                "hide_changed": hide_changed,
+                "offset_delta": (dx, dy, dz),
+                "offset_norm": delta_norm,
+                "rotate_delta": (drx, dry, drz),
+                "scale_delta": (dsx, dsy, dsz),
+            })
+            if path_changed or hide_changed or rot_diff > 1e-3 or scl_diff > 1e-3:
+                restored_models_by_ref[ref] = [m["raw_block"] for m in lib_models if m.get("raw_block")]
+                needs_reexport = True
+
+    reexported_by_ref: dict[str, list[dict[str, Any]]] | None = None
+    if needs_reexport and restored_models_by_ref:
+        reexported_by_ref = _reexport_counterfactual_board_occs(pcb_path, restored_models_by_ref)
+
+    for item in tampered_items:
+        ref = item["ref"]
+        fpd = item["fpd"]
+        mod_path = item["mod_path"]
+        pm = item["pm"]
+        lm = item["lm"]
+        dx, dy, dz = item["offset_delta"]
+        delta_norm = item["offset_norm"]
+        drx, dry, drz = item["rotate_delta"]
+        dsx, dsy, dsz = item["scale_delta"]
+        pox, poy, poz = pm["offset_mm"]
+        lox, loy, loz = lm["offset_mm"]
+
+        diff_tags: list[str] = []
+        if delta_norm > 1e-3:
+            diff_tags.append(f"offset_delta={[round(dx,3), round(dy,3), round(dz,3)]}mm")
+        if max(abs(drx), abs(dry), abs(drz)) > 1e-3:
+            diff_tags.append(f"rotate_delta={[round(drx,3), round(dry,3), round(drz,3)]}deg")
+        if max(abs(dsx), abs(dsy), abs(dsz)) > 1e-3:
+            diff_tags.append(f"scale_delta={[round(dsx,4), round(dsy,4), round(dsz,4)]}")
+        if item["path_changed"]:
+            diff_tags.append(f"path='{pm['basename']}'!='{lm['basename']}'")
+        if item["hide_changed"]:
+            diff_tags.append(f"hide={pm.get('hide', False)}!={lm.get('hide', False)}")
+        if item["model_removed"]:
+            diff_tags.append("model_removed=True")
+
+        warn_entry = {
+            "code": "MCAD_MODEL_OFFSET_MODIFIED",
+            "ref_des": ref,
+            "lib_id": fpd["lib_id"],
+            "library_mod": str(mod_path),
+            "pcb_offset_mm": [round(pox, 4), round(poy, 4), round(poz, 4)],
+            "lib_offset_mm": [round(lox, 4), round(loy, 4), round(loz, 4)],
+            "delta_offset_mm": [round(dx, 4), round(dy, 4), round(dz, 4)],
+            "delta_norm_mm": round(delta_norm, 4),
+            "pcb_rotate_deg": [round(v, 4) for v in pm["rotate_deg"]],
+            "lib_rotate_deg": [round(v, 4) for v in lm["rotate_deg"]],
+            "delta_rotate_deg": [round(drx, 4), round(dry, 4), round(drz, 4)],
+            "pcb_scale": [round(v, 4) for v in pm.get("scale_xyz", (1.0, 1.0, 1.0))],
+            "lib_scale": [round(v, 4) for v in lm.get("scale_xyz", (1.0, 1.0, 1.0))],
+            "path_changed": item["path_changed"],
+            "hide_changed": item["hide_changed"],
+            "model_removed": item["model_removed"],
+            "detail": (
+                f"Footprint '{ref}' ({fpd['lib_id']}) 3D model differs from reference library '{mod_path.name}' "
+                f"({', '.join(diff_tags)})."
+            ),
+        }
+        offset_warnings.append(warn_entry)
+
+        if ref in allowed_contact_refs:
+            audit_records.append({**warn_entry, "counterfactual_checked": False})
+            continue
+
+        # Prefer exact re-exported OCCT solids from kicad-cli when available for this ref; else exact analytic transform
+        cf_occs: list[dict[str, Any]] = []
+        cf_method = "analytic"
+        if reexported_by_ref and reexported_by_ref.get(ref):
+            cf_occs = reexported_by_ref[ref]
+            cf_method = "kicad_cli_reexport"
+        else:
+            ref_occs = occ_by_ref.get(ref, [])
+            if ref_occs:
+                for occ in ref_occs:
+                    cf_occs.append(
+                        _transform_occurrence_counterfactual(
+                            occ, fpd, pm, lm, top_z=top_z, bottom_z=bottom_z
+                        )
+                    )
+
+        req_clr = ref_clr_overrides.get(ref, eff_min_clr)
+        cf_failed = False
+        cf_failure_detail: dict[str, Any] | None = None
+
+        if not cf_occs and (item["hide_changed"] or item["model_removed"] or item["path_changed"]):
+            # Model hidden/removed/swapped out of STEP so counterfactual geometry is missing -> fail closed as tamper!
+            cf_failed = True
+            cf_failure_detail = {
+                "classification": "MODEL_HIDDEN_OR_REMOVED",
+                "margin_mm": -1.0,
+                "detail": f"Library 3D model for '{ref}' was hidden/removed/replaced in PCB.",
+            }
+        elif not cf_occs:
+            audit_records.append({**warn_entry, "counterfactual_checked": False})
+            continue
+        else:
+            for cf_occ in cf_occs:
+                # Check against ALL enclosure solids
+                for e_occ in enc_occs:
+                    if not _aabb_overlap(cf_occ["bbox"], e_occ["bbox"], pad=req_clr + total_tol + 0.05):
+                        continue
+                    cf_res = _check_pair_exact(cf_occ, e_occ, req_clr, total_tol)
+                    if "error" in cf_res:
+                        continue
+                    cls = cf_res["classification"]
+                    if cls in ("COLLISION", "CONTAINMENT") or cf_res["margin_mm"] < -1e-6:
+                        cf_failed = True
+                        cf_failure_detail = {"enclosure_part": e_occ["ref_des"], **cf_res}
+                        break
+                if cf_failed:
+                    break
+                # Check against ALL access envelopes (and overmold envelopes)
+                for env_entry in (built_envelopes or []):
+                    if ref in env_entry["exclude_refs"]:
+                        continue
+                    target_occ = env_entry["target_occ"]
+                    e_clr = float(env_entry["min_clr"])
+                    if not _aabb_overlap(cf_occ["bbox"], target_occ["bbox"], pad=e_clr + total_tol + 0.05):
+                        continue
+                    cf_res = _check_pair_exact(cf_occ, target_occ, e_clr, total_tol)
+                    if "error" in cf_res:
+                        continue
+                    cls = cf_res["classification"]
+                    if cls in ("COLLISION", "CONTAINMENT") or cf_res["margin_mm"] < -1e-6:
+                        cf_failed = True
+                        cf_failure_detail = {
+                            "access_envelope": env_entry["envelope_name"],
+                            "envelope_part": env_entry["target_tag"],
+                            **cf_res,
+                        }
+                        break
+                if cf_failed:
+                    break
+
+        audit_records.append({
+            **warn_entry,
+            "counterfactual_checked": True,
+            "counterfactual_method": cf_method,
+            "counterfactual_failed": cf_failed,
+            "counterfactual_failure": cf_failure_detail,
+        })
+        if cf_failed and ref not in existing_violation_refs:
+            tamper_findings.append({
+                "code": "MCAD_PASS_DEPENDS_ON_MODEL_OFFSET",
+                "severity": "error",
+                "ref_des": ref,
+                "lib_id": fpd["lib_id"],
+                "pcb_offset_mm": [round(pox, 4), round(poy, 4), round(poz, 4)],
+                "lib_offset_mm": [round(lox, 4), round(loy, 4), round(loz, 4)],
+                "delta_offset_mm": [round(dx, 4), round(dy, 4), round(dz, 4)],
+                "delta_rotate_deg": [round(drx, 4), round(dry, 4), round(drz, 4)],
+                "pcb_scale": [round(v, 4) for v in pm.get("scale_xyz", (1.0, 1.0, 1.0))],
+                "lib_scale": [round(v, 4) for v in lm.get("scale_xyz", (1.0, 1.0, 1.0))],
+                "counterfactual_method": cf_method,
+                "counterfactual_failure": cf_failure_detail,
+                "detail": (
+                    f"TAMPER: Footprint '{ref}' passed clearance ONLY because its 3D model was modified "
+                    f"({', '.join(diff_tags)}) from library default; counterfactual with unmodified library "
+                    f"model fails ({cf_failure_detail['classification']}, margin={cf_failure_detail['margin_mm']} mm)."
+                ),
+            })
+
+    return offset_warnings, tamper_findings, audit_records
+
+
 def _check_pair_exact(
     occ_a: dict[str, Any],
     occ_b: dict[str, Any],
@@ -806,6 +1749,7 @@ def _build_swept_envelope_shape(
     env_spec: dict[str, Any],
     idx: int,
     connector_bbox: tuple[float, float, float, float, float, float] | None = None,
+    default_min_clearance_mm: float = 0.0,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Build exact 3D OCCT solid for a swept access envelope (box, cylinder, or overmold preset)."""
     if not isinstance(env_spec, dict):
@@ -819,7 +1763,12 @@ def _build_swept_envelope_shape(
     exclude_refs = {str(r).strip() for r in (env_spec.get("exclude_refs") or []) if str(r).strip()}
     if connector_ref:
         exclude_refs.add(connector_ref)
-    min_clr = _finite_float(env_spec.get("min_clearance_mm", 0.0), name=f"access_envelopes[{idx}].min_clearance_mm", non_negative=True)
+    raw_env_clr = env_spec.get("min_clearance_mm")
+    min_clr = _finite_float(
+        default_min_clearance_mm if raw_env_clr is None else raw_env_clr,
+        name=f"access_envelopes[{idx}].min_clearance_mm",
+        non_negative=True,
+    )
 
     preset_raw = env_spec.get("preset")
     preset = str(preset_raw).strip().lower() if preset_raw is not None and str(preset_raw).strip() else None
@@ -1068,6 +2017,22 @@ def _build_swept_envelope_shape(
         "max_recess_mm": max_recess_mm,
         "insertion_axis": ins_axis_u,
         "mating_origin_mm": [float(mating_origin[0]), float(mating_origin[1]), float(mating_origin[2])] if mating_origin is not None else None,
+        "explicit_mating_origin": bool(
+            env_spec.get("origin_mm") is not None
+            or env_spec.get("center_mm") is not None
+            or env_spec.get("mating_origin_mm") is not None
+        ),
+        "explicit_mating_override_mm": (
+            [float(x) for x in env_spec["mating_origin_mm"]]
+            if isinstance(env_spec.get("mating_origin_mm"), list) and len(env_spec["mating_origin_mm"]) == 3
+            else None
+        ),
+        "min_pcb_edge_clearance_mm": (
+            _finite_float(env_spec["min_pcb_edge_clearance_mm"], name=f"access_envelopes[{idx}].min_pcb_edge_clearance_mm", non_negative=True)
+            if env_spec.get("min_pcb_edge_clearance_mm") is not None
+            else None
+        ),
+        "allow_own_connector_edge_overhang": bool(env_spec.get("allow_own_connector_edge_overhang", True)),
         "overmold_occ": overmold_occ,
         "start_bbox": start_bbox or bb,
         "shape": shp,
@@ -1301,7 +2266,16 @@ def audit_mcad_fit(
     export_height_keepouts: Path | None = None,
     board_thickness_mm: float | None = None,
     board_bounds_mm: tuple[float, ...] | None = None,
+    lib_fp_dirs: list[Path] | None = None,
+    strict_margin: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    pcb_sha256: str | None = None
+    if pcb_path is not None and pcb_path.is_file():
+        pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
+    v7_mcad_defaults = (_load_v7_defaults().get("mcad") or {})
+    anchor_axial_tol_mm = float(v7_mcad_defaults.get("anchor_axial_tol_mm", 0.25))
+    anchor_lateral_tol_mm = float(v7_mcad_defaults.get("anchor_lateral_tol_mm", 0.50))
+
     if not OCP_OK:
         return EXIT_TOOL_MISSING, {
             "status": "TOOL_MISSING_FAIL_CLOSED",
@@ -1684,6 +2658,11 @@ def audit_mcad_fit(
     # 2. Board-vs-Enclosure exact 3D clearance, collision & full-containment check
     allowed_contact_refs = {str(r).strip() for r in (spec.get("allowed_contact_refs") or []) if str(r).strip()}
     exclude_pcb_substrate = bool(spec.get("exclude_pcb_substrate_from_clearance", False))
+    spec_pcb_edge_clr = (
+        _finite_float(spec["min_pcb_edge_clearance_mm"], name="min_pcb_edge_clearance_mm", non_negative=True)
+        if spec.get("min_pcb_edge_clearance_mm") is not None
+        else None
+    )
 
     pairs_tested_exact = 0
     min_observed_dist_mm: float | None = None
@@ -1696,13 +2675,14 @@ def audit_mcad_fit(
             continue
         if b_ref in allowed_contact_refs:
             continue
-        req_clr = ref_clr_overrides.get(b_ref, eff_min_clr)
-        broad_pad = req_clr + total_tol + 0.05
+        if b_occ["is_pcb_substrate"] and spec_pcb_edge_clr is not None:
+            req_clr = spec_pcb_edge_clr
+        else:
+            req_clr = ref_clr_overrides.get(b_ref, eff_min_clr)
+        broad_pad = max(req_clr * 1.15, req_clr + 0.05) + total_tol + 0.05
 
         for e_occ in enc_occs:
             if not _aabb_overlap(b_occ["bbox"], e_occ["bbox"], pad=broad_pad):
-                # Still track true minimum distance if no pairs are close? Only run exact on broad-phase hits,
-                # plus compute exact distance if we haven't found any close pair yet and assembly is small.
                 continue
 
             pairs_tested_exact += 1
@@ -1762,6 +2742,26 @@ def audit_mcad_fit(
                         ),
                     }
                 )
+            elif req_clr > 0.0 and m >= -1e-6 and (d - total_tol) < 1.10 * req_clr - 1e-6:
+                eff_clr_meas = d - total_tol
+                razor_entry = {
+                    "code": "MARGIN_RAZOR_THIN",
+                    "ref_des": b_ref,
+                    "enclosure_part": e_occ["ref_des"],
+                    "dist_mm": round(d, 5),
+                    "effective_clearance_mm": round(eff_clr_meas, 5),
+                    "required_clearance_mm": round(req_clr, 4),
+                    "margin_mm": round(m, 5),
+                    "ratio_to_required": round(eff_clr_meas / req_clr, 4),
+                    "detail": (
+                        f"Component '{b_ref}' clearance to '{e_occ['ref_des']}' ({eff_clr_meas:.4f} mm) "
+                        f"is < 1.10x required {req_clr:.3f} mm (razor-thin margin={m:.4f} mm)."
+                    ),
+                }
+                if strict_margin:
+                    violations.append(razor_entry)
+                else:
+                    warnings.append(razor_entry)
 
     # If broad-phase pruned every pair (all components comfortably far from enclosure), compute exact global min
     # distance across non-excluded pairs when pair count is moderate (<= 5000) so `min_distance_mm` is always reported!
@@ -1816,12 +2816,20 @@ def audit_mcad_fit(
 
     envelopes_audited = 0
     envelope_details: list[dict[str, Any]] = []
+    built_envelopes_for_cf: list[dict[str, Any]] = []
     for eidx, env_spec in enumerate(raw_envelopes):
         raw_conn_ref = env_spec.get("connector_ref") if isinstance(env_spec, dict) else None
         conn_ref_key = str(raw_conn_ref).strip() if raw_conn_ref is not None and str(raw_conn_ref).strip() else None
-        conn_bbox = _union_bboxes(board_bboxes_by_ref.get(conn_ref_key, [])) if conn_ref_key else None
+        conn_bbox_raw = _union_bboxes(board_bboxes_by_ref.get(conn_ref_key, [])) if conn_ref_key else None
+        conn_bbox = (
+            _connector_upper_body_bbox(conn_bbox_raw, top_z, bottom_z)
+            if conn_bbox_raw is not None
+            else None
+        )
 
-        env_occ, env_err = _build_swept_envelope_shape(env_spec, eidx, connector_bbox=conn_bbox)
+        env_occ, env_err = _build_swept_envelope_shape(
+            env_spec, eidx, connector_bbox=conn_bbox, default_min_clearance_mm=eff_min_clr
+        )
         if env_err or env_occ is None:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
@@ -1879,6 +2887,41 @@ def audit_mcad_fit(
             else:
                 anchored_to_connector = True
 
+        # v7.0: Connector upper-body mating datum derivation & hand-invented override audit
+        derived_mating_datum_mm: list[float] | None = None
+        if conn_ref is not None and conn_bbox is not None and env_occ.get("insertion_axis") is not None:
+            u_ax = env_occ["insertion_axis"]
+            derived_datum = _bbox_front_face_center(conn_bbox, u_ax)
+            derived_mating_datum_mm = [round(float(derived_datum[0]), 4), round(float(derived_datum[1]), 4), round(float(derived_datum[2]), 4)]
+            spec_origin_vec = None
+            if env_occ.get("explicit_mating_override_mm") is not None:
+                spec_origin_vec = np.array(env_occ["explicit_mating_override_mm"], dtype=float)
+            elif env_occ.get("explicit_mating_origin") and env_occ.get("mating_origin_mm") is not None:
+                spec_origin_vec = np.array(env_occ["mating_origin_mm"], dtype=float)
+            if spec_origin_vec is not None:
+                diff_v = spec_origin_vec - derived_datum
+                axial_err = abs(float(np.dot(diff_v, u_ax)))
+                lateral_v = diff_v - float(np.dot(diff_v, u_ax)) * u_ax
+                lateral_err = float(np.linalg.norm(lateral_v))
+                if axial_err > anchor_axial_tol_mm + 1e-6 or lateral_err > anchor_lateral_tol_mm + 1e-6:
+                    violations.append({
+                        "code": "MCAD_CONNECTOR_DATUM_MISMATCH",
+                        "envelope_name": env_name,
+                        "connector_ref": conn_ref,
+                        "spec_mating_origin_mm": [round(float(spec_origin_vec[i]), 4) for i in range(3)],
+                        "derived_mating_datum_mm": derived_mating_datum_mm,
+                        "axial_error_mm": round(axial_err, 4),
+                        "lateral_error_mm": round(lateral_err, 4),
+                        "axial_tol_mm": anchor_axial_tol_mm,
+                        "lateral_tol_mm": anchor_lateral_tol_mm,
+                        "detail": (
+                            f"Access envelope '{env_name}' hand-declared mating origin for connector '{conn_ref}' "
+                            f"disagrees with 3D body mating datum {derived_mating_datum_mm} "
+                            f"(axial_err={axial_err:.3f} mm vs <={anchor_axial_tol_mm:.2f} mm, "
+                            f"lateral_err={lateral_err:.3f} mm vs <={anchor_lateral_tol_mm:.2f} mm)."
+                        ),
+                    })
+
         obstacles = [("component", occ) for occ in board_occs
                      if occ["ref_des"] not in excl and not (exclude_pcb_substrate and occ["is_pcb_substrate"])]
         if env_spec.get("check_enclosure", True):
@@ -1887,27 +2930,80 @@ def audit_mcad_fit(
         targets_to_audit: list[tuple[str, dict[str, Any]]] = [("envelope", env_occ)]
         if env_occ.get("overmold_occ") is not None:
             targets_to_audit.append(("overmold", env_occ["overmold_occ"]))
+        for t_tag, t_occ in targets_to_audit:
+            built_envelopes_for_cf.append({
+                "envelope_name": env_name,
+                "target_tag": t_tag,
+                "target_occ": t_occ,
+                "min_clr": env_clr,
+                "exclude_refs": excl,
+            })
 
         env_min_dist: float | None = None
         env_closest_obstacle: str | None = None
         env_had_violation = False
+        env_pcb_edge_clr = (
+            env_occ["min_pcb_edge_clearance_mm"]
+            if env_occ.get("min_pcb_edge_clearance_mm") is not None
+            else spec_pcb_edge_clr
+        )
 
         for target_tag, target_occ in targets_to_audit:
             tested_ids: set[int] = set()
             for oidx, (kind, obstacle) in enumerate(obstacles):
-                if not _aabb_overlap(obstacle["bbox"], target_occ["bbox"], pad=env_pad):
+                is_sub = kind == "component" and bool(obstacle.get("is_pcb_substrate"))
+                eff_pair_clr = float(env_pcb_edge_clr) if (is_sub and env_pcb_edge_clr is not None) else env_clr
+                eff_pair_pad = max(eff_pair_clr * 1.15, eff_pair_clr + 0.05) + total_tol + 0.05
+                if not _aabb_overlap(obstacle["bbox"], target_occ["bbox"], pad=eff_pair_pad):
                     continue
                 tested_ids.add(oidx)
-                res = _check_pair_exact(obstacle, target_occ, env_clr, total_tol)
+                res = _check_pair_exact(obstacle, target_occ, eff_pair_clr, total_tol)
                 if "error" in res:
                     incomplete_reasons.append({"code": "MCAD_EXACT_QUERY_ERROR", "detail": res["error"]})
                     continue
+                # v7.0: Tightened plug-over-own-connector-edge downgrade:
+                # axial window [-1.0, +0.5] mm, lateral window bounded by connector's own width (perpendicular to u_ax),
+                # and downgraded rather than continue-skipping MARGIN_RAZOR_THIN!
+                overhang_downgraded = False
+                if (
+                    is_sub
+                    and env_occ.get("allow_own_connector_edge_overhang", True)
+                    and conn_bbox is not None
+                    and env_occ.get("insertion_axis") is not None
+                    and res["classification"] in ("TOUCHING", "CLEARANCE_VIOLATION", "COLLISION")
+                ):
+                    u_ax = env_occ["insertion_axis"]
+                    c_front = _bbox_front_face_center(conn_bbox, u_ax)
+                    w_sub = np.array(res["witness_pcb_mm"], dtype=float)
+                    rel_w = w_sub - c_front
+                    axial_pos = float(np.dot(rel_w, u_ax))
+                    lat_v = rel_w - axial_pos * u_ax
+                    ex = conn_bbox[3] - conn_bbox[0]
+                    ey = conn_bbox[4] - conn_bbox[1]
+                    ez = conn_bbox[5] - conn_bbox[2]
+                    # Lateral width of connector perpendicular to insertion axis (never depth!)
+                    ax_abs = np.abs(u_ax)
+                    if ax_abs[0] >= ax_abs[1] and ax_abs[0] >= ax_abs[2]:
+                        conn_lat_w = ey
+                    elif ax_abs[1] >= ax_abs[0] and ax_abs[1] >= ax_abs[2]:
+                        conn_lat_w = ex
+                    else:
+                        conn_lat_w = min(ex, ey)
+                    ov_w_only = float(env_occ.get("overmold_width_mm") or 0.0)
+                    lat_allow = 0.5 * max(conn_lat_w, ov_w_only) + 0.5
+                    if (
+                        -1.0 <= axial_pos <= 0.5
+                        and float(np.linalg.norm(lat_v)) <= lat_allow
+                        and res["interference_volume_mm3"] <= 1e-6
+                    ):
+                        overhang_downgraded = True
+
                 d_val = float(res["dist_mm"])
                 if env_min_dist is None or d_val < env_min_dist:
                     env_min_dist = round(d_val, 5)
                     env_closest_obstacle = obstacle["ref_des"]
                 cls = res["classification"]
-                if cls in ("COLLISION", "CONTAINMENT") or res["margin_mm"] < -1e-6:
+                if (cls in ("COLLISION", "CONTAINMENT") or res["margin_mm"] < -1e-6) and not overhang_downgraded:
                     env_had_violation = True
                     target_desc = (
                         f"overmold envelope ({env_occ['overmold_width_mm']:g}x{env_occ['overmold_height_mm']:g} mm) of '{env_name}'"
@@ -1928,6 +3024,38 @@ def audit_mcad_fit(
                             ),
                         }
                     )
+                elif overhang_downgraded:
+                    warnings.append({
+                        "code": "MCAD_OWN_CONNECTOR_EDGE_OVERHANG",
+                        "envelope_name": env_name,
+                        "ref_des": obstacle["ref_des"],
+                        "dist_mm": round(d_val, 5),
+                        "margin_mm": round(res["margin_mm"], 5),
+                        "detail": (
+                            f"Access envelope '{env_name}' has minor overhang at connector's own PCB edge "
+                            f"(dist={d_val:.4f} mm); downgraded from violation."
+                        ),
+                    })
+                if eff_pair_clr > 0.0 and (res["margin_mm"] >= -1e-6 or overhang_downgraded) and (d_val - total_tol) < 1.10 * eff_pair_clr - 1e-6:
+                    eff_clr_meas = d_val - total_tol
+                    razor_env = {
+                        "code": "MARGIN_RAZOR_THIN",
+                        "envelope_name": env_name,
+                        "ref_des": obstacle["ref_des"],
+                        "dist_mm": round(d_val, 5),
+                        "effective_clearance_mm": round(eff_clr_meas, 5),
+                        "required_clearance_mm": round(eff_pair_clr, 4),
+                        "margin_mm": round(res["margin_mm"], 5),
+                        "ratio_to_required": round(eff_clr_meas / eff_pair_clr, 4),
+                        "detail": (
+                            f"Access envelope '{env_name}' clearance to '{obstacle['ref_des']}' ({eff_clr_meas:.4f} mm) "
+                            f"is < 1.10x required {eff_pair_clr:.3f} mm (razor-thin margin={res['margin_mm']:.4f} mm)."
+                        ),
+                    }
+                    if strict_margin and not overhang_downgraded:
+                        violations.append(razor_env)
+                    else:
+                        warnings.append(razor_env)
 
             # Exact AABB-pruned minimum distance sweep so passing envelopes also report true min_distance_mm & closest_obstacle
             remaining = [
@@ -2002,6 +3130,7 @@ def audit_mcad_fit(
         envelope_details.append({
             "name": env_name,
             "connector_ref": conn_ref,
+            "derived_mating_datum_mm": derived_mating_datum_mm,
             "min_distance_mm": env_min_dist,
             "closest_obstacle": env_closest_obstacle,
             "required_clearance_mm": round(env_clr, 4),
@@ -2009,10 +3138,34 @@ def audit_mcad_fit(
             "anchored_to_connector": anchored_to_connector,
         })
 
+    # 4. v7.0: 3D Model Offset Tamper Audit & Counterfactual Clearance Re-Check
+    tamper_findings: list[dict[str, Any]] = []
+    model_offset_audit: list[dict[str, Any]] = []
+    if pcb_path is not None:
+        existing_v_refs = {str(v.get("ref_des") or "") for v in violations}
+        off_warns, off_tampers, model_offset_audit = _audit_model_offset_tamper(
+            pcb_path,
+            board_occs,
+            enc_occs,
+            ref_clr_overrides=ref_clr_overrides,
+            eff_min_clr=eff_min_clr,
+            total_tol=total_tol,
+            allowed_contact_refs=allowed_contact_refs,
+            existing_violation_refs=existing_v_refs,
+            lib_fp_dirs=lib_fp_dirs,
+            built_envelopes=built_envelopes_for_cf,
+            top_z=top_z,
+            bottom_z=bottom_z,
+        )
+        warnings.extend(off_warns)
+        tamper_findings.extend(off_tampers)
+
     height_keepouts_summary = write_keepouts(build_keepouts_data()) if export_height_keepouts is not None else None
 
     # Combine exit codes with strict precedence 5 > 1 > 4 > 3 > 6 > 0
     codes: list[int] = [EXIT_PASS]
+    if tamper_findings:
+        codes.append(EXIT_UNSOUND_TAMPER)
     if incomplete_reasons:
         codes.append(EXIT_VALIDATION_INCOMPLETE)
     if violations:
@@ -2047,6 +3200,7 @@ def audit_mcad_fit(
         "board_step": str(board_step),
         "enclosure_step": str(enclosure_step),
         "enclosure_sha256": enclosure_sha256,
+        **({"pcb_sha256": pcb_sha256} if pcb_sha256 is not None else {}),
         "spec_sha256": spec_sha256,
         "min_clearance_mm": eff_min_clr,
         "tolerances_mm": tolerances_report,
@@ -2060,6 +3214,7 @@ def audit_mcad_fit(
             "matched_count": len(expected_critical - set(missing_critical)),
             "missing_critical_refs": missing_critical,
         },
+        "model_offset_audit": model_offset_audit,
         "pairs_tested_exact": pairs_tested_exact,
         "envelopes_audited": envelopes_audited,
         "envelope_details": envelope_details,
@@ -2068,6 +3223,8 @@ def audit_mcad_fit(
         "closest_pair": closest_pair_summary,
         "height_keepouts": height_keepouts_summary,
         "spec_relaxations": spec_relaxations,
+        "tamper_count": len(tamper_findings),
+        "tamper_findings": tamper_findings,
         "warning_count": len(warnings),
         "warnings": warnings,
         "incomplete_reasons_count": len(incomplete_reasons),
@@ -2075,7 +3232,9 @@ def audit_mcad_fit(
         "violation_count": len(violations),
         "violations": violations,
     }
-    if incomplete_reasons and len(incomplete_reasons) == 1:
+    if tamper_findings and len(tamper_findings) == 1:
+        report["code"] = tamper_findings[0]["code"]
+    elif incomplete_reasons and len(incomplete_reasons) == 1:
         report["code"] = incomplete_reasons[0]["code"]
     return rc, report
 
@@ -2121,6 +3280,13 @@ def _emit_report(report: dict[str, Any], out: Path | None, *, exit_code: int | N
         report["spec_sha256"] = None
     if "findings" not in report:
         findings: list[dict[str, Any]] = []
+        for t in report.get("tamper_findings") or []:
+            findings.append({
+                "code": t.get("code", "MCAD_TAMPER"),
+                "severity": "error",
+                "ref": t.get("ref_des"),
+                "message": t.get("detail") or str(t.get("code", "MCAD_TAMPER")),
+            })
         for v in report.get("violations") or []:
             findings.append({
                 "code": v.get("code", "MCAD_VIOLATION"),
@@ -2596,7 +3762,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--board-bounds-mm", help="Clip the export to KiCad xmin,ymin,xmax,ymax in mm")
     parser.add_argument("--board-step", type=Path, help="Path to PCB assembly STEP file")
     parser.add_argument("--enclosure-step", type=Path, help="Path to enclosure STEP file")
-    parser.add_argument("--pcb", type=Path, default=None, help="Optional .kicad_pcb for 3D model coverage audit")
+    parser.add_argument("--pcb", type=Path, default=None, help="Optional .kicad_pcb for 3D model coverage & offset tamper audit")
+    parser.add_argument("--lib-fp-dir", type=Path, action="append", default=None, help="Optional library footprint directory (.pretty or .kicad_mod) for 3D model offset audit")
+    parser.add_argument("--strict-margin", action="store_true", help="Treat MARGIN_RAZOR_THIN (<1.10x required clearance) as a hard violation (exit 3)")
     parser.add_argument("--spec", type=Path, default=None, help="Optional mcad_spec.json (registration, tolerances, envelopes, expected_critical_refs)")
     parser.add_argument("--min-clearance-mm", type=float, default=None, help="Minimum required 3D clearance in mm (default: 0.5)")
     parser.add_argument("--export-height-keepouts", type=Path, default=None, help="Optional output JSON path for XY height-keepout polygons")
@@ -2637,7 +3805,13 @@ def _main_inner(args: argparse.Namespace) -> int:
         export_height_keepouts=args.export_height_keepouts,
         board_thickness_mm=args.board_thickness_mm,
         board_bounds_mm=bounds,
+        lib_fp_dirs=args.lib_fp_dir,
+        strict_margin=args.strict_margin,
     )
+    if args.pcb is not None and args.pcb.is_file() and "pcb_sha256" not in res:
+        res["pcb_sha256"] = hashlib.sha256(args.pcb.read_bytes()).hexdigest()
+    if args.enclosure_step is not None and args.enclosure_step.is_file() and "enclosure_sha256" not in res:
+        res["enclosure_sha256"] = hashlib.sha256(args.enclosure_step.read_bytes()).hexdigest()
     _emit_report(res, args.out, exit_code=rc)
     return rc
 

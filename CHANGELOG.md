@@ -2,6 +2,44 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [7.0.0] — 2026-12-03 (Unified `pcbx` & Pure-MIT Core, Verified Placement/Routing/Silk Synthesis, CAD-Bound Physics & Two-Layer Host Release Signoff)
+
+### Added — Phase 7A: Pure-MIT Core, Zero-Friction Runtime & P0 Hardware/Power Closure
+- **Pure-Stdlib MIT `core/pcbkit` & Unified `bin/pcbx` CLI**:
+  - Added pure-stdlib MIT core modules (`core/pcbkit/sexpr.py`, `design_ir.py`, `report.py`, `ledger.py`, `kicad_cache.py`, `defaults.v7.json`) with zero GPL/LGPL imports and 3-tier portable discovery (`$PCBX_CORE_DIR` → `<repo>/core` → `$XDG_DATA_HOME/pcb-agent-skills/core`).
+  - Launched unified `bin/pcbx` dispatcher (`doctor`, `ir build`, `lib variants|show-symbol|diff-symbol|sync-cache`, `fetch-datasheet`, `datasheet facts|attest`, `lock check`, `place solve`, `route run|fanout|clean|stitch|via-bank`, `silk place`, `check <gate>`, `edit`, `py`, `archive`, `explain <CODE>`) with `PCBX_RESULT` and `CONTINUE:` sentinels, append-only SHA-256 hash-chained `.pcbx/ledger.jsonl`, content-addressed `.pcbx/scripts/<sha256>.py` backups, `STREAK` (3x loop guard), `THRESHOLD_FIT_ACROSS_ATTEMPTS`, and `PROVENANCE_GAP`.
+  - Isolated KiCad SWIG `pcbnew` mutations inside `adapters/kicad_edit_safe.py` (`pcbx edit`) to eliminate in-process `SIGSEGV` crashes and accidental `.kicad_pro` mutations; added SQLite KiCad library index (`pcbx lib sync-cache`) eliminating ad-hoc Docker container launches.
+- **Bounded Datasheet Fetch & L1–L6 Extraction/Attestation (`fetch_datasheet.py`, `extract_datasheet_facts.py`)**:
+  - Added `fetch_datasheet.py` with 5 s connect / 20 s request / 60 s total timeouts, HTTP/2→HTTP/1.1 fallback, `%PDF-`/`%%EOF` validation (`NOT_A_VALID_PDF`), and 3-retry part-scoped budget (`FETCH_BUDGET_EXHAUSTED`, `continue: true`).
+  - Upgraded `extract_datasheet_facts.py` to an L1–L6 ladder (`pdftotext`, `-layout`, `-bbox-layout` XML table clustering, geometric pinout pairing, `symbol_text_concordance`, `pdftoppm` visual evidence packets) plus deterministic SHA-256-bound `--attest` (`VERIFIED_BY_TRANSCRIPTION` / `PARTIAL_SINGLE_SOURCE` / `exit 5` tamper).
+- **P0 Hardware & Manufacturing Closure (`parts_lock.py`, `dc_ir_gate.py`, `fab_geometry_gate.py`)**:
+  - `parts_lock.py`: Added MPN variant matching (`MPN_SYMBOL_VARIANT_MISMATCH`), official-library local symbol diff (`LOCAL_SYMBOL_DIVERGES_FROM_LIBRARY`), peripheral AF & `--firmware-pinout` verification (`PIN_FUNCTION_NOT_AVAILABLE`), connector PCB thickness protrusion (`CONNECTOR_PCB_THICKNESS_MISMATCH`), netlist-derived output capacitance cross-check (`DECLARED_CAP_MISMATCH`), and galvanic isolation withstand rating checks.
+  - `dc_ir_gate.py`: Added coupled multi-net `series_bridges` + `commutation_paths` global sparse sheet FEM, zero-config `scipy.sparse.csgraph.maximum_flow` static audit (`SINGLE_VIA_SERIES_BOTTLENECK`, `UNAUDITED_POWER_PATH_NET`), and `--plan` inspection mode.
+  - `fab_geometry_gate.py`: Added real baseline-orthogonal glyph height measurement and representation-independent filled-Region morphological opening + medial-axis neck-width checks (`SILK_POLYGON_THIN_FEATURE`) closing polygon-silk bypasses.
+
+### Added — Phase 7B: Atomic `BoardTransaction`, 3-Stage Placement, 6-Algo Routing & Global CP-SAT Silkscreen
+- **Atomic Project Mirror (`core/pcbkit/transaction.py`)**: Added pure-stdlib `BoardTransaction` mirroring `.kicad_pcb`/`.kicad_pro`/`.kicad_dru`/hierarchical `.kicad_sch`/local libs, freezing candidate bytes before reload verification, and holding a persistent `.pcbx-tx.lock` across final hash checks and atomic `os.replace` (`CONCURRENT_EDIT_CONFLICT` exit 4, `UNSOUND_TAMPER` exit 5).
+- **3-Stage Placement Engine (`unsat_check.py` / `pcbx place solve`)**:
+  - Added `--from-pcb` asymmetric 4-rotation courtyard, exact non-rectangular polygon, pad/net, and `edge_overhang` extraction (`EDGE_OVERHANG_INFERRED`).
+  - Implemented Stage 1 (`synthesize` Dirichlet Laplacian + thermal-repulsion seed), Stage 2 (`legalize`/`synthesize` deterministic pin-center HPWL CP-SAT with sound exact-polygon & analytic-circle CEGAR lazy cuts), Stage 3 (`refine` deterministic LNS over worst-HPWL clusters), and quantitative `relaxation_suggestions[]` on UNSAT.
+- **6-Algorithm Routing & Copper Repair Suite (`staged_route.py`, `route_algorithms.py` / `pcbx route`)**:
+  - Enforced single-instance `.pcb-route.lock` (`ROUTE_ALREADY_RUNNING`) and unified `--layers auto|F.Cu,B.Cu` plane protection across all backends (`FORBIDDEN_LAYER_TRACKS`, `VIPPO_INCREASE`).
+  - Added octilinear multi-pad diff-pair chain routing (`Connector -> TVS -> Series -> IC`), inline TVS order conflict detection (`DIFF_CHAIN_ORDER_PLACEMENT_CONFLICT`), chamfered trombone skew compensation, verified auto-locking (`--lock-coupled-diff-pairs`, `lock_ledger[]`), stagnation-aware multi-backend escalation (`--stagnation-timeout-s`), 2 oz staggered dogbone fanout (`pcbx route fanout`), pure-MIT graph copper cleaner (`pcbx route clean`), `polylabel` isolated GND island stitcher (`pcbx route stitch`), and off-pad parallel via-bank + dual-layer strap reinforcer (`pcbx route via-bank`).
+- **Global CP-SAT Silkscreen Placer (`silk_placer.py` / `pcbx silk place`)**:
+  - Upgraded to multi-ring 8-direction `{0°, 90°}` CP-SAT independent-set placement with neighbor-ambiguity penalty, KiCad 10 `(at x y unlocked)` support, top-level via/graphic avoidance, `--commit-feasible` partial commit, and proven-unplaceable partial certificates (`<= 10%` non-IC/non-polarized).
+
+### Added — Phase 7C: CAD-Bound Physics, Single Intent, 12-Stage Parallel `pcbx verify`, Host Release Signoff & Slim Docs
+- **CAD-Bound Multi-Physics & Anti-Cheat Upgrades**:
+  - `spice_mc_gate.py`: Schematic-derived DUT generation + topology isomorphism verification, `diff_amp_cmrr`, `fullscale_saturation`, `logic_threshold_margin`, and top-5 sensitivity corners.
+  - `mcad_fit_gate.py`: Counterfactual 3D offset tamper verification against original footprint offsets and connector top-mating datum derivation.
+  - `thermal_green2d.py` / `thermal_3d_fem.py`: PCB auto-extracted heat sources and multi-wall parallel enclosure resistance $\Delta T_{\text{enclosure}}$ modeling.
+  - `pdn_sim_gate.py`: IR-derived BOM capacitor table with shared-via parasitic deduplication.
+- **Unified `design.intent.json`, 12-Stage Parallel `pcbx verify`, Triage & Separate-UID Host Audit**:
+  - Consolidated 14 boundary specs into 7-section `design.intent.json` (`pcbx intent init/check` with `"_todo"` fail-closed markers), added 12-stage parallel hash-cached `pcbx verify`, `pcbx next`, `pcbx status --write`, and separate-UID / read-only `host/pcbx-release-audit` emitting sealed `release_attestation.json` (`ATTESTATION_UNSEALED`, `CLAIM_NOT_REPRODUCED`).
+- **Slim `<= 12 KB` Skill Docs & Unified Reference Suite**:
+  - Slimmed all 4 `SKILL.md` files to `<= 3.0 KB` each (`<= 12.0 KB` total, `<= 250`-char descriptions) with the one-sentence anti-abort rule, unified `pcbx` workflows, and zero host/oracle clutter.
+  - Added consolidated `references/SCHEMAS.md`, `references/HOOKS_AND_CI.md`, and `references/TOOLCHAIN_GOTCHAS.md`, updated `README.md` with the MIT License Boundary Table, and expanded automated regression coverage to 72 deterministic cases + 16-class P0 defect injection suite.
+
 ## [6.2.1] — 2026-12-03 (Fail-Closed Thermal Convergence, MCAD Slab/Recess & Harness Sync Patch)
 
 ### Fixed

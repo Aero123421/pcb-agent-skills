@@ -60,6 +60,7 @@ ALLOW_NO_EMC_SPEC=0
 REQUIRE_KICADIFF=0
 SKIP_ERC=0
 OUT_FILE=""
+V7_MODE=0
 
 emit_early_json() {
   local payload="$1"
@@ -117,6 +118,7 @@ Options:
   --require-kicadiff            Fail closed (exit 1) if kicadiff is unavailable
   --skip-erc                    Skip schematic ERC even if .kicad_sch exists
   --out FILE                    Optional output path for JSON report (also printed to stdout)
+  --v7                          Delegate to v7.0.0 12-stage parallel cached runner (`pcbx verify`)
   --claude-hook                 Map any non-zero failure to exit code 2 (Claude Code Stop/PostToolUse hook)
   --self-test                   Test MCAD, release EMC fail-closed, and --out validation and exit
   -h, --help                    Show this help
@@ -221,6 +223,7 @@ while [[ $# -gt 0 ]]; do
     --require-kicadiff) REQUIRE_KICADIFF=1; shift ;;
     --skip-erc) SKIP_ERC=1; shift ;;
     --out) require_arg "$@"; OUT_FILE="$2"; shift 2 ;;
+    --v7) V7_MODE=1; shift ;;
     --claude-hook) CLAUDE_HOOK=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; [[ "$CLAUDE_HOOK" -eq 1 ]] && exit 2; exit 4 ;;
@@ -371,9 +374,61 @@ resolve_kicad_cli() {
 
 KICAD_CLI="$(resolve_kicad_cli)"
 
+if [[ "$V7_MODE" -eq 1 ]]; then
+  PCBX_BIN=""
+  REPO_PCBX="$SKILLS_ROOT/../bin/pcbx"
+  if [[ -x "$REPO_PCBX" ]]; then
+    PCBX_BIN="$REPO_PCBX"
+  elif command -v pcbx >/dev/null 2>&1; then
+    PCBX_BIN="$(command -v pcbx)"
+  elif [[ -x "$HOME/.local/bin/pcbx" ]]; then
+    PCBX_BIN="$HOME/.local/bin/pcbx"
+  fi
+  V7_ARGS=(verify --project-dir "$PROJECT_DIR" --tier "$TIER")
+  [[ -n "$PCB_FILE" ]] && V7_ARGS+=(--pcb "$PCB_FILE")
+  [[ -n "$OUT_FILE" ]] && V7_ARGS+=(--out "$OUT_FILE")
+  [[ "$BOARD_ONLY" -eq 1 ]] && V7_ARGS+=(--board-only)
+  [[ "$SKIP_ERC" -eq 1 ]] && V7_ARGS+=(--skip-erc)
+  [[ -n "$PARTS_LOCK" ]] && V7_ARGS+=(--parts-lock "$PARTS_LOCK")
+  [[ -n "$MCAD_ENCLOSURE" ]] && V7_ARGS+=(--mcad-enclosure "$MCAD_ENCLOSURE")
+  [[ -n "$MCAD_SPEC" ]] && V7_ARGS+=(--mcad-spec "$MCAD_SPEC")
+  [[ -n "$DC_IR_SPEC" ]] && V7_ARGS+=(--dc-ir-spec "$DC_IR_SPEC")
+  [[ -n "$PDN_SPEC" ]] && V7_ARGS+=(--pdn-spec "$PDN_SPEC")
+  [[ -n "$RETURN_PATH_SPEC" ]] && V7_ARGS+=(--return-path-spec "$RETURN_PATH_SPEC")
+  [[ -n "$EMC_SPEC" ]] && V7_ARGS+=(--emc-spec "$EMC_SPEC")
+  [[ -n "$THERMAL_3D_SPEC" ]] && V7_ARGS+=(--thermal-spec "$THERMAL_3D_SPEC" --thermal-fidelity fem)
+  [[ -n "$SIM_SPEC" ]] && V7_ARGS+=(--sim-spec "$SIM_SPEC")
+  [[ -n "$FAB_GERBER" ]] && V7_ARGS+=(--fab-gerber "$FAB_GERBER")
+  [[ -n "$JLC_ORDER_SPEC" ]] && V7_ARGS+=(--jlc-order "$JLC_ORDER_SPEC")
+  if [[ -n "$PCBX_BIN" ]]; then
+    "$PCBX_BIN" "${V7_ARGS[@]}"
+    V7_RC=$?
+  else
+    RUNNER_PY="$SKILLS_ROOT/../core/pcbkit/verify_runner.py"
+    if [[ ! -f "$RUNNER_PY" ]]; then
+      RUNNER_PY="${XDG_DATA_HOME:-$HOME/.local/share}/pcb-agent-skills/core/pcbkit/verify_runner.py"
+    fi
+    if [[ -f "$RUNNER_PY" ]]; then
+      "$PYTHON_BIN" "$RUNNER_PY" --project-dir "$PROJECT_DIR" --tier "$TIER" ${PCB_FILE:+--pcb "$PCB_FILE"} ${OUT_FILE:+--out "$OUT_FILE"}
+      V7_RC=$?
+    else
+      emit_early_json '{"status":"TOOL_MISSING_FAIL_CLOSED","exit_code":1,"error":"pcbx / verify_runner.py not found for --v7 mode"}'
+      V7_RC=1
+    fi
+  fi
+  if [[ "$CLAUDE_HOOK" -eq 1 && "$V7_RC" -ne 0 ]]; then
+    echo "PCB v7 verification gate FAILED (semantic exit=$V7_RC)." >&2
+    exit 2
+  fi
+  exit "$V7_RC"
+fi
+
 AMBIGUOUS_PCB_ERR=""
 if [[ -z "$PCB_FILE" ]]; then
-  mapfile -t FOUND_PCBS < <(find "$PROJECT_DIR" -maxdepth 2 -name '*.kicad_pcb' ! -path '*-backups*' ! -name '*.bak' | sort)
+  mapfile -t FOUND_PCBS < <(find "$PROJECT_DIR" -maxdepth 2 -name '*.kicad_pcb' \
+    ! -path '*/archive/*' ! -path '*/archives/*' ! -path '*/backup/*' ! -path '*/backups/*' \
+    ! -path '*-backups*' ! -path '*/.pcb-route-mirror/*' ! -path '*/.pcbx-tx/*' ! -path '*/.pcbx/*' \
+    ! -name '_autosave-*' ! -name '*.bak' | sort)
   if [[ "${#FOUND_PCBS[@]}" -eq 1 ]]; then
     PCB_FILE="${FOUND_PCBS[0]}"
   elif [[ "${#FOUND_PCBS[@]}" -gt 1 ]]; then
@@ -885,11 +940,13 @@ else
 fi
 update_rc "$KD_RC"
 
-# Stage 10: Optional ngspice Monte Carlo gate
+# Stage 10: Optional ngspice Monte Carlo gate (CAD-bound with --pcb and --sch when available)
 SIM_OUT="$TMP_DIR/spice_mc.json"
 SIM_RC=0
 if [[ -n "$SIM_SPEC" ]]; then
   SIM_ARGS=(--input "$SIM_SPEC")
+  [[ -n "$PCB_FILE" && -f "$PCB_FILE" ]] && SIM_ARGS+=(--pcb "$PCB_FILE")
+  [[ -n "$SCH_FILE" && -f "$SCH_FILE" ]] && SIM_ARGS+=(--sch "$SCH_FILE")
   [[ "$TIER" == "release" ]] && SIM_ARGS+=(--strict)
   "$PYTHON_BIN" "$SCRIPT_DIR/spice_mc_gate.py" "${SIM_ARGS[@]}" > "$SIM_OUT" 2>"$TMP_DIR/sim.stderr"
   SIM_RC=$?
@@ -898,11 +955,13 @@ else
 fi
 update_rc "$SIM_RC"
 
-# Stage 11: Optional ngspice PDN AC & load-step transient gate (pdn_sim_gate.py)
+# Stage 11: Optional ngspice PDN AC & load-step transient gate (pdn_sim_gate.py; CAD-bound with --pcb)
 PDN_OUT="$TMP_DIR/pdn_sim.json"
 PDN_RC=0
 if [[ -n "$PDN_SPEC" ]]; then
-  "$PYTHON_BIN" "$SCRIPT_DIR/pdn_sim_gate.py" --spec "$PDN_SPEC" > "$PDN_OUT" 2>"$TMP_DIR/pdn.stderr"
+  PDN_ARGS=(--spec "$PDN_SPEC")
+  [[ -n "$PCB_FILE" && -f "$PCB_FILE" ]] && PDN_ARGS+=(--pcb "$PCB_FILE")
+  "$PYTHON_BIN" "$SCRIPT_DIR/pdn_sim_gate.py" "${PDN_ARGS[@]}" > "$PDN_OUT" 2>"$TMP_DIR/pdn.stderr"
   PDN_RC=$?
 else
   echo '{"status":"SKIPPED","reason":"--pdn-spec not provided"}' > "$PDN_OUT"
@@ -920,11 +979,12 @@ else
 fi
 update_rc "$EYE_RC"
 
-# Stage 13: Optional 3D orthotropic PCB thermal FEM gate (thermal_3d_fem.py)
+# Stage 13: Optional 3D orthotropic PCB thermal FEM gate (thermal_3d_fem.py; CAD-bound with --pcb)
 T3D_OUT="$TMP_DIR/thermal_3d.json"
 T3D_RC=0
 if [[ -n "$THERMAL_3D_SPEC" ]]; then
   T3D_ARGS=(--spec "$THERMAL_3D_SPEC")
+  [[ -n "$PCB_FILE" && -f "$PCB_FILE" ]] && T3D_ARGS+=(--pcb "$PCB_FILE")
   [[ "$TIER" == "release" ]] && T3D_ARGS+=(--strict-cooling)
   "$PYTHON_BIN" "$SCRIPT_DIR/thermal_3d_fem.py" "${T3D_ARGS[@]}" > "$T3D_OUT" 2>"$TMP_DIR/t3d.stderr"
   T3D_RC=$?
@@ -1134,6 +1194,23 @@ if pcb_path_str and Path(pcb_path_str).is_file():
         current_pcb_sha = hashlib.sha256(Path(pcb_path_str).read_bytes()).hexdigest()
     except OSError:
         current_pcb_sha = None
+sch_path_str = sys.argv[7]
+current_sch_sha = None
+if sch_path_str and Path(sch_path_str).is_file():
+    try:
+        current_sch_sha = hashlib.sha256(Path(sch_path_str).read_bytes()).hexdigest()
+    except OSError:
+        current_sch_sha = None
+
+_EXCLUDED_SEGMENTS = {"archive", "archives", "backup", "backups", ".cache", ".pcb-route-mirror", ".pcbx-tx", ".pcbx"}
+
+
+def _is_archived_path(rp):
+    try:
+        parts = rp.relative_to(project_root).parts[:-1]
+    except ValueError:
+        parts = rp.parts[:-1]
+    return any(p.lower() in _EXCLUDED_SEGMENTS or p.lower().endswith("-backups") for p in parts)
 
 shared_excluded_dirs = {
     Path("/").resolve(),
@@ -1175,7 +1252,7 @@ if current_pcb_sha:
     for sdir in scan_dirs:
         for jp in sorted(sdir.glob("*.json")):
             rp = jp.resolve()
-            if rp in seen_report_files or (out_resolved is not None and rp == out_resolved):
+            if _is_archived_path(rp) or rp in seen_report_files or (out_resolved is not None and rp == out_resolved):
                 continue
             seen_report_files.add(rp)
             try:
@@ -1189,6 +1266,7 @@ if current_pcb_sha:
                 continue
             rec_sha = (
                 robj.get("pcb_sha256")
+                or (robj.get("hashes") or {}).get("pcb")
                 or (robj.get("input_hashes") or {}).get("pcb_sha256")
                 or (robj.get("board_meta") or {}).get("source_sha256")
             )
@@ -1314,6 +1392,7 @@ report = {
     "executed_gates": executed,
     "missing_release_stages": missing_release_stages,
     "pcb_sha256": current_pcb_sha,
+    "sch_sha256": current_sch_sha,
     "stale_reports": stale_reports,
     "spec_relaxations_total": spec_relaxations_total,
     "relaxed_gates": relaxed_gates,

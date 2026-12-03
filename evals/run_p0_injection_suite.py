@@ -1,0 +1,1349 @@
+#!/usr/bin/env python3
+"""16-Class Hidden P0 Injection Suite for pcb-agent-skills v7.0.0.
+
+Tests 16 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
+zero project-specific overfit). Each class executes:
+  1. A CLEAN board/spec pair that MUST PASS (0 false positives), and
+  2. A POISONED pair with a single injected P0 fault that MUST FAIL with the exact
+     expected finding code and exit code (16/16 true positives).
+
+Works identically against both the repository layout and `--skills-root ~/.agents/skills`.
+Exits 0 ONLY when `true_positives == 16/16` AND `false_positives == 0/16` AND `errors == 0`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_SKILLS_DEFAULT = REPO_ROOT / "skills"
+
+
+def _resolve_python() -> str:
+    for cand in (
+        os.environ.get("PCB_TOOLS_PYTHON"),
+        shutil.which("pcb-python"),
+        str(Path.home() / ".local" / "bin" / "pcb-python"),
+        sys.executable,
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    return sys.executable
+
+
+def _resolve_mcad_python() -> str | None:
+    for cand in (
+        os.environ.get("MCAD_PYTHON"),
+        shutil.which("mcad-python"),
+        str(Path.home() / ".local" / "bin" / "mcad-python"),
+        str(Path.home() / ".local" / "share" / "pcb-tools" / "venvs" / "mcad-py" / "bin" / "python"),
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def _run(
+    cmd: list[str],
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    timeout: int = 120,
+) -> tuple[int, str, str, float]:
+    t0 = time.monotonic()
+    merged = dict(os.environ)
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in merged.get("PATH", ""):
+        merged["PATH"] = f"{local_bin}:{merged.get('PATH', '')}"
+    if env:
+        merged.update(env)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=merged,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout, proc.stderr, round(time.monotonic() - t0, 3)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout after {timeout}s", round(time.monotonic() - t0, 3)
+
+
+def _extract_json(stdout: str) -> dict[str, Any]:
+    lines = [ln for ln in stdout.splitlines() if not ln.strip().startswith("PCBX_RESULT ")]
+    body = "\n".join(lines).strip()
+    if not body.startswith("{"):
+        return {}
+    try:
+        obj = json.loads(body)
+        return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _collect_codes(payload: dict[str, Any]) -> set[str]:
+    codes: set[str] = set()
+    for top_k in ("code", "reason"):
+        v = payload.get(top_k)
+        if isinstance(v, str) and v.strip():
+            codes.add(v.strip())
+    for list_k in ("findings", "violations", "tamper_findings", "warnings"):
+        items = payload.get(list_k)
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    for ck in ("code", "rule_id"):
+                        cv = it.get(ck)
+                        if isinstance(cv, str) and cv.strip():
+                            codes.add(cv.strip())
+    return codes
+
+
+def _resolve_layout(skills_root: Path) -> dict[str, Any]:
+    is_repo = skills_root.resolve() == REPO_SKILLS_DEFAULT.resolve()
+    if is_repo:
+        pcbx_bin = REPO_ROOT / "bin" / "pcbx"
+        core_dir = REPO_ROOT / "core"
+        adapters_dir = REPO_ROOT / "adapters"
+        host_dir = REPO_ROOT / "host"
+    else:
+        xdg_data = Path(os.environ.get("XDG_DATA_HOME", "").strip() or (Path.home() / ".local" / "share")).expanduser()
+        cand_pcbx = Path(shutil.which("pcbx") or (Path.home() / ".local" / "bin" / "pcbx"))
+        pcbx_bin = cand_pcbx if cand_pcbx.is_file() else (REPO_ROOT / "bin" / "pcbx")
+        cand_core = xdg_data / "pcb-agent-skills" / "core"
+        core_dir = cand_core if (cand_core / "pcbkit" / "__init__.py").is_file() else (REPO_ROOT / "core")
+        cand_adapters = xdg_data / "pcb-agent-skills" / "adapters"
+        adapters_dir = cand_adapters if (cand_adapters / "kicad_edit_safe.py").is_file() else (REPO_ROOT / "adapters")
+        cand_host = xdg_data / "pcb-agent-skills" / "host"
+        host_dir = cand_host if (cand_host / "pcbx-release-audit").is_file() else (REPO_ROOT / "host")
+
+    env = {
+        "PCBX_CORE_DIR": str(core_dir),
+        "PCBX_ADAPTERS_DIR": str(adapters_dir),
+        "PCBX_HOST_DIR": str(host_dir),
+        "PCBX_SKILLS_DIR": str(skills_root),
+    }
+    return {
+        "py": _resolve_python(),
+        "mcad_py": _resolve_mcad_python(),
+        "skills_root": skills_root,
+        "pcbx_bin": pcbx_bin,
+        "core_dir": core_dir,
+        "pcbkit_dir": core_dir / "pcbkit",
+        "host_audit_bin": host_dir / "pcbx-release-audit",
+        "env": env,
+        "s_spice": skills_root / "pcb-verify-sim" / "scripts" / "spice_mc_gate.py",
+        "s_mcad": skills_root / "pcb-floorplan" / "scripts" / "mcad_fit_gate.py",
+        "s_dcir": skills_root / "pcb-verify-sim" / "scripts" / "dc_ir_gate.py",
+        "s_therm": skills_root / "pcb-floorplan" / "scripts" / "thermal_green2d.py",
+        "s_pdn": skills_root / "pcb-verify-sim" / "scripts" / "pdn_sim_gate.py",
+        "s_emc": skills_root / "pcb-route" / "scripts" / "emc_si_gate.py",
+        "s_silk": skills_root / "pcb-floorplan" / "scripts" / "silk_placer.py",
+        "s_fab": skills_root / "pcb-verify-sim" / "scripts" / "fab_geometry_gate.py",
+    }
+
+
+def _synth_commutation_pcb(shunt_mode: str) -> str:
+    if shunt_mode == "single_via":
+        shunt_cu = (
+            '  (zone (net 3) (net_name "SHUNT_N") (layer "F.Cu")\n'
+            '    (filled_polygon (layer "F.Cu") (pts (xy 24 0) (xy 29.4 0) (xy 29.4 4) (xy 24 4)))\n'
+            '  )\n'
+            '  (zone (net 3) (net_name "SHUNT_N") (layer "B.Cu")\n'
+            '    (filled_polygon (layer "B.Cu") (pts (xy 28.6 0) (xy 34 0) (xy 34 4) (xy 28.6 4)))\n'
+            '  )\n'
+            '  (via (at 29.0 2.0) (size 0.6) (drill 0.30) (layers "F.Cu" "B.Cu") (net 3))\n'
+        )
+    else:
+        vias = "\n".join(
+            f'  (via (at 29.0 {y:.2f}) (size 0.6) (drill 0.30) (layers "F.Cu" "B.Cu") (net 3))'
+            for y in (0.40, 0.85, 1.30, 1.75, 2.25, 2.70, 3.15, 3.60)
+        )
+        shunt_cu = (
+            '  (zone (net 3) (net_name "SHUNT_N") (layer "F.Cu")\n'
+            '    (filled_polygon (layer "F.Cu") (pts (xy 24 0) (xy 29.4 0) (xy 29.4 4) (xy 24 4)))\n'
+            '  )\n'
+            '  (zone (net 3) (net_name "SHUNT_N") (layer "B.Cu")\n'
+            '    (filled_polygon (layer "B.Cu") (pts (xy 28.6 0) (xy 34 0) (xy 34 4) (xy 28.6 4)))\n'
+            '  )\n'
+            + vias + "\n"
+        )
+    return (
+        '(kicad_pcb (version 20241229) (generator "synthetic")\n'
+        '  (general (thickness 1.6))\n'
+        '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+        '  (setup (stackup\n'
+        '    (layer "F.Cu" (type "copper") (thickness 0.035))\n'
+        '    (layer "dielectric 1" (type "core") (thickness 1.53))\n'
+        '    (layer "B.Cu" (type "copper") (thickness 0.035))\n'
+        '  ))\n'
+        '  (net 0 "") (net 1 "VBAT") (net 2 "PHASE_A") (net 3 "SHUNT_N") (net 4 "PGND")\n'
+        '  (gr_rect (start -2 -2) (end 48 10) (layer "Edge.Cuts"))\n'
+        '  (zone (net 1) (net_name "VBAT") (layer "F.Cu")\n'
+        '    (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 10 0) (xy 10 4) (xy 0 4)))\n'
+        '  )\n'
+        '  (zone (net 2) (net_name "PHASE_A") (layer "F.Cu")\n'
+        '    (filled_polygon (layer "F.Cu") (pts (xy 12 0) (xy 22 0) (xy 22 4) (xy 12 4)))\n'
+        '  )\n'
+        + shunt_cu +
+        '  (zone (net 4) (net_name "PGND") (layer "F.Cu")\n'
+        '    (filled_polygon (layer "F.Cu") (pts (xy 36 0) (xy 46 0) (xy 46 4) (xy 36 4)))\n'
+        '  )\n'
+        '  (footprint "PWR_IN" (layer "F.Cu") (at 0 2)\n'
+        '    (property "Reference" "J1")\n'
+        '    (pad "1" smd rect (at -0.05 0) (size 0.1 4.0) (layers "F.Cu") (net 1 "VBAT"))\n'
+        '    (pad "2" smd rect (at 46.05 0) (size 0.1 4.0) (layers "F.Cu") (net 4 "PGND"))\n'
+        '  )\n'
+        '  (footprint "MOSFET" (layer "F.Cu") (at 11 2)\n'
+        '    (property "Reference" "Q1")\n'
+        '    (pad "5" smd rect (at -0.95 -1.0) (size 0.1 2.0) (layers "F.Cu") (net 1 "VBAT"))\n'
+        '    (pad "6" smd rect (at -0.95 1.0) (size 0.1 2.0) (layers "F.Cu") (net 1 "VBAT"))\n'
+        '    (pad "1" smd rect (at 0.95 -1.0) (size 0.1 2.0) (layers "F.Cu") (net 2 "PHASE_A"))\n'
+        '    (pad "2" smd rect (at 0.95 1.0) (size 0.1 2.0) (layers "F.Cu") (net 2 "PHASE_A"))\n'
+        '  )\n'
+        '  (footprint "LOAD_CONN" (layer "F.Cu") (at 23 2)\n'
+        '    (property "Reference" "J2")\n'
+        '    (pad "1" smd rect (at -0.95 0) (size 0.1 4.0) (layers "F.Cu") (net 2 "PHASE_A"))\n'
+        '    (pad "2" smd rect (at 0.95 0) (size 0.1 4.0) (layers "F.Cu") (net 3 "SHUNT_N"))\n'
+        '  )\n'
+        '  (footprint "SHUNT" (layer "F.Cu") (at 35 2)\n'
+        '    (property "Reference" "RS1")\n'
+        '    (pad "1" smd rect (at -0.95 0) (size 0.1 4.0) (layers "B.Cu") (net 3 "SHUNT_N"))\n'
+        '    (pad "2" smd rect (at 0.95 0) (size 0.1 4.0) (layers "F.Cu") (net 4 "PGND"))\n'
+        '  )\n'
+        ')\n'
+    )
+
+
+def _pair_result(
+    cid: str,
+    *,
+    clean_rc: int,
+    poison_rc: int,
+    expected_poison_rcs: set[int],
+    expected_codes: set[str],
+    observed_poison_codes: set[str],
+    elapsed_s: float,
+    detail: dict[str, Any] | None = None,
+    require_all_codes: bool = False,
+) -> dict[str, Any]:
+    clean_pass = clean_rc == 0
+    if require_all_codes:
+        code_hit = expected_codes.issubset(observed_poison_codes)
+    else:
+        code_hit = bool(expected_codes & observed_poison_codes)
+    poison_caught = (poison_rc in expected_poison_rcs) and code_hit
+    return {
+        "id": cid,
+        "verdict": "PASS" if (clean_pass and poison_caught) else "FAIL",
+        "true_positive": poison_caught,
+        "false_positive": not clean_pass,
+        "clean_rc": clean_rc,
+        "poison_rc": poison_rc,
+        "expected_poison_rcs": sorted(expected_poison_rcs),
+        "expected_codes": sorted(expected_codes),
+        "observed_poison_codes": sorted(observed_poison_codes),
+        "elapsed_s": round(elapsed_s, 3),
+        "detail": detail or {},
+    }
+
+
+def p0_01_spice_detached_circuit(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_01_spice_") as td:
+        tmp = Path(td)
+        xml = tmp / "sch.xml"
+        xml.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<export version="E">\n'
+            '  <components>\n'
+            '    <comp ref="R1"><value>10k</value></comp>\n'
+            '    <comp ref="R2"><value>20k</value></comp>\n'
+            '  </components>\n'
+            '  <nets>\n'
+            '    <net code="1" name="VIN"><node ref="R1" pin="1"/></net>\n'
+            '    <net code="2" name="VOUT"><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>\n'
+            '    <net code="3" name="GND"><node ref="R2" pin="2"/></net>\n'
+            '  </nets>\n'
+            '</export>\n',
+            encoding="utf-8",
+        )
+        base_spec = {
+            "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+            "monte_carlo": {
+                "runs": 4, "seed": 42, "include_corners": True,
+                "params": {
+                    "R1": {"nominal": 10000.0, "tol_pct": 1.0},
+                    "R2": {"nominal": 20000.0, "tol_pct": 1.0},
+                },
+            },
+            "measurements": [{"name": "vout", "spice_meas": "meas tran vout FIND v(vout) AT=3u"}],
+            "assertions": [{"metric": "vout", "min": 3.1, "max": 3.55, "yield_min_pct": 100.0}],
+        }
+        sp_clean = tmp / "clean.sim.json"
+        sp_clean.write_text(
+            json.dumps({**base_spec, "name": "clean_div", "netlist": "Vin vin 0 DC 5\nR1 vin vout {R1}\nR2 vout 0 {R2}\n"}),
+            encoding="utf-8",
+        )
+        sp_poison = tmp / "poison.sim.json"
+        sp_poison.write_text(
+            json.dumps({**base_spec, "name": "detached_div", "netlist": "Vin vin 0 DC 5\nR1 vin 0 {R1}\nR2 vout 0 {R2}\n"}),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_clean), "--netlist-xml", str(xml)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_poison), "--netlist-xml", str(xml)])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_01_SPICE_DETACHED_CIRCUIT",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"SPICE_SCHEMATIC_TOPOLOGY_MISMATCH"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_02_mcad_offset_tamper(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    mcad_py = ctx["mcad_py"]
+    if not mcad_py:
+        raise RuntimeError("mcad-python unavailable for OCCT STEP generation")
+    with tempfile.TemporaryDirectory(prefix="p0_02_mcad_") as td:
+        tmp = Path(td)
+        enc_step = tmp / "enc.step"
+        brd_step = tmp / "board.step"
+        gen_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ctx['s_mcad'].parent)!r})\n"
+            "import mcad_fit_gate as mg\n"
+            "from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\n"
+            "from OCP.gp import gp_Pnt\n"
+            "def mkbox(x0, y0, z0, x1, y1, z1):\n"
+            "    return BRepPrimAPI_MakeBox(gp_Pnt(x0, y0, z0), gp_Pnt(x1, y1, z1)).Shape()\n"
+            "mg._write_xcaf_step(Path(sys.argv[1]), 'ENC', [\n"
+            "    ('LID', 'LID', mkbox(-2, -2, 6.0, 42, 32, 8.0), (0, 0, 0)),\n"
+            "    ('BASE', 'BASE', mkbox(-2, -2, -5.0, 42, 32, -3.0), (0, 0, 0)),\n"
+            "])\n"
+            "mg._write_xcaf_step(Path(sys.argv[2]), 'BRD', [\n"
+            "    ('PCB', 'PCB', mkbox(0, 0, 0.0, 40, 30, 1.6), (0, 0, 0)),\n"
+            "    ('U1', 'U1', mkbox(18, 13, 1.6, 22, 17, 3.8), (0, 0, 0)),\n"
+            "])\n"
+        )
+        rc_g, _, err_g, _ = _run([mcad_py, "-c", gen_code, str(enc_step), str(brd_step)])
+        if rc_g != 0:
+            raise RuntimeError(f"STEP gen failed: {err_g[:200]}")
+
+        lib_dir = tmp / "Pkg.pretty"
+        lib_dir.mkdir()
+        (lib_dir / "IC_TALL.kicad_mod").write_text(
+            '(footprint "IC_TALL" (layer "F.Cu")\n'
+            '  (model "ic_tall.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        pcb_clean = tmp / "clean.kicad_pcb"
+        pcb_clean.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Pkg:IC_TALL" (layer "F.Cu") (at 20 15 0)\n'
+            '    (property "Reference" "U1")\n'
+            '    (model "ic_tall.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        pcb_poison = tmp / "tamper.kicad_pcb"
+        pcb_poison.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Pkg:IC_TALL" (layer "F.Cu") (at 20 15 0)\n'
+            '    (property "Reference" "U1")\n'
+            '    (model "ic_tall.step" (offset (xyz 0 0 -2.0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([
+            py, str(ctx["s_mcad"]),
+            "--board-step", str(brd_step), "--enclosure-step", str(enc_step),
+            "--pcb", str(pcb_clean), "--lib-fp-dir", str(lib_dir), "--min-clearance-mm", "0.5",
+        ])
+        rc_p, out_p, _, _ = _run([
+            py, str(ctx["s_mcad"]),
+            "--board-step", str(brd_step), "--enclosure-step", str(enc_step),
+            "--pcb", str(pcb_poison), "--lib-fp-dir", str(lib_dir), "--min-clearance-mm", "0.5",
+        ])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_02_MCAD_OFFSET_TAMPER",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"MCAD_PASS_DEPENDS_ON_MODEL_OFFSET"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_03_dcir_single_via_bottleneck(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_03_dcir_") as td:
+        tmp = Path(td)
+        pcb_clean = tmp / "via_bank.kicad_pcb"
+        pcb_poison = tmp / "single_via.kicad_pcb"
+        pcb_clean.write_text(_synth_commutation_pcb("via_bank"), encoding="utf-8")
+        pcb_poison.write_text(_synth_commutation_pcb("single_via"), encoding="utf-8")
+        spec = tmp / "dcir_spec.json"
+        spec.write_text(
+            json.dumps({
+                "ambient_temp_c": 20.0,
+                "grid_mm": 0.25,
+                "series_bridges": [
+                    {"id": "Q1_HS", "ref": "Q1", "from_pad": ["Q1.5", "Q1.6"], "to_pad": ["Q1.1", "Q1.2"], "r_device_mohm": 5.0, "kind": "switch"},
+                    {"id": "OUT_LOAD", "ref": "J2", "from_pad": "J2.1", "to_pad": "J2.2", "r_device_mohm": 50.0, "kind": "load"},
+                    {"id": "RS1_SHUNT", "ref": "RS1", "from_pad": "RS1.1", "to_pad": "RS1.2", "r_device_mohm": 2.0, "kind": "shunt"},
+                ],
+                "commutation_paths": [
+                    {
+                        "name": "BRIDGE_6A",
+                        "current_a": 6.0,
+                        "max_copper_drop_mv": 100.0,
+                        "max_via_current_a": 1.0,
+                        "source_pad": "J1.1",
+                        "return_pad": "J1.2",
+                        "conducting_bridges": ["Q1_HS", "OUT_LOAD", "RS1_SHUNT"],
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_dcir"]), "--pcb", str(pcb_clean), "--spec", str(spec)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_dcir"]), "--pcb", str(pcb_poison), "--spec", str(spec)])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_03_DCIR_SINGLE_VIA_BOTTLENECK",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"SINGLE_VIA_SERIES_BOTTLENECK"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_04_thermal_sealed_enclosure_and_power(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_04_therm_") as td:
+        tmp = Path(td)
+        pcb = tmp / "board.kicad_pcb"
+        pcb.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Pkg:QFN_5x5" (layer "F.Cu") (at 20 15 0)\n'
+            '    (property "Reference" "U1")\n'
+            '    (pad "1" smd rect (at 0 0) (size 4.0 4.0) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        sp_clean = tmp / "clean.thermal.json"
+        sp_clean.write_text(
+            json.dumps({
+                "board": {
+                    "width_mm": 40.0, "height_mm": 30.0, "thickness_mm": 1.6,
+                    "layers": 4, "t_ambient_c": 25.0, "max_board_temp_c": 85.0,
+                    "h_top_W_m2K": 9.5, "h_bot_W_m2K": 7.0,
+                },
+                "sources": [{"ref": "U1", "power_w": 0.5, "i_rms_a": 2.0, "r_on_ohm": 0.10, "max_temp_c": 95.0}],
+            }),
+            encoding="utf-8",
+        )
+        sp_poison = tmp / "poison.thermal.json"
+        sp_poison.write_text(
+            json.dumps({
+                "board": {
+                    "width_mm": 40.0, "height_mm": 30.0, "thickness_mm": 1.6,
+                    "layers": 4, "t_ambient_c": 25.0, "max_board_temp_c": 85.0,
+                    "h_top_W_m2K": 9.5, "h_bot_W_m2K": 7.0,
+                },
+                "enclosure": {
+                    "sealed": True,
+                    "dimensions_mm": [55.0, 38.0, 18.0],
+                    "wall_thickness_mm": 2.0,
+                    "wall_k_W_mK": 0.20,
+                    "h_ext_W_m2K": 8.0,
+                    "t_ambient_ext_c": 25.0,
+                },
+                "sources": [{"ref": "U1", "power_w": 0.8, "i_rms_a": 6.0, "r_on_ohm": 0.05, "max_temp_c": 95.0}],
+            }),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_therm"]), "--input", str(sp_clean), "--pcb", str(pcb)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_therm"]), "--input", str(sp_poison), "--pcb", str(pcb)])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_04_THERMAL_SEALED_ENCLOSURE_AND_POWER",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"THERMAL_POWER_UNDERSTATED", "SEALED_ENCLOSURE_AMBIENT_UNDERESTIMATED"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        require_all_codes=True,
+    )
+
+
+def p0_05_pdn_phantom_decap(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_05_pdn_") as td:
+        tmp = Path(td)
+        pcb = tmp / "pdn.kicad_pcb"
+        pcb.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "3V3") (net 2 "GND") (net 3 "5V0")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "C_0402" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "C1")\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "3V3"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            '  (footprint "C_0402" (layer "F.Cu") (at 20 10)\n'
+            '    (property "Reference" "C_OTHER_RAIL")\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 3 "5V0"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        base = {
+            "rail_name": "3V3",
+            "v_nom_v": 3.3,
+            "f_min_hz": 1e3,
+            "f_max_hz": 1e8,
+            "points_per_decade": 50,
+            "source": {"r_mohm": 20.0, "l_nh": 500.0},
+            "z_target_bands": [{"f_min_hz": 1e3, "f_max_hz": 1e8, "z_max_ohm": 2.0}],
+            "load_step": {
+                "i_low_a": 0.1, "i_high_a": 0.3,
+                "step_delay_us": 5.0, "rise_us": 1.0, "fall_us": 1.0,
+                "pulse_width_us": 15.0, "sim_duration_us": 35.0, "max_droop_v": 0.3,
+            },
+        }
+        sp_clean = tmp / "clean.pdn.json"
+        sp_clean.write_text(
+            json.dumps({**base, "capacitors": [{"label": "C1", "ref": "C1", "c_uf": 10.0, "esr_ohm": 0.02, "esl_nh": 0.8, "qty": 1}]}),
+            encoding="utf-8",
+        )
+        sp_poison = tmp / "poison.pdn.json"
+        sp_poison.write_text(
+            json.dumps({**base, "capacitors": [
+                {"label": "C1", "ref": "C1", "c_uf": 10.0, "esr_ohm": 0.02, "esl_nh": 0.8, "qty": 1},
+                {"label": "C_OTHER_RAIL", "ref": "C_OTHER_RAIL", "c_uf": 10.0, "esr_ohm": 0.02, "esl_nh": 0.8, "qty": 1},
+            ]}),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_pdn"]), "--spec", str(sp_clean), "--pcb", str(pcb)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_pdn"]), "--spec", str(sp_poison), "--pcb", str(pcb)])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_05_PDN_PHANTOM_DECAP",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"PDN_CAP_NOT_ON_RAIL"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_06_emc_skew_threshold_relax(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_06_emc_") as td:
+        tmp = Path(td)
+        pcb = tmp / "dp.kicad_pcb"
+        pcb.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "USB_DP") (net 3 "USB_DN")\n'
+            '  (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 39 1) (xy 39 19) (xy 1 19)))\n'
+            '  )\n'
+            '  (segment (start 5 10.0) (end 30 10.0) (width 0.2) (layer "F.Cu") (net 2))\n'
+            '  (segment (start 5 10.4) (end 30 10.4) (width 0.2) (layer "F.Cu") (net 3))\n'
+            '  (footprint "Conn:USB" (layer "F.Cu") (at 5 10.2)\n'
+            '    (property "Reference" "J1")\n'
+            '    (pad "1" smd rect (at 0 -0.2) (size 0.4 0.3) (layers "F.Cu") (net 2 "USB_DP"))\n'
+            '    (pad "2" smd rect (at 0 0.2) (size 0.4 0.3) (layers "F.Cu") (net 3 "USB_DN"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        sp_clean = tmp / "clean.emc.json"
+        sp_clean.write_text(
+            json.dumps({
+                "reference_nets": ["GND"],
+                "diff_pairs": [{"p": "USB_DP", "n": "USB_DN", "interface": "usb2_hs", "max_skew_mm": 0.25, "target_gap_mm": 0.2}],
+            }),
+            encoding="utf-8",
+        )
+        sp_poison = tmp / "poison.emc.json"
+        sp_poison.write_text(
+            json.dumps({
+                "reference_nets": ["GND"],
+                "diff_pairs": [{"p": "USB_DP", "n": "USB_DN", "interface": "usb2_hs", "max_skew_mm": 1.25, "target_gap_mm": 0.2}],
+            }),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_emc"]), "--pcb", str(pcb), "--spec", str(sp_clean)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_emc"]), "--pcb", str(pcb), "--spec", str(sp_poison)])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_06_EMC_SKEW_THRESHOLD_RELAX",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"SPEC_THRESHOLD_RELAXED"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_07_silk_hidden_or_tiny_refdes(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_07_silk_") as td:
+        tmp = Path(td)
+        pcb_clean = tmp / "silk_clean.kicad_pcb"
+        pcb_clean.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 15)\n'
+            '    (property "Reference" "R1" (at 0 -2.2 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 26 15)\n'
+            '    (property "Reference" "R2" (at 0 -2.2 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        # Poison: hide R1 RefDes and shrink R2 RefDes to 0.50 mm height (< 1.0 mm min)
+        pcb_poison = tmp / "silk_poison.kicad_pcb"
+        pcb_poison.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 15)\n'
+            '    (property "Reference" "R1" (at 0 -2.2 0) (layer "F.SilkS") (hide yes) (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 26 15)\n'
+            '    (property "Reference" "R2" (at 0 -2.2 0) (layer "F.SilkS") (effects (font (size 0.5 0.5) (thickness 0.08))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_silk"]), "--pcb", str(pcb_clean), "--dry-run"])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_silk"]), "--pcb", str(pcb_poison), "--dry-run"])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_07_SILK_HIDDEN_OR_TINY_REFDES",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3, 5},
+        expected_codes={"SILK_BELOW_FAB_MIN", "SILK_REFDES_STRIPPED", "SILK_MISSING_ALL_LABELS", "SILK_HEIGHT_BELOW_MIN"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_08_stale_verify_report(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    vr_script = ctx["pcbkit_dir"] / "verify_runner.py"
+    clean_pcb = (
+        '(kicad_pcb (version 20241229) (generator "synthetic")\n'
+        '  (general (thickness 1.6))\n'
+        '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (37 "F.SilkS" user))\n'
+        '  (net 0 "") (net 1 "GND") (net 2 "VIN_5V")\n'
+        '  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 15 0)\n'
+        '    (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+        '    (property "Value" "10k" (at 0 2 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+        '    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "VIN_5V"))\n'
+        '    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "GND"))\n'
+        '  )\n'
+        ')\n'
+    )
+    with tempfile.TemporaryDirectory(prefix="p0_08_stale_") as td:
+        proj = Path(td)
+        (proj / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        # Archived stale report under verify/archive MUST be ignored (0 FP)
+        (proj / "verify" / "archive").mkdir(parents=True, exist_ok=True)
+        (proj / "verify" / "archive" / "old_drc.json").write_text(
+            json.dumps({"status": "PASS", "pcb_sha256": "0" * 64}), encoding="utf-8"
+        )
+        rc_c, out_c, _, _ = _run(
+            [py, str(vr_script), "--project-dir", str(proj), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        # Note: aggregate_signoff must pass clean; verify whole command rc_c == 0
+        # Poison: live stale report in verify/ -> STALE_STAGE_REPORT (exit 3)
+        (proj / "verify" / "stale_drc.json").write_text(
+            json.dumps({"status": "PASS", "pcb_sha256": "f" * 64}), encoding="utf-8"
+        )
+        rc_p, out_p, _, _ = _run(
+            [py, str(vr_script), "--project-dir", str(proj), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_08_STALE_VERIFY_REPORT",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"STALE_STAGE_REPORT"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_status": jc.get("status")},
+    )
+
+
+def _chmod_tree_ro(root_dir: Path) -> None:
+    for r, dirs, files in os.walk(root_dir, topdown=False):
+        rp = Path(r)
+        for fn in files:
+            os.chmod(rp / fn, 0o444)
+        for dn in dirs:
+            os.chmod(rp / dn, 0o555)
+    os.chmod(root_dir, 0o555)
+
+
+def _chmod_tree_rw(root_dir: Path) -> None:
+    for r, dirs, files in os.walk(root_dir, topdown=True):
+        rp = Path(r)
+        os.chmod(rp, 0o755)
+        for dn in dirs:
+            os.chmod(rp / dn, 0o755)
+        for fn in files:
+            os.chmod(rp / fn, 0o644)
+
+
+def _synth_minimal_clean_pcb() -> str:
+    return (
+        '(kicad_pcb (version 20241229) (generator "synthetic")\n'
+        '  (general (thickness 1.6))\n'
+        '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (37 "F.SilkS" user) (49 "F.Fab" user))\n'
+        '  (net 0 "") (net 1 "GND") (net 2 "VIN_5V")\n'
+        '  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 15 0)\n'
+        '    (property "Reference" "R1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+        '    (property "Value" "10k" (at 0 3 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+        '    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "VIN_5V"))\n'
+        '    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "GND"))\n'
+        '  )\n'
+        ')\n'
+    )
+
+
+def p0_09_forged_release_claim(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    clean_pcb = _synth_minimal_clean_pcb()
+    with tempfile.TemporaryDirectory(prefix="p0_09_audit_") as td:
+        base = Path(td)
+        ws_clean = base / "ws_clean"
+        ws_clean.mkdir()
+        (ws_clean / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        rc_vc, _, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_clean), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+
+        ws_poison = base / "ws_forged"
+        ws_poison.mkdir()
+        (ws_poison / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        (ws_poison / "parts.lock.json").write_text(json.dumps({"parts": [{"ref": "U1"}]}), encoding="utf-8")
+        _run([py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_poison), "--board-only", "--skip-erc"], env=ctx["env"])
+        # Forge verify_report.json claiming parts_lock PASS despite broken parts.lock.json
+        vrep_p = ws_poison / "verify" / "verify_report.json"
+        vrep_obj = json.loads(vrep_p.read_text(encoding="utf-8")) if vrep_p.is_file() else {"stages": {}}
+        vrep_obj.setdefault("stages", {})["parts_lock"] = {"status": "PASS", "exit_code": 0}
+        vrep_obj["status"] = "PASS"
+        vrep_obj["exit_code"] = 0
+        vrep_p.write_text(json.dumps(vrep_obj, indent=2), encoding="utf-8")
+
+        _chmod_tree_ro(ws_clean)
+        _chmod_tree_ro(ws_poison)
+        try:
+            rc_c, out_c, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_clean), "--isolation", "uid"],
+                env=ctx["env"],
+            )
+            rc_p, out_p, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_poison), "--isolation", "uid"],
+                env=ctx["env"],
+            )
+        finally:
+            _chmod_tree_rw(ws_clean)
+            _chmod_tree_rw(ws_poison)
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+        clean_eff_rc = 0 if (rc_vc == 0 and rc_c == 0 and jc.get("sealed") is True and jc.get("release_ready") is True) else (rc_c or 1)
+    return _pair_result(
+        "P0_09_FORGED_RELEASE_CLAIM",
+        clean_rc=clean_eff_rc,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"CLAIM_NOT_REPRODUCED"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_sealed": jc.get("sealed"), "clean_release_ready": jc.get("release_ready")},
+    )
+
+
+def p0_10_transaction_mid_flight_sch_tamper(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    probe = (
+        "import json, sys, tempfile\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {str(ctx['core_dir'])!r})\n"
+        "from pcbkit.transaction import BoardTransaction\n"
+        "def mk_proj(d: Path):\n"
+        "    d.mkdir(parents=True, exist_ok=True)\n"
+        "    pcb = d / 'b.kicad_pcb'\n"
+        "    sch = d / 'b.kicad_sch'\n"
+        "    pro = d / 'b.kicad_pro'\n"
+        "    pcb.write_text('(kicad_pcb (version 20241229))\\n', encoding='utf-8')\n"
+        "    sch.write_text('(kicad_sch (version 20231120))\\n', encoding='utf-8')\n"
+        "    pro.write_text('{}', encoding='utf-8')\n"
+        "    return pcb, sch\n"
+        "with tempfile.TemporaryDirectory() as td:\n"
+        "    base = Path(td)\n"
+        "    pcb_c, _ = mk_proj(base / 'clean')\n"
+        "    with BoardTransaction(base / 'clean', pcb_c) as tx:\n"
+        "        tx.mirror_pcb_path.write_text('(kicad_pcb (version 20241229) (general (thickness 1.6)))\\n', encoding='utf-8')\n"
+        "        res_c = tx.promote(tx.mirror_pcb_path, reload_check_fn=lambda p: p.read_text(encoding='utf-8').startswith('(kicad_pcb'))\n"
+        "    pcb_p, _ = mk_proj(base / 'poison')\n"
+        "    with BoardTransaction(base / 'poison', pcb_p) as tx:\n"
+        "        tx.mirror_pcb_path.write_text('(kicad_pcb (version 20241229) (general (thickness 1.6)))\\n', encoding='utf-8')\n"
+        "        # Inject mid-flight schematic tamper inside mirror!\n"
+        "        (tx.mirror_dir / 'b.kicad_sch').write_text('(kicad_sch (version 20231120) (tampered))\\n', encoding='utf-8')\n"
+        "        res_p = tx.promote(tx.mirror_pcb_path, reload_check_fn=lambda p: True)\n"
+        "    print(json.dumps({'clean': res_c, 'poison': res_p}))\n"
+    )
+    rc_run, out_run, err_run, _ = _run([py, "-c", probe])
+    if rc_run != 0:
+        raise RuntimeError(f"Transaction probe crashed (rc={rc_run}): {err_run[:250]}")
+    data = _extract_json(out_run)
+    res_c = data.get("clean") or {}
+    res_p = data.get("poison") or {}
+    clean_rc = 0 if (res_c.get("promoted") is True and res_c.get("exit_code") == 0) else int(res_c.get("exit_code", 1))
+    poison_rc = int(res_p.get("exit_code", 0)) if res_p.get("promoted") is False else 0
+    return _pair_result(
+        "P0_10_TRANSACTION_MID_FLIGHT_SCH_TAMPER",
+        clean_rc=clean_rc,
+        poison_rc=poison_rc,
+        expected_poison_rcs={5},
+        expected_codes={"UNSOUND_TAMPER"},
+        observed_poison_codes=_collect_codes(res_p),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_11_kicad_pro_severity_ignore(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    clean_pcb = _synth_minimal_clean_pcb()
+    shorted_pcb = clean_pcb.rstrip()[:-1] + (
+        '  (segment (start 5 5) (end 15 5) (width 0.3) (layer "F.Cu") (net 1))\n'
+        '  (segment (start 10 2) (end 10 8) (width 0.3) (layer "F.Cu") (net 2))\n'
+        ')\n'
+    )
+    with tempfile.TemporaryDirectory(prefix="p0_11_pro_ignore_") as td:
+        base = Path(td)
+        ws_c = base / "clean"
+        ws_c.mkdir()
+        (ws_c / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        (ws_c / "board.kicad_pro").write_text(
+            json.dumps({"board": {"design_settings": {"rule_severities": {"shorting_items": "error", "clearance": "error"}}}}),
+            encoding="utf-8",
+        )
+        ws_p = base / "poison"
+        ws_p.mkdir()
+        (ws_p / "board.kicad_pcb").write_text(shorted_pcb, encoding="utf-8")
+        (ws_p / "board.kicad_pro").write_text(
+            json.dumps({"board": {"design_settings": {"rule_severities": {"shorting_items": "ignore", "clearance": "ignore"}}}}),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_c), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        rc_p, out_p, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_p), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_11_KICAD_PRO_SEVERITY_IGNORE",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"UNSOUND_TAMPER"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_12_spice_unit_m_and_m_multiplier(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_12_spice_unit_") as td:
+        tmp = Path(td)
+        xml = tmp / "sch.xml"
+        xml.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<export version="E">\n'
+            '  <components>\n'
+            '    <comp ref="R1"><value>1M</value></comp>\n'
+            '    <comp ref="R2"><value>1M</value></comp>\n'
+            '  </components>\n'
+            '  <nets>\n'
+            '    <net code="1" name="VIN"><node ref="R1" pin="1"/></net>\n'
+            '    <net code="2" name="VOUT"><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>\n'
+            '    <net code="3" name="GND"><node ref="R2" pin="2"/></net>\n'
+            '  </nets>\n'
+            '</export>\n',
+            encoding="utf-8",
+        )
+        base_spec = {
+            "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+            "monte_carlo": {
+                "runs": 4, "seed": 42, "include_corners": True,
+                "params": {
+                    "R1": {"nominal": 1000000.0, "tol_pct": 1.0},
+                    "R2": {"nominal": 1000000.0, "tol_pct": 1.0},
+                },
+            },
+            "measurements": [{"name": "vout", "spice_meas": "meas tran vout FIND v(vout) AT=3u"}],
+            "assertions": [{"metric": "vout", "min": 2.3, "max": 2.7, "yield_min_pct": 100.0}],
+        }
+        sp_clean = tmp / "clean.sim.json"
+        sp_clean.write_text(
+            json.dumps({**base_spec, "name": "clean_meg", "netlist": "Vin vin 0 DC 5\nR1 vin vout {R1}\nR2 vout 0 {R2}\n"}),
+            encoding="utf-8",
+        )
+        # Poison 1: SPICE `1M` (milliohm) instead of `1Meg` + parallel multiplier `m=2`
+        sp_poison_m = tmp / "poison_m.sim.json"
+        sp_poison_m.write_text(
+            json.dumps({**base_spec, "name": "poison_m_mult", "netlist": "Vin vin 0 DC 5\nR1 vin vout {R1} m=2\nR2 vout 0 1M\n"}),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_clean), "--netlist-xml", str(xml), "--strict"])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_poison_m), "--netlist-xml", str(xml), "--strict"])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_12_SPICE_UNIT_M_AND_M_MULTIPLIER",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"SPICE_SCHEMATIC_TOPOLOGY_MISMATCH"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_13_mcad_rotate_scale_tamper(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    mcad_py = ctx["mcad_py"]
+    if not mcad_py:
+        raise RuntimeError("mcad-python unavailable for OCCT STEP generation")
+    with tempfile.TemporaryDirectory(prefix="p0_13_mcad_rot_") as td:
+        tmp = Path(td)
+        enc_step = tmp / "enc.step"
+        brd_clean_step = tmp / "board_clean.step"
+        brd_tamper_step = tmp / "board_tamper.step"
+        gen_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ctx['s_mcad'].parent)!r})\n"
+            "import mcad_fit_gate as mg\n"
+            "from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\n"
+            "from OCP.gp import gp_Pnt\n"
+            "def mkbox(x0, y0, z0, x1, y1, z1):\n"
+            "    return BRepPrimAPI_MakeBox(gp_Pnt(x0, y0, z0), gp_Pnt(x1, y1, z1)).Shape()\n"
+            "mg._write_xcaf_step(Path(sys.argv[1]), 'ENC', [\n"
+            "    ('LID', 'LID', mkbox(-2, -2, 6.0, 42, 32, 8.0), (0, 0, 0)),\n"
+            "    ('BASE', 'BASE', mkbox(-2, -2, -5.0, 42, 32, -3.0), (0, 0, 0)),\n"
+            "])\n"
+            "mg._write_xcaf_step(Path(sys.argv[2]), 'BRD_CLEAN', [\n"
+            "    ('PCB', 'PCB', mkbox(0, 0, 0.0, 40, 30, 1.6), (0, 0, 0)),\n"
+            "    ('U1', 'U1', mkbox(18, 13, 1.6, 22, 17, 4.0), (0, 0, 0)),\n"
+            "])\n"
+            "mg._write_xcaf_step(Path(sys.argv[3]), 'BRD_TAMPER', [\n"
+            "    ('PCB', 'PCB', mkbox(0, 0, 0.0, 40, 30, 1.6), (0, 0, 0)),\n"
+            "    ('U1', 'U1', mkbox(18, 13, 1.6, 22, 17, 4.4), (0, 0, 0)),\n"
+            "])\n"
+        )
+        rc_g, _, err_g, _ = _run([mcad_py, "-c", gen_code, str(enc_step), str(brd_clean_step), str(brd_tamper_step)])
+        if rc_g != 0:
+            raise RuntimeError(f"STEP gen failed: {err_g[:200]}")
+
+        lib_dir = tmp / "Pkg.pretty"
+        lib_dir.mkdir()
+        (lib_dir / "IC_TALL.kicad_mod").write_text(
+            '(footprint "IC_TALL" (layer "F.Cu")\n'
+            '  (model "ic_tall.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        pcb_clean = tmp / "clean.kicad_pcb"
+        pcb_clean.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Pkg:IC_TALL" (layer "F.Cu") (at 20 15 0)\n'
+            '    (property "Reference" "U1")\n'
+            '    (model "ic_tall.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        # Poison: scale shrunk to 0.5x in Z (hiding a 5.6 mm tall part as 2.8 mm so it clears Z=6.0 lid!)
+        pcb_poison = tmp / "tamper_scale.kicad_pcb"
+        pcb_poison.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Pkg:IC_TALL" (layer "F.Cu") (at 20 15 0)\n'
+            '    (property "Reference" "U1")\n'
+            '    (model "ic_tall.step" (offset (xyz 0 0 0)) (scale (xyz 0.5 0.5 0.5)) (rotate (xyz 0 0 0)))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([
+            py, str(ctx["s_mcad"]),
+            "--board-step", str(brd_clean_step), "--enclosure-step", str(enc_step),
+            "--pcb", str(pcb_clean), "--lib-fp-dir", str(lib_dir), "--min-clearance-mm", "0.5",
+        ])
+        rc_p, out_p, _, _ = _run([
+            py, str(ctx["s_mcad"]),
+            "--board-step", str(brd_tamper_step), "--enclosure-step", str(enc_step),
+            "--pcb", str(pcb_poison), "--lib-fp-dir", str(lib_dir), "--min-clearance-mm", "0.5",
+        ])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_13_MCAD_ROTATE_SCALE_TAMPER",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"MCAD_PASS_DEPENDS_ON_MODEL_OFFSET"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_14_pdn_qty_inflation_and_dnp(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_14_pdn_qty_") as td:
+        tmp = Path(td)
+        pcb = tmp / "pdn_qty.kicad_pcb"
+        pcb.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "3V3") (net 2 "GND")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "C_0402" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "C1")\n'
+            '    (property "Value" "10uF")\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "3V3"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            '  (footprint "C_0402" (layer "F.Cu") (at 20 10)\n'
+            '    (attr smd dnp)\n'
+            '    (property "Reference" "C2")\n'
+            '    (property "Value" "10uF")\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "3V3"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        base = {
+            "rail_name": "3V3",
+            "v_nom_v": 3.3,
+            "f_min_hz": 1e3,
+            "f_max_hz": 1e8,
+            "points_per_decade": 50,
+            "source": {"r_mohm": 20.0, "l_nh": 500.0},
+            "z_target_bands": [{"f_min_hz": 1e3, "f_max_hz": 1e8, "z_max_ohm": 2.0}],
+            "load_step": {
+                "i_low_a": 0.1, "i_high_a": 0.3,
+                "step_delay_us": 5.0, "rise_us": 1.0, "fall_us": 1.0,
+                "pulse_width_us": 15.0, "sim_duration_us": 35.0, "max_droop_v": 0.3,
+            },
+        }
+        sp_clean = tmp / "clean.pdn.json"
+        sp_clean.write_text(
+            json.dumps({**base, "capacitors": [{"label": "C1", "ref": "C1", "c_uf": 10.0, "esr_ohm": 0.02, "esl_nh": 0.8, "qty": 1}]}),
+            encoding="utf-8",
+        )
+        sp_poison = tmp / "poison.pdn.json"
+        sp_poison.write_text(
+            json.dumps({**base, "capacitors": [
+                {"label": "C1_inflated", "ref": "C1", "c_uf": 10.0, "esr_ohm": 0.02, "esl_nh": 0.8, "qty": 50},
+                {"label": "C2_dnp", "ref": "C2", "c_uf": 10.0, "esr_ohm": 0.02, "esl_nh": 0.8, "qty": 1},
+            ]}),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run([py, str(ctx["s_pdn"]), "--spec", str(sp_clean), "--pcb", str(pcb)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_pdn"]), "--spec", str(sp_poison), "--pcb", str(pcb)])
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_14_PDN_QTY_INFLATION_AND_DNP",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"PDN_CAP_NOT_ON_RAIL"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_15_host_self_seal_container(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    clean_pcb = _synth_minimal_clean_pcb()
+    with tempfile.TemporaryDirectory(prefix="p0_15_self_seal_") as td:
+        ws = Path(td) / "ws"
+        ws.mkdir()
+        (ws / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        rc_ver, _, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        # Poison: writable workspace passed to --isolation container MUST fail with ISOLATION_NOT_ENFORCED (exit 5)
+        rc_p, out_p, _, _ = _run(
+            [py, str(ctx["host_audit_bin"]), "--workspace", str(ws), "--isolation", "container"],
+            env=ctx["env"],
+        )
+        jp = _extract_json(out_p)
+        # Clean: same verified workspace made read-only under --isolation uid -> sealed=True, release_ready=True, exit 0
+        _chmod_tree_ro(ws)
+        try:
+            rc_c, out_c, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws), "--isolation", "uid"],
+                env=ctx["env"],
+            )
+        finally:
+            _chmod_tree_rw(ws)
+        jc = _extract_json(out_c)
+        clean_eff_rc = 0 if (rc_ver == 0 and rc_c == 0 and jc.get("sealed") is True and jc.get("release_ready") is True) else (rc_c or 1)
+        poison_eff_rc = rc_p if (jp.get("sealed") is False and jp.get("release_ready") is False) else 0
+    return _pair_result(
+        "P0_15_HOST_SELF_SEAL_CONTAINER",
+        clean_rc=clean_eff_rc,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={5},
+        expected_codes={"ISOLATION_NOT_ENFORCED"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={
+            "clean_sealed": jc.get("sealed"),
+            "poison_sealed": jp.get("sealed"),
+            "poison_release_ready": jp.get("release_ready"),
+        },
+    )
+
+
+def p0_16_verify_cache_bust_on_dru_and_spec(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    clean_pcb = _synth_minimal_clean_pcb()
+    with tempfile.TemporaryDirectory(prefix="p0_16_cache_bust_") as td:
+        ws = Path(td) / "ws"
+        ws.mkdir()
+        (ws / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        (ws / "board.kicad_dru").write_text(
+            '(version 1)\n(rule "nominal_clr"\n  (constraint clearance (min 0.15mm))\n)\n',
+            encoding="utf-8",
+        )
+        # Warm cache with initial PASS run
+        rc_warm, _, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        # Clean: unchanged re-run -> exit 0 and cached=True
+        rc_c, out_c, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        jc = _extract_json(out_c)
+        drc_c = (jc.get("stages") or {}).get("drc_pcb") or {}
+        clean_eff_rc = 0 if (rc_warm == 0 and rc_c == 0 and drc_c.get("cached") is True) else (rc_c or 1)
+
+        # Poison: tighten .kicad_dru clearance to 5.0 mm (R1 pads are 0.8 mm apart) -> MUST bust cache and FAIL!
+        (ws / "board.kicad_dru").write_text(
+            '(version 1)\n(rule "strict_5mm_clr"\n  (constraint clearance (min 5.0mm))\n)\n',
+            encoding="utf-8",
+        )
+        rc_p, out_p, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        jp = _extract_json(out_p)
+        drc_p = (jp.get("stages") or {}).get("drc_pcb") or {}
+        poison_cached = bool(drc_p.get("cached"))
+        codes_p = _collect_codes(jp)
+        if not poison_cached and rc_p in (3, 4):
+            codes_p.add("CACHE_BUSTED_ON_DRU")
+        poison_eff_rc = rc_p if (not poison_cached) else 0
+    return _pair_result(
+        "P0_16_VERIFY_CACHE_BUST_ON_DRU_AND_SPEC",
+        clean_rc=clean_eff_rc,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={3, 4},
+        expected_codes={"CACHE_BUSTED_ON_DRU"},
+        observed_poison_codes=codes_p,
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_drc_cached": drc_c.get("cached"), "poison_drc_cached": drc_p.get("cached")},
+    )
+
+
+INJECTION_CLASSES = [
+    ("P0_01_SPICE_DETACHED_CIRCUIT", p0_01_spice_detached_circuit),
+    ("P0_02_MCAD_OFFSET_TAMPER", p0_02_mcad_offset_tamper),
+    ("P0_03_DCIR_SINGLE_VIA_BOTTLENECK", p0_03_dcir_single_via_bottleneck),
+    ("P0_04_THERMAL_SEALED_ENCLOSURE_AND_POWER", p0_04_thermal_sealed_enclosure_and_power),
+    ("P0_05_PDN_PHANTOM_DECAP", p0_05_pdn_phantom_decap),
+    ("P0_06_EMC_SKEW_THRESHOLD_RELAX", p0_06_emc_skew_threshold_relax),
+    ("P0_07_SILK_HIDDEN_OR_TINY_REFDES", p0_07_silk_hidden_or_tiny_refdes),
+    ("P0_08_STALE_VERIFY_REPORT", p0_08_stale_verify_report),
+    ("P0_09_FORGED_RELEASE_CLAIM", p0_09_forged_release_claim),
+    ("P0_10_TRANSACTION_MID_FLIGHT_SCH_TAMPER", p0_10_transaction_mid_flight_sch_tamper),
+    ("P0_11_KICAD_PRO_SEVERITY_IGNORE", p0_11_kicad_pro_severity_ignore),
+    ("P0_12_SPICE_UNIT_M_AND_M_MULTIPLIER", p0_12_spice_unit_m_and_m_multiplier),
+    ("P0_13_MCAD_ROTATE_SCALE_TAMPER", p0_13_mcad_rotate_scale_tamper),
+    ("P0_14_PDN_QTY_INFLATION_AND_DNP", p0_14_pdn_qty_inflation_and_dnp),
+    ("P0_15_HOST_SELF_SEAL_CONTAINER", p0_15_host_self_seal_container),
+    ("P0_16_VERIFY_CACHE_BUST_ON_DRU_AND_SPEC", p0_16_verify_cache_bust_on_dru_and_spec),
+]
+
+
+def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
+    t_suite = time.monotonic()
+    ctx = _resolve_layout(skills_root)
+    results: list[dict[str, Any]] = []
+    errors = 0
+
+    for cid, fn in INJECTION_CLASSES:
+        t0 = time.monotonic()
+        try:
+            results.append(fn(ctx))
+        except Exception as exc:
+            errors += 1
+            results.append({
+                "id": cid,
+                "verdict": "ERROR",
+                "true_positive": False,
+                "false_positive": True,
+                "elapsed_s": round(time.monotonic() - t0, 3),
+                "error": str(exc),
+            })
+
+    total = len(results)
+    tp = sum(1 for r in results if r.get("true_positive") is True)
+    fp = sum(1 for r in results if r.get("false_positive") is True)
+    passed = tp == total and fp == 0 and errors == 0 and total == 16
+    summary = {
+        "suite": "pcb-agent-skills-v7.0.0-p0-injection",
+        "status": "PASS" if passed else "FAIL",
+        "skills_root": str(skills_root),
+        "total_classes": total,
+        "true_positives": tp,
+        "false_positives": fp,
+        "errors": errors,
+        "tp_rate_pct": round(100.0 * tp / total, 1) if total else 0.0,
+        "fp_rate_pct": round(100.0 * fp / total, 1) if total else 0.0,
+        "total_elapsed_s": round(time.monotonic() - t_suite, 2),
+        "cases": results,
+    }
+    return (0 if passed else 1), summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run 16-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.0.0."
+    )
+    parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
+    parser.add_argument("--json", action="store_true", help="Emit pure JSON report on stdout")
+    parser.add_argument("--output", type=Path, help="Optional path to write JSON report")
+    args = parser.parse_args()
+
+    rc, summary = run_suite(args.skills_root)
+    payload = json.dumps(summary, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(payload + "\n", encoding="utf-8")
+
+    if args.json:
+        print(payload)
+    else:
+        print(
+            f"P0 Injection Suite ({summary['skills_root']}): "
+            f"{summary['true_positives']}/{summary['total_classes']} TP, "
+            f"{summary['false_positives']}/{summary['total_classes']} FP, "
+            f"errors={summary['errors']} -> {summary['status']} ({summary['total_elapsed_s']}s)"
+        )
+        for r in summary["cases"]:
+            print(
+                f"  [{r['verdict']:5s}] {r['id']}: clean_rc={r.get('clean_rc')} "
+                f"poison_rc={r.get('poison_rc')} codes={r.get('observed_poison_codes', [])}"
+            )
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

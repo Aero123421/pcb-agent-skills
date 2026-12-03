@@ -47,6 +47,7 @@ import fnmatch
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -132,6 +133,7 @@ ALLOWED_SPEC_TOP_KEYS: set[str] = {
     "description",
     "notes",
     "schema_version",
+    "waivers",
 }
 
 ALLOWED_ESD_NET_KEYS: set[str] = {
@@ -151,12 +153,202 @@ ALLOWED_DIFF_PAIR_KEYS: set[str] = {
     "p",
     "n",
     "name",
+    "interface",
+    "preset",
     "max_skew_mm",
     "target_gap_mm",
     "min_coupling",
     "edge_rate_ns",
+    "waiver",
+    "waiver_reason",
     "notes",
 }
+
+_FALLBACK_DIFF_PAIR_SKEW_MM: dict[str, float] = {
+    "pcie_gen1": 0.15,
+    "usb2_hs": 0.25,
+    "default_hs": 0.50,
+    "ethernet_100": 0.50,
+    "spi_hs": 1.00,
+    "usb2_fs": 1.50,
+    "can_fd": 1.50,
+    "rs485": 1.50,
+}
+
+_INTERFACE_SKEW_ALIAS: dict[str, str] = {
+    "usb2": "usb2_hs",
+    "usb2_hs": "usb2_hs",
+    "usb_hs": "usb2_hs",
+    "usb_2_0": "usb2_hs",
+    "usb2_0_hs": "usb2_hs",
+    "usb": "usb2_hs",
+    "usb3": "default_hs",
+    "usb3_ss": "default_hs",
+    "usb_ss": "default_hs",
+    "pcie": "pcie_gen1",
+    "pcie_gen1": "pcie_gen1",
+    "pcie_gen2": "pcie_gen1",
+    "pcie_gen3": "pcie_gen1",
+    "rgmii": "ethernet_100",
+    "gmii": "ethernet_100",
+    "rmii": "ethernet_100",
+    "ethernet": "ethernet_100",
+    "ethernet_100": "ethernet_100",
+    "lvds": "default_hs",
+    "hdmi": "default_hs",
+    "mipi": "default_hs",
+    "csi": "default_hs",
+    "dsi": "default_hs",
+    "default_hs": "default_hs",
+    "hs": "default_hs",
+    "usb2_fs": "usb2_fs",
+    "usb_fs": "usb2_fs",
+    "can": "can_fd",
+    "can_fd": "can_fd",
+    "canfd": "can_fd",
+    "rs485": "rs485",
+    "rs_485": "rs485",
+    "spi": "spi_hs",
+    "spi_hs": "spi_hs",
+    "qspi": "spi_hs",
+}
+
+
+def _load_v7_defaults_with_sha() -> tuple[dict[str, Any], str]:
+    """Pinned 3-tier lookup for core/pcbkit/defaults.v7.json (co-located repo core FIRST, never overridden by env)."""
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    candidates = [
+        Path(__file__).resolve().parents[3] / "core",
+        xdg_home / "pcb-agent-skills" / "core",
+        Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None,
+    ]
+    for core_dir in candidates:
+        if core_dir is None:
+            continue
+        p = core_dir / "pcbkit" / "defaults.v7.json"
+        if p.is_file():
+            try:
+                raw_bytes = p.read_bytes()
+                return json.loads(raw_bytes.decode("utf-8")), hashlib.sha256(raw_bytes).hexdigest()
+            except Exception:
+                pass
+    fb = {
+        "diff_pair_skew_mm": dict(_FALLBACK_DIFF_PAIR_SKEW_MM),
+        "interfaces": {
+            "max_skew_mm_by_preset": dict(_FALLBACK_DIFF_PAIR_SKEW_MM),
+            "min_coupled_fraction": 0.80,
+        },
+    }
+    return fb, hashlib.sha256(json.dumps(fb, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _load_v7_defaults() -> dict[str, Any]:
+    """Backward-compatible lookup returning defaults.v7.json dict."""
+    d, _ = _load_v7_defaults_with_sha()
+    return d
+
+
+def _get_default_min_diff_coupling(defaults: dict[str, Any]) -> float:
+    iface = defaults.get("interfaces")
+    if isinstance(iface, dict) and _is_finite_number(iface.get("min_coupled_fraction")):
+        return float(iface["min_coupled_fraction"])
+    dpc = defaults.get("diff_pair_coupling")
+    if isinstance(dpc, dict) and _is_finite_number(dpc.get("min_coupled_fraction")):
+        return float(dpc["min_coupled_fraction"])
+    return 0.80
+
+
+def _infer_preset_from_diff_net_names(p_net: str, n_net: str) -> str | None:
+    """Infer mandatory minimum interface preset from unmistakable high-speed diff-pair net names."""
+    blob = f"{p_net} {n_net}".upper()
+    if re.search(r"\bPCIE|\bPCI_E|PCIE_", blob):
+        return "pcie_gen1"
+    if re.search(r"USB.*HS|HS_USB|USB2_HS", blob):
+        return "usb2_hs"
+    if re.search(r"USB.*(?:DP|DM|D\+|D-|_P|_N)", blob):
+        return "usb2_fs"  # Allow usb2_fs (1.5mm) on generic USB, but reject unrelated rs485/loose overrides if stricter
+    if re.search(r"RGMII|GMII|RMII|ETH_?TX|ETH_?RX|MDI[0-3]?_[PN]", blob):
+        return "ethernet_100"
+    if re.search(r"HDMI|MIPI|CSI|DSI|LVDS", blob):
+        return "default_hs"
+    return None
+
+
+def _resolve_diff_pair_skew_preset(dp: dict[str, Any], defaults: dict[str, Any]) -> tuple[str, float]:
+    """Return (preset_key, default_max_skew_mm) reading interfaces.max_skew_mm_by_preset FIRST."""
+    skew_table = dict(_FALLBACK_DIFF_PAIR_SKEW_MM)
+    # Fallback table first
+    raw_legacy = defaults.get("diff_pair_skew_mm")
+    if isinstance(raw_legacy, dict):
+        for k, v in raw_legacy.items():
+            if _is_finite_number(v) and float(v) > 0.0:
+                skew_table[str(k).strip().lower()] = float(v)
+    # Authoritative unified interfaces.max_skew_mm_by_preset table overrides legacy table!
+    raw_iface_cfg = defaults.get("interfaces")
+    if isinstance(raw_iface_cfg, dict):
+        raw_unified = raw_iface_cfg.get("max_skew_mm_by_preset")
+        if isinstance(raw_unified, dict):
+            for k, v in raw_unified.items():
+                if _is_finite_number(v) and float(v) > 0.0:
+                    skew_table[str(k).strip().lower()] = float(v)
+
+    raw_iface = dp.get("interface") or dp.get("preset")
+    if raw_iface is not None and str(raw_iface).strip():
+        norm = re.sub(r"[^a-z0-9]+", "_", str(raw_iface).strip().lower()).strip("_")
+        if norm in skew_table:
+            return norm, skew_table[norm]
+        mapped = _INTERFACE_SKEW_ALIAS.get(norm)
+        if mapped and mapped in skew_table:
+            return mapped, skew_table[mapped]
+        return norm, skew_table.get("default_hs", 0.50)
+
+    inferred = _infer_preset_from_diff_net_names(str(dp.get("p", "")), str(dp.get("n", "")))
+    if inferred and inferred in skew_table:
+        return inferred, skew_table[inferred]
+    return "default_hs", skew_table.get("default_hs", 0.50)
+
+
+def _has_skew_waiver(dp: dict[str, Any], cfg: dict[str, Any], scope: str, *, allow_waiver: bool = False) -> str | None:
+    """Validate a skew waiver: reject 1-char free-text waivers unless --allow-waiver is passed
+    OR the waiver is a structured object with both approved_by and reason (len >= 12).
+    """
+    def _validate_waiver_obj(val: Any) -> str | None:
+        if isinstance(val, dict):
+            rsn = str(val.get("reason") or val.get("justification") or "").strip()
+            approver = str(val.get("approved_by") or "").strip()
+            if approver and len(rsn) >= 12:
+                return f"{rsn} (approved_by={approver})"
+            if allow_waiver and rsn:
+                return rsn
+            return None
+        if isinstance(val, str):
+            s = val.strip()
+            if allow_waiver and s:
+                return s
+            return None
+        return None
+
+    for wk in ("waiver", "waiver_reason"):
+        res = _validate_waiver_obj(dp.get(wk))
+        if res:
+            return res
+    waivers = cfg.get("waivers")
+    if isinstance(waivers, dict):
+        for wkey in (scope, "max_skew_mm"):
+            res = _validate_waiver_obj(waivers.get(wkey))
+            if res:
+                return res
+    elif isinstance(waivers, list):
+        for item in waivers:
+            if isinstance(item, dict):
+                k = str(item.get("key") or item.get("rule") or "")
+                sc = str(item.get("scope") or "")
+                if k in ("max_skew_mm", "DIFF_PAIR_SKEW", "") and (not sc or sc == scope):
+                    res = _validate_waiver_obj(item)
+                    if res:
+                        return res
+    return None
 
 ALLOWED_SW_NET_KEYS: set[str] = {"net", "max_len_mm", "max_area_mm2", "notes"}
 ALLOWED_ESD_COMP_KEYS: set[str] = {"ref", "capacitance_pf", "max_esd_pf", "notes"}
@@ -413,8 +605,9 @@ def _discretize_arc(x1: float, y1: float, xm: float, ym: float, x2: float, y2: f
     return pts
 
 
-def parse_board(pcb_path: Path) -> BoardModel:
-    text = pcb_path.read_text(encoding="utf-8", errors="strict")
+def parse_board(pcb_path: Path, *, text: str | None = None) -> BoardModel:
+    if text is None:
+        text = pcb_path.read_text(encoding="utf-8", errors="strict")
     tree = parse_sexpr_strict(text)
     roots = [n for n in tree if isinstance(n, list) and n and _unquote(n[0]) == "kicad_pcb"]
     if len(roots) != 1:
@@ -1520,12 +1713,14 @@ def check_diff_pairs(
     *,
     min_diff_coupling: float,
     pro_rules: dict[str, Any] | None = None,
+    v7_defaults: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     violations: list[dict[str, Any]] = []
     warnings_out: list[dict[str, Any]] = []
     ref_layers = _detect_reference_layers(bm, spec)
     pairs = spec.get("diff_pairs", [])
     summaries: list[dict[str, Any]] = []
+    defaults = v7_defaults if v7_defaults is not None else _load_v7_defaults()
 
     for dp in pairs:
         if not isinstance(dp, dict):
@@ -1534,7 +1729,8 @@ def check_diff_pairs(
         n_net = str(dp.get("n", "")).strip()
         if not (p_net and n_net):
             continue
-        max_skew = float(dp.get("max_skew_mm", 0.50))
+        preset_key, preset_max_skew = _resolve_diff_pair_skew_preset(dp, defaults)
+        max_skew = float(dp["max_skew_mm"]) if dp.get("max_skew_mm") is not None else preset_max_skew
         target_gap = float(dp["target_gap_mm"]) if dp.get("target_gap_mm") is not None else None
         min_cpl = float(dp.get("min_coupling", min_diff_coupling))
 
@@ -1558,6 +1754,9 @@ def check_diff_pairs(
             {
                 "p": p_net,
                 "n": n_net,
+                "interface_preset": preset_key,
+                "preset_max_skew_mm": preset_max_skew,
+                "max_skew_mm": max_skew,
                 "layers_p": lyrs_p,
                 "layers_n": lyrs_n,
                 "length_p_mm": round(len_p, 3),
@@ -2228,10 +2427,15 @@ def _audit_spec_relaxations(
     s3: dict[str, Any],
     s4: dict[str, Any],
     s6: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    *,
+    v7_defaults: dict[str, Any] | None = None,
+    allow_waiver: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Audit spec thresholds relaxed beyond engineering defaults & detect threshold-fit-to-measurement."""
     relaxations: list[dict[str, Any]] = []
     warnings_out: list[dict[str, Any]] = []
+    tamper_findings: list[dict[str, Any]] = []
+    defaults = v7_defaults if v7_defaults is not None else _load_v7_defaults()
 
     def _record_upper(key: str, spec_val: float, default_val: float, scope: str, measured: float | None) -> None:
         if spec_val > default_val + 1e-9:
@@ -2321,10 +2525,11 @@ def _audit_spec_relaxations(
                     }
                 )
 
+    default_min_cpl = _get_default_min_diff_coupling(defaults)
     pair_by_pn = {(p["p"], p["n"]): p for p in (s3.get("pairs") or [])}
     min_cpl_global = min((p["coupling_ratio"] for p in (s3.get("pairs") or [])), default=None)
     if cfg.get("min_diff_coupling") is not None:
-        _record_lower("min_diff_coupling", float(cfg["min_diff_coupling"]), 0.60, "global", min_cpl_global)
+        _record_lower("min_diff_coupling", float(cfg["min_diff_coupling"]), default_min_cpl, "global", min_cpl_global)
     for dp in cfg.get("diff_pairs", []):
         if not isinstance(dp, dict):
             continue
@@ -2334,18 +2539,71 @@ def _audit_spec_relaxations(
             _record_lower(
                 "min_coupling",
                 float(dp["min_coupling"]),
-                0.60,
+                default_min_cpl,
                 f"diff_pair:{p_net}:{n_net}",
                 row["coupling_ratio"] if row else None,
             )
-        if dp.get("max_skew_mm") is not None:
-            _record_upper(
-                "max_skew_mm",
-                float(dp["max_skew_mm"]),
-                2.0,
-                f"diff_pair:{p_net}:{n_net}",
-                row["skew_mm"] if row else None,
-            )
+        preset_key, preset_skew = _resolve_diff_pair_skew_preset(dp, defaults)
+        inferred_key = _infer_preset_from_diff_net_names(p_net, n_net)
+        # Enforce effective preset limit whether max_skew_mm is omitted OR explicitly provided
+        effective_preset_key = preset_key
+        effective_preset_skew = preset_skew
+        if inferred_key is not None:
+            _, inferred_skew = _resolve_diff_pair_skew_preset({"interface": inferred_key}, defaults)
+            # Catch blatant interface downgrades on unmistakable nets (e.g. rs485 on PCIe or Ethernet or USB_HS)
+            if inferred_skew < effective_preset_skew - 1e-9:
+                effective_preset_key = inferred_key
+                effective_preset_skew = inferred_skew
+            elif inferred_key == "usb2_fs" and preset_key not in ("usb2_hs", "usb2_fs", "default_hs"):
+                # Non-USB low-speed preset like rs485/can_fd declared on USB_DP/USB_DN
+                effective_preset_key = "usb2_hs"
+                _, effective_preset_skew = _resolve_diff_pair_skew_preset({"interface": "usb2_hs"}, defaults)
+
+        spec_skew = float(dp["max_skew_mm"]) if dp.get("max_skew_mm") is not None else preset_skew
+        scope = f"diff_pair:{p_net}:{n_net}"
+        if spec_skew > effective_preset_skew + 1e-9:
+            waiver_txt = _has_skew_waiver(dp, cfg, scope, allow_waiver=allow_waiver)
+            if waiver_txt:
+                _record_upper(
+                    "max_skew_mm",
+                    spec_skew,
+                    effective_preset_skew,
+                    scope,
+                    row["skew_mm"] if row else None,
+                )
+                if relaxations:
+                    relaxations[-1]["interface_preset"] = effective_preset_key
+                    relaxations[-1]["waived"] = True
+                    relaxations[-1]["waiver"] = waiver_txt
+            else:
+                reason = (
+                    f"{scope} relaxes max_skew_mm={spec_skew} mm beyond defaults.v7.json "
+                    f"preset '{effective_preset_key}' ({effective_preset_skew} mm) without valid waiver"
+                )
+                relaxations.append(
+                    {
+                        "key": "max_skew_mm",
+                        "scope": scope,
+                        "interface_preset": effective_preset_key,
+                        "spec_value": spec_skew,
+                        "default_value": effective_preset_skew,
+                        "waived": False,
+                        "reason": reason,
+                    }
+                )
+                tamper_findings.append(
+                    {
+                        "code": "SPEC_THRESHOLD_RELAXED",
+                        "severity": "error",
+                        "key": "max_skew_mm",
+                        "scope": scope,
+                        "interface_preset": effective_preset_key,
+                        "spec_value": spec_skew,
+                        "default_value": effective_preset_skew,
+                        "measured_skew_mm": row["skew_mm"] if row else None,
+                        "detail": f"Unwaived threshold relaxation ({reason}).",
+                    }
+                )
 
     sw_by_net = {item["net"]: item["trace_length_mm"] for item in (s4.get("switching_nets") or [])}
     worst_sw_len = max(sw_by_net.values(), default=None)
@@ -2370,7 +2628,7 @@ def _audit_spec_relaxations(
         if cfg.get(sp_k) is not None:
             _record_lower(sp_k, float(cfg[sp_k]), 3.0, "global", min_fac)
 
-    return relaxations, warnings_out
+    return relaxations, warnings_out, tamper_findings
 
 
 # ---------------------------------------------------------------------------
@@ -2561,30 +2819,42 @@ def evaluate_board(
     parts_lock: dict[str, Any] | None = None,
     max_sw_len_mm: float = 15.0,
     max_stitch_mm: float = 2.0,
-    min_diff_coupling: float = 0.50,
+    min_diff_coupling: float | None = None,
     max_broadside_mm2: float = 0.05,
     allow_empty_spec: bool = False,
+    allow_waiver: bool = False,
     spec_sha256: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    v7_defaults, defaults_sha256 = _load_v7_defaults_with_sha()
+    if min_diff_coupling is None:
+        min_diff_coupling = _get_default_min_diff_coupling(v7_defaults)
+
     if not pcb_path.exists():
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "error": f"PCB file not found: {pcb_path}",
+            "pcb_sha256": None,
+            "defaults_sha256": defaults_sha256,
             "spec_sha256": spec_sha256,
         }
+    pcb_sha256: str | None = None
     try:
-        pcb_sha256 = hashlib.sha256(pcb_path.read_bytes()).hexdigest()
-        bm = parse_board(pcb_path)
+        pcb_raw = pcb_path.read_bytes()
+        pcb_sha256 = hashlib.sha256(pcb_raw).hexdigest()
+        pcb_text = pcb_raw.decode("utf-8", errors="strict")
+        bm = parse_board(pcb_path, text=pcb_text)
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "error": f"Failed to parse .kicad_pcb: {exc}",
+            "pcb_sha256": pcb_sha256,
+            "defaults_sha256": defaults_sha256,
             "spec_sha256": spec_sha256,
         }
 
-    input_hashes: dict[str, str | None] = {"pcb_sha256": pcb_sha256}
+    input_hashes: dict[str, str | None] = {"pcb_sha256": pcb_sha256, "defaults_sha256": defaults_sha256}
     computed_spec_sha: str | None = spec_sha256
     if spec is not None and computed_spec_sha is None:
         try:
@@ -2600,6 +2870,8 @@ def evaluate_board(
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "pcb": str(pcb_path),
+            "pcb_sha256": pcb_sha256,
+            "defaults_sha256": defaults_sha256,
             "spec_sha256": computed_spec_sha,
             "input_hashes": input_hashes,
             "error": "Empty PCB (0 footprints); refusing vacuous EMC/SI PASS.",
@@ -2609,6 +2881,8 @@ def evaluate_board(
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "pcb": str(pcb_path),
+            "pcb_sha256": pcb_sha256,
+            "defaults_sha256": defaults_sha256,
             "spec_sha256": computed_spec_sha,
             "input_hashes": input_hashes,
             "error": "Unrouted PCB (0 copper segments); refusing vacuous EMC/SI PASS.",
@@ -2630,6 +2904,8 @@ def evaluate_board(
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "pcb": str(pcb_path),
+            "pcb_sha256": pcb_sha256,
+            "defaults_sha256": defaults_sha256,
             "spec_sha256": computed_spec_sha,
             "input_hashes": input_hashes,
             "error": "; ".join(cli_errs),
@@ -2648,6 +2924,8 @@ def evaluate_board(
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_VALIDATION_INCOMPLETE,
                 "pcb": str(pcb_path),
+                "pcb_sha256": pcb_sha256,
+                "defaults_sha256": defaults_sha256,
                 "spec_sha256": None,
                 "input_hashes": input_hashes,
                 "error": msg,
@@ -2670,6 +2948,8 @@ def evaluate_board(
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_VALIDATION_INCOMPLETE,
                 "pcb": str(pcb_path),
+                "pcb_sha256": pcb_sha256,
+                "defaults_sha256": defaults_sha256,
                 "spec_sha256": computed_spec_sha,
                 "input_hashes": input_hashes,
                 "error": msg,
@@ -2688,6 +2968,8 @@ def evaluate_board(
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_VALIDATION_INCOMPLETE,
                 "pcb": str(pcb_path),
+                "pcb_sha256": pcb_sha256,
+                "defaults_sha256": defaults_sha256,
                 "spec_sha256": computed_spec_sha,
                 "input_hashes": input_hashes,
                 "error": "; ".join(schema_errs),
@@ -2711,19 +2993,32 @@ def evaluate_board(
 
     v1, w1, s1 = check_esd_pass_through(bm, cfg)
     v2, s2 = check_broadside_and_kelvin_sw(bm, cfg, max_broadside_mm2=bs_lim)
-    v3, w3, s3 = check_diff_pairs(bm, cfg, min_diff_coupling=dc_lim, pro_rules=pro_rules)
+    v3, w3, s3 = check_diff_pairs(bm, cfg, min_diff_coupling=dc_lim, pro_rules=pro_rules, v7_defaults=v7_defaults)
     v4, s4 = check_sw_and_stitch_vias(bm, cfg, max_sw_len_mm=sw_lim, max_stitch_mm=st_lim)
     v5, s5 = check_analog_and_esd_cap(bm, cfg, parts_lock)
     v6, s6 = check_same_layer_3w_spacing(bm, cfg)
     v7, s7 = check_return_path_detour(bm, cfg, max_stitch_mm=st_lim)
     w8, s8 = check_crystal_nets(bm, cfg)
-    spec_relaxations, w_relax = _audit_spec_relaxations(cfg, s2, s3, s4, s6)
+    spec_relaxations, w_relax, tamper_findings = _audit_spec_relaxations(
+        cfg, s2, s3, s4, s6, v7_defaults=v7_defaults, allow_waiver=allow_waiver
+    )
 
     all_v = v1 + v2 + v3 + v4 + v5 + v6 + v7
     all_w = w1 + w3 + w8 + w_relax
-    all_findings = [{**v, "severity": v.get("severity", "error")} for v in all_v] + all_w
-    rc = EXIT_DESIGN_VIOLATION if all_v else EXIT_PASS
-    status_str = "DESIGN_VIOLATION" if all_v else "PASS"
+    all_findings = (
+        [{**t, "severity": t.get("severity", "error")} for t in tamper_findings]
+        + [{**v, "severity": v.get("severity", "error")} for v in all_v]
+        + all_w
+    )
+    if tamper_findings:
+        rc = EXIT_UNSOUND_TAMPER
+        status_str = "UNSOUND_TAMPER"
+    elif all_v:
+        rc = EXIT_DESIGN_VIOLATION
+        status_str = "DESIGN_VIOLATION"
+    else:
+        rc = EXIT_PASS
+        status_str = "PASS"
     pro_summary = {
         "pro_present": pro_rules["pro_present"],
         "min_clearance_mm": pro_rules["min_clearance_mm"],
@@ -2734,11 +3029,14 @@ def evaluate_board(
         "status": status_str,
         "exit_code": rc,
         "pcb": str(pcb_path),
+        "pcb_sha256": pcb_sha256,
+        "defaults_sha256": defaults_sha256,
         "spec_sha256": computed_spec_sha,
         "input_hashes": input_hashes,
         "copper_layers": bm.copper_layers,
         "pro_rules": pro_summary,
         "spec_relaxations": spec_relaxations,
+        "tamper_findings": tamper_findings,
         "violation_count": len(all_v),
         "warning_count": len(all_w),
         "violations": all_v,
@@ -2887,7 +3185,7 @@ def _build_synthetic_pcb(
     # Note: split onto In2.Cu (still backed by In1.Cu GND) so diff_split_layer isolates split+coupling
     dp_n_layer = "In2.Cu" if diff_split_layer else "F.Cu"
     dp_n_y = 24.0 if diff_low_coupling else 20.5
-    dp_n_end_x = 34.0 if diff_skew else 30.0
+    dp_n_end_x = 31.5 if diff_skew else 30.0
     parts.append('  (segment (start 20 20) (end 30 20) (width 0.25) (layer "F.Cu") (net "DP_P"))\n')
     parts.append(f'  (segment (start 20 {dp_n_y}) (end {dp_n_end_x} {dp_n_y}) (width 0.25) (layer "{dp_n_layer}") (net "DP_N"))\n')
 
@@ -3377,7 +3675,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--parts-lock", type=Path, help="Optional path to parts.lock.json")
     p.add_argument("--max-sw-len-mm", type=float, default=15.0, help="Max switching-node routed length mm (default: 15.0)")
     p.add_argument("--max-stitch-mm", type=float, default=2.0, help="Max high-speed via to GND stitch via distance mm (default: 2.0)")
-    p.add_argument("--min-diff-coupling", type=float, default=0.50, help="Minimum diff-pair symmetric parallel coupling ratio (default: 0.50)")
+    p.add_argument("--min-diff-coupling", type=float, default=None, help="Minimum diff-pair symmetric parallel coupling ratio (default: from defaults.v7.json = 0.80)")
+    p.add_argument("--allow-waiver", action="store_true", help="Allow free-text skew waivers to downgrade SPEC_THRESHOLD_RELAXED")
     p.add_argument("--max-broadside-mm2", type=float, default=0.05, help="Max broadside / Kelvin-SW overlap area mm^2 (default: 0.05)")
     p.add_argument("--out", type=Path, help="Also write the JSON report to this path")
     p.add_argument("--example-spec", action="store_true", help="Print an example EMC spec as JSON")
@@ -3412,13 +3711,27 @@ def main(argv: list[str] | None = None) -> int:
                 args.pcb, spec=spec, parts_lock=lock,
                 max_sw_len_mm=args.max_sw_len_mm, max_stitch_mm=args.max_stitch_mm,
                 min_diff_coupling=args.min_diff_coupling, max_broadside_mm2=args.max_broadside_mm2,
-                allow_empty_spec=args.allow_empty_spec, spec_sha256=spec_sha,
+                allow_empty_spec=args.allow_empty_spec, allow_waiver=args.allow_waiver, spec_sha256=spec_sha,
             )
     except Exception as exc:
         rc = EXIT_VALIDATION_INCOMPLETE
-        report = {"status": "VALIDATION_INCOMPLETE", "error": f"{type(exc).__name__}: {exc}"}
+        _, def_sha = _load_v7_defaults_with_sha()
+        err_pcb_sha: str | None = None
+        if getattr(args, "pcb", None) and Path(args.pcb).is_file():
+            try:
+                err_pcb_sha = hashlib.sha256(Path(args.pcb).read_bytes()).hexdigest()
+            except Exception:
+                pass
+        report = {
+            "status": "VALIDATION_INCOMPLETE",
+            "pcb_sha256": err_pcb_sha,
+            "defaults_sha256": def_sha,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
     report["exit_code"] = rc
     report["tool_sha256"] = TOOL_SHA256
+    if "defaults_sha256" not in report:
+        _, report["defaults_sha256"] = _load_v7_defaults_with_sha()
     report.setdefault("findings", [t for t in report.get("tests", []) if not t["passed"]])
     if rc and not report["findings"]:
         report["findings"].append({"code": report["status"], "detail": report.get("error", report["status"])})

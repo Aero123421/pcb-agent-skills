@@ -1,25 +1,34 @@
 ---
 name: pcb-verify-sim
-description: "Verify KiCad 9/10 projects with sentinel DRC, schematic parity, release oracles, electrical and thermal simulation, real-copper return paths and DC IR, Gerber and stencil geometry, BOM/CPL checks and fabrication signoff."
+description: "Verify KiCad 9/10 boards via pcbx: 12-stage parallel cached verification, CAD-bound SPICE/DC-IR/PDN/thermal/eye/fab/stencil gates, BOM/CPL parity, pcbx next/status triage, and host-side release signoff."
 ---
 
-# PCB verification, simulation and release · v6.2.1
+# PCB Verification, Simulation & Release · v7.0.0
 
-Run `<script> --example-spec` or read [SCHEMAS.md](references/SCHEMAS.md) for JSON inputs. Never read Python source to guess keys. Every `--example-spec` template carries `"_example_template": true`; replace placeholder values with your actual design data and remove `"_example_template"` before running (unmodified templates exit 4 `EXAMPLE_SPEC_UNMODIFIED`). Consult [TOOLCHAIN_GOTCHAS.md](../pcb-floorplan/references/TOOLCHAIN_GOTCHAS.md) for KiCad 10, OCCT 8 and `kce` pitfalls. Use `--out <path>` on any gate script or `verify.sh` for machine-readable reports and retain `tool_sha256`, `spec_sha256`, `findings`, status and exit code alongside the input artifacts.
+**Anti-abort rule:** Stop ONLY on exit 1 (no fallback), exit 5 (tamper/unsound), exit 6 (needs external/host signoff), or contradictory requirements; exit 3/4 means localized work remains — follow `CONTINUE:` / `next_actions`.
 
-1. **Run the cheap checks at the point of change.** Complete the floorplan thermal check before bulk routing. **Mandatory analog functional gate:** run `spice_mc_gate.py` functional DC/AC transfer checks on ANY analog amplifier, TIA, filter, current-sense, or voltage-reference circuit (verifying non-zero signal gain/current before finalizing schematic). Verify LDO/voltage-reference `output_cap_uf_range` in `parts_lock.py` and resistance-value-specific shunt footprints (e.g., 2 mΩ vs 5 mΩ metal-strip shunts have different terminal lengths). Immediately after routing, run `dc_ir_gate.py` on rail pads and loads and the sibling `pcb-route/scripts/return_path_gate.py` on critical signals. Inspect voltage drop, `summary.top_via_currents`, open paths, plane splits and stitch transitions before silkscreen or Gerber export.
-2. **Select the harness mode and tier (0→1 completion contract).** Use `scripts/verify.sh --help` for invocation across all 17 stages. `--skip-check-complete` is allowed ONLY under `--tier fast` (passing it under `milestone` or `release` fails closed with exit 4 `SKIP_FLAG_DISALLOWED_IN_TIER`). For a 0→1 design without an oracle, target `verify.sh --mode new-audit --tier milestone` (`exit 0`, `local_checks_passed=true`, `release_ready=false` until an external read-only oracle is sealed by a human or CI), plus post-route physics gates and manufacturing export. Inspect `local_checks_passed`, `oracle_verified`, `release_ready`, `stale_reports`, `spec_relaxations_total`, and `datasheet_cannot_verify_files`. For `modify` or `new-sealed`, supply the external read-only `PCB_ORACLE_DIR`. **Never call `--generate-oracle` from an autonomous agent** — oracles must be pre-sealed externally by a human or CI (`PCB_AGENT_MODE=1` enforces this with exit 5).
-3. **Verify rules and connectivity.** Run sentinel DRC, schematic parity, XML pad cross-check, ERC, copper hygiene (`check_weird` fails on fatal copper defects while warning on non-fatal redundant loops/removable segments) and placement DFM. Inspect capped DRC categories, violation-type swaps and changes to exclusions, netclasses or rules. For `PARSER_SUSPECT`, compare with native KiCad, time-box diagnosis to three minutes and record `TOOL_DEFECT_SUSPECTED`.
-4. **Verify physical limits with the matching evidence.** Use `em_geometry_ir.py` for copper components and layer spans, `spice_mc_gate.py` for functional DC/AC transfer, extreme corners and yield, `pdn_sim_gate.py` for impedance and transient droop, `thermal_3d_fem.py` for component temperatures, energy balance and mandatory fail-closed fine-mesh convergence (margin < 5 °C; incomplete fine pass exits 4 `THERMAL_CONVERGENCE_INCOMPLETE`), and `em_eye_gate.py` (with standard `preset`: `usb2_fs|usb2_hs|can_fd|rs485`) for impedance, loss and eye masks. Inspect expected and executed scope, and **never relax gate thresholds** (e.g., `max_via_current_a > 1.2 A`, `max_drop_mv > 100 mV`, or unbacked high convection `h`) without explicit engineering justification.
-5. **Gate the manufacturing package.** `--tier release` requires the mandatory stages, a human/CI-sealed verified oracle, `--emc-spec` (or explicit `--allow-no-emc-spec`, otherwise exit 4 `MISSING_EMC_SPEC_FOR_RELEASE`), and resolved confirmations. **Never strip component SilkS RefDes or Pin-1 markers** to silence silkscreen violations (`fab_geometry_gate.py --pcb` audits silkscreen retention automatically via `verify.sh`). Check mechanical EMC/SI, filled Gerber copper, mask dams, stencil aperture ratios and web, BOM/CPL hashes, component side and rotation evidence. Review the CAM package, live stock and CPL rotations before ordering. Quarantine only explicitly allowlisted advisory findings.
+**Contract:** Use `pcbx verify`, `check`, `next`, `status`, `explain <CODE>` (`scripts/*.py`, `verify.sh` remain callable directly). Never read internal script source unless debugging a tool bug. Never relax thresholds or strip silk/exclusions (`THRESHOLD_FIT_ACROSS_ATTEMPTS`, `STREAK`, `PROVENANCE_GAP`).
 
-| Exit | Interpretation |
+```sh
+pcbx ir build --project-dir . && pcbx intent check --project-dir . --strict
+pcbx verify --project-dir . --tier milestone
+pcbx next --project-dir . && pcbx status --project-dir . --write
+pcbx explain <FINDING_CODE>
+```
+
+1. **Intent & 12-stage verify.** Fill `design.intent.json` (7 sections, zero `"_todo"`/nulls). `pcbx verify` runs 12 hash-cached stages against `verify/design.ir.json` and emits `PCBX_RESULT` + `CONTINUE:`. Triage via `pcbx next` and `pcbx status --write`.
+   - **Traps:** `SKIPPED` != `PASS` (`--tier release` blocks on skipped mandatory stages). Standalone specs (`specs/` or `sim/`) are still required for physics gates (`dc_ir`, `pdn`, `emc`, `return`, `thermal`, `mcad`, `spice`). `eye`, `stencil`, and `dfm` (`pcbx check eye|stencil|dfm`) run outside the 12 core `verify` stages.
+2. **CAD-bound physics:** `spice` (schematic DUT topology, CMRR/sat/threshold, top-5 corners); `dc-ir` (multi-net FEM + via min-cut); `pdn` (IR caps, via dedup, AC/transient); `thermal`/`thermal-3d` (PCB sources, enclosure $\Delta T$, mesh `<5 C`); `eye` (`usb2_fs|usb2_hs|can_fd|rs485`).
+3. **CAM & assembly:** `pcbx check` `fab` (Gerber primitives, zones, islands, mask dams, annular rings, medial-axis silk), `stencil` (Area `>=0.66`, Aspect `>=1.5`, web `>=0.15 mm`), `dfm`, and `jlc` (BOM/CPL hashes, side, stock, rotation).
+4. **Host release signoff:** Agents run milestone checks in-workspace ONLY — never self-seal. Sealed `release_attestation.json` (`release_ready=true`) runs externally in host/CI via `host/pcbx-release-audit` (separate UID / RO mount); see [HOOKS_AND_CI.md](references/HOOKS_AND_CI.md).
+
+| Exit | Precedence `5 > 1 > 4 > 3 > 6 > 0` |
 |---|---|
-| 0 | Executed checks passed. For release, confirm `release_ready=true`. |
-| 1 | A required tool is missing. |
-| 3 | Design violation. Inspect the finding and its witness. |
-| 4 | Validation incomplete, including missing scope or parser failure. |
-| 5 | Rule, oracle or waiver integrity failure. |
-| 6 | External confirmation required. |
+| `0` | Pass (`release_ready=true` only after host seal) |
+| `1` | Tool/runtime missing (`pcbx doctor`) |
+| `3` | Design violation — inspect witness & `repair` |
+| `4` | Validation incomplete / malformed / stall |
+| `5` | Tamper, integrity failure, or unsound override |
+| `6` | External/host confirmation required |
 
-The harness applies precedence `5 > 1 > 4 > 3 > 6 > 0`. Unknown child exits and missing stage status escalate to 4. See the gate recipes and CI setup in [COMMANDS.md](references/COMMANDS.md) and [HOOKS_AND_CI.md](references/HOOKS_AND_CI.md).
+Refs: [COMMANDS.md](references/COMMANDS.md), [SCHEMAS.md](references/SCHEMAS.md), [HOOKS_AND_CI.md](references/HOOKS_AND_CI.md).

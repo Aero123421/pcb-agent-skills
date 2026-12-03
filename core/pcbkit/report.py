@@ -93,16 +93,35 @@ def sha256_file(path: str | Path | None) -> str | None:
 
 
 def sha256_files_combined(paths: list[Path]) -> str | None:
-    """Compute deterministic combined SHA-256 over multiple sorted files (e.g., multi-sheet .kicad_sch)."""
+    """Compute deterministic combined SHA-256 over multiple sorted files (e.g., multi-sheet .kicad_sch).
+
+    Uses relative paths from the common ancestor when multiple files exist so same-named
+    files in different subdirectories cannot collide while remaining invariant to workspace
+    relocation / bind-mount path changes.
+    """
     existing = sorted({p.resolve() for p in paths if p.is_file()})
     if not existing:
         return None
     if len(existing) == 1:
         return sha256_file(existing[0])
-    h = hashlib.sha256()
+    try:
+        common_root = Path(os.path.commonpath([str(p) for p in existing]))
+    except ValueError:
+        common_root = None
+    entries: list[tuple[str, str]] = []
     for p in existing:
-        fh_hash = sha256_file(p) or ""
-        h.update(f"{p.name}:{fh_hash}\n".encode("utf-8"))
+        if common_root is not None:
+            try:
+                rel_key = p.relative_to(common_root).as_posix()
+            except ValueError:
+                rel_key = p.name
+        else:
+            rel_key = p.name
+        entries.append((rel_key, sha256_file(p) or ""))
+    entries.sort()
+    h = hashlib.sha256()
+    for rel_key, fh_hash in entries:
+        h.update(f"{rel_key}:{fh_hash}\n".encode("utf-8"))
     return h.hexdigest()
 
 
@@ -318,11 +337,15 @@ def build_report(
     else:
         scope = infer_blocking_scope(exit_code, norm_findings)
 
-    # Localized part/block issues allow continuing unaffected work;
-    # board/release/tamper/tool-missing stop progression.
+    # Recoverable design violations (3) and incomplete validations (4) at part/block/board
+    # scope allow iterative remediation; tool-missing (1), tamper (5), external-confirmation (6),
+    # and release-scope blockers stop automated continuation.
     can_continue = (
         exit_code == EXIT_PASS
-        or (exit_code not in (EXIT_TOOL_MISSING, EXIT_UNSOUND_TAMPER) and scope in ("part", "block"))
+        or (
+            exit_code in (EXIT_DESIGN_VIOLATION, EXIT_VALIDATION_INCOMPLETE)
+            and scope in ("part", "block", "board")
+        )
     )
 
     norm_hashes: dict[str, str | None] = {k: None for k in HASH_KEYS}
@@ -465,7 +488,7 @@ def emit_report(
 
     exit_code = int(report.get("exit_code", EXIT_VALIDATION_INCOMPLETE))
     scope = str(report.get("blocking_scope", "board"))
-    if exit_code != EXIT_PASS and scope in ("part", "block"):
+    if exit_code != EXIT_PASS and bool(report.get("continue")):
         affected_refs = sorted(
             {r for f in report.get("findings", []) if f.get("severity") in ("error", "critical") for r in f.get("refs", [])}
         )
@@ -479,10 +502,13 @@ def emit_report(
             targets.append(f"nets={','.join(affected_nets[:8])}")
         target_desc = f" ({'; '.join(targets)})" if targets else ""
         hint = (report.get("next_actions") or ["fix isolated finding and re-run"])[0]
-        err_stream.write(
-            f"CONTINUE: Localized {scope}-scope failure in `{report.get('verb')}`{target_desc}; "
-            f"unaffected blocks may proceed. Suggested action: {hint}\n"
-        )
+        if scope in ("part", "block"):
+            err_stream.write(
+                f"CONTINUE: Localized {scope}-scope failure in `{report.get('verb')}`{target_desc}; "
+                f"unaffected blocks may proceed. Suggested action: {hint}\n"
+            )
+        else:
+            err_stream.write(f"CONTINUE: {hint}\n")
 
     under_pcbx = force_sentinel if force_sentinel is not None else (os.environ.get("PCBX_ACTIVE") == "1")
     if under_pcbx:

@@ -33,6 +33,8 @@ BIN_DIR="${HOME}/.local/bin"
 DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/pcb-agent-skills"
 CORE_DST="${DATA_DIR}/core"
 ADAPTERS_DST="${DATA_DIR}/adapters"
+HOST_DST="${DATA_DIR}/host"
+REFS_DST="${DATA_DIR}/references"
 CONFIG_FILE="${DATA_DIR}/config.json"
 MANIFEST_FILE=".pcb-agent-skills-managed"
 
@@ -44,7 +46,7 @@ Options:
   --copy              Copy skills/pcb-* and core/pcbkit into target dirs (default, standalone safe)
   --symlink           Symlink ~/.agents/skills/pcb-* and core/pcbkit directly to this repository
   --agents-dir DIR    Override canonical skills directory (default: ~/.agents/skills)
-  --with-tools        Also install bin/pcbx, scripts/jlc-catalog, and scripts/kicad-sym-pack to --bin-dir
+  --with-tools        Also install bin/pcbx, host/pcbx-release-audit, scripts/jlc-catalog, and scripts/kicad-sym-pack to --bin-dir
   --bin-dir DIR       Target bin directory for --with-tools (default: ~/.local/bin)
   --with-kicad-share  Bootstrap shared read-only KiCad library cache & SQLite symbol index
   --dry-run           Print planned install actions without modifying files
@@ -167,6 +169,16 @@ for skill in "${SKILLS[@]}"; do
     stage_parent="$(mktemp -d "${AGENTS_DIR}/.${skill}.stage.XXXXXX")"
     stage="${stage_parent}/${skill}"
     cp -a "$src" "$stage"
+    if [[ -d "$REPO_ROOT/references" ]]; then
+      mkdir -p "$stage/references"
+      for ref_doc in "$REPO_ROOT/references"/*.md; do
+        [[ -f "$ref_doc" ]] || continue
+        ref_base="$(basename "$ref_doc")"
+        if [[ ! -e "$stage/references/$ref_base" ]]; then
+          cp "$ref_doc" "$stage/references/$ref_base"
+        fi
+      done
+    fi
     if [[ -d "$stage/scripts" ]]; then
       chmod +x "$stage/scripts"/*.py "$stage/scripts"/*.sh 2>/dev/null || true
     fi
@@ -278,6 +290,93 @@ if [[ -d "$ADAPTERS_SRC" ]]; then
   fi
 fi
 
+# Install host release auditor (`host/pcbx-release-audit`) into ${XDG_DATA_HOME:-$HOME/.local/share}/pcb-agent-skills/host
+HOST_SRC="$REPO_ROOT/host"
+if [[ -d "$HOST_SRC" ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] host: mode=$MODE src=$HOST_SRC -> dst=$HOST_DST"
+    backup_unmanaged_path "$HOST_DST" "host directory"
+  else
+    mkdir -p "$DATA_DIR"
+    backup_unmanaged_path "$HOST_DST" "host directory"
+    if [[ "$MODE" == "symlink" ]]; then
+      rollback=""
+      if [[ -e "$HOST_DST" && ! -L "$HOST_DST" ]]; then
+        rollback="$(mktemp -d "${DATA_DIR}/.host.rollback.XXXXXX")"
+        rmdir "$rollback"
+        mv "$HOST_DST" "$rollback"
+      fi
+      if ! atomic_link "$HOST_SRC" "$HOST_DST"; then
+        [[ -n "$rollback" && -e "$rollback" ]] && mv "$rollback" "$HOST_DST"
+        echo "ERROR: failed to symlink host; rolled back." >&2
+        exit 1
+      fi
+      [[ -n "$rollback" ]] && rm -rf "$rollback"
+    else
+      stage_parent="$(mktemp -d "${DATA_DIR}/.host.stage.XXXXXX")"
+      stage="${stage_parent}/host"
+      cp -a "$HOST_SRC" "$stage"
+      chmod +x "$stage"/pcbx-release-audit 2>/dev/null || true
+      printf "managed_by=pcb-agent-skills\ninstalled_utc=%s\n" "$STAMP" > "$stage/$MANIFEST_FILE"
+      rollback=""
+      if [[ -e "$HOST_DST" || -L "$HOST_DST" ]]; then
+        rollback="${stage_parent}/previous"
+        mv "$HOST_DST" "$rollback"
+      fi
+      if ! mv "$stage" "$HOST_DST"; then
+        [[ -n "$rollback" && ( -e "$rollback" || -L "$rollback" ) ]] && mv "$rollback" "$HOST_DST"
+        rm -rf "$stage_parent"
+        echo "ERROR: atomic swap failed for host; restored previous copy." >&2
+        exit 1
+      fi
+      rm -rf "$stage_parent"
+    fi
+  fi
+fi
+
+# Install top-level shared references/*.md into ${XDG_DATA_HOME:-$HOME/.local/share}/pcb-agent-skills/references
+REFS_SRC="$REPO_ROOT/references"
+if [[ -d "$REFS_SRC" ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] references: mode=$MODE src=$REFS_SRC -> dst=$REFS_DST"
+    backup_unmanaged_path "$REFS_DST" "references directory"
+  else
+    mkdir -p "$DATA_DIR"
+    backup_unmanaged_path "$REFS_DST" "references directory"
+    if [[ "$MODE" == "symlink" ]]; then
+      rollback=""
+      if [[ -e "$REFS_DST" && ! -L "$REFS_DST" ]]; then
+        rollback="$(mktemp -d "${DATA_DIR}/.references.rollback.XXXXXX")"
+        rmdir "$rollback"
+        mv "$REFS_DST" "$rollback"
+      fi
+      if ! atomic_link "$REFS_SRC" "$REFS_DST"; then
+        [[ -n "$rollback" && -e "$rollback" ]] && mv "$rollback" "$REFS_DST"
+        echo "ERROR: failed to symlink references; rolled back." >&2
+        exit 1
+      fi
+      [[ -n "$rollback" ]] && rm -rf "$rollback"
+    else
+      stage_parent="$(mktemp -d "${DATA_DIR}/.references.stage.XXXXXX")"
+      stage="${stage_parent}/references"
+      cp -a "$REFS_SRC" "$stage"
+      printf "managed_by=pcb-agent-skills\ninstalled_utc=%s\n" "$STAMP" > "$stage/$MANIFEST_FILE"
+      rollback=""
+      if [[ -e "$REFS_DST" || -L "$REFS_DST" ]]; then
+        rollback="${stage_parent}/previous"
+        mv "$REFS_DST" "$rollback"
+      fi
+      if ! mv "$stage" "$REFS_DST"; then
+        [[ -n "$rollback" && ( -e "$rollback" || -L "$rollback" ) ]] && mv "$rollback" "$REFS_DST"
+        rm -rf "$stage_parent"
+        echo "ERROR: atomic swap failed for references; restored previous copy." >&2
+        exit 1
+      fi
+      rm -rf "$stage_parent"
+    fi
+  fi
+fi
+
 # Persist installed skills directory so standalone `pcbx` resolves custom `--agents-dir` paths cleanly
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] config: would write skills_dir=$AGENTS_DIR to $CONFIG_FILE"
@@ -292,6 +391,7 @@ fi
 if [[ "$WITH_TOOLS" -eq 1 ]]; then
   TOOL_SPECS=(
     "pcbx:$REPO_ROOT/bin/pcbx"
+    "pcbx-release-audit:$REPO_ROOT/host/pcbx-release-audit"
     "jlc-catalog:$REPO_ROOT/scripts/jlc-catalog"
     "kicad-sym-pack:$REPO_ROOT/scripts/kicad-sym-pack"
   )
@@ -333,9 +433,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-echo "Installed ${#SKILLS[@]} PCB skills + core/pcbkit + adapters (mode=$MODE, target=$AGENTS_DIR, core=$CORE_DST, adapters=$ADAPTERS_DST):"
+echo "Installed ${#SKILLS[@]} PCB skills + core/pcbkit + adapters + host (mode=$MODE, target=$AGENTS_DIR, core=$CORE_DST, adapters=$ADAPTERS_DST, host=$HOST_DST):"
 ls -la "$CLAUDE_DIR"/pcb-* "$CODEX_DIR"/pcb-*
 echo ""
 echo "Note: Global ~/.claude/settings.json and ~/.codex/config.toml were NOT modified."
 echo "Portable CLIs (pcbx, jlc-catalog, kicad-sym-pack) are bundled (pass --with-tools to install to ~/.local/bin)."
-echo "See skills/pcb-verify-sim/references/HOOKS_AND_CI.md for project-level Stop/PostToolUse hooks."
+echo "See references/HOOKS_AND_CI.md (installed at $REFS_DST/HOOKS_AND_CI.md) for project-level Stop/PostToolUse hooks."

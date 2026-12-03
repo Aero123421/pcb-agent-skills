@@ -1,23 +1,26 @@
 ---
 name: pcb-floorplan
-description: "Plan and verify KiCad PCB placement with enclosure STEP height keepouts, CP-SAT feasibility and pin escape capacity, pre-route thermal checks, assembly DFM, 3D clearance and access, and silkscreen placement."
+description: "Plan and verify KiCad 9/10 placement via pcbx: STEP height keepouts, 3-stage CP-SAT/CEGAR/LNS placement, MCAD 3D fit with counterfactual offset checks, 2D/3D thermal, DFM, and CP-SAT silkscreen."
 ---
 
-# PCB floorplan and placement · v6.2.1
+# PCB Floorplan & Placement · v7.0.0
 
-**Minute 1, before placing components.** When an enclosure STEP is supplied, extract conservatively inflated lid and rib height limits in KiCad board coordinates (`--board-bounds-mm` is required; returns `EXPORTED_NOT_A_FIT_CHECK`, never a full 3D fit `PASS`). Supply enclosure `registration` in `--spec` if its origin differs from the board. Feed the exported keepouts and each component's `depth_mm` + `mount_height_mm` into the first placement solve.
+**Anti-abort rule:** Stop ONLY on exit 1 (no fallback), exit 5 (tamper/unsound), exit 6 (needs external/host signoff), or contradictory requirements; exit 3/4 means localized work remains — follow `CONTINUE:` / `next_actions`.
+
+**Contract:** Use `pcbx place`, `pcbx silk`, `pcbx check`, and `pcbx edit` (underlying `scripts/*.py` remain callable directly). Never read internal skill script source unless debugging a tool bug (`pcbx explain <CODE>`, `--help`, `--example-spec`). Never write custom CP-SAT, placement, or silkscreen scripts — `pcbx place solve` and `pcbx silk place` run inside atomic `BoardTransaction` mirrors.
 
 ```sh
-mcad-python scripts/mcad_fit_gate.py --enclosure-step enc.step --board-bounds-mm 0,0,65,45 --export-height-keepouts keepouts.json
-pcb-python scripts/unsat_check.py --input intent.json --height-keepouts keepouts.json --export-poses poses.json --apply-pcb board.kicad_pcb
+pcbx check mcad --enclosure-step enc.step --board-bounds-mm 0,0,65,45 --export-height-keepouts verify/keepouts.json
+pcbx place solve --from-pcb board.kicad_pcb --mode synthesize --height-keepouts verify/keepouts.json --apply-pcb board.kicad_pcb
+pcbx check thermal --pcb board.kicad_pcb --spec sim/thermal_spec.json --strict-cooling
+pcbx check dfm --pcb board.kicad_pcb --sides single --parts-lock parts.lock.json
+pcbx check mcad --board-step board.step --enclosure-step enc.step --pcb board.kicad_pcb --spec verify/mcad_spec.json
+pcbx silk place --pcb board.kicad_pcb --normalize-font --fix-graphic-stroke
 ```
 
-For JSON inputs, inspect [SCHEMAS.md](references/SCHEMAS.md) or generate a starter template with `--example-spec` (then customize for your board and remove `"_example_template": true`, which gates reject with exit 4). Never read Python source to guess keys. Check [TOOLCHAIN_GOTCHAS.md](references/TOOLCHAIN_GOTCHAS.md) for KiCad 10, OCCT 8 and `kce` pitfalls.
+1. **Minute-1 keepouts.** Export enclosure STEP height keepouts before placing (`--board-bounds-mm` required; returns `EXPORTED_NOT_A_FIT_CHECK`). Verify STEP Y-flip (`Y_step = -Y_kicad`) on an asymmetric feature.
+2. **3-Stage Placement (`pcbx place solve`).** `--from-pcb` extracts asymmetric rotated courtyards, exact polygons, pads, nets, and inferred `edge_overhang`. Modes: `synthesize` (Dirichlet Laplacian + thermal repulsion -> pin-center HPWL CP-SAT + exact-polygon/analytic-circle CEGAR), `legalize`, `refine` (LNS HPWL), `verify`. Check `sufficient_conflict_core`, `relaxation_suggestions`, cutlines, and `ESCAPE_RING_OVERFLOW` on exit 3.
+3. **Pre-route thermal & DFM.** Run `pcbx check thermal` (2D fast or `thermal-3d` FEM with multi-wall enclosure $\Delta T$ and PCB auto-extract) before bulk routing; never assume unbacked `h`. Run `pcbx check dfm` for spacing, MLCC flex, slotted PTH, VIPPO, and 2 oz fine-pitch escape risk.
+4. **3D MCAD & silkscreen.** Export STEP with `--subst-models --user-origin 0x0mm --no-extra-pad-thickness` (no `--fuse-shapes`); `pcbx check mcad` audits collision, containment, clearance, envelopes, and counterfactual offset tamper. Post-route, run `pcbx silk place` (ambiguity penalty, KiCad 10 `unlocked`, `--commit-feasible`). Never strip RefDes/Pin-1 silk.
 
-1. **Check fit and routing capacity.** Describe fixed connectors, rigid blocks, courtyards, cutlines and fine-pitch escapes (`pin_count`/`pitch_mm`; `pin_count: 0` is cleanly skipped for mechanical parts) in the intent. On exit 3 inspect `sufficient_conflict_core`, `CONGESTION_CUTLINE_OVERFLOW` or `ESCAPE_RING_OVERFLOW` and change the conflicting constraint. Inspect `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` warnings when heavy-copper outer rules (`outer_copper_oz >= 2.0`, or both `track_width_mm >= 0.19` and `clearance_mm >= 0.19`) meet fine-pitch (`<= 0.55 mm`) QFN/LQFP/TSSOP packages, and note `SOLVER_VERIFY_ONLY_ALL_FIXED` when all components are locked. Pose application leaves `fixed: true` components untouched, rotates child pad and text angles, and reloads the PCB.
-2. **Place and legalize.** Bound displacement with `kce pcb legalize --max-dist 5 --strict`. Recheck enclosure clearance and connector insertion after moving footprints. Export assembly STEP with `kicad-cli pcb export step --subst-models --user-origin 0x0mm --no-extra-pad-thickness`. Avoid `--fuse-shapes` so XCAF retains reference designators.
-3. **Run the mandatory thermal check before bulk routing.** Use the placed coordinates (set `board.origin_x_mm` and `board.origin_y_mm` when using KiCad absolute coordinates), actual stackup, source power and applicable cooling conditions. Run `pcb-python scripts/thermal_green2d.py --input thermal_spec.json --strict-cooling`. Check the 2D board-surface hotspot estimate (not semiconductor $T_j$) and inspect `spec_relaxations` (`THERMAL_H_OPTIMISTIC` flags `h_top > 10` or `h_bot > 8 W/m²K` without `forced_airflow: true` or `heatsink_attached: true`). Move or spread hot components and rerun if the limit is exceeded.
-4. **Audit the placed board.** Run `placement_dfm_gate.py --pcb board.kicad_pcb --sides single --parts-lock parts.lock.json` for single-sided assembly. Check package spacing, MLCC edge stress, tombstoning, slotted PTH annular rings, vias on pads, exposed-pad paste coverage, and `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` (2oz outer + fine-pitch fanout). Run `mcad_fit_gate.py --board-step board.step --enclosure-step enc.step --pcb board.kicad_pcb --spec mcad_spec.json` for model coverage, collision, containment, clearance, connector-anchored access envelopes (`envelope_details`, `connector_ref`, `preset: "usb_c_overmold"` / `"terminal_block_plug"`, recess check `MCAD_RECEPTACLE_RECESS`), and `spec_relaxations` (`SPEC_RELAXED`, `MCAD_ZERO_TOLERANCE_ASSUMED`).
-5. **Finish silkscreen after electrical routing checks.** Run `silk_placer.py --pcb board.kicad_pcb --apply` and inspect the post-apply audit for text, pads, housings, keepouts and edge clearances.
-
-See the placement, thermal and assembly recipes in [COMMANDS.md](references/COMMANDS.md).
+Refs: [COMMANDS.md](references/COMMANDS.md), [SCHEMAS.md](references/SCHEMAS.md), [TOOLCHAIN_GOTCHAS.md](references/TOOLCHAIN_GOTCHAS.md).
