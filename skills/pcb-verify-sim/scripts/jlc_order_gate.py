@@ -43,6 +43,39 @@ from pathlib import Path
 from typing import Any
 
 
+EXAMPLE_SPEC = r"""{
+  "layers": 2,
+  "thickness_mm": 1.6,
+  "copper_oz": 1,
+  "solder_mask_color": "green",
+  "surface_finish": "ENIG",
+  "board_width_mm": 40,
+  "board_height_mm": 30,
+  "qty": 5,
+  "assembly_sides": 1,
+  "unique_basic_skus": 1,
+  "bom_refs": ["R1"],
+  "cpl_refs": ["R1"]
+}"""
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", report.get("violations", []) + report.get("confirmations_required", []))
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
+
 EXIT_PASS = 0
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
@@ -767,7 +800,7 @@ def run_self_test() -> int:
             and out_vippo["fees"]["standard"]["vippo_usd"] is None
         )
         print(
-            json.dumps(
+            _report_json(
                 {
                     "self_test": "PASS" if ok else "FAIL",
                     "empty_json_rc": rc0,
@@ -782,7 +815,7 @@ def run_self_test() -> int:
                     "4l_black_enig_rc": rc_blk,
                     "4l_vippo_rc": rc_vippo,
                 },
-                indent=2,
+                0 if ok else 1,
             )
         )
         return 0 if ok else 1
@@ -794,8 +827,13 @@ def _main_inner() -> int:
     )
     parser.add_argument("--input", type=Path, help="Path to jlc_order_spec.json")
     parser.add_argument("--tier", choices=("estimate", "release"), default="estimate", help="Gate strictness tier (default: estimate)")
+    parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
     parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 fail-closed orderability self-tests")
     args = parser.parse_args()
+
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
 
     if args.self_test:
         return run_self_test()
@@ -806,11 +844,11 @@ def _main_inner() -> int:
     try:
         spec = json.loads(args.input.read_text(encoding="utf-8"))
     except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read order spec JSON: {exc}"}))
+        print(_report_json({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read order spec JSON: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
     rc, res = evaluate_jlc_order(spec, base_dir=args.input.parent, gate_tier=args.tier)
-    print(json.dumps(res, indent=2))
+    print(_report_json(res, rc))
     return rc
 
 
@@ -820,7 +858,7 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        print(_report_json({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
 

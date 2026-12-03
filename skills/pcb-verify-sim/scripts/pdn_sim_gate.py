@@ -17,6 +17,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -26,6 +27,39 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+EXAMPLE_SPEC = r"""{
+  "rail_name": "VDD",
+  "v_nom_v": 3.3,
+  "f_max_hz": 1000000,
+  "z_target_ohm": 0.25,
+  "capacitors": [
+    {"ref": "C1", "c_uf": 22, "esr_ohm": 0.02, "esl_nh": 1.0}
+  ],
+  "load_step": {
+    "i_high_a": 0.5,
+    "max_droop_v": 0.1
+  }
+}"""
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", [])
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
 
 EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
@@ -776,7 +810,7 @@ def run_self_test(ngspice_bin: str | None = None) -> int:
     try:
         ng = find_ngspice(ngspice_bin)
         if not ng:
-            print(json.dumps({"self_test": "TOOL_MISSING", "exit_code": EXIT_TOOL_MISSING}, indent=2))
+            print(_report_json({"self_test": "TOOL_MISSING", "exit_code": EXIT_TOOL_MISSING}, EXIT_TOOL_MISSING))
             return EXIT_TOOL_MISSING
 
         # Case 1: Well-decoupled 3.3V PDN -> PASS (0)
@@ -905,10 +939,10 @@ def run_self_test(ngspice_bin: str | None = None) -> int:
                 "sharp_antiresonance_captured": {"expected_rc": EXIT_VIOLATION, "actual_rc": rc7, "z_max_ohm": sharp_z, "f_at_z_max_hz": r7.get("ac_impedance", {}).get("f_at_z_max_hz")},
             },
         }
-        print(json.dumps(out, indent=2))
+        print(_report_json(out, EXIT_PASS if ok else EXIT_INCOMPLETE))
         return EXIT_PASS if ok else EXIT_INCOMPLETE
     except Exception as exc:
-        print(json.dumps({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, indent=2))
+        print(_report_json({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))
         return EXIT_INCOMPLETE
 
 
@@ -919,27 +953,32 @@ def main() -> int:
         ap.add_argument("--plot", type=Path, default=None, help="Optional PNG output path for AC + transient plot")
         ap.add_argument("--ngspice", default=None, help="Explicit ngspice binary path")
         ap.add_argument("--timeout", type=int, default=120, help="Per-run ngspice timeout in seconds")
+        ap.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
         ap.add_argument("--self-test", action="store_true", help="Run live ngspice self-tests (PASS/VIOLATION/INCOMPLETE)")
         args = ap.parse_args()
+
+        if args.example_spec:
+            print(EXAMPLE_SPEC)
+            return 0
 
         if args.self_test:
             return run_self_test(args.ngspice)
 
         if not args.spec or not args.spec.is_file():
-            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}))
+            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
         try:
             spec = json.loads(args.spec.read_text(encoding="utf-8"))
         except Exception as exc:
-            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}))
+            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
         rc, report = run_pdn_gate(spec, ngspice_bin=args.ngspice, plot_path=args.plot, timeout_s=args.timeout)
-        print(json.dumps(report, indent=2))
+        print(_report_json(report, rc))
         return rc
     except Exception as exc:
-        print(json.dumps({"status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, indent=2))
+        print(_report_json({"status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))
         return EXIT_INCOMPLETE
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v5.1.0).
+"""Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v6.1.0).
 
 Orchestrates deterministic multi-stage PCB routing with strict anti-tamper,
 structural integrity, VIPPO prevention, differential-pair preservation,
@@ -60,6 +60,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -67,7 +68,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 import importlib.util
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,10 @@ def _load_kicad_drc_adapter() -> Any:
 
 
 _DRC_ADAPTER = _load_kicad_drc_adapter()
+# Library callers may load this script by filename from outside the skills tree.
+_scripts_dir = str(Path(__file__).resolve().parent)
+if _scripts_dir not in sys.path:
+    sys.path.insert(0, _scripts_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +524,111 @@ def _extract_terminal_pair_key(item: dict[str, Any]) -> str:
             endpoints.append(uid or f"{desc}@{pt}")
     endpoints.sort()
     return f"{net}::{'|'.join(endpoints)}" if endpoints else f"{net}::{item.get('description', '')}"
+
+
+def _diff_pair_diagnostics(board: Any, locked_before: dict[str, int],
+                           pairs: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    from emc_si_gate import _calc_diff_coupling_ratio_symmetric
+
+    by_net = defaultdict(list)
+    for segment in board.segments:
+        by_net[segment.net].append(segment)
+
+    rows = []
+    for p_net, n_net in pairs:
+        p, n = by_net[p_net], by_net[n_net]
+        ratio = _calc_diff_coupling_ratio_symmetric(p, n, None)
+        locked = max(sum(counts.get(net, 0) for net in (p_net, n_net))
+                     for counts in (locked_before, board.locked_track_counts))
+        status = "OK"
+        if ratio < 0.50:
+            status = "DIFF_PAIR_PRELOCKED_LOW_COUPLING" if locked else "DIFF_PAIR_LOW_COUPLING_POST_STAGE1"
+        rows.append({
+            "pair": f"{p_net}:{n_net}", "p_net": p_net, "n_net": n_net,
+            "p_segments": board.track_counts.get(p_net, 0), "n_segments": board.track_counts.get(n_net, 0),
+            "locked_segments": locked, "coupled_ratio": ratio,
+            "skew_mm": round(abs(sum(s.length for s in p) - sum(s.length for s in n)), 4),
+            "status": status,
+        })
+    return rows
+
+
+def _unrouted_blockers(pcb_path: Path, drc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rank DRC witnesses by open count and locate nearby copper on overlapping layers."""
+    opens = drc.get("_raw_drc", {}).get("unconnected_items", [])
+    if not opens:
+        return []
+    from emc_si_gate import Point, parse_board
+
+    board = parse_board(pcb_path)
+    by_uuid = {pad.uuid: pad for pad in board.pads if pad.uuid}
+    via_by_uuid = {via.uuid: via for via in board.vias if via.uuid}
+    by_terminal = defaultdict(list)
+    for pad in board.pads:
+        by_terminal[pad.net, pad.ref, pad.pad_num].append(pad)
+    witnesses = {}
+    counts = Counter()
+    for item in opens:
+        for sub in item.get("items", []):
+            if not isinstance(sub, dict):
+                continue
+            desc = sub.get("description", "")
+            net = _extract_unconnected_net_name({"items": [sub], "description": item.get("description", "")})
+            pos = sub.get("pos") or {}
+            xy = (pos["x"], pos["y"]) if "x" in pos and "y" in pos else None
+            pad = by_uuid.get(sub.get("uuid"))
+            if pad is None:
+                label = re.search(r"\bpad\s+(\S+)\s+\[.*\]\s+of\s+(\S+)", desc, re.I)
+                if label:
+                    matches = by_terminal.get((net, label[2], label[1]), [])
+                    if len(matches) == 1:
+                        pad = matches[0]
+                    elif matches and xy:
+                        pad = min(matches, key=lambda p: math.hypot(p.x - xy[0], p.y - xy[1]))
+            via = via_by_uuid.get(sub.get("uuid"))
+            if pad is not None:
+                key = (pad.net, pad.ref, pad.pad_num, pad.x, pad.y)
+                witness = (pad.geom, set(pad.layers), pad, "pad")
+            elif via is not None:
+                key = (via.net, "", "", via.x, via.y)
+                witness = (via.geom, set(via.layers), None, "via")
+            elif xy:
+                # KiCad can report both sides of a break as vias or tracks.
+                layers = {layer for layer in board.copper_layers if layer in desc}
+                if not layers:
+                    layers = set(board.copper_layers)
+                key = (net, "", "", *xy)
+                witness = (Point(*xy), layers, None, "via" if "via" in desc.lower() else "item")
+            else:
+                continue
+            witnesses[key] = witness
+            counts[key] += 1
+
+    copper = [(p.net, set(p.layers), p.geom, p) for p in board.pads]
+    copper.extend((s.net, {s.layer}, s.geom, s) for s in board.segments)
+    copper.extend((v.net, set(v.layers), v.geom, v) for v in board.vias)
+    copper.extend((z.net, {z.layer}, z.filled_geom, z) for z in board.zones if z.is_filled)
+    rows = []
+    for key in sorted(witnesses, key=lambda k: (-counts[k], not bool(k[1]), k))[:20]:
+        net, ref, pin, x, y = key
+        geometry, layers, pad, kind = witnesses[key]
+        distances: dict[str, float] = {}
+        isolated = pad is not None and net.rsplit("/", 1)[-1].upper() == "GND"
+        for other_net, other_layers, other_geom, obj in copper:
+            if obj is pad or not other_net or layers.isdisjoint(other_layers):
+                continue
+            if other_net == net:
+                if isolated and geometry.intersects(other_geom):
+                    isolated = False
+            else:
+                distance = geometry.distance(other_geom)
+                distances[other_net] = min(distance, distances.get(other_net, math.inf))
+        rows.append({
+            "net": net, "ref": ref or None, "pin": pin or None, "x_mm": round(x, 5), "y_mm": round(y, 5),
+            "nearest_foreign_nets": sorted(distances, key=lambda name: (distances[name], name))[:3],
+            "is_isolated_gnd_pad": isolated, "endpoint_kind": kind,
+        })
+    return rows
 
 
 def _public_drc_dict(drc: dict[str, Any]) -> dict[str, Any]:
@@ -1523,6 +1633,9 @@ def run_staged_route(
         "budget_starved": False,
         "two_strike_triggered": False,
         "congestion_report": None,
+        "diff_pair_diagnostics": [],
+        "unrouted_blockers": [],
+        "findings": [],
         "stages": {},
     }
 
@@ -1586,6 +1699,9 @@ def run_staged_route(
             if critical_nets or diff_pairs:
                 s1_dir = work_dir / "stage1_proj"
                 s1_pcb, s1_pro, s1_dru = _mirror_project_dir(iso_pcb, s1_dir)
+                if diff_pairs:
+                    from emc_si_gate import parse_board
+                    locked_before = parse_board(iso_pcb).locked_track_counts
                 s1 = _run_stage1_critical(s1_pcb, work_dir, critical_nets, diff_pairs, timeout=timeout)
                 report["stages"]["stage1_critical"] = s1
                 if s1.get("tool_missing"):
@@ -1637,6 +1753,16 @@ def run_staged_route(
                     else:
                         s1["accepted"] = False
                         s1["reject_reasons"] = rej
+
+                if diff_pairs:
+                    rows = _diff_pair_diagnostics(parse_board(iso_pcb), locked_before, diff_pairs)
+                    report["diff_pair_diagnostics"] = rows
+                    for row in rows:
+                        if row["status"] != "OK":
+                            report["findings"].append({
+                                "code": row["status"], "severity": "warning", "pair": row["pair"],
+                            })
+                    print(json.dumps({"diff_pair_diagnostics": rows}), file=sys.stderr, flush=True)
 
             # Stage 2: Bulk routing with Budget-Aware 2-Strike Cutoff (terminal-pair tracking)
             pass_history: list[dict[str, Any]] = []
@@ -1764,6 +1890,7 @@ def run_staged_route(
                     report["congestion_report"] = {
                         "reason": "Identical non-empty unconnected terminal-pair set persisted across 2 consecutive non-starved passes",
                         "stalled_after_pass": pass_idx,
+                        "unrouted_blockers": _unrouted_blockers(eval_pcb, last_drc_for_congestion),
                         "stalled_unconnected_nets": last_drc_for_congestion.get("unconnected_nets", []),
                         "stalled_terminal_pairs": sorted(prev_term_set),
                         "unconnected_item_count": last_drc_for_congestion.get("unconnected_count"),
@@ -1776,6 +1903,9 @@ def run_staged_route(
                     break
 
             report["stages"]["stage2_bulk_passes"] = pass_history
+
+            # Keep witnesses from the best board if refill or final DRC cannot complete.
+            report["unrouted_blockers"] = _unrouted_blockers(best_pcb_snap, best_drc)
 
             # Stage 3: Mandatory Zone Refill & SAVE inside isolated mirror (ZERO .kicad_pro mutation!)
             shutil.copy2(best_pcb_snap, iso_pcb)
@@ -1837,6 +1967,8 @@ def run_staged_route(
                 report["error"] = f"Post-route KiCad DRC failed (live board untouched): {final_drc.get('error')}"
                 report["elapsed_s"] = round(time.monotonic() - t_start, 2)
                 return EXIT_VALIDATION_INCOMPLETE, report
+
+            report["unrouted_blockers"] = _unrouted_blockers(iso_pcb, final_drc)
 
             # Guard against corruption / regression / budget starvation before touching live board
             if any_pass_corrupt and not any(p.get("accepted") for p in pass_history) and final_drc["unconnected_count"] > 0:
@@ -1943,7 +2075,7 @@ def run_staged_route(
 
 
 # ---------------------------------------------------------------------------
-# Adversarial Self-Test Suite (v5.1.0)
+# Adversarial Self-Test Suite (v6.1.0)
 # ---------------------------------------------------------------------------
 
 def _write_exec(path: Path, body: str) -> None:
@@ -2019,7 +2151,7 @@ m_unc = re.search(r"MOCK_UNCONNECTED=([A-Za-z0-9_,/:-]*)", pcb)
 if m_unc:
     unc_list = [x for x in m_unc.group(1).split(",") if x]
 else:
-    unc_list = [] if "(segment " in pcb else ["SIG_A:p1"]
+    unc_list = [] if "(segment " in pcb else ["SIG_A:1"]
 items = []
 for token in unc_list:
     net, ep = token.split(":", 1) if ":" in token else (token, "p1")
@@ -2157,9 +2289,9 @@ in_pcb = Path(args[1])
 out_pcb = Path(args[args.index("--output") + 1])
 txt = in_pcb.read_text(encoding="utf-8")
 if "MOCK_UNCONNECTED=" in txt:
-    txt = re.sub(r"MOCK_UNCONNECTED=[A-Za-z0-9_,/:-]*", "MOCK_UNCONNECTED=NET_A:p1,NET_B:p2", txt)
+    txt = re.sub(r"MOCK_UNCONNECTED=[A-Za-z0-9_,/:-]*", "MOCK_UNCONNECTED=SIG_A:1,GND:2", txt)
 else:
-    txt = txt.replace('(kicad_pcb ', '(kicad_pcb ; MOCK_UNCONNECTED=NET_A:p1,NET_B:p2\\n ')
+    txt = txt.replace('(kicad_pcb ', '(kicad_pcb ; MOCK_UNCONNECTED=SIG_A:1,GND:2\\n ')
 out_pcb.write_text(txt, encoding="utf-8")
 print("0 expansions" if "MOCK_FIRST_PASS_STARVED" in txt and args[args.index("--seed") + 1] == "1" else "45000 expansions")
 sys.exit(0)
@@ -2261,6 +2393,42 @@ sys.exit(0)
             )
             tests.append({"name": "happy_path_save_board_diffpairs_pro_invariant", "passed": t1_ok, "rc": rc1})
 
+            example_text = subprocess.check_output([sys.executable, __file__, "--example-spec"], text=True)
+            example = json.loads(example_text)
+            cli_args = parse_args(shlex.split(example["cli"])[2:])
+            tests.append({"name": "example_spec_matches_cli", "passed": (
+                cli_args.critical_nets.split(",") == example["critical_nets"]
+                and cli_args.diff_pairs.split(",") == example["diff_pairs"]
+                and cli_args.output_json is not None
+            )})
+
+            from emc_si_gate import parse_board
+            pair_board = td / "pair.kicad_pcb"
+            p_track = '(segment (start 0 0) (end 10 0) (width 0.2) (layer "F.Cu") (net 3) (locked yes))'
+            n_track = '(segment (start 0 5) (end 8 5) (width 0.2) (layer "F.Cu") (net "DP_N") (locked no))'
+            pair_text = _mini_pcb().rstrip()[:-1] + p_track + n_track + ")"
+            pair_board.write_text(pair_text)
+            rc, pair_report = run_staged_route(pair_board, critical_nets=[], diff_pairs=[("DP_P", "DP_N")],
+                                               router="tracemaker", timeout=60)
+            diagnostic, = pair_report["diff_pair_diagnostics"]
+            tests.append({"name": "DIFF_PAIR_PRELOCKED_LOW_COUPLING", "passed": rc == EXIT_PASS and
+                          diagnostic == {"pair": "DP_P:DP_N", "p_net": "DP_P", "n_net": "DP_N",
+                                         "p_segments": 1, "n_segments": 1, "locked_segments": 1, "skew_mm": 2.0,
+                                         "coupled_ratio": 0.0, "status": "DIFF_PAIR_PRELOCKED_LOW_COUPLING"}
+                          and pair_report["findings"][0]["code"] == diagnostic["status"]})
+
+            pair_board.write_text(pair_text.replace("(locked yes)", ""))
+            unlocked = parse_board(pair_board)
+            pairs = [("DP_P", "DP_N")]
+            unlocked_status = _diff_pair_diagnostics(unlocked, {}, pairs)[0]["status"]
+            before_only = _diff_pair_diagnostics(unlocked, {"DP_P": 1}, pairs)[0]["status"]
+            pair_board.write_text(pair_text.replace("(start 0 5) (end 8 5)", "(start 0 0.4) (end 10 0.4)"))
+            coupled = _diff_pair_diagnostics(parse_board(pair_board), {}, pairs)[0]
+            tests.append({"name": "unlocked_low_coupling_prior_lock_and_coupled_control", "passed":
+                          unlocked_status == "DIFF_PAIR_LOW_COUPLING_POST_STAGE1" and
+                          before_only == "DIFF_PAIR_PRELOCKED_LOW_COUPLING" and
+                          coupled["status"] == "OK" and coupled["coupled_ratio"] > 0.99})
+
             # Test 2: .kicad_pro tamper -> exit 5 & live board untouched
             t2 = td / "t2"
             t2.mkdir()
@@ -2324,7 +2492,11 @@ sys.exit(0)
             t6 = td / "t6"
             t6.mkdir()
             pcb6, pro6 = t6 / "board.kicad_pcb", t6 / "board.kicad_pro"
-            pcb6.write_text(_mini_pcb(extra_comment="MOCK_FIRST_PASS_STARVED MOCK_UNCONNECTED=NET_A:p1,NET_B:p2,NET_C:p3"), encoding="utf-8")
+            fixture = _mini_pcb(extra_comment="MOCK_FIRST_PASS_STARVED MOCK_UNCONNECTED=SIG_A:1,GND:2,NET_C:p3")
+            fixture = fixture.replace('(at 10 10)', '(at 10 10 90)').replace(
+                '    (pad "1"', '    (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 2 "GND"))\n'
+                '    (pad "1"')
+            pcb6.write_text(fixture, encoding="utf-8")
             pro6.write_text('{"board":{}}', encoding="utf-8")
             os.environ["PCB_TRACEMAKER_CMD"] = str(mock_tm_stall)
             rc6, rep6 = run_staged_route(pcb6, critical_nets=[], diff_pairs=[], router="tracemaker", max_passes=5, timeout=60, router_args=["-t", "42"])
@@ -2336,6 +2508,28 @@ sys.exit(0)
                            and all("-t" in p["cmd"] and "--time" not in p["cmd"] for p in bulk6)),
                 "rc": rc6,
             })
+
+            blockers = rep6["unrouted_blockers"]
+            tests.append({"name": "unrouted_blockers_two_strike_rotated_pad", "passed":
+                          blockers == rep6["congestion_report"]["unrouted_blockers"] and len(blockers) == 2 and
+                          blockers[0] == {"net": "GND", "ref": "U1", "pin": "2", "x_mm": 10.0, "y_mm": 8.0,
+                                          "nearest_foreign_nets": ["SIG_A"], "is_isolated_gnd_pad": True,
+                                          "endpoint_kind": "pad"}})
+
+            # UUID witnesses work without an English pad label. Copper on a
+            # different layer must not affect ground isolation or neighbor order.
+            witness_pcb = td / "witness.kicad_pcb"
+            witness_pcb.write_text(fixture.rstrip()[:-1].replace(
+                '(pad "2" smd rect', '(pad "2" smd rect (uuid "pad-id")') +
+                '(segment (start 10 8) (end 9 8) (layer "F.Cu") (width 0.2) (net "GND"))'
+                '(via (at 11 8) (size 0.5) (drill 0.2) (layers "F.Cu" "In1.Cu") (net "DP_P") (uuid "via-id"))'
+                '(segment (start 8 8) (end 12 8) (layer "B.Cu") (width 0.2) (net "DP_N")))')
+            raw = {"unconnected_items": [{"items": [{"uuid": "pad-id"}, {"uuid": "via-id"}]}]}
+            located = _unrouted_blockers(witness_pcb, {"_raw_drc": raw})
+            tests.append({"name": "unrouted_blockers_uuid_via_span_and_ground_track", "passed":
+                          len(located) == 2 and located[0]["nearest_foreign_nets"] == ["DP_P", "SIG_A"]
+                          and not located[0]["is_isolated_gnd_pad"] and located[1]["endpoint_kind"] == "via"
+                          and located[1]["net"] == "DP_P" and located[1]["nearest_foreign_nets"] == ["GND", "SIG_A"]})
 
             # Test 7: 0 expansions -> BUDGET_STARVED exit 4 (NOT false 2-strike!)
             t7 = td / "t7"
@@ -2350,6 +2544,9 @@ sys.exit(0)
                 "passed": (rc7 == EXIT_VALIDATION_INCOMPLETE and rep7["budget_starved"] is True and rep7["two_strike_triggered"] is False),
                 "rc": rc7,
             })
+
+            tests.append({"name": "unrouted_blockers_budget_stall", "passed":
+                          [(b["ref"], b["pin"]) for b in rep7["unrouted_blockers"]] == [("U1", "1")]})
 
             # Test 8: Freerouting path with isolated project mirror & explicit -p
             t8 = td / "t8"
@@ -2596,7 +2793,7 @@ sys.exit(0)
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v5.1.0)."
+        description="Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v6.1.0)."
     )
     p.add_argument("--pcb", type=Path, help="Path to target .kicad_pcb file")
     p.add_argument("--critical-nets", default="", help="Comma-separated critical net names for Stage 1")
@@ -2611,7 +2808,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=int, default=300, help="Per-stage timeout in seconds (default: 300)")
     p.add_argument("--allow-vippo", action="store_true", help="Allow vias on SMD pads (disables default --keep-vias-off-pads)")
     p.add_argument("--router-arg", action="append", default=[], help="Extra flag passed to bulk router (repeatable)")
-    p.add_argument("--output-json", type=Path, help="Optional file path to also save JSON report")
+    p.add_argument("--example-spec", action="store_true", help="Print example CLI and routing intent as JSON")
+    p.add_argument("--output-json", "--out", type=Path, help="Optional file path to also save JSON report")
     p.add_argument("--self-test", action="store_true", help="Run built-in adversarial self-tests and exit")
     return p.parse_args(argv)
 
@@ -2620,6 +2818,12 @@ def main(argv: list[str] | None = None) -> int:
     args = None
     try:
         args = parse_args(argv)
+        if args.example_spec:
+            print(json.dumps({
+                "cli": "pcb-python scripts/staged_route.py --pcb board.kicad_pcb --critical-nets CLK --diff-pairs DP_P:DP_N --out route.json",
+                "critical_nets": ["CLK"], "diff_pairs": ["DP_P:DP_N"],
+            }))
+            return EXIT_PASS
         if args.self_test:
             rc, report = run_self_test()
         elif not args.pcb:
@@ -2634,13 +2838,7 @@ def main(argv: list[str] | None = None) -> int:
             pairs: list[tuple[str, str]] = []
             for item in [x.strip() for x in args.diff_pairs.split(",") if x.strip()]:
                 if ":" not in item:
-                    report = {
-                        "status": "VALIDATION_INCOMPLETE",
-                        "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                        "error": f"Invalid --diff-pairs entry {item!r}; expected 'pos:neg'",
-                    }
-                    print(json.dumps(report, indent=2))
-                    return EXIT_VALIDATION_INCOMPLETE
+                    raise ValueError(f"Invalid --diff-pairs entry {item!r}; expected 'pos:neg'")
                 p_net, n_net = [s.strip() for s in item.split(":", 1)]
                 pairs.append((p_net, n_net))
             rc, report = run_staged_route(
@@ -2654,6 +2852,9 @@ def main(argv: list[str] | None = None) -> int:
                 allow_vippo=args.allow_vippo,
                 router_args=args.router_arg,
             )
+    except ImportError as exc:
+        rc = EXIT_TOOL_MISSING
+        report = {"status": "TOOL_MISSING", "error": str(exc)}
     except SystemExit:
         raise
     except Exception as exc:
@@ -2664,10 +2865,23 @@ def main(argv: list[str] | None = None) -> int:
             "error": f"Uncaught internal error: {type(exc).__name__}: {exc}",
         }
 
+    report["exit_code"] = rc
+    report["tool_sha256"] = sha256_file(Path(__file__))
+    report.setdefault("findings", [t for t in report.get("tests", []) if not t["passed"]])
+    if rc and not report["findings"]:
+        report["findings"].append({"code": report["status"], "detail": report.get("error", report["status"])})
     out_txt = json.dumps(report, indent=2)
     if args is not None and getattr(args, "output_json", None):
-        args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(out_txt + "\n", encoding="utf-8")
+        try:
+            args.output_json.parent.mkdir(parents=True, exist_ok=True)
+            args.output_json.write_text(out_txt + "\n", encoding="utf-8")
+        except OSError as exc:
+            if rc not in (EXIT_TOOL_MISSING, EXIT_UNSOUND_TAMPER):
+                rc = EXIT_VALIDATION_INCOMPLETE
+                report.update(status="VALIDATION_INCOMPLETE", exit_code=rc)
+            report["error"] = f"Failed to write report: {exc}"
+            report["findings"].append({"code": "REPORT_WRITE_FAILED", "detail": report["error"]})
+            out_txt = json.dumps(report, indent=2)
     print(out_txt)
     return rc
 

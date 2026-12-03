@@ -36,6 +36,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -45,6 +46,23 @@ import warnings
 import zipfile
 from pathlib import Path
 from typing import Any
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", report.get("violations", []))
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
 
 
 EXIT_PASS = 0
@@ -1237,7 +1255,7 @@ def _make_gerber_zip(
 
 def run_self_test() -> int:
     if not DEPS_OK:
-        print(json.dumps({"self_test": "FAIL", "error": DEPS_ERR}))
+        print(_report_json({"self_test": "FAIL", "error": DEPS_ERR}, EXIT_TOOL_MISSING))
         return EXIT_TOOL_MISSING
 
     with tempfile.TemporaryDirectory(prefix="fab_geom_v41_test_") as td:
@@ -1416,7 +1434,7 @@ def run_self_test() -> int:
             and "STENCIL_AREA_RATIO_LOW" in stencil_int_codes
         )
         print(
-            json.dumps(
+            _report_json(
                 {
                     "self_test": "PASS" if ok else "FAIL",
                     "max_test_arc_chord_error_mm": max(arc_errors),
@@ -1439,7 +1457,7 @@ def run_self_test() -> int:
                     "unconverted_macro_rc": rc_bad_macro,
                     "integrated_stencil_rc": rc_stencil_int,
                 },
-                indent=2,
+                0 if ok else EXIT_VALIDATION_INCOMPLETE,
             )
         )
         return 0 if ok else EXIT_VALIDATION_INCOMPLETE
@@ -1480,7 +1498,7 @@ def _main_inner() -> int:
         min_aspect_ratio=args.min_aspect_ratio,
         min_web_mm=args.min_web_mm,
     )
-    print(json.dumps(res, indent=2))
+    print(_report_json(res, rc))
     return rc
 
 
@@ -1490,7 +1508,7 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        print(_report_json({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
 

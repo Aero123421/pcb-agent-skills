@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import hashlib
 import json
 import math
 import random
@@ -37,6 +38,38 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+EXAMPLE_SPEC = r"""{
+  "name": "resistive_divider",
+  "netlist": "Vin in 0 DC 3.3\nR1 in out {R_TOP}\nR2 out 0 10k",
+  "analysis": {"type": "tran", "step": "1u", "stop": "10u"},
+  "monte_carlo": {
+    "runs": 4, "seed": 1, "include_corners": true,
+    "params": {"R_TOP": {"nominal": 10000, "tol_pct": 1}}
+  },
+  "measurements": [
+    {"name": "vout", "spice_meas": "meas tran vout FIND v(out) AT=5u"}
+  ],
+  "assertions": [{"metric": "vout", "min": 1.62, "max": 1.68}]
+}"""
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", report.get("errors_sample", []))
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
 
 
 EXIT_PASS = 0
@@ -462,6 +495,8 @@ def run_monte_carlo(
     rc = EXIT_DESIGN_VIOLATION if any_failed else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if any_failed else "PASS",
+        "findings": [a for a in assertion_results if not a["passed"]] + corner_failures
+                    + ([{"code": "JOINT_YIELD_LOW", "failed_runs_sample": failed_runs_sample}] if not joint_passed else []),
         "name": spec.get("name", "unnamed"),
         "ngspice": ngspice,
         "seed": seed,
@@ -590,7 +625,7 @@ Rbot vout 0 {R_BOT}
 
 def run_self_test() -> int:
     if not shutil.which("ngspice"):
-        print(json.dumps({"self_test": "FAIL", "error": "ngspice not found in PATH"}))
+        print(_report_json({"self_test": "FAIL", "error": "ngspice not found in PATH"}, EXIT_TOOL_MISSING))
         return EXIT_TOOL_MISSING
 
     rc_base, out_base = run_monte_carlo(_generic_startup_race_spec("rc_startup_baseline", r_delay=47e3, c_delay=100e-9))
@@ -608,7 +643,7 @@ def run_self_test() -> int:
         and out_opp["metrics"]["vout_dc"]["max"] > 5.20
     )
     print(
-        json.dumps(
+        _report_json(
             {
                 "self_test": "PASS" if ok else "FAIL",
                 "baseline_case": {
@@ -628,7 +663,7 @@ def run_self_test() -> int:
                     ],
                 },
             },
-            indent=2,
+            0 if ok else 1,
         )
     )
     return 0 if ok else 1
@@ -642,8 +677,13 @@ def _main_inner() -> int:
     parser.add_argument("--ngspice", help="Optional explicit ngspice binary path")
     parser.add_argument("--timeout", type=int, default=30, help="Per-run ngspice timeout in seconds (default: 30)")
     parser.add_argument("--strict", action="store_true", help="Fail closed (exit 4) if k>5 prevents full 2^k vertex enumeration or corners disabled")
+    parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
     parser.add_argument("--self-test", action="store_true", help="Run generic ngspice startup + opposite-corner self-tests")
     args = parser.parse_args()
+
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
 
     if args.self_test:
         return run_self_test()
@@ -654,11 +694,11 @@ def _main_inner() -> int:
     try:
         spec = json.loads(args.input.read_text(encoding="utf-8"))
     except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read spec JSON: {exc}"}))
+        print(_report_json({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read spec JSON: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
     rc, result = run_monte_carlo(spec, ngspice_bin=args.ngspice, timeout_s=args.timeout, strict=args.strict)
-    print(json.dumps(result, indent=2))
+    print(_report_json(result, rc))
     return rc
 
 
@@ -668,7 +708,7 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        print(_report_json({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
 

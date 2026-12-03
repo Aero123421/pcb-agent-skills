@@ -43,6 +43,23 @@ from pathlib import Path
 from typing import Any
 
 
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", report.get("tamper_findings", []))
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
+
 def _load_kicad_drc_adapter() -> Any:
     """Resolve sibling `kicad_drc_adapter.py` with clean fallback."""
     adapter_path = Path(__file__).resolve().parent / "kicad_drc_adapter.py"
@@ -398,6 +415,7 @@ def generate_oracle(pcb_path: Path, out_path: Path) -> dict[str, Any]:
         "dru_required_rules": dru_rules,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    oracle["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     out_path.write_text(json.dumps(oracle, indent=2) + "\n", encoding="utf-8")
     return oracle
 
@@ -1476,6 +1494,8 @@ def run_sentinel_drc(
 
     return rc, {
         "status": "DESIGN_VIOLATION" if failed_design else "PASS",
+        "findings": active_errors + active_unconnected + active_parity_errors + pad_mismatches
+                    + (active_warnings if fail_on_warning else []),
         "mode": effective_mode,
         "kicad_cli": kicad_cli,
         "pcb": str(pcb_path),
@@ -1881,7 +1901,7 @@ sys.exit(0)
         )
 
         all_ok = all(results.values())
-        print(json.dumps({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, indent=2))
+        print(_report_json({"self_test": "PASS" if all_ok else "FAIL", "cases": results}, 0 if all_ok else EXIT_VALIDATION_INCOMPLETE))
         return 0 if all_ok else EXIT_VALIDATION_INCOMPLETE
 
 
@@ -1918,41 +1938,41 @@ def _main_inner() -> int:
     if args.generate_oracle:
         if agent_mode:
             print(
-                json.dumps(
+                _report_json(
                     {
                         "status": "UNSOUND_TAMPER",
                         "error": "--generate-oracle is forbidden when PCB_AGENT_MODE=1; oracle must be pre-sealed outside the agent.",
                     },
-                    indent=2,
+                    EXIT_UNSOUND_TAMPER,
                 )
             )
             return EXIT_UNSOUND_TAMPER
         oracle = generate_oracle(args.pcb, args.generate_oracle)
-        print(json.dumps({"status": "ORACLE_GENERATED", "oracle_path": str(args.generate_oracle), "oracle": oracle}, indent=2))
+        print(_report_json({"status": "ORACLE_GENERATED", "oracle_path": str(args.generate_oracle), "oracle": oracle}, EXIT_PASS))
         return EXIT_PASS
 
     if agent_mode:
         if args.allow_in_workspace_oracle or args.allow_writable_oracle:
             print(
-                json.dumps(
+                _report_json(
                     {
                         "status": "UNSOUND_TAMPER",
                         "reason": "AGENT_MODE_RELAXATION_FORBIDDEN",
                         "error": "--allow-in-workspace-oracle and --allow-writable-oracle are forbidden when PCB_AGENT_MODE=1.",
                     },
-                    indent=2,
+                    EXIT_UNSOUND_TAMPER,
                 )
             )
             return EXIT_UNSOUND_TAMPER
         if args.mode == "new-audit" and os.environ.get("PCB_ORACLE_DIR", "").strip():
             print(
-                json.dumps(
+                _report_json(
                     {
                         "status": "UNSOUND_TAMPER",
                         "reason": "MODE_DOWNGRADE_WITH_ORACLE_PRESENT",
                         "error": "--mode new-audit is forbidden when PCB_AGENT_MODE=1 and PCB_ORACLE_DIR is set.",
                     },
-                    indent=2,
+                    EXIT_UNSOUND_TAMPER,
                 )
             )
             return EXIT_UNSOUND_TAMPER
@@ -1975,7 +1995,7 @@ def _main_inner() -> int:
         temp_root=args.temp_dir,
         timeout_s=args.timeout,
     )
-    print(json.dumps(result, indent=2))
+    print(_report_json(result, rc))
     return rc
 
 
@@ -1985,7 +2005,7 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        print(_report_json({"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
 

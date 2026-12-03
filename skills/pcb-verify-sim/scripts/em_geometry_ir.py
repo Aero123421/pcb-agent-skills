@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared Real-Copper Geometry & Port IR Extractor for KiCad 9/10 PCBs (v6.0.0).
+"""Shared Real-Copper Geometry & Port IR Extractor for KiCad 9/10 PCBs (v6.1.0).
 
 Extracts an immutable, deterministic, layer-by-layer, net-by-net,
 connected-component-by-connected-component real copper Intermediate Representation
@@ -50,7 +50,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "v6.0.0"
+
+TOOL_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = TOOL_SHA256
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", [])
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
+
+SCHEMA_VERSION = "v6.1.0"
 # Use the same angular resolution for physical copper and its Gerber exposure.
 COPPER_QUAD_SEGS = 32
 
@@ -115,14 +136,14 @@ try:
     from shapely.validation import make_valid
 except ImportError as exc:
     print(
-        json.dumps(
+        _report_json(
             {
                 "schema_version": SCHEMA_VERSION,
                 "status": "TOOL_MISSING",
                 "exit_code": EXIT_TOOL_MISSING,
                 "error": f"Required Python package 'shapely' is not installed: {exc}",
             },
-            indent=2,
+            EXIT_TOOL_MISSING,
         )
     )
     sys.exit(EXIT_TOOL_MISSING)
@@ -600,6 +621,20 @@ class PadRecord:
     component_ids: dict[str, str] = field(default_factory=dict)
     polygon: Polygon | None = field(default=None, repr=False)
     drill_y_mm: float | None = None
+    value: str = ""  # Parent footprint value
+
+    @property
+    def x_mm(self) -> float:
+        return self.center_mm[0]
+
+    @property
+    def y_mm(self) -> float:
+        return self.center_mm[1]
+
+    @property
+    def layer(self) -> str | None:
+        """Single copper layer, or None for a pad without a unique copper layer."""
+        return self.layers[0] if len(self.layers) == 1 else None
 
     def to_dict(self, include_wkt: bool = True) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -670,6 +705,15 @@ class FootprintRecord:
     rot_deg: float
     pad_ids: list[str] = field(default_factory=list)
     nets: list[str] = field(default_factory=list)
+
+
+    @property
+    def x_mm(self) -> float:
+        return self.center_mm[0]
+
+    @property
+    def y_mm(self) -> float:
+        return self.center_mm[1]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -817,6 +861,7 @@ class BoardIR:
         return {
             "schema_version": SCHEMA_VERSION,
             "board_meta": board_meta,
+            "tool_sha256": TOOL_SHA256,
             "nets": {str(k): v for k, v in sorted(self.nets.items())},
             "all_nets": sorted(self.all_nets),
             "conductors": cond_out,
@@ -1269,11 +1314,11 @@ def extract_board_ir(
                     ref = _unquote(prop[2])
                 elif pname == "Value":
                     val = _unquote(prop[2])
-        if not ref:
+        if not ref or not val:
             for ft in _find_children(fp, "fp_text"):
-                if len(ft) >= 3 and _unquote(ft[1]) == "reference":
+                if not ref and len(ft) >= 3 and _unquote(ft[1]) == "reference":
                     ref = _unquote(ft[2])
-                elif len(ft) >= 3 and _unquote(ft[1]) == "value":
+                elif not val and len(ft) >= 3 and _unquote(ft[1]) == "value":
                     val = _unquote(ft[2])
         if not ref:
             ref = f"FP_{fp_idx}"
@@ -1366,6 +1411,7 @@ def extract_board_ir(
             pads.append(
                 PadRecord(
                     pad_id=pad_id,
+                    value=val,
                     ref=ref,
                     pin=pnum,
                     pad_type=ptype,
@@ -1811,6 +1857,7 @@ def load_board_ir(ir_path: Path) -> BoardIR:
     pads = [
         PadRecord(
             pad_id=p["pad_id"],
+            value=data.get("footprints", {}).get(p["ref"], {}).get("value", ""),
             ref=p["ref"],
             pin=p["pin"],
             pad_type=p["pad_type"],
@@ -2162,7 +2209,7 @@ def audit_ir_against_gerber(
 
 
 def _run_self_test() -> dict[str, Any]:
-    """Prove all v6.0.0 real-copper IR invariants mechanically."""
+    """Prove all v6.1.0 real-copper IR invariants mechanically."""
     t0 = time.perf_counter()
     checks: list[dict[str, Any]] = []
     all_ok = True
@@ -2381,12 +2428,17 @@ def _run_self_test() -> dict[str, Any]:
         trimmed = tmp / "trimmed.kicad_pcb"
         trimmed.write_text(
             '(kicad_pcb (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))'
-            ' (footprint "J" (property "Reference" "J1") (pad "1" thru_hole circle (at 0 0)'
+            ' (footprint "J" (property "Reference" "J1") (property "Value" "Header") (pad "1" thru_hole circle (at 0 0)'
             ' (size 1 1) (drill 0.4) (layers "*.Cu") (remove_unused_layers yes) (keep_end_layers yes) (net "A")))'
             ' (via (at 3 0) (size 1) (drill 0.4) (layers "F.Cu" "B.Cu") (remove_unused_layers yes) (net "A"))'
             ' (segment (start 2 0) (end 3 0) (width 0.2) (layer "In1.Cu") (net "A"))'
             ' (segment (start -1 0) (end 0 0) (width 0.2) (layer "In1.Cu") (net "B")))')
         trimmed_ir = extract_board_ir(trimmed)
+        ir_json_path.write_text(json.dumps(trimmed_ir.to_dict()), encoding="utf-8")
+        for board in (trimmed_ir, load_board_ir(ir_json_path)):
+            fp, pad = board.footprints["J1"], board.pads[0]
+            assert (fp.x_mm, fp.y_mm, fp.value) == (*fp.center_mm, "Header")
+            assert (pad.x_mm, pad.y_mm, pad.value, pad.layer) == (*pad.center_mm, fp.value, None)
         ok = (trimmed_ir.pads[0].layers == ["F.Cu", "B.Cu"] and set(trimmed_ir.vias[0].contacts) == {"In1.Cu"})
         checks.append({"name": "unused_pad_and_via_layers", "pass": ok})
         all_ok = all_ok and ok
@@ -2469,7 +2521,7 @@ def _run_self_test() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
-    parser = argparse.ArgumentParser(description="KiCad 9/10 Real-Copper Geometry & Port IR Extractor (v6.0.0)")
+    parser = argparse.ArgumentParser(description="KiCad 9/10 Real-Copper Geometry & Port IR Extractor (v6.1.0)")
     parser.add_argument("--pcb", type=Path, help="Input KiCad 9/10 .kicad_pcb file")
     parser.add_argument("--gerber", type=Path, help="Optional Gerber directory or .zip archive for geometry cross-check")
     parser.add_argument("--out", type=Path, help="Write full IR JSON (with WKT polygons) to this path")
@@ -2480,7 +2532,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         res = _run_self_test()
-        print(json.dumps(res, indent=2))
+        print(_report_json(res, int(res["exit_code"])))
         return int(res["exit_code"])
 
     if not args.pcb:
@@ -2492,7 +2544,7 @@ def main(argv: list[str] | None = None) -> int:
             "wall_s": round(time.perf_counter() - t0, 4),
             "peak_rss_bytes": peak_rss_bytes(),
         }
-        print(json.dumps(out, indent=2))
+        print(_report_json(out, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
     ir = extract_board_ir(args.pcb, default_via_plating_mm=args.via_plating_mm)
@@ -2515,12 +2567,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     artifacts: dict[str, str] = {}
+    exit_code = combine_exit_codes(codes)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(ir.to_dict(include_wkt=True), indent=2), encoding="utf-8")
+        full_ir = ir.to_dict(include_wkt=True)
+        full_ir.update(status=EXIT_STATUS_NAMES[exit_code], findings=findings)
+        args.out.write_text(_report_json(full_ir, exit_code), encoding="utf-8")
         artifacts["ir_json"] = str(args.out)
 
-    exit_code = combine_exit_codes(codes)
     summary = {
         "schema_version": SCHEMA_VERSION,
         "status": EXIT_STATUS_NAMES[exit_code],
@@ -2553,7 +2607,7 @@ def main(argv: list[str] | None = None) -> int:
         "wall_s": round(time.perf_counter() - t0, 4),
         "peak_rss_bytes": peak_rss_bytes(),
     }
-    print(json.dumps(summary, indent=2))
+    print(_report_json(summary, exit_code))
     return exit_code
 
 
@@ -2564,7 +2618,7 @@ if __name__ == "__main__":
         raise
     except Exception as exc:
         print(
-            json.dumps(
+            _report_json(
                 {
                     "schema_version": SCHEMA_VERSION,
                     "status": "VALIDATION_INCOMPLETE",
@@ -2573,7 +2627,7 @@ if __name__ == "__main__":
                     "traceback": traceback.format_exc().splitlines()[-6:],
                     "peak_rss_bytes": peak_rss_bytes(),
                 },
-                indent=2,
+                EXIT_VALIDATION_INCOMPLETE,
             )
         )
         sys.exit(EXIT_VALIDATION_INCOMPLETE)

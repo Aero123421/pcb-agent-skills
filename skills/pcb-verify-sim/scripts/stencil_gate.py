@@ -32,6 +32,7 @@ Semantic exit codes (precedence 5 > 1 > 4 > 3 > 6 > 0):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -39,6 +40,36 @@ import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
+
+
+EXAMPLE_SPEC = r"""{
+  "default_thickness_mm": 0.10,
+  "thickness_regions": [
+    {
+      "name": "fine_pitch",
+      "side": "Top",
+      "bbox": [10, 10, 20, 20],
+      "thickness_mm": 0.08
+    }
+  ]
+}"""
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", report.get("violations", []))
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
 
 
 EXIT_PASS = 0
@@ -673,7 +704,7 @@ def audit_stencil(
 
 def run_self_test() -> int:
     if not DEPS_OK:
-        print(json.dumps({"self_test": "FAIL", "error": DEPS_ERR}))
+        print(_report_json({"self_test": "FAIL", "error": DEPS_ERR}, EXIT_TOOL_MISSING))
         return EXIT_TOOL_MISSING
 
     with tempfile.TemporaryDirectory(prefix="stencil_gate_v6_test_") as td:
@@ -836,7 +867,7 @@ def run_self_test() -> int:
             and "STENCIL_ASPECT_RATIO_LOW" in aspr_codes
         )
         print(
-            json.dumps(
+            _report_json(
                 {
                     "self_test": "PASS" if ok else "FAIL",
                     "curved_channel_aspect_ratio": channel_aspect,
@@ -857,7 +888,7 @@ def run_self_test() -> int:
                     "thickness_neg_rc": rc_t_neg,
                     "thickness_nan_rc": rc_t_nan,
                 },
-                indent=2,
+                EXIT_PASS if ok else EXIT_VALIDATION_INCOMPLETE,
             )
         )
         return EXIT_PASS if ok else EXIT_VALIDATION_INCOMPLETE
@@ -875,8 +906,13 @@ def _main_inner() -> int:
     parser.add_argument("--min-aspect-ratio", type=float, default=None, help="Minimum Aspect Ratio threshold (default: 1.5)")
     parser.add_argument("--min-web-mm", type=float, default=None, help="Minimum aperture-to-aperture stencil web in mm (default: 0.12)")
     parser.add_argument("--step-keepout-mm", type=float, default=None, help="Default keepout clearance around step-stencil boundaries in mm (default: 1.5)")
+    parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
     parser.add_argument("--self-test", action="store_true", help="Run built-in v6.0 paste stencil CAM self-test suite")
     args = parser.parse_args()
+
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
 
     if args.self_test:
         return run_self_test()
@@ -894,7 +930,7 @@ def _main_inner() -> int:
         min_web_mm=args.min_web_mm,
         step_keepout_mm=args.step_keepout_mm,
     )
-    print(json.dumps(res, indent=2))
+    print(_report_json(res, rc))
     return rc
 
 
@@ -905,12 +941,12 @@ def main() -> int:
         raise
     except Exception as exc:
         print(
-            json.dumps(
+            _report_json(
                 {
                     "status": "ERROR",
                     "exit_code": EXIT_VALIDATION_INCOMPLETE,
                     "error": f"{type(exc).__name__}: {exc}",
-                }
+                }, EXIT_VALIDATION_INCOMPLETE
             )
         )
         return EXIT_VALIDATION_INCOMPLETE

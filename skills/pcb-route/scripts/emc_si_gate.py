@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Universal geometric EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb files (v5.1.0).
+"""Universal geometric EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb files (v6.1.0).
 
 Directly parses `.kicad_pcb` copper geometry (pads, segments, arcs, vias, filled zones,
 and physical stackup layers — supporting both KiCad 8/9 2-arg and KiCad 10 1-arg net
@@ -43,8 +43,10 @@ Unified Semantic Exit Codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict, deque
@@ -58,6 +60,13 @@ EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 EXIT_UNSOUND_TAMPER = 5
 
+EXAMPLE_SPEC = {
+    "diff_pairs": [{"p": "DP_P", "n": "DP_N", "max_skew_mm": 0.5, "min_coupling": 0.5}],
+    "reference_nets": ["GND"],
+}
+TOOL_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+dependency_error = None
 try:
     from shapely.geometry import LineString, Point, Polygon
     from shapely.ops import unary_union
@@ -66,17 +75,9 @@ try:
         sys.path.insert(0, str(verify_scripts))
     from em_geometry_ir import _make_pad_polygon
 except ImportError as exc:
-    print(
-        json.dumps(
-            {
-                "status": "TOOL_MISSING",
-                "exit_code": EXIT_TOOL_MISSING,
-                "error": f"Failed to import pad geometry dependencies: {exc}",
-            },
-            indent=2,
-        )
-    )
-    sys.exit(EXIT_TOOL_MISSING)
+    if __name__ != "__main__":
+        raise
+    dependency_error = f"Failed to import pad geometry dependencies: {exc}"
 
 
 # Strict schema allowlists to reject typos fail-closed (exit 4)
@@ -256,6 +257,7 @@ class PadObj:
     layers: list[str]
     geom: Any
     is_thru: bool
+    uuid: str = ""
 
 
 @dataclass
@@ -282,6 +284,7 @@ class ViaObj:
     drill: float
     layers: list[str]
     geom: Any
+    uuid: str = ""
 
 
 @dataclass
@@ -301,6 +304,8 @@ class BoardModel:
     all_nets: set[str] = field(default_factory=set)
     pads: list[PadObj] = field(default_factory=list)
     segments: list[SegmentObj] = field(default_factory=list)
+    track_counts: dict[str, int] = field(default_factory=dict)
+    locked_track_counts: dict[str, int] = field(default_factory=dict)
     vias: list[ViaObj] = field(default_factory=list)
     zones: list[ZoneObj] = field(default_factory=list)
     fp_values: dict[str, str] = field(default_factory=dict)
@@ -488,6 +493,7 @@ def parse_board(pcb_path: Path) -> BoardModel:
                 bm.all_nets.add(net_name)
             rr = _find_child(pad, "roundrect_rratio")
             poly = _make_pad_polygon(pshape, sx, sy, wx, wy, prot, float(rr[1]) if rr else 0.25, pad)
+            pad_id = _find_child(pad, "uuid") or _find_child(pad, "tstamp")
             bm.pads.append(
                 PadObj(
                     ref=ref,
@@ -498,8 +504,16 @@ def parse_board(pcb_path: Path) -> BoardModel:
                     layers=cu_lyrs,
                     geom=poly,
                     is_thru=(ptype == "thru_hole"),
+                    uuid=_unquote(pad_id[1]) if pad_id else "",
                 )
             )
+
+    def count_track(node: list[Any], net: str) -> None:
+        # Count physical KiCad items once, including each arc before tessellation.
+        bm.track_counts[net] = bm.track_counts.get(net, 0) + 1
+        lock = _find_child(node, "locked")
+        if "locked" in node or (lock and (len(lock) == 1 or lock[1] == "yes")):
+            bm.locked_track_counts[net] = bm.locked_track_counts.get(net, 0) + 1
 
     # 5. Segments
     for seg in _find_children(root, "segment"):
@@ -514,6 +528,7 @@ def parse_board(pcb_path: Path) -> BoardModel:
         w = max(float(wn[1]), 0.01)
         lyr = _unquote(ln[1])
         net_name = _parse_net_node(_find_child(seg, "net"), bm.id_to_net)
+        count_track(seg, net_name)
         if net_name:
             bm.all_nets.add(net_name)
         length = math.hypot(x2 - x1, y2 - y1)
@@ -552,6 +567,7 @@ def parse_board(pcb_path: Path) -> BoardModel:
         w = max(float(wn[1]), 0.01)
         lyr = _unquote(ln[1])
         net_name = _parse_net_node(_find_child(arc, "net"), bm.id_to_net)
+        count_track(arc, net_name)
         if net_name:
             bm.all_nets.add(net_name)
         for (ax, ay), (bx, by) in zip(pts[:-1], pts[1:]):
@@ -599,6 +615,7 @@ def parse_board(pcb_path: Path) -> BoardModel:
                 v_lyrs = list(bm.copper_layers)
         else:
             v_lyrs = list(bm.copper_layers)
+        via_id = _find_child(via, "uuid") or _find_child(via, "tstamp")
         bm.vias.append(
             ViaObj(
                 net=net_name,
@@ -606,6 +623,7 @@ def parse_board(pcb_path: Path) -> BoardModel:
                 y=vy,
                 size=vsize,
                 drill=vdrill,
+                uuid=_unquote(via_id[1]) if via_id else "",
                 layers=v_lyrs,
                 geom=Point(vx, vy).buffer(max(vsize / 2.0, 0.05), quad_segs=10),
             )
@@ -2015,6 +2033,7 @@ def evaluate_board(
         "copper_layers": bm.copper_layers,
         "violation_count": len(all_v),
         "violations": all_v,
+        "findings": all_v,
         "checks": {
             "esd_pass_through": s1,
             "broadside_and_kelvin_sw": s2,
@@ -2028,7 +2047,7 @@ def evaluate_board(
 
 
 # ---------------------------------------------------------------------------
-# Built-in Adversarial Self-Tests (v5.1.0)
+# Built-in Adversarial Self-Tests (v6.1.0)
 # ---------------------------------------------------------------------------
 
 def _fp_block(
@@ -2206,6 +2225,12 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                 "passed": (abs(rounded.geom.area - (2 - (4 - math.pi) * 0.4**2)) < 0.001
                            and abs(custom.geom.area - 2.5) < 1e-8 and custom.geom.covers(Point(8, 2.1))),
             })
+
+            example = subprocess.check_output([sys.executable, __file__, "--example-spec"], text=True)
+            example_board = td / "example.kicad_pcb"
+            example_board.write_text(_build_synthetic_pcb())
+            errors = validate_spec_schema_and_targets(parse_board(example_board), json.loads(example))
+            results.append({"name": "example_spec_passes_strict_validator", "passed": not errors})
 
             # Standard defect injection cases
             cases: list[tuple[str, dict[str, bool], dict[str, Any], dict[str, Any], int, set[str]]] = [
@@ -2467,7 +2492,7 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Mechanical EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb boards (v5.1.0)."
+        description="Mechanical EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb boards (v6.1.0)."
     )
     p.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     p.add_argument("--spec", type=Path, help="Optional path to emc_spec.json")
@@ -2476,114 +2501,56 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-stitch-mm", type=float, default=2.0, help="Max high-speed via to GND stitch via distance mm (default: 2.0)")
     p.add_argument("--min-diff-coupling", type=float, default=0.50, help="Minimum diff-pair symmetric parallel coupling ratio (default: 0.50)")
     p.add_argument("--max-broadside-mm2", type=float, default=0.05, help="Max broadside / Kelvin-SW overlap area mm^2 (default: 0.05)")
+    p.add_argument("--out", type=Path, help="Also write the JSON report to this path")
+    p.add_argument("--example-spec", action="store_true", help="Print an example EMC spec as JSON")
     p.add_argument("--self-test", action="store_true", help="Run built-in adversarial PASS/FAIL self-tests and exit")
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.example_spec:
+        print(json.dumps(EXAMPLE_SPEC))
+        return EXIT_PASS
+
     try:
-        args = parse_args(argv)
-        if args.self_test:
+        if dependency_error:
+            rc = EXIT_TOOL_MISSING
+            report = {"status": "TOOL_MISSING", "error": dependency_error}
+        elif args.self_test:
             rc, report = run_self_test()
-            print(json.dumps(report, indent=2))
-            return rc
-
-        if not args.pcb:
-            print(
-                json.dumps(
-                    {
-                        "status": "VALIDATION_INCOMPLETE",
-                        "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                        "error": "--pcb is required unless --self-test is set",
-                    },
-                    indent=2,
-                )
+        else:
+            if not args.pcb:
+                raise ValueError("--pcb is required")
+            spec = json.loads(args.spec.read_bytes()) if args.spec else None
+            lock = json.loads(args.parts_lock.read_bytes()) if args.parts_lock else None
+            rc, report = evaluate_board(
+                args.pcb, spec=spec, parts_lock=lock,
+                max_sw_len_mm=args.max_sw_len_mm, max_stitch_mm=args.max_stitch_mm,
+                min_diff_coupling=args.min_diff_coupling, max_broadside_mm2=args.max_broadside_mm2,
             )
-            return EXIT_VALIDATION_INCOMPLETE
-
-        spec_data: dict[str, Any] | None = None
-        if args.spec:
-            if not args.spec.exists():
-                print(
-                    json.dumps(
-                        {
-                            "status": "VALIDATION_INCOMPLETE",
-                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                            "error": f"EMC spec file not found: {args.spec}",
-                        },
-                        indent=2,
-                    )
-                )
-                return EXIT_VALIDATION_INCOMPLETE
-            try:
-                spec_data = json.loads(args.spec.read_text(encoding="utf-8"))
-            except Exception as exc:
-                print(
-                    json.dumps(
-                        {
-                            "status": "VALIDATION_INCOMPLETE",
-                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                            "error": f"Invalid JSON in --spec {args.spec}: {exc}",
-                        },
-                        indent=2,
-                    )
-                )
-                return EXIT_VALIDATION_INCOMPLETE
-
-        lock_data: dict[str, Any] | None = None
-        if args.parts_lock:
-            if not args.parts_lock.exists():
-                print(
-                    json.dumps(
-                        {
-                            "status": "VALIDATION_INCOMPLETE",
-                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                            "error": f"Parts lock file not found: {args.parts_lock}",
-                        },
-                        indent=2,
-                    )
-                )
-                return EXIT_VALIDATION_INCOMPLETE
-            try:
-                lock_data = json.loads(args.parts_lock.read_text(encoding="utf-8"))
-            except Exception as exc:
-                print(
-                    json.dumps(
-                        {
-                            "status": "VALIDATION_INCOMPLETE",
-                            "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                            "error": f"Invalid JSON in --parts-lock {args.parts_lock}: {exc}",
-                        },
-                        indent=2,
-                    )
-                )
-                return EXIT_VALIDATION_INCOMPLETE
-
-        rc, report = evaluate_board(
-            args.pcb,
-            spec=spec_data,
-            parts_lock=lock_data,
-            max_sw_len_mm=args.max_sw_len_mm,
-            max_stitch_mm=args.max_stitch_mm,
-            min_diff_coupling=args.min_diff_coupling,
-            max_broadside_mm2=args.max_broadside_mm2,
-        )
-        print(json.dumps(report, indent=2))
-        return rc
-    except SystemExit:
-        raise
     except Exception as exc:
-        print(
-            json.dumps(
-                {
-                    "status": "VALIDATION_INCOMPLETE",
-                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": f"Uncaught internal error: {type(exc).__name__}: {exc}",
-                },
-                indent=2,
-            )
-        )
-        return EXIT_VALIDATION_INCOMPLETE
+        rc = EXIT_VALIDATION_INCOMPLETE
+        report = {"status": "VALIDATION_INCOMPLETE", "error": f"{type(exc).__name__}: {exc}"}
+    report["exit_code"] = rc
+    report["tool_sha256"] = TOOL_SHA256
+    report.setdefault("findings", [t for t in report.get("tests", []) if not t["passed"]])
+    if rc and not report["findings"]:
+        report["findings"].append({"code": report["status"], "detail": report.get("error", report["status"])})
+    output = json.dumps(report, indent=2)
+    if args.out:
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(output + "\n", encoding="utf-8")
+        except OSError as exc:
+            if rc not in (EXIT_TOOL_MISSING, EXIT_UNSOUND_TAMPER):
+                rc = EXIT_VALIDATION_INCOMPLETE
+                report.update(status="VALIDATION_INCOMPLETE", exit_code=rc)
+            report["error"] = f"Failed to write report: {exc}"
+            report["findings"].append({"code": "REPORT_WRITE_FAILED", "detail": report["error"]})
+            output = json.dumps(report, indent=2)
+    print(output)
+    return rc
 
 
 if __name__ == "__main__":

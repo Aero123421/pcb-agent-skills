@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-Copper Multi-Layer 2D Sheet Conduction + Hollow Via Barrel DC IR-Drop Gate (v6.0.0).
+"""Real-Copper Multi-Layer 2D Sheet Conduction + Hollow Via Barrel DC IR-Drop Gate (v6.1.0).
 
 Solves exact per-layer 2D DC sheet conduction:
     -div(sigma(T) * t_layer * grad(V)) = j_inj
@@ -50,6 +50,43 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+
+EXAMPLE_SPEC = r"""{
+  "v_nom": 3.3,
+  "vrm_pos": "J1.1",
+  "vrm_gnd": "J1.2",
+  "loads": [{
+    "ref": "U1",
+    "vdd_pad": "U1.1",
+    "gnd_pad": "U1.2",
+    "current_a": 0.4,
+    "max_drop_mv": 30
+  }]
+}"""
+
+# The standalone template is also available without the numeric solver stack.
+if __name__ == "__main__" and sys.argv[1:] == ["--example-spec"]:
+    print(EXAMPLE_SPEC)
+    sys.exit(0)
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", [])
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
+
 # Sibling import of em_geometry_ir (same scripts directory)
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -65,14 +102,14 @@ try:
     from shapely.prepared import prep
 except ImportError as exc:
     print(
-        json.dumps(
+        _report_json(
             {
-                "schema_version": "v6.0.0",
+                "schema_version": "v6.1.0",
                 "status": "TOOL_MISSING",
                 "exit_code": 1,
                 "error": f"Required numeric/geometry dependency missing: {exc}",
             },
-            indent=2,
+            1,
         )
     )
     sys.exit(1)
@@ -101,14 +138,14 @@ try:
     )
 except ImportError as exc:
     print(
-        json.dumps(
+        _report_json(
             {
-                "schema_version": "v6.0.0",
+                "schema_version": "v6.1.0",
                 "status": "TOOL_MISSING",
                 "exit_code": 1,
                 "error": f"Failed to import em_geometry_ir: {exc}",
             },
-            indent=2,
+            1,
         )
     )
     sys.exit(1)
@@ -1101,7 +1138,7 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             "validity_band_hz": [0.0, 0.0],
             "convergence": {},
             "validation_errors": val_errors,
-            "findings": [],
+            "findings": [{"code": "INVALID_DC_IR_SPEC", "detail": error} for error in val_errors],
             "artifacts": {},
             "wall_s": round(time.perf_counter() - t0, 4),
             "peak_rss_bytes": peak_rss_bytes(),
@@ -1876,22 +1913,27 @@ def _run_self_test() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
-    parser = argparse.ArgumentParser(description="Real-Copper Multi-Layer DC IR-Drop & Via Current Gate (v6.0.0)")
+    parser = argparse.ArgumentParser(description="Real-Copper Multi-Layer DC IR-Drop & Via Current Gate (v6.1.0)")
     parser.add_argument("--pcb", type=Path, help="Input KiCad 9/10 .kicad_pcb file")
     parser.add_argument("--ir", type=Path, help="Pre-extracted em_geometry_ir JSON file")
     parser.add_argument("--spec", type=Path, help="DC IR specification JSON (dc_ir_spec.json)")
     parser.add_argument("--out", type=Path, help="Optional output JSON report path")
+    parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
     parser.add_argument("--self-test", action="store_true", help="Run built-in analytical & failure-mode self-tests")
     args = parser.parse_args(argv)
 
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
+
     if args.self_test:
         res = _run_self_test()
-        print(json.dumps(res, indent=2))
+        print(_report_json(res, int(res["exit_code"])))
         return int(res["exit_code"])
 
     if not args.spec or not args.spec.is_file():
         print(
-            json.dumps(
+            _report_json(
                 {
                     "schema_version": SCHEMA_VERSION,
                     "status": "VALIDATION_INCOMPLETE",
@@ -1900,14 +1942,14 @@ def main(argv: list[str] | None = None) -> int:
                     "wall_s": round(time.perf_counter() - t0, 4),
                     "peak_rss_bytes": peak_rss_bytes(),
                 },
-                indent=2,
+                EXIT_VALIDATION_INCOMPLETE,
             )
         )
         return EXIT_VALIDATION_INCOMPLETE
 
     if not args.pcb and not args.ir:
         print(
-            json.dumps(
+            _report_json(
                 {
                     "schema_version": SCHEMA_VERSION,
                     "status": "VALIDATION_INCOMPLETE",
@@ -1916,7 +1958,7 @@ def main(argv: list[str] | None = None) -> int:
                     "wall_s": round(time.perf_counter() - t0, 4),
                     "peak_rss_bytes": peak_rss_bytes(),
                 },
-                indent=2,
+                EXIT_VALIDATION_INCOMPLETE,
             )
         )
         return EXIT_VALIDATION_INCOMPLETE
@@ -1931,10 +1973,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
         res.setdefault("artifacts", {})["report_json"] = str(args.out)
+        args.out.write_text(_report_json(res, res["exit_code"]), encoding="utf-8")
 
-    print(json.dumps(res, indent=2))
+    print(_report_json(res, int(res["exit_code"])))
     return int(res["exit_code"])
 
 
@@ -1945,7 +1987,7 @@ if __name__ == "__main__":
         raise
     except Exception as exc:
         print(
-            json.dumps(
+            _report_json(
                 {
                     "schema_version": SCHEMA_VERSION,
                     "status": "VALIDATION_INCOMPLETE",
@@ -1954,7 +1996,7 @@ if __name__ == "__main__":
                     "traceback": traceback.format_exc().splitlines()[-6:],
                     "peak_rss_bytes": peak_rss_bytes(),
                 },
-                indent=2,
+                EXIT_VALIDATION_INCOMPLETE,
             )
         )
         sys.exit(EXIT_VALIDATION_INCOMPLETE)

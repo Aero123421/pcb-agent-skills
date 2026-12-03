@@ -21,6 +21,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -29,6 +30,36 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+EXAMPLE_SPEC = r"""{
+  "parts": [{
+    "ref": "C1",
+    "mpn": "MLCC-100N-16V",
+    "package": "0603",
+    "category": "capacitor",
+    "working_voltage_v": 3.3,
+    "rated_voltage_v": 16,
+    "dielectric": "X7R"
+  }]
+}"""
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", report.get("violations", []) + report.get("incomplete", []))
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
 
 
 EXIT_PASS = 0
@@ -807,8 +838,8 @@ def _write_test_fp(path: Path, n_pads: int) -> None:
     path.write_text(f'(footprint "TestFP_{n_pads}" (layer "F.Cu")\n{pads}\n)\n', encoding="utf-8")
 
 
-def _emit_report(report: dict[str, Any], out: Path | None) -> None:
-    data = json.dumps(report, indent=2)
+def _emit_report(report: dict[str, Any], out: Path | None, exit_code: int) -> None:
+    data = _report_json(report, exit_code)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(data + "\n", encoding="utf-8")
@@ -949,6 +980,7 @@ def run_self_test(out: Path | None = None) -> int:
                 "unverifiable_entry_rc": rc_unverif,
             },
             out,
+            0 if ok else 1,
         )
         return 0 if ok else 1
 
@@ -964,12 +996,17 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--pack-symbols", type=Path, help="Optional output packed .kicad_sym built via kicad-sym-pack")
     parser.add_argument("--sym-source", type=Path, action="append", default=[], help="Source .kicad_symdir or .kicad_sym for --pack-symbols")
     parser.add_argument("--sym-name", action="append", default=[], help="Symbol name to pack (repeatable)")
+    parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
     parser.add_argument("--self-test", action="store_true", help="Run built-in pin-mismatch & derating self-tests")
     parser.add_argument("--out", type=Path, help="Write the JSON report to this path as well as stdout")
     return parser.parse_args()
 
 
 def _main_inner(args: argparse.Namespace) -> int:
+
+    if args.example_spec:
+        print(EXAMPLE_SPEC)
+        return 0
 
     if args.self_test:
         return run_self_test(args.out)
@@ -978,16 +1015,18 @@ def _main_inner(args: argparse.Namespace) -> int:
     if args.pack_symbols:
         rc, pack_out = _pack_symbols_via_cli(args.sym_source, args.sym_name, args.pack_symbols)
         if rc != EXIT_PASS or not args.lock:
-            _emit_report(pack_out, args.out)
+            _emit_report(pack_out, args.out, rc)
             return rc
 
     if not args.lock:
-        parser.error("--lock is required unless --self-test or --pack-symbols is specified")
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": "Missing --lock or --pack-symbols"},
+                     args.out, EXIT_VALIDATION_INCOMPLETE)
+        return EXIT_VALIDATION_INCOMPLETE
 
     try:
         lock_data = json.loads(args.lock.read_text(encoding="utf-8"))
     except Exception as exc:
-        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read lock JSON: {exc}"}, args.out)
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read lock JSON: {exc}"}, args.out, EXIT_VALIDATION_INCOMPLETE)
         return EXIT_VALIDATION_INCOMPLETE
 
     pdir = args.project_dir or args.lock.parent
@@ -999,7 +1038,7 @@ def _main_inner(args: argparse.Namespace) -> int:
     )
     if pack_out is not None:
         result["symbol_pack"] = pack_out
-    _emit_report(result, args.out)
+    _emit_report(result, args.out, rc)
     return rc
 
 
@@ -1010,9 +1049,9 @@ def main() -> int:
     except Exception as exc:
         report = {"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}
         try:
-            _emit_report(report, args.out)
+            _emit_report(report, args.out, EXIT_VALIDATION_INCOMPLETE)
         except OSError:
-            print(json.dumps(report))
+            print(_report_json(report, EXIT_VALIDATION_INCOMPLETE))
         return EXIT_VALIDATION_INCOMPLETE
 
 

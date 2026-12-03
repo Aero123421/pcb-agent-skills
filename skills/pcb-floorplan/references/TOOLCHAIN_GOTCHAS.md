@@ -1,0 +1,25 @@
+# Floorplan toolchain gotchas
+
+- Use `--user-origin 0x0mm` to register the KiCad board and enclosure STEP frames.
+- The transform uses `X_step = X_kicad` and `Y_step = -Y_kicad`.
+- The nominal 1.6 mm board datum uses `Z_bot=0, Z_top=1.6`. Set `top_z_mm` and `bottom_z_mm` for measured mounting planes.
+- A two-layer 1.6 mm test export had a 1.53 mm substrate and model seating at +1.615 and −0.085 mm. Measure the relevant occurrence.
+- Use `--subst-models` for STEP/IGS siblings of VRML models.
+- Use `--no-extra-pad-thickness` for normal pad thickness.
+- Leave `--fuse-shapes` off to retain RefDes occurrences in assemblies.
+- KiCad STEP `--min-distance` controls point merging during export. Check physical clearance against solids.
+- KiCad 10 pcbnew provides `FP_3DMODEL` and `LT_POWER`. The old `EDA_3D_MODEL` and `LT_PLANE` names are absent.
+- Use `mcad-python` for OCP and `pcb-python` for OR-Tools. The MCAD and solver CLIs can switch interpreters.
+- Check `Bnd_Box.IsVoid()`, then use `CornerMin()` and `CornerMax()`. OCP 8.0.1 `Get()` can raise an unregistered `Bnd_Box::Limits` TypeError.
+- Use `STEPCAFControl_Reader` with name mode enabled and traverse `Sequence_TDF_Label` from the free shapes.
+- Resolve instance labels before prototype names when several components share a shape.
+- Accumulate `TopLoc_Location` through nested assemblies before measuring clearances.
+- Apply each face triangulation's location before projecting to KiCad XY. Preserve interior rings when converting to rectangles.
+- List available schemas with `kce info schema`. Fetch one as JSON with `kce --json info schema plan`.
+- Use `kce info describe` for command arguments and `kce info doctor` for environment discovery.
+- Bound legalization with `kce pcb legalize --max-dist 5 --strict`. A blocked strict legalization exits 3 without saving.
+- Run `krt-python "$KRT_REPO/py_router/check_weird.py" board.kicad_pcb` with a positional PCB path.
+- `check_weird.py` prints text and has no `--json`. Its native exit code for blocking findings is 1.
+- Use `--max-print 0` to print every finding surviving the hygiene filters.
+- Use `--tolerance 0` to include small findings. Size-free categories always appear when detected.
+- Add `--thorough` to scan removable segments even on nets with more than 500 segments.

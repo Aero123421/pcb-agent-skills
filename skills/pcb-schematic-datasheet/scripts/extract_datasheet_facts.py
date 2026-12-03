@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verbatim datasheet fact extractor with page citations and fail-closed CANNOT_VERIFY gate.
 
-Extracts hardware-critical parameters from PDF datasheets (via `pdftotext -layout`) or cached
+Extracts hardware-critical parameters from PDF datasheets (via pdftotext with a layout-preserving table fallback) or cached
 text extracts, attaching exact page numbers, line numbers, and verbatim quotes to every fact.
 
 Anti-hallucination / anti-reward-hacking rules:
@@ -28,6 +28,27 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    facts = report.get("facts", {})
+    findings = report.setdefault("findings", [
+        {"fact": key, "status": facts.get(key, {}).get("status", "CANNOT_VERIFY")}
+        for key in report.get("missing_required_facts", [])
+    ])
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
 
 
 EXIT_VERIFIED = 0
@@ -61,6 +82,7 @@ QUANTITATIVE_VALUE_RE = re.compile(
 PAGE_FOOTER_NOISE_RE = re.compile(
     r"(?:"
     r"\b\d{1,3}\s+of\s+\d{1,3}\b"
+    r"|\b\d{1,3}\s*/\s*\d{1,3}\s*$"
     r"|\bpage\s+\d{1,3}\b"
     r"|©|\bcopyright\b"
     r"|\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+(?:19|20)\d\d\b"
@@ -78,27 +100,20 @@ NON_PIN_NAME_STOPWORDS = {
 }
 
 # Structured pin-table row: single-column OR multi-column pdftotext -layout pin tables
-PIN_TABLE_SINGLE_RE = re.compile(
-    r"^\s*(?:Pin\s*)?(\d{1,3}|[A-Z]\d{1,2})\s+([A-Z0-9_/+\-#~]{2,20})\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b",
-    re.IGNORECASE,
-)
-PIN_TABLE_COLON_RE = re.compile(
-    r"^\s*Pin\s+(\d{1,3})\s*[:\-]\s*([A-Z0-9_/+\-#~]{2,20})\b",
-    re.IGNORECASE,
-)
+PIN_NUMBER = r"(\d{1,3}|[A-Z]\d{1,2})"
+PIN_NAME = r"((?=[A-Z0-9_/+\-#~]*[A-Z])[A-Z0-9_/+\-#~]{1,20})"
+PIN_TYPE = r"(?:I/O|INPUT/OUTPUT|INPUT|OUTPUT|ANALOG|DIGITAL|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b"
+PIN_TABLE_SINGLE_RE = re.compile(rf"^\s*(?:Pin\s*)?{PIN_NUMBER}\s+{PIN_NAME}\s+{PIN_TYPE}", re.I)
+PIN_TABLE_NAME_FIRST_RE = re.compile(rf"^\s*{PIN_NAME}\s+{PIN_NUMBER}\s+{PIN_TYPE}", re.I)
+PIN_TABLE_COLON_RE = re.compile(rf"^\s*Pin\s+{PIN_NUMBER}\s*[:\-]\s*{PIN_NAME}(?=\s|$)", re.I)
 PIN_TABLE_MULTI_RE = re.compile(
-    r"(?:^|\s)(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})\s+(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})(?:\s|$)",
-    re.IGNORECASE,
+    r"^\s*(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})\s+(\d{1,3})\s+([A-Z][A-Z0-9_/+\-#~]{1,16})(?=\s|$)", re.I,
 )
 
-PIN_TABLE_ROW_RE = re.compile(
-    r"(?:"
-    r"^\s*(?:Pin\s*)?(?:\d{1,3}|[A-Z]\d{1,2})\s+[A-Z0-9_/+\-#~]{2,20}\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b"
-    r"|^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+\-#~]{2,20}"
-    r"|(?:^|\s)\d{1,3}\s+[A-Z][A-Z0-9_/+\-#~]{1,16}\s+\d{1,3}\s+[A-Z][A-Z0-9_/+\-#~]{1,16}(?:\s|$)"
-    r")",
-    re.IGNORECASE,
-)
+PIN_NUMBER_HEADING = r"(?:PIN|TERMINAL)(?:\s+(?:NO\.?|NUMBER)|\s*#)?"
+PIN_NAME_HEADING = r"(?:(?:PIN|TERMINAL|SIGNAL)\s+)?NAME"
+PIN_HEADER_RE = re.compile(rf"^\s*{PIN_NUMBER_HEADING}\s+{PIN_NAME_HEADING}\s*$", re.I)
+PIN_PAIR_RE = re.compile(rf"^\s*{PIN_NUMBER}\s+{PIN_NAME}\s*$")
 
 
 def _extract_pin_numbers_from_row(line: str) -> list[str]:
@@ -110,6 +125,9 @@ def _extract_pin_numbers_from_row(line: str) -> list[str]:
         pnum, pname = m.group(1).upper(), m.group(2).upper()
         if pname not in NON_PIN_NAME_STOPWORDS and not re.fullmatch(r"\d+", pname):
             return [pnum]
+    m = PIN_TABLE_NAME_FIRST_RE.match(line)
+    if m and m[1].upper() not in NON_PIN_NAME_STOPWORDS:
+        return [m[2].upper()]
     m = PIN_TABLE_COLON_RE.search(line)
     if m:
         pnum, pname = m.group(1).upper(), m.group(2).upper()
@@ -134,6 +152,27 @@ BARE_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 
+THERMAL_PARAM_RE = re.compile(
+    r"(?:\bR[_\s]?(?:θ|theta)?J[ABC]\b|(?:θ|theta)[_\s]?J[ABC]\b|"
+    r"(?:Ψ|Psi)[_\s]?J[TB]\b|junction[- ]to[- ](?:ambient|case|board)\b)", re.I,
+)
+THERMAL_UNIT_RE = re.compile(r"(?:°\s*C|C|K)\s*/\s*W\b", re.I)
+THERMAL_VALUE_RE = re.compile(r"(?<![\w.-])\d+(?:\.\d+)?\s*" + THERMAL_UNIT_RE.pattern, re.I)
+THERMAL_TABLE_NUMBER_RE = re.compile(r"(?:^|\s)\d+(?:\.\d+)?\s*$")
+
+ABS_MAX_HEADING_RE = re.compile(r"\babsolute\s+maximum\s+ratings?\b", re.I)
+OTHER_RATINGS_HEADING_RE = re.compile(
+    r"\b(?:recommended operating|electrical characteristics|thermal information|typical characteristics)\b", re.I
+)
+RATING_LABEL_RE = re.compile(
+    r"(?:supply voltage|(?:drain|gate)[- ]to[- ]source voltage|storage temperature|"
+    r"(?:operating|maximum) junction|junction temperature)", re.I,
+)
+
+
+RATING_ROW_RE = re.compile(r"^\s*(?:[a-z0-9_()+-]+\s+)?" + RATING_LABEL_RE.pattern + r"\b", re.I)
+
+
 DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
     "abs_max_ratings": {
         "description": "Absolute maximum voltage, current, power, and junction temperature limits",
@@ -142,7 +181,7 @@ DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
             r"absolute\s+maximum\s+rating",
             r"abs\.?\s*max",
             r"(?:supply|input|drain|collector|pin)\s+voltage",
-            r"junction\s+temperature",
+            RATING_LABEL_RE.pattern,
             r"\b(?:Tj|T_J|V_?DD|V_?CC|V_?IN|I_?MAX|I_?OL|I_?OH)\b",
         ],
     },
@@ -189,9 +228,10 @@ DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
         "allow_pin_table": True,
         "min_matches": 2,
         "patterns": [
-            r"^\s*(?:Pin\s*)?(?:\d{1,3}|[A-Z]\d{1,2})\s+[A-Z0-9_/+\-]{2,20}\s+(?:I/O|IO|IN|OUT|I|O|P|S|PWR|POWER|GND|GROUND|AI|AO|BI|NC|OD|PP|DI|DO)\b",
-            r"^\s*Pin\s+\d{1,3}\s*[:\-]\s*[A-Z0-9_/+\-]{2,20}",
-            r"\b\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\s+\d{1,3}\s+[A-Z][A-Z0-9_/+\-]{1,16}\b",
+            PIN_TABLE_SINGLE_RE.pattern,
+            PIN_TABLE_NAME_FIRST_RE.pattern,
+            PIN_TABLE_COLON_RE.pattern,
+            PIN_TABLE_MULTI_RE.pattern,
             r"exposed\s+(?:thermal\s+)?pad",
         ],
     },
@@ -199,9 +239,9 @@ DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
         "description": "Thermal resistance (R_thetaJA, R_thetaJC, Psi_JT) and max junction temperature",
         "require_quantitative": True,
         "patterns": [
-            r"(?:R[_\s]?(?:θ|theta)?JA|R[_\s]?(?:θ|theta)?JC|R[_\s]?(?:θ|theta)?JB|Ψ[_\s]?JT|Psi[_\s]?JT)",
-            r"thermal\s+resistance",
-            r"°C/W|C/W|K/W",
+            THERMAL_PARAM_RE.pattern,
+            r"thermal\s+(?:resistance|information)",
+            THERMAL_UNIT_RE.pattern,
         ],
     },
 }
@@ -215,7 +255,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def extract_text_from_source(path: Path) -> tuple[int, str | None, str]:
+def extract_text_from_source(path: Path, *, layout: bool = True) -> tuple[int, str | None, str]:
     """Return (rc, text, source_type). Fails closed if pdftotext missing for PDF."""
     if not path.is_file():
         return EXIT_INCOMPLETE, None, f"Input file not found: {path}"
@@ -226,7 +266,7 @@ def extract_text_from_source(path: Path) -> tuple[int, str | None, str]:
             return EXIT_TOOL_MISSING, None, "pdftotext not found in PATH (install poppler-utils)"
         try:
             proc = subprocess.run(
-                [pdftotext, "-layout", str(path), "-"],
+                [pdftotext, *(["-layout"] if layout else []), str(path), "-"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -245,7 +285,7 @@ def extract_text_from_source(path: Path) -> tuple[int, str | None, str]:
                 "",
                 f"CANNOT VERIFY: PDF appears scanned/image-only ({non_ws} non-whitespace chars extracted)",
             )
-        return EXIT_VERIFIED, text, "pdf_pdftotext_layout"
+        return EXIT_VERIFIED, text, "pdf_pdftotext_layout" if layout else "pdf_pdftotext"
 
     text = path.read_text(encoding="utf-8", errors="replace")
     non_ws = len(re.sub(r"\s+", "", text))
@@ -269,16 +309,12 @@ def index_pages_and_lines(text: str) -> list[tuple[int, int, str]]:
 
 
 def _is_grounded_evidence_line(line: str, require_quantitative: bool, allow_pin_table: bool) -> bool:
-    if not require_quantitative:
-        return True
     if allow_pin_table:
-        if _extract_pin_numbers_from_row(line):
-            return True
         # Exposed pad mention with explicit dimension (e.g. "Exposed pad 2.0 mm x 2.0 mm")
         if re.search(r"exposed\s+(?:thermal\s+)?pad", line, re.IGNORECASE) and QUANTITATIVE_VALUE_RE.search(line):
             return True
         return False
-    if QUANTITATIVE_VALUE_RE.search(line):
+    if not require_quantitative or QUANTITATIVE_VALUE_RE.search(line):
         return True
     if BARE_HEADING_RE.match(line):
         return False
@@ -293,40 +329,73 @@ def extract_facts(
     max_matches_per_fact: int = 8,
     strict: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    rc, text, src_info = extract_text_from_source(source_path)
-    if rc == EXIT_TOOL_MISSING:
-        return EXIT_TOOL_MISSING, {
-            "status": "TOOL_MISSING_FAIL_CLOSED",
-            "source": str(source_path),
-            "error": src_info,
-        }
-
     fact_defs = dict(DEFAULT_FACT_PATTERNS)
     if custom_spec:
         fact_defs.update(custom_spec)
+    req_list = required_keys or list(fact_defs)
+    rc, text, src_info = extract_text_from_source(source_path, layout=False)
+    if rc == EXIT_TOOL_MISSING:
+        return rc, {"status": "TOOL_MISSING_FAIL_CLOSED", "source": str(source_path), "error": src_info}
 
-    req_list = required_keys if required_keys else list(fact_defs.keys())
+    def scan(content: str, mode: str) -> tuple[int, dict[str, Any]]:
+        return _scan_facts(source_path, part, fact_defs, req_list, max_matches_per_fact, strict, content, mode)
 
-    if text is None or text == "":
-        facts_out = {
-            key: {
-                "status": "CANNOT_VERIFY",
-                "description": fact_defs.get(key, {}).get("description", ""),
-                "reason": src_info,
-                "matches": [],
-            }
-            for key in fact_defs
-        }
-        return EXIT_INCOMPLETE, {
+    result = scan(text, src_info) if text else None
+    if result and "facts" not in result[1]:
+        return result
+    if source_path.suffix.lower() == ".pdf" and (
+        result is None or any(f["status"] != "VERIFIED" for f in result[1]["facts"].values())
+    ):
+        _, layout_text, layout_info = extract_text_from_source(source_path, layout=True)
+        if layout_text and layout_text != text:
+            layout_result = scan(layout_text, layout_info)
+            if result is None or "facts" not in layout_result[1]:
+                return layout_result
+            report = result[1]
+            # Keep each fact and its citations in one coordinate system. Never pool pin rows across passes.
+            rank = {"CANNOT_VERIFY": 0, "PARTIAL": 1, "VERIFIED": 2}
+            for key, candidate in layout_result[1]["facts"].items():
+                previous = report["facts"][key]
+                stronger_ratings = (
+                    key == "abs_max_ratings" and candidate["status"] == previous["status"]
+                    and candidate.get("in_ratings_table") and not previous.get("in_ratings_table")
+                )
+                if rank[candidate["status"]] > rank[previous["status"]] or stronger_ratings:
+                    report["facts"][key] = candidate
+            modes = {fact["source_type"] for fact in report["facts"].values() if fact["matches"]}
+            if modes:
+                report["source_type"] = modes.pop() if len(modes) == 1 else "pdf_pdftotext_mixed"
+            report["pages_indexed"] = max(report["pages_indexed"], layout_result[1]["pages_indexed"])
+            return _fact_result(report, req_list, strict)
+        if result is None:
+            src_info = layout_info
+    if result is not None:
+        return result
+
+    facts_out = {
+        key: {
             "status": "CANNOT_VERIFY",
-            "part": part or source_path.stem,
-            "source": str(source_path),
-            "source_sha256": _sha256_file(source_path) if source_path.is_file() else None,
+            "description": fact_defs.get(key, {}).get("description", ""),
             "reason": src_info,
-            "missing_required_facts": req_list,
-            "facts": facts_out,
+            "matches": [],
         }
+        for key in fact_defs
+    }
+    return EXIT_INCOMPLETE, {
+        "status": "CANNOT_VERIFY",
+        "part": part or source_path.stem,
+        "source": str(source_path),
+        "source_sha256": _sha256_file(source_path) if source_path.is_file() else None,
+        "reason": src_info,
+        "missing_required_facts": req_list,
+        "facts": facts_out,
+    }
 
+
+def _scan_facts(
+    source_path: Path, part: str | None, fact_defs: dict[str, dict[str, Any]], req_list: list[str],
+    max_matches_per_fact: int, strict: bool, text: str, src_info: str,
+) -> tuple[int, dict[str, Any]]:
     indexed = index_pages_and_lines(text)
     total_pages = max((p for p, _, _ in indexed), default=1)
     facts_out: dict[str, Any] = {}
@@ -339,38 +408,70 @@ def extract_facts(
                 "status": "VALIDATION_INCOMPLETE",
                 "error": f"Invalid custom regex pattern in fact '{key}': {exc}",
             }
-        req_quant = bool(fdef.get("require_quantitative", True))
-        allow_pin = bool(fdef.get("allow_pin_table", False))
+        req_quant = key in DEFAULT_FACT_PATTERNS or bool(fdef.get("require_quantitative", True))
+        allow_pin = key == "pin_configuration" or bool(fdef.get("allow_pin_table", False))
         matches: list[dict[str, Any]] = []
         distinct_pins: set[str] = set()
         rejected_headings: list[dict[str, Any]] = []
         seen_lines: set[int] = set()
 
-        THERMAL_UNIT_RE = re.compile(r"(?:°\s*C|C|K)\s*/\s*W\b", re.IGNORECASE)
-        THERMAL_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
-        THERMAL_PARAM_RE = re.compile(
-            r"(?:R[_\s]?(?:θ|theta|Θ)?J[ABC]|Ψ[_\s]?J[TB]|Psi[_\s]?J[TB]|junction[- ]to[- ](?:ambient|case|board))",
-            re.IGNORECASE,
-        )
-
+        pin_table_page = None
+        abs_max_page = None
+        has_table_match = False
         for idx, (page_num, line_num, line_text) in enumerate(indexed):
+            if PAGE_FOOTER_NOISE_RE.search(line_text):
+                pin_table_page = None
+                continue
             if line_num in seen_lines:
                 continue
-            if any(rx.search(line_text) for rx in compiled):
+            if key == "abs_max_ratings":
+                if ABS_MAX_HEADING_RE.search(line_text) and "..." not in line_text:
+                    abs_max_page = page_num
+                elif OTHER_RATINGS_HEADING_RE.search(line_text):
+                    abs_max_page = None
+            row_pins = []
+            if allow_pin:
+                if PIN_HEADER_RE.fullmatch(line_text):
+                    pin_table_page = page_num
+                    continue
+                pair = PIN_PAIR_RE.fullmatch(line_text) if page_num == pin_table_page else None
+                if pair and pair[2] not in NON_PIN_NAME_STOPWORDS:
+                    row_pins = [pair[1]]
+                else:
+                    pin_table_page = None
+                    row_pins = _extract_pin_numbers_from_row(line_text)
+            if (key == "pin_configuration" and row_pins) or any(rx.search(line_text) for rx in compiled):
                 seen_lines.add(line_num)
-                if _is_grounded_evidence_line(line_text, req_quant, allow_pin):
-                    row_pins = _extract_pin_numbers_from_row(line_text) if allow_pin else []
-                    distinct_pins.update(row_pins)
+                if key == "thermal_resistance":
+                    grounded = THERMAL_VALUE_RE.search(line_text) is not None
+                elif key == "abs_max_ratings" and re.search(r"(?:storage\s+temperature|operating\s+junction)\b", line_text, re.I):
+                    grounded = re.search(r"\d\s*(?:°\s*C|K)\b(?!\s*/)", line_text, re.I) is not None
+                elif key == "abs_max_ratings":
+                    # A nominal test condition alone cannot establish an absolute rating.
+                    labeled_limit = RATING_ROW_RE.match(line_text) or re.search(r"\b(?:abs|max|maximum)\b", line_text, re.I)
+                    grounded = bool(
+                        (abs_max_page == page_num or labeled_limit)
+                        and not re.search(r"\b(?:typ(?:ical(?:ly)?)?|for example|recommended)\b", line_text, re.I)
+                        and QUANTITATIVE_VALUE_RE.search(line_text)
+                    )
+                else:
+                    grounded = bool(row_pins) or _is_grounded_evidence_line(line_text, req_quant, allow_pin)
+                if grounded:
+                    pins = {str(int(pin)) if pin.isdecimal() else pin for pin in row_pins}
+                    if pins and pins <= distinct_pins:
+                        continue
+                    distinct_pins.update(pins)
+                    has_table_match |= key == "abs_max_ratings" and abs_max_page == page_num
                     matches.append(
                         {
                             "page": page_num,
                             "line": line_num,
-                            "quote": line_text.strip()[:240],
+                            "quote": line_text.strip(),
                         }
                     )
                     if len(matches) >= max_matches_per_fact:
                         break
-                elif key == "thermal_resistance" and not BARE_HEADING_RE.match(line_text):
+                elif key == "thermal_resistance":
                     # Multi-line table support for R_thetaJA / R_thetaJC spanning adjacent lines on the same page
                     # Case A: param/description on line i, value + °C/W (or number) on line i+1/i+2
                     # Case B: column header with °C/W on lines i-3..i-1, param + numeric value on line i
@@ -381,16 +482,16 @@ def extract_facts(
                                 p2, l2, t2 = indexed[idx + off]
                                 if p2 == page_num and not PAGE_FOOTER_NOISE_RE.search(t2):
                                     combined = f"{line_text.strip()} | {t2.strip()}"
-                                    if QUANTITATIVE_VALUE_RE.search(combined) and THERMAL_UNIT_RE.search(combined):
-                                        joined_quote = combined[:240]
+                                    if THERMAL_VALUE_RE.match(t2.strip()):
+                                        joined_quote = combined
                                         seen_lines.add(l2)
                                         break
-                        if joined_quote is None and THERMAL_NUM_RE.search(line_text):
+                        if joined_quote is None and THERMAL_TABLE_NUMBER_RE.search(line_text):
                             for off in (1, 2, 3):
                                 if idx - off >= 0:
                                     p0, _, t0 = indexed[idx - off]
-                                    if p0 == page_num and THERMAL_UNIT_RE.search(t0):
-                                        joined_quote = f"{t0.strip()} | {line_text.strip()}"[:240]
+                                    if p0 == page_num and not PAGE_FOOTER_NOISE_RE.search(t0) and THERMAL_UNIT_RE.search(t0):
+                                        joined_quote = f"{t0.strip()} | {line_text.strip()}"
                                         break
                     if joined_quote is not None:
                         matches.append(
@@ -423,6 +524,8 @@ def extract_facts(
                     )
 
         min_req_matches = int(fdef.get("min_matches", 1))
+        if allow_pin:
+            min_req_matches = max(2, min_req_matches)
         enough_evidence = (len(matches) >= min_req_matches) and (
             not allow_pin or len(distinct_pins) >= min_req_matches
         )
@@ -463,14 +566,11 @@ def extract_facts(
                 "rejected_heading_matches": rejected_headings,
             }
 
-    missing_required = [
-        k for k in req_list if k not in facts_out or facts_out[k]["status"] != "VERIFIED"
-    ]
-    overall_status = "VERIFIED" if not missing_required else "CANNOT_VERIFY"
-    exit_code = EXIT_INCOMPLETE if (strict and missing_required) else EXIT_VERIFIED
+        if has_table_match:
+            facts_out[key]["in_ratings_table"] = True
+        facts_out[key]["source_type"] = src_info
 
-    return exit_code, {
-        "status": overall_status,
+    return _fact_result({
         "strict": strict,
         "part": part or source_path.stem,
         "source": str(source_path),
@@ -478,9 +578,16 @@ def extract_facts(
         "source_sha256": _sha256_file(source_path),
         "pages_indexed": total_pages,
         "required_facts": req_list,
-        "missing_required_facts": missing_required,
         "facts": facts_out,
-    }
+    }, req_list, strict)
+
+
+def _fact_result(report: dict[str, Any], required: list[str], strict: bool) -> tuple[int, dict[str, Any]]:
+    facts = report["facts"]
+    missing = [k for k in required if k not in facts or facts[k]["status"] != "VERIFIED"]
+    report["missing_required_facts"] = missing
+    report["status"] = "CANNOT_VERIFY" if missing else "VERIFIED"
+    return (EXIT_INCOMPLETE if strict and missing else EXIT_VERIFIED), report
 
 
 def run_self_test() -> int:
@@ -562,9 +669,35 @@ def run_self_test() -> int:
             strict=True,
         )
 
+        pin_table = root / "pin_table.txt"
+        pin_table.write_text("Pin number   Signal name\n1   VDD\n2   SENSE\n", encoding="utf-8")
+        rc_pins, pin_report = extract_facts(pin_table, required_keys=["pin_configuration"], strict=True)
+        pin_table.write_text(
+            "01  VDD  POWER\n1  VDD  POWER\n2  EN  INPUT  Page 12 of 18\n", encoding="utf-8"
+        )
+        rc_repeat, repeated = extract_facts(pin_table, required_keys=["pin_configuration"], strict=True)
+        thermal_table = root / "thermal_table.txt"
+        thermal_table.write_text(
+            "Thermal Information\nSymbol   Unit K/W\nθJC     12.5\nStorage Temperature 125 °C\n",
+            encoding="utf-8",
+        )
+        rc_units, _ = extract_facts(thermal_table, required_keys=["thermal_resistance", "abs_max_ratings"], strict=True)
+        thermal_table.write_text(
+            "Thermal Information 5 V\n1. Operating Junction\nθJA\f56 K/W  Page 3 of 5\n",
+            encoding="utf-8",
+        )
+        rc_noise, noise = extract_facts(thermal_table, required_keys=["thermal_resistance", "abs_max_ratings"], strict=True)
+
         p3_quotes = out_full["facts"]["power_sequencing_reset"]["matches"]
         ok = (
-            rc_full == EXIT_VERIFIED
+            rc_pins == EXIT_VERIFIED
+            and pin_report["facts"]["pin_configuration"]["distinct_pins_found"] == ["1", "2"]
+            and rc_repeat == EXIT_INCOMPLETE
+            and repeated["facts"]["pin_configuration"]["status"] == "PARTIAL"
+            and rc_units == EXIT_VERIFIED
+            and rc_noise == EXIT_INCOMPLETE
+            and len(noise["missing_required_facts"]) == 2
+            and rc_full == EXIT_VERIFIED
             and out_full["status"] == "VERIFIED"
             and len(p3_quotes) >= 1
             and p3_quotes[0]["page"] == 3
@@ -579,9 +712,13 @@ def run_self_test() -> int:
             and out_ml["facts"]["thermal_resistance"]["status"] == "VERIFIED"
         )
         print(
-            json.dumps(
+            _report_json(
                 {
                     "self_test": "PASS" if ok else "FAIL",
+                    "two_column_pin_table_rc": rc_pins,
+                    "repeated_pin_and_footer_rc": rc_repeat,
+                    "thermal_and_storage_synonyms_rc": rc_units,
+                    "unit_and_heading_noise_rc": rc_noise,
                     "complete_case": {
                         "exit_code": rc_full,
                         "status": out_full["status"],
@@ -607,7 +744,7 @@ def run_self_test() -> int:
                         "match_count": out_ml["facts"]["thermal_resistance"]["match_count"],
                     },
                 },
-                indent=2,
+                0 if ok else EXIT_INCOMPLETE,
             )
         )
         return 0 if ok else EXIT_INCOMPLETE
@@ -648,7 +785,7 @@ def _main_inner() -> int:
         try:
             custom_spec = json.loads(args.spec.read_text(encoding="utf-8"))
         except Exception as exc:
-            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Invalid --spec JSON: {exc}"}))
+            print(_report_json({"status": "VALIDATION_INCOMPLETE", "error": f"Invalid --spec JSON: {exc}"}, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
     req_keys = [k.strip() for k in args.require.split(",") if k.strip()] if args.require else None
@@ -659,7 +796,7 @@ def _main_inner() -> int:
         custom_spec=custom_spec,
         strict=args.strict,
     )
-    payload = json.dumps(result, indent=2)
+    payload = _report_json(result, rc)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(payload + "\n", encoding="utf-8")
@@ -673,7 +810,7 @@ def main() -> int:
     except SystemExit:
         raise
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        print(_report_json({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}, EXIT_INCOMPLETE))
         return EXIT_INCOMPLETE
 
 

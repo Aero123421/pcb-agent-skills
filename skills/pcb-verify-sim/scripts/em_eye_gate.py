@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import hashlib
 import json
 import math
 import os
@@ -41,6 +42,37 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+EXAMPLE_SPEC = r"""{
+  "link": {"name": "data_pair", "bit_rate_mbps": 50},
+  "channel": {
+    "lineforge": {
+      "type": "edge_coupled_diff_microstrip",
+      "w_mm": 0.25, "s_mm": 0.18,
+      "h_mm": 0.2, "length_mm": 40
+    }
+  },
+  "mask": {"min_eye_height_mv": 200, "min_eye_width_ui": 0.5}
+}"""
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", [])
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
 
 EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
@@ -2181,7 +2213,7 @@ def run_self_test(pybert_python: str | None = None, lineforge_bin: str | None = 
 
         rc1, r1 = run_em_eye(clean_spec, pybert_python=pybert_python, lineforge_bin=lineforge_bin, timeout_s=120, engine="auto")
         if rc1 == EXIT_TOOL_MISSING:
-            print(json.dumps({"self_test": "TOOL_MISSING", "detail": r1}, indent=2))
+            print(_report_json({"self_test": "TOOL_MISSING", "detail": r1}, EXIT_TOOL_MISSING))
             return EXIT_TOOL_MISSING
         rc2, r2 = run_em_eye(bad_spec, pybert_python=pybert_python, lineforge_bin=lineforge_bin, timeout_s=120, engine="auto")
         rc3, r3 = run_em_eye(sub100m_spec, pybert_python=pybert_python, lineforge_bin=lineforge_bin, timeout_s=120, engine="auto")
@@ -2272,10 +2304,10 @@ def run_self_test(pybert_python: str | None = None, lineforge_bin: str | None = 
                 },
             },
         }
-        print(json.dumps(out, indent=2))
+        print(_report_json(out, EXIT_PASS if ok else EXIT_INCOMPLETE))
         return EXIT_PASS if ok else EXIT_INCOMPLETE
     except Exception as exc:
-        print(json.dumps({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, indent=2))
+        print(_report_json({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))
         return EXIT_INCOMPLETE
 
 
@@ -2295,9 +2327,14 @@ def main() -> int:
         parser.add_argument("--pybert-python", type=str, default=None, help="Python executable with pybert & scikit-rf.")
         parser.add_argument("--lineforge", type=str, default=None, help="Path to lineforge binary.")
         parser.add_argument("--timeout", type=int, default=180, help="Solver timeout in seconds (default 180).")
+        parser.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
         parser.add_argument("--self-test", action="store_true", help="Run built-in live lineforge + PyBERT + LTI self-tests.")
         parser.add_argument("--_eye-worker", nargs=2, metavar=("REQ_JSON", "RESP_JSON"), help=argparse.SUPPRESS)
         args = parser.parse_args()
+
+        if args.example_spec:
+            print(EXAMPLE_SPEC)
+            return 0
 
         if args._eye_worker:
             req_p, resp_p = Path(args._eye_worker[0]), Path(args._eye_worker[1])
@@ -2315,21 +2352,21 @@ def main() -> int:
             return run_self_test(pybert_python=args.pybert_python, lineforge_bin=args.lineforge)
 
         if not args.spec:
-            print(json.dumps({
+            print(_report_json({
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_INCOMPLETE,
                 "error": "Missing --spec <eye_spec.json> (or use --self-test).",
-            }, indent=2))
+            }, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
         try:
             spec = json.loads(args.spec.read_text(encoding="utf-8"))
         except Exception as exc:
-            print(json.dumps({
+            print(_report_json({
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_INCOMPLETE,
                 "error": f"Failed to read spec JSON: {exc}",
-            }, indent=2))
+            }, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
         stackup_override = None
@@ -2337,11 +2374,11 @@ def main() -> int:
             try:
                 stackup_override = json.loads(args.stackup.read_text(encoding="utf-8"))
             except Exception as exc:
-                print(json.dumps({
+                print(_report_json({
                     "status": "VALIDATION_INCOMPLETE",
                     "exit_code": EXIT_INCOMPLETE,
                     "error": f"Failed to read stackup JSON: {exc}",
-                }, indent=2))
+                }, EXIT_INCOMPLETE))
                 return EXIT_INCOMPLETE
 
         rc, report = run_em_eye(
@@ -2355,14 +2392,14 @@ def main() -> int:
             engine=args.engine,
             spec_dir=args.spec.resolve().parent,
         )
-        print(json.dumps(report, indent=2))
+        print(_report_json(report, rc))
         return rc
     except Exception as exc:
-        print(json.dumps({
+        print(_report_json({
             "status": "INTERNAL_ERROR",
             "exit_code": EXIT_INCOMPLETE,
             "error": str(exc),
-        }, indent=2))
+        }, EXIT_INCOMPLETE))
         return EXIT_INCOMPLETE
 
 

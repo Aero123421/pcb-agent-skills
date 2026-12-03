@@ -2,6 +2,24 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [6.1.0] — 2026-12-03 (Agent UX, Shift-Left Minute-1 Workflow & Deterministic Schema Contracts)
+
+### Added (Agent UX, Self-Describing Schemas & Shift-Left Floorplanning)
+- **Self-Describing CLI Contracts (`--example-spec`, `--out`, and Uniform 64-Char `tool_sha256`)**:
+  - Added `--example-spec` (printing canonical valid JSON input templates and exiting `0`) across all 14 spec-taking gates (`dc_ir_gate`, `pdn_sim_gate`, `thermal_3d_fem`, `em_eye_gate`, `stencil_gate`, `jlc_order_gate`, `spice_mc_gate`, `parts_lock`, `mcad_fit_gate`, `unsat_check`, `thermal_green2d`, `staged_route`, `emc_si_gate`, `return_path_gate`) so agents never guess JSON schema keys by reading Python source.
+  - Standardized all 20 gate CLI reports to emit a consistent full 64-character lowercase `tool_sha256` script digest, `findings`, `status`, and `--out <path>` file export alongside stdout JSON.
+- **Dedicated Reference Documentation (`SCHEMAS.md` × 4 + `TOOLCHAIN_GOTCHAS.md`)**:
+  - Added validated JSON schema references in `skills/pcb-{schematic-datasheet,floorplan,route,verify-sim}/references/SCHEMAS.md` and KiCad 10 / OCCT 8 / `kce` pitfalls in `skills/pcb-floorplan/references/TOOLCHAIN_GOTCHAS.md`, paired with streamlined, Shift-Left `SKILL.md` instructions (all frontmatter descriptions `<= 250` chars).
+- **Minute-1 Enclosure-Only Height-Keepout → Placement Pipeline & Auto-Grid Refinement**:
+  - `mcad_fit_gate.py` now supports enclosure-only pre-placement extraction (`--enclosure-step <enc.step> --export-height-keepouts <hk.json>` without `--board-step`, reporting `mode: "enclosure_height_keepouts_only"`), feeding directly into `unsat_check.py --height-keepouts <hk.json>` so low parts fit under lid ribs while tall parts are blocked or placed clear before routing starts.
+  - `unsat_check.py` adds automatic CP-SAT grid refinement (`0.10 → 0.05 → 0.02 mm`, reported via `grid_mm_used` and `grid_refinement_attempts`) when coarse rounding causes spurious UNSAT on tight mechanical pitches.
+- **Actionable Routing, Copper-IR & Datasheet Recovery Improvements**:
+  - `staged_route.py` emits Stage-1 differential-pair coupling diagnostics (`DIFF_PAIR_PRELOCKED_LOW_COUPLING`) and ranked `unrouted_blockers` witnesses (including rotated pads, via spans, and copper obstructions) on two-strike or budget stalls.
+  - `em_geometry_ir.py` exposes public `.x_mm` / `.y_mm` coordinate accessors on `FootprintRecord` and `PadRecord`.
+  - `extract_datasheet_facts.py` adds automatic `pdftotext -layout` fallback and expanded `RθJA` / `θJC` (`°C/W`, `K/W`) thermal-table recovery for multi-column datasheets.
+- **36-Case Evaluation Suite (`evals/run_skill_eval.py`)**:
+  - Expanded from 33 to **36 cases** covering `--example-spec` + 64-char `tool_sha256` parity + `SCHEMAS.md`/`TOOLCHAIN_GOTCHAS.md` JSON validation (Case 34), end-to-end Minute-1 enclosure-only height-keepout → `unsat_check` + auto-grid refinement (Case 35), and Stage-1 diff-pair/blocker diagnostics + `FootprintRecord.x_mm` + live `pdftotext -layout` / `RθJA` PDF recovery (Case 36).
+
 ## [6.0.1] — 2026-12-03
 
 Fixes from the Astra 6.2 Max audit and four live-board benchmarks.

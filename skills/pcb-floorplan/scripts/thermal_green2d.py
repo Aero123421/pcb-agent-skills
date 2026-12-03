@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closed-form 2D Neumann Green's function PCB board-surface thermal surrogate (v3).
+"""Closed-form 2D Neumann Green's function PCB board-surface thermal surrogate (v6.1.0).
 
 Anti-fail-open hardening in v3:
 - Rejects empty `sources=[]` with exit 4 (VALIDATION_INCOMPLETE) — prevents zero-source ambient fake PASS.
@@ -17,6 +17,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -363,7 +364,28 @@ def evaluate_thermal(
     }
 
 
-def run_self_test() -> int:
+def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    findings = [{"code": "UNBACKED_COOLING", "severity": "warning", "message": warning}
+                for warning in report.get("warnings", [])]
+    for c in report.get("components", []):
+        if c["exceeds_limit"]:
+            findings.append({"code": "SOURCE_TEMP_EXCEEDED", "severity": "error", "ref": c["ref"],
+                             "message": f"{c['ref']} exceeds its {c['max_temp_c']:g} °C limit."})
+    if "peak_temp_c" in report and report["peak_temp_c"] > report["board_model"]["max_board_temp_c"]:
+        findings.append({"code": "BOARD_TEMP_EXCEEDED", "severity": "error",
+                         "message": f"Peak board temperature is {report['peak_temp_c']:g} °C."})
+    if "error" in report:
+        findings.append({"code": report["status"], "severity": "error", "message": report["error"]})
+    report["findings"] = findings
+    data = json.dumps(report, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(data + "\n", encoding="utf-8")
+    print(data)
+
+
+def run_self_test(out: Path | None = None) -> int:
     base_board = {"width_mm": 60.0, "height_mm": 40.0, "thickness_mm": 1.6, "t_ambient_c": 25.0, "max_board_temp_c": 85.0}
     rc_empty, _ = evaluate_thermal({"board": base_board, "sources": []})
     rc_neg_img, _ = evaluate_thermal(
@@ -390,53 +412,64 @@ def run_self_test() -> int:
         and rc_ctr == EXIT_PASS
         and res_crn["components"][0]["delta_t_c"] > res_ctr["components"][0]["delta_t_c"] * 1.15
     )
-    print(
-        json.dumps(
-            {
-                "self_test": "PASS" if ok else "FAIL",
-                "empty_sources_rc": rc_empty,
-                "neg_image_order_rc": rc_neg_img,
-                "high_h_warnings": len(out_high_h.get("warnings", [])),
-                "corner_hotter_ratio": round(
-                    res_crn["components"][0]["delta_t_c"] / res_ctr["components"][0]["delta_t_c"], 3
-                ),
-            },
-            indent=2,
-        )
+    _emit_report(
+        {
+            "self_test": "PASS" if ok else "FAIL",
+            "empty_sources_rc": rc_empty,
+            "neg_image_order_rc": rc_neg_img,
+            "high_h_warnings": len(out_high_h.get("warnings", [])),
+            "corner_hotter_ratio": round(
+                res_crn["components"][0]["delta_t_c"] / res_ctr["components"][0]["delta_t_c"], 3
+            ),
+        },
+        out,
     )
     return 0 if ok else 1
 
 
-def _main_inner() -> int:
-    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v5.1).")
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v6.1.0).")
     parser.add_argument("--input", type=Path, help="Path to thermal_spec.json")
     parser.add_argument("--layers", type=int, choices=(2, 4, 6), default=None, help="Override default copper layer stackup (2|4|6)")
     parser.add_argument("--strict-cooling", action="store_true", help="Fail (exit 4) if h > 25 W/m^2K without cooling declaration")
     parser.add_argument("--self-test", action="store_true", help="Run built-in physics & anti-fail-open self-tests")
-    args = parser.parse_args()
+    parser.add_argument("--out", type=Path, help="Also write the JSON report here")
+    parser.add_argument("--example-spec", action="store_true", help="Print a valid example thermal spec and exit")
+    return parser.parse_args()
+
+
+def _main_inner(args: argparse.Namespace) -> int:
+    if args.example_spec:
+        print(json.dumps({"board": {"width_mm": 65, "height_mm": 45},
+                          "sources": [{"ref": "U1", "x_mm": 10, "y_mm": 10, "power_w": 0.1}]}))
+        return EXIT_PASS
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
     if not args.input:
-        parser.error("--input is required unless --self-test is specified")
+        raise ValueError("--input is required")
     try:
         spec = json.loads(args.input.read_text(encoding="utf-8"))
     except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read input JSON: {exc}"}))
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read input JSON: {exc}"}, args.out)
         return EXIT_INCOMPLETE
 
     rc, result = evaluate_thermal(spec, strict_cooling=args.strict_cooling, layers_override=args.layers)
-    print(json.dumps(result, indent=2))
+    _emit_report(result, args.out)
     return rc
 
 
 def main() -> int:
+    args = _parse_args()
+    report_path = args.out
     try:
-        return _main_inner()
-    except SystemExit:
-        raise
+        return _main_inner(args)
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        report = {"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            _emit_report(report, report_path)
+        except OSError:
+            _emit_report(report, None)
         return EXIT_INCOMPLETE
 
 

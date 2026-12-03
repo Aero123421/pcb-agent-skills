@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless ECAD-MCAD 3D Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.0.0).
+"""Headless ECAD-MCAD 3D Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.1.0).
 
 Powered by OpenCASCADE Technology (OCCT 8.0.1 via `cadquery-ocp-novtk` / `OCP`) in an isolated
 `mcad-python` venv, with automatic transparent re-exec when invoked from `pcb-python` or `python3`.
@@ -43,11 +43,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -122,7 +124,7 @@ try:
     from shapely.ops import unary_union
     from OCP.Bnd import Bnd_Box
     from OCP.BRep import BRep_Tool
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
     from OCP.BRepBndLib import BRepBndLib
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid, BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform
@@ -134,6 +136,7 @@ try:
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
     from OCP.collections import Sequence_TDF_Label
     from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+    from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Plane
     from OCP.GProp import GProp_GProps
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.Message import Message
@@ -142,7 +145,7 @@ try:
     from OCP.TCollection import TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
     from OCP.TDocStd import TDocStd_Document
-    from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
@@ -804,7 +807,7 @@ def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dic
     }, None
 
 
-def _project_faces_kicad_xy(shape: Any, deflection: float):
+def _project_faces_kicad_xy(shape: Any, deflection: float, *, guard_curves: bool = False):
     """Yield each face's STEP bounds and projected footprint in KiCad XY."""
     mesh = BRepMesh_IncrementalMesh(shape, deflection)
     mesh.Perform()
@@ -826,7 +829,16 @@ def _project_faces_kicad_xy(shape: Any, deflection: float):
         if triangles:
             bounds = Bnd_Box()
             BRepBndLib.AddOptimal_s(face, bounds, False, False)
-            yield bounds.CornerMin().Z(), bounds.CornerMax().Z(), unary_union(triangles)
+            footprint = unary_union(triangles)
+            if guard_curves:
+                planar = BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane
+                edges = TopExp_Explorer(face, TopAbs_EDGE)
+                while planar and edges.More():
+                    planar = BRepAdaptor_Curve(TopoDS.Edge(edges.Current())).GetType() == GeomAbs_Line
+                    edges.Next()
+                if not planar:
+                    footprint = footprint.buffer(deflection, join_style=2)
+            yield bounds.CornerMin().Z(), bounds.CornerMax().Z(), footprint
 
 
 def _polygon_parts(geom):
@@ -859,6 +871,8 @@ def extract_height_keepouts(
     top_slabs_mm: list[float] | None = None,
     bottom_slabs_mm: list[float] | None = None,
     mesh_deflection_mm: float = 0.05,
+    enclosure_only: bool = False,
+    board_bounds_mm: tuple[float, ...] | None = None,
 ) -> dict[str, Any]:
     """Slice solids in board-local STEP coordinates, exporting KiCad XY (X, -Y).
 
@@ -877,6 +891,12 @@ def extract_height_keepouts(
     b_slabs = sorted({float(h) for h in (bottom_slabs_mm if bottom_slabs_mm is not None else []) if float(h) > 0})
 
     inflate_xy = clearance_mm + total_tol_mm + mesh_deflection_mm
+    if enclosure_only:
+        # Include the furthest solid on either side, independent of component inventory.
+        t_slabs = sorted(set(t_slabs + [max(0, max(o["bbox"][5] for o in enclosure_occs) - top_z_mm) + 1]))
+        b_slabs = sorted(set(b_slabs + [max(0, bottom_z_mm - min(o["bbox"][2] for o in enclosure_occs)) + 1]))
+        inflate_xy = 0.0  # Preserve straight-sided polygons. Curved faces get a chord-error guard.
+    board_clip = box(*board_bounds_mm) if board_bounds_mm is not None else None
     z_margin = clearance_mm + total_tol_mm
     regions: list[dict[str, Any]] = []
     unsat_rects: list[dict[str, Any]] = []
@@ -898,9 +918,9 @@ def extract_height_keepouts(
                 if not common.IsDone():
                     raise ValueError(f"Could not slice enclosure at {z_lo:g}..{z_hi:g} mm")
                 for solid in _extract_solids(common.Shape()):
-                    for low, high, footprint in _project_faces_kicad_xy(solid, mesh_deflection_mm):
+                    for low, high, footprint in _project_faces_kicad_xy(solid, mesh_deflection_mm, guard_curves=enclosure_only):
                         distance = low - plane if direction > 0 else plane - high
-                        limit = max(0.0, distance - z_margin)
+                        limit = round(distance - z_margin, 12) if enclosure_only else max(0.0, distance - z_margin)
                         footprints.setdefault(limit, []).append(footprint)
 
             # The closest face controls each XY location, including on a
@@ -908,6 +928,8 @@ def extract_height_keepouts(
             # uses its closest Z within this slice as a conservative limit.
             for limit, footprints_at_height in sorted(footprints.items()):
                 footprint = unary_union(footprints_at_height).buffer(inflate_xy, join_style=2)
+                if board_clip is not None:
+                    footprint = footprint.intersection(board_clip)
                 exposed = footprint.difference(covered)
                 covered = covered.union(footprint)
                 for poly in _polygon_parts(exposed):
@@ -947,13 +969,15 @@ def extract_height_keepouts(
 
 
 def audit_mcad_fit(
-    board_step: Path,
+    board_step: Path | None,
     enclosure_step: Path,
     *,
     pcb_path: Path | None = None,
     spec_path: Path | None = None,
     min_clearance_mm: float | None = None,
     export_height_keepouts: Path | None = None,
+    board_thickness_mm: float | None = None,
+    board_bounds_mm: tuple[float, ...] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if not OCP_OK:
         return EXIT_TOOL_MISSING, {
@@ -1004,7 +1028,7 @@ def audit_mcad_fit(
             name="min_clearance_mm",
             non_negative=True,
         )
-        board_thickness = _finite_float(spec.get("board_thickness_mm", 1.6), name="board_thickness_mm", strict_positive=True)
+        board_thickness = _finite_float(board_thickness_mm if board_thickness_mm is not None else spec.get("board_thickness_mm", 1.6), name="board_thickness_mm", strict_positive=True)
         top_z = _finite_float(spec.get("top_z_mm", board_thickness), name="top_z_mm")
         bottom_z = _finite_float(spec.get("bottom_z_mm", top_z - board_thickness), name="bottom_z_mm")
 
@@ -1038,14 +1062,20 @@ def audit_mcad_fit(
         }
 
     # Read board & enclosure XCAF STEP assemblies
-    board_occs, board_invalid, board_err = read_step_xcaf(board_step, extra_trsf=None)
-    if board_err:
+    if board_step is None and export_height_keepouts is None:
         return EXIT_VALIDATION_INCOMPLETE, {
-            "status": "VALIDATION_INCOMPLETE",
-            "exit_code": EXIT_VALIDATION_INCOMPLETE,
-            "code": "MCAD_BOARD_STEP_READ_ERROR",
-            "error": board_err,
+            "status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": "--board-step is required unless exporting enclosure height keepouts.",
         }
+    if board_step is not None:
+        board_occs, board_invalid, board_err = read_step_xcaf(board_step, extra_trsf=None)
+        if board_err:
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_BOARD_STEP_READ_ERROR",
+                "error": board_err,
+            }
 
     enc_occs, enc_invalid, enc_err = read_step_xcaf(enclosure_step, extra_trsf=reg_trsf)
     if enc_err:
@@ -1054,6 +1084,44 @@ def audit_mcad_fit(
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "code": "MCAD_ENCLOSURE_STEP_READ_ERROR",
             "error": enc_err,
+        }
+
+    def export_keepouts() -> dict[str, Any]:
+        assert export_height_keepouts is not None
+        top_slabs = spec.get("height_keepout_slabs_mm")
+        bot_slabs = spec.get("bottom_height_keepout_slabs_mm")
+        hk_data = extract_height_keepouts(
+            enc_occs,
+            top_z_mm=top_z,
+            bottom_z_mm=bottom_z,
+            clearance_mm=eff_min_clr,
+            total_tol_mm=total_tol,
+            top_slabs_mm=top_slabs,
+            bottom_slabs_mm=bot_slabs,
+            enclosure_only=board_step is None,
+            board_bounds_mm=board_bounds_mm,
+        )
+        if board_step is None:
+            hk_data["curve_deflection_mm"] = 0.05
+            hk_data["board_bounds_mm"] = board_bounds_mm
+        export_height_keepouts.parent.mkdir(parents=True, exist_ok=True)
+        export_height_keepouts.write_text(json.dumps(hk_data, indent=2), encoding="utf-8")
+        return {
+            "exported_path": str(export_height_keepouts),
+            "regions_count": len(hk_data["height_keepout_regions"]),
+            "unsat_rects_count": len(hk_data["unsat_keepout_rects"]),
+        }
+
+    if board_step is None:
+        if enc_invalid or any(not occ["solids"] for occ in enc_occs):
+            return EXIT_VALIDATION_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                "code": "MCAD_INVALID_BREP_SHAPE", "error": "Height export requires valid enclosure solids.",
+            }
+        return EXIT_PASS, {
+            "status": "PASS", "exit_code": EXIT_PASS, "mode": "enclosure_height_keepouts_only",
+            "enclosure_step": str(enclosure_step), "enclosure_parts_count": len(enc_occs),
+            "height_keepouts": export_keepouts(),
         }
 
     incomplete_reasons: list[dict[str, Any]] = []
@@ -1278,27 +1346,7 @@ def audit_mcad_fit(
                     }
                 )
 
-    # 4. Optional Height-Keepout Extraction
-    height_keepouts_summary: dict[str, Any] | None = None
-    if export_height_keepouts is not None:
-        top_slabs = spec.get("height_keepout_slabs_mm")
-        bot_slabs = spec.get("bottom_height_keepout_slabs_mm")
-        hk_data = extract_height_keepouts(
-            enc_occs,
-            top_z_mm=top_z,
-            bottom_z_mm=bottom_z,
-            clearance_mm=eff_min_clr,
-            total_tol_mm=total_tol,
-            top_slabs_mm=top_slabs,
-            bottom_slabs_mm=bot_slabs,
-        )
-        export_height_keepouts.parent.mkdir(parents=True, exist_ok=True)
-        export_height_keepouts.write_text(json.dumps(hk_data, indent=2), encoding="utf-8")
-        height_keepouts_summary = {
-            "exported_path": str(export_height_keepouts),
-            "regions_count": len(hk_data["height_keepout_regions"]),
-            "unsat_rects_count": len(hk_data["unsat_keepout_rects"]),
-        }
+    height_keepouts_summary = export_keepouts() if export_height_keepouts is not None else None
 
     # Combine exit codes with strict precedence 5 > 1 > 4 > 3 > 6 > 0
     codes: list[int] = [EXIT_PASS]
@@ -1387,6 +1435,7 @@ def _write_xcaf_step(step_path: Path, root_name: str, parts: list[tuple[str, str
 
 
 def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     data = json.dumps(report, indent=2)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1615,6 +1664,41 @@ def run_self_test(out: Path | None = None) -> int:
             reg["holes_mm"] and math.isclose(Polygon(reg["polygon_mm"], reg["holes_mm"]).area, reg["area_mm2"])
             for reg in hk_data["height_keepout_regions"]
         )
+        # Exercise both public CLIs with the same XCAF file, KiCad coordinates and JSON artifact.
+        height_path = root / "height.json"
+        report_path = root / "export.json"
+        export_run = subprocess.run(
+            [sys.executable, __file__, "--enclosure-step", str(enc_step), "--export-height-keepouts",
+             str(height_path), "--board-bounds-mm", "0,-40,40,0", "--out", str(report_path)],
+            capture_output=True, text=True, check=True,
+        )
+        export_report = json.loads(export_run.stdout)
+        regions = json.loads(height_path.read_text())["height_keepout_regions"]
+        rib_box = box(18, -35, 24, -5)
+        exact_rib = any(r["side"] == "Top" and r["max_height_mm"] == 3.9 and
+                        Polygon(r["polygon_mm"], r["holes_mm"]).equals(rib_box) for r in regions)
+        clipped = all(box(0, -40, 40, 0).covers(Polygon(r["polygon_mm"], r["holes_mm"])) for r in regions)
+        rib_cases = {}
+        checks = [("at_limit", "F.Cu", 3.9), ("over_limit", "F.Cu", 4),
+                  ("bottom_at_limit", "B.Cu", 1.5), ("bottom_over_limit", "B.Cu", 1.51)]
+        intent_path = root / "intent.json"
+        for label, layer, height in checks:
+            intent_path.write_text(json.dumps({
+                "board": {"origin_y_mm": -40, "width_mm": 40, "height_mm": 40},
+                "components": [{"ref": "U1", "side": layer, "width_mm": 2, "depth_mm": 2,
+                                "height_mm": height, "fixed": True, "x_mm": 21, "y_mm": -20}],
+            }))
+            proc = subprocess.run([sys.executable, str(Path(__file__).with_name("unsat_check.py")),
+                                   "--input", str(intent_path), "--height-keepouts", str(height_path)],
+                                  capture_output=True, text=True)
+            rib_cases[label] = [proc.returncode, json.loads(proc.stdout)["status"]]
+        preplacement_ok = (
+            export_report["mode"] == "enclosure_height_keepouts_only"
+            and export_report == json.loads(report_path.read_text())
+            and exact_rib and clipped and rib_cases == {
+                "at_limit": [0, "SAT"], "over_limit": [3, "UNSAT"],
+                "bottom_at_limit": [0, "SAT"], "bottom_over_limit": [3, "UNSAT"]}
+        )
         shared_refs_ok = all(f"C{i}" in out_clean["board_refs"] for i in range(1, 6))
         ok = (
             rc_clean == EXIT_PASS
@@ -1634,12 +1718,15 @@ def run_self_test(out: Path | None = None) -> int:
             and "J_MISSING" in out_missing["model_coverage"]["missing_critical_refs"]
             and rc_mirror == EXIT_VALIDATION_INCOMPLETE
             and out_mirror.get("code") == "MCAD_INVALID_REGISTRATION_TRANSFORM"
-            and rib_keepout_hit and ring_ok and sweep_ok
+            and rib_keepout_hit and ring_ok and sweep_ok and preplacement_ok
         )
         _emit_report(
             {
                 "self_test": "PASS" if ok else "FAIL",
-                "python_executable": sys.executable,
+                "python_executable": Path(sys.executable).name,
+                "enclosure_exact_rib_polygon": exact_rib,
+                "enclosure_bounds_clipped": clipped,
+                "enclosure_height_cases": rib_cases,
                 "shared_proto_occurrences_count": out_clean["board_occurrences_count"],
                 "shared_proto_refs": out_clean["board_refs"],
                 "clean_clearance_rc": rc_clean,
@@ -1666,26 +1753,38 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Headless ECAD-MCAD 3D XCAF Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.0.0)."
+        description="Headless ECAD-MCAD 3D XCAF Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.1.0)."
     )
+    parser.add_argument("--example-spec", action="store_true", help="Print a valid example MCAD spec and exit")
+    parser.add_argument("--board-thickness-mm", type=float, help="Board thickness in mm (default 1.6)")
+    parser.add_argument("--board-bounds-mm", help="Clip the export to KiCad xmin,ymin,xmax,ymax in mm")
     parser.add_argument("--board-step", type=Path, help="Path to PCB assembly STEP file")
     parser.add_argument("--enclosure-step", type=Path, help="Path to enclosure STEP file")
     parser.add_argument("--pcb", type=Path, default=None, help="Optional .kicad_pcb for 3D model coverage audit")
     parser.add_argument("--spec", type=Path, default=None, help="Optional mcad_spec.json (registration, tolerances, envelopes, expected_critical_refs)")
     parser.add_argument("--min-clearance-mm", type=float, default=None, help="Minimum required 3D clearance in mm (default: 0.5)")
     parser.add_argument("--export-height-keepouts", type=Path, default=None, help="Optional output JSON path for XY height-keepout polygons")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v6.0 OCCT XCAF self-test suite")
+    parser.add_argument("--self-test", action="store_true", help="Run XCAF fit and enclosure-to-placement integration tests")
     parser.add_argument("--out", type=Path, help="Write the JSON report to this path as well as stdout")
     return parser.parse_args()
 
 
 def _main_inner(args: argparse.Namespace) -> int:
 
+    if args.example_spec:
+        print(json.dumps({"board_thickness_mm": 1.6, "min_clearance_mm": 0.5}))
+        return EXIT_PASS
     if args.self_test:
         return run_self_test(args.out)
-
-    if not args.board_step or not args.enclosure_step:
-        parser.error("--board-step and --enclosure-step are required unless --self-test is specified")
+    if not args.enclosure_step or (not args.board_step and not args.export_height_keepouts):
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_VALIDATION_INCOMPLETE,
+                      "error": "Supply --enclosure-step and either --board-step or --export-height-keepouts."}, args.out)
+        return EXIT_VALIDATION_INCOMPLETE
+    bounds = None
+    if args.board_bounds_mm is not None:
+        bounds = tuple(_finite_float(v, name="board_bounds_mm") for v in args.board_bounds_mm.split(","))
+        if len(bounds) != 4 or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+            raise ValueError("--board-bounds-mm requires xmin,ymin,xmax,ymax with positive extents")
 
     rc, res = audit_mcad_fit(
         args.board_step,
@@ -1694,6 +1793,8 @@ def _main_inner(args: argparse.Namespace) -> int:
         spec_path=args.spec,
         min_clearance_mm=args.min_clearance_mm,
         export_height_keepouts=args.export_height_keepouts,
+        board_thickness_mm=args.board_thickness_mm,
+        board_bounds_mm=bounds,
     )
     _emit_report(res, args.out)
     return rc

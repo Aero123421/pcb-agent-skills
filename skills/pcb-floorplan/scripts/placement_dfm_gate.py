@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards (v4.0.0).
+"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards (v6.1.0).
 
 Directly parses `.kicad_pcb` S-expressions (zero GUI dependency) and checks:
   1. Single-sided vs double-sided assembly enforcement (`--sides single|double` / `--max-assembly-sides 1|2`).
@@ -27,6 +27,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -1106,6 +1107,13 @@ def _make_pcb(body: str, layers: int = 4) -> str:
 
 
 def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    findings = [{**entry, "severity": severity, "message": entry.get("detail", entry["code"])}
+                for key, severity in (("violations", "error"), ("warnings", "warning"))
+                for entry in report.get(key, [])]
+    if "error" in report:
+        findings.append({"code": report.get("reason", report["status"]), "severity": "error", "message": report["error"]})
+    report["findings"] = findings
     data = json.dumps(report, indent=2)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1243,7 +1251,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v5.1)."
+        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v6.1.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument(
@@ -1281,7 +1289,7 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Allow 0-component empty PCB without exit 4 EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS",
     )
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 DFM/slot-capsule/VIPPO/empty-board self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in DFM/slot-capsule/VIPPO/empty-board self-tests")
     parser.add_argument("--out", type=Path, help="Write the JSON report to this path as well as stdout")
     return parser.parse_args()
 
@@ -1292,7 +1300,7 @@ def _main_inner(args: argparse.Namespace) -> int:
         return run_self_test(args.out)
 
     if not args.pcb:
-        parser.error("--pcb is required unless --self-test is specified")
+        raise ValueError("--pcb is required")
 
     max_sides = (2 if args.sides == "double" else 1) if args.sides else args.max_assembly_sides
     allow_pads = {x.strip() for x in args.allow_vippo_pads.split(",") if x.strip()}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & placer for KiCad .kicad_pcb (v4.0.0).
+"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & placer for KiCad .kicad_pcb (v6.1.0).
 
 Enforces clean, readable, manufacturable silkscreen typography:
   - Zero overlap between visible silkscreen text and solder-mask openings (+ 0.20 mm buffer).
@@ -21,6 +21,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -740,7 +741,23 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
     }
 
 
-def run_self_test() -> int:
+def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    audit = report.get("post_place_audit", report)
+    findings = [{**entry, "severity": severity, "message": entry.get("detail", entry["code"])}
+                for key, severity in (("violations", "error"), ("warnings", "warning"))
+                for entry in audit.get(key, [])]
+    if "error" in audit:
+        findings.append({"code": audit.get("reason", audit["status"]), "severity": "error", "message": audit["error"]})
+    report["findings"] = findings
+    data = json.dumps(report, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(data + "\n", encoding="utf-8")
+    print(data)
+
+
+def run_self_test(out: Path | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="silk_placer_v4_test_") as td:
         root = Path(td)
         bad_pcb = root / "bad_silk.kicad_pcb"
@@ -794,55 +811,65 @@ def run_self_test() -> int:
             and rc_blank == EXIT_DESIGN_VIOLATION
             and any(v["code"] == "SILK_MISSING_ALL_LABELS" for v in out_blank["violations"])
         )
-        print(
-            json.dumps(
-                {
-                    "self_test": "PASS" if ok else "FAIL",
-                    "before_rc": rc_before,
-                    "before_codes": sorted(before_codes),
-                    "after_rc": rc_after,
-                    "moved_count": out_after["moved_count"],
-                    "after_violations": out_after["post_place_audit"]["violation_count"],
-                    "zero_silk_cheat_rc": rc_blank,
-                },
-                indent=2,
-            )
+        _emit_report(
+            {
+                "self_test": "PASS" if ok else "FAIL",
+                "before_rc": rc_before,
+                "before_codes": sorted(before_codes),
+                "after_rc": rc_after,
+                "moved_count": out_after["moved_count"],
+                "after_violations": out_after["post_place_audit"]["violation_count"],
+                "zero_silk_cheat_rc": rc_blank,
+            },
+            out,
         )
         return 0 if ok else 1
 
 
-def _main_inner() -> int:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v5.1)."
+        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v6.1.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--apply", action="store_true", help="Reposition colliding silkscreen labels onto 0.1 mm grid")
-    parser.add_argument("--out", type=Path, help="Output .kicad_pcb path when --apply is set (defaults to in-place)")
+    parser.add_argument("--out", type=Path, help="Audit JSON output, or output .kicad_pcb with --apply (default in-place)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen collision, body & anti-cheat self-tests")
-    args = parser.parse_args()
+    parser.add_argument("--report-out", type=Path, help="Write a JSON report, including with --apply")
+    return parser.parse_args()
+
+
+def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(report_path)
 
     if not args.pcb:
-        parser.error("--pcb is required unless --self-test is specified")
+        raise ValueError("--pcb is required")
 
     if args.apply:
         rc, res = place_silkscreen(args.pcb, args.out or args.pcb)
     else:
         rc, res = audit_silkscreen(args.pcb)
-    print(json.dumps(res, indent=2))
+    _emit_report(res, report_path)
     return rc
 
 
 def main() -> int:
+    args = _parse_args()
+    report_path = args.report_out or (None if args.apply else args.out)
     try:
-        return _main_inner()
-    except SystemExit:
-        raise
+        if report_path is not None and any(p and p.resolve() == report_path.resolve()
+                                           for p in (args.pcb, args.out if args.apply else None)):
+            report_path = None
+            raise ValueError("JSON report and PCB paths must be distinct.")
+        return _main_inner(args, report_path)
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
-        return EXIT_INCOMPLETE
+        report = {"status": "ERROR", "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            _emit_report(report, report_path)
+        except OSError:
+            _emit_report(report, None)
+        return EXIT_VALIDATION_INCOMPLETE
 
 
 if __name__ == "__main__":

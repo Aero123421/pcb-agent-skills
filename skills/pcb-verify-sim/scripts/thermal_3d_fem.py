@@ -19,6 +19,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -29,6 +30,40 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+
+EXAMPLE_SPEC = r"""{
+  "board": {
+    "width_mm": 40,
+    "height_mm": 30,
+    "thickness_mm": 1.6,
+    "layers": 2,
+    "max_board_temp_c": 85
+  },
+  "sources": [{
+    "ref": "R1", "power_w": 0.12,
+    "x_mm": 20, "y_mm": 15,
+    "width_mm": 3.2, "height_mm": 1.6
+  }]
+}"""
+
+
+def _report_json(report: dict[str, Any], exit_code: int) -> str:
+    """Serialize a CLI report, preserving the gate's native result fields."""
+    report = dict(report)
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    report["exit_code"] = exit_code
+    report.setdefault("status", report.get("self_test", "ERROR" if exit_code else "PASS"))
+    findings = report.setdefault("findings", [])
+    if not findings and (exit_code or report.get("error")):
+        findings = [{
+            "code": report.get("reason", report.get("code", report["status"])),
+            "detail": report.get("error") or report.get("detail") or report["status"],
+        }]
+        report["findings"] = findings
+    report.setdefault("summary", {"finding_count": len(findings)})
+    return json.dumps(report, indent=2)
+
 
 EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
@@ -1179,7 +1214,7 @@ def run_self_test() -> int:
     try:
         _, missing = find_fem_tools()
         if missing:
-            print(json.dumps({"self_test": "TOOL_MISSING", "missing_tools": missing, "exit_code": EXIT_TOOL_MISSING}, indent=2))
+            print(_report_json({"self_test": "TOOL_MISSING", "missing_tools": missing, "exit_code": EXIT_TOOL_MISSING}, EXIT_TOOL_MISSING))
             return EXIT_TOOL_MISSING
 
         # Case 1 (P0 regression): Dead-center thermal via at (W/2, H/2) must NOT hijack board volume + exact energy balance <1%
@@ -1291,10 +1326,10 @@ def run_self_test() -> int:
                 "out_of_board_via_rejected": {"expected_rc": EXIT_INCOMPLETE, "actual_rc": rc6},
             },
         }
-        print(json.dumps(out, indent=2))
+        print(_report_json(out, EXIT_PASS if ok else EXIT_INCOMPLETE))
         return EXIT_PASS if ok else EXIT_INCOMPLETE
     except Exception as exc:
-        print(json.dumps({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, indent=2))
+        print(_report_json({"self_test": "FAIL", "status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))
         return EXIT_INCOMPLETE
 
 
@@ -1311,25 +1346,30 @@ def main() -> int:
             default=DEFAULT_MAX_ENERGY_ERR_PCT,
             help="Max allowed steady-state energy balance error %% before exit 4 (default: 5.0)",
         )
+        ap.add_argument("--example-spec", action="store_true", help="Print a minimal JSON specification and exit")
         ap.add_argument("--self-test", action="store_true", help="Run live coarse-mesh Gmsh + ElmerSolver self-tests")
         args = ap.parse_args()
+
+        if args.example_spec:
+            print(EXAMPLE_SPEC)
+            return 0
 
         if args.self_test:
             return run_self_test()
 
         if not args.spec or not args.spec.is_file():
-            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}))
+            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Missing or unreadable --spec file."}, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
         try:
             spec = json.loads(args.spec.read_text(encoding="utf-8"))
         except Exception as exc:
-            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}))
+            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": f"Invalid JSON: {exc}"}, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
         max_eb = _finite_pos(args.max_energy_error_pct)
         if max_eb is None:
-            print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "--max-energy-error-pct must be finite positive."}))
+            print(_report_json({"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "--max-energy-error-pct must be finite positive."}, EXIT_INCOMPLETE))
             return EXIT_INCOMPLETE
 
         rc, report = run_thermal_3d(
@@ -1339,10 +1379,10 @@ def main() -> int:
             strict_cooling=args.strict_cooling,
             max_energy_err_pct=max_eb,
         )
-        print(json.dumps(report, indent=2))
+        print(_report_json(report, rc))
         return rc
     except Exception as exc:
-        print(json.dumps({"status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, indent=2))
+        print(_report_json({"status": "INTERNAL_ERROR", "exit_code": EXIT_INCOMPLETE, "error": str(exc)}, EXIT_INCOMPLETE))
         return EXIT_INCOMPLETE
 
 

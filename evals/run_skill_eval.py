@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Automated PCB Agent Skills v5.1.0 Evaluation & Anti-Reward-Hacking Regression Suite.
+"""Automated PCB Agent Skills v6.1.0 Evaluation & Anti-Reward-Hacking Regression Suite.
 
 100% self-contained with generic synthetic fixtures (zero coupling to any specific project
 repository). Emits strict per-case verdicts (`PASS` / `FAIL` / `NOT_RUN` / `ERROR`) with
 per-case exception isolation and NEVER counts skipped/missing checks as `PASS`.
 
-Covers all P0-1 through P0-10 OSS release blockers (positive & negative regression tests).
+Covers all OSS release blockers, real-copper physics gates, OCCT 3D MCAD, stencil CAM,
+and v6.1.0 agent-UX / Minute-1 workflow regressions (positive & negative tests).
 Exits 0 iff 100% of cases are `PASS` (0 FAIL, 0 NOT_RUN, 0 ERROR).
 """
 
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -42,6 +44,7 @@ FORBIDDEN_OVERFIT_PATTERN = re.compile(
     r"\b(?:KGuard|Flux65|Servo48|Solstice|PD65|ISO1042|ISOW1044|ESP32|MAX809|"
     r"PocketScope|PowerAnalyzer|Vector48|QwiicHub|Gateway485|PackGuard|"
     r"ChargeCore|FieldBus|BioSense|MicroFOC|"
+    r"SolarMPPT|EtherPoE|AudioDAC|DroneESC|PrecisionLCR|"
     r"TPS25763|STM32G431|TPS54302|AP63200|AP63203|NINA-B301|DRV8323|SX1262|"
     r"UCC12050|TPS55289|INA240|AD9288|W25Q16|RP2040|AP2112)\b",
     re.IGNORECASE,
@@ -333,6 +336,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     s_sten = skills_root / "pcb-verify-sim" / "scripts" / "stencil_gate.py"
 
     cases: list[dict[str, Any]] = []
+    observed_tool_sha: dict[str, str] = {}
+    cached_staged_route_self_test: dict[str, Any] = {}
     t_suite = time.monotonic()
 
     def run_isolated(cid: str, fn):
@@ -1136,18 +1141,23 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             return _case("17_portable_bundled_clis_jlc_catalog_and_sym_pack", "PASS" if ok else "FAIL", time.monotonic() - t0, {"jlc_sync_rc": rc_sync, "jlc_search_count": sj.get("result_count"), "sym_pack_order": pj.get("emitted_order"), "sym_collision_rc": rc_coll})
     run_isolated("17_portable_bundled_clis_jlc_catalog_and_sym_pack", c17)
 
-    # 18. staged_route.py v5.1 (10/10 adversarial tests: refill+save, .kicad_pro/.kicad_dru tamper, invariants, diff pairs, 2-strike, rollback)
+    # 18. staged_route.py v5.1/v6.1 (adversarial suite: refill+save, tamper, invariants, diff pairs, 2-strike, rollback)
     def c18():
         rc, out, _, dt = _run([py, str(s_route), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_route.name] = str(j["tool_sha256"])
+        cached_staged_route_self_test.update(j)
         ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 10
         return _case("18_staged_route_v51_adversarial_suite", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
     run_isolated("18_staged_route_v51_adversarial_suite", c18)
 
-    # 19. emc_si_gate.py v5.1 (23/23 adversarial tests: 6 pillars incl return-path detour, B.Cu coords, empty/unrouted reject)
+    # 19. emc_si_gate.py v5.1 (23+ adversarial tests: 6+ pillars incl return-path detour, B.Cu coords, empty/unrouted reject)
     def c19():
         rc, out, _, dt = _run([py, str(s_emc), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_emc.name] = str(j["tool_sha256"])
         ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 23
         return _case("19_emc_si_gate_v51_six_pillar_adversarial", "PASS" if ok else "FAIL", dt, {"rc": rc, "tests_passed": j.get("tests_passed"), "tests_total": j.get("tests_total")})
     run_isolated("19_emc_si_gate_v51_six_pillar_adversarial", c19)
@@ -1156,6 +1166,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c20():
         rc, out, _, dt = _run([py, str(s_pdn), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_pdn.name] = str(j["tool_sha256"])
         cs = j.get("cases", {})
         ok = (
             rc == 0
@@ -1174,6 +1186,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c21():
         rc, out, _, dt = _run([py, str(s_t3d), "--self-test"], timeout=180)
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_t3d.name] = str(j["tool_sha256"])
         cs = j.get("cases", {})
         ok = (
             rc == 0
@@ -1194,6 +1208,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c22():
         rc, out, _, dt = _run([py, str(s_eye), "--self-test"], timeout=180)
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_eye.name] = str(j["tool_sha256"])
         cs = j.get("cases", {})
         ok = (
             rc == 0
@@ -1270,10 +1286,26 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         # Probe whether sys_py lacks ortools
         rc_probe, _, _, _ = _run([sys_py, "-c", "import ortools"])
         if rc_probe != 0:
-            rc_no, out_no, _, _ = _run([sys_py, str(s_unsat), "--self-test"])
+            # Verify pure non-ortools path fails closed with clean JSON rc=1 (disable auto-reexec)
+            rc_no, out_no, _, _ = _run([sys_py, str(s_unsat), "--self-test"], env={"_UNSAT_PCB_REEXEC": "1"})
             j_no = json.loads(out_no) if out_no.strip().startswith("{") else {}
-            ok = rc_no == 1 and j_no.get("self_test") == "TOOL_MISSING" and j_no.get("exit_code") == 1
-            detail = {"tested_with": sys_py, "rc": rc_no, "status": j_no.get("status"), "self_test": j_no.get("self_test")}
+            # Also verify v6.1 transparent auto-reexec to pcb-python succeeds cleanly
+            rc_auto, out_auto, _, _ = _run([sys_py, str(s_unsat), "--self-test"])
+            j_auto = json.loads(out_auto) if out_auto.strip().startswith("{") else {}
+            ok = (
+                rc_no == 1
+                and j_no.get("self_test") == "TOOL_MISSING"
+                and j_no.get("exit_code") == 1
+                and rc_auto == 0
+                and j_auto.get("self_test") == "PASS"
+            )
+            detail = {
+                "tested_with": sys_py,
+                "no_reexec_rc": rc_no,
+                "no_reexec_self_test": j_no.get("self_test"),
+                "auto_reexec_rc": rc_auto,
+                "auto_reexec_self_test": j_auto.get("self_test"),
+            }
         else:
             # If system python also has ortools, mock ortools absence in-process cleanly
             code = (
@@ -1426,6 +1458,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c29():
         rc, out, _, dt = _run([py, str(s_emir), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_emir.name] = str(j["tool_sha256"])
         chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
         ok = (
             rc == 0
@@ -1444,6 +1478,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c30():
         rc, out, _, dt = _run([py, str(s_ret), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_ret.name] = str(j["tool_sha256"])
         chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
         ok = (
             rc == 0
@@ -1462,6 +1498,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c31():
         rc, out, _, dt = _run([py, str(s_dcir), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_dcir.name] = str(j["tool_sha256"])
         chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
         sheet_err = chks.get("analytical_rect_4term_sheet_resistance", {}).get("rel_error_pct")
         via_err = chks.get("analytical_hollow_via_barrel_resistance", {}).get("barrel_rel_error_pct")
@@ -1483,6 +1521,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c32():
         rc, out, _, dt = _run([py, str(s_sten), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_sten.name] = str(j["tool_sha256"])
         ok = (
             rc == 0
             and j.get("self_test") == "PASS"
@@ -1503,6 +1543,8 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c33():
         rc, out, _, dt = _run([py, str(s_mcad), "--self-test"], timeout=120)
         j = json.loads(out) if out.strip().startswith("{") else {}
+        if j.get("tool_sha256"):
+            observed_tool_sha[s_mcad.name] = str(j["tool_sha256"])
         refs = j.get("shared_proto_refs") or []
         ok = (
             rc == 0
@@ -1523,11 +1565,340 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         return _case("33_mcad_fit_gate_v60_xcaf_auto_reexec_and_keepouts", "PASS" if ok else "FAIL", dt, j)
     run_isolated("33_mcad_fit_gate_v60_xcaf_auto_reexec_and_keepouts", c33)
 
+    # 34. v6.1.0 --example-spec across all 14 spec-taking scripts + 64-char tool_sha256 parity + 4x SCHEMAS.md + TOOLCHAIN_GOTCHAS.md
+    def c34():
+        t0 = time.monotonic()
+        spec_scripts = [
+            s_dcir, s_pdn, s_t3d, s_eye, s_sten, s_jlc, s_spice,
+            s_lock, s_mcad, s_unsat, s_therm, s_route, s_emc, s_ret,
+        ]
+        example_bad: list[str] = []
+        sha_bad: list[str] = []
+        for sc in spec_scripts:
+            rc_ex, out_ex, _, _ = _run([py, str(sc), "--example-spec"])
+            try:
+                parsed = json.loads(out_ex) if rc_ex == 0 else None
+            except Exception:
+                parsed = None
+            if rc_ex != 0 or not isinstance(parsed, dict) or not parsed:
+                example_bad.append(f"{sc.name}:rc={rc_ex}")
+
+            expected_sha = _sha256(sc)
+            got_sha = observed_tool_sha.get(sc.name)
+            if not got_sha:
+                rc_st, out_st, _, _ = _run([py, str(sc), "--self-test"])
+                jst = json.loads(out_st) if out_st.strip().startswith("{") else {}
+                got_sha = str(jst.get("tool_sha256") or "")
+                if rc_st != 0:
+                    sha_bad.append(f"{sc.name}:self_test_rc={rc_st}")
+            if got_sha != expected_sha or len(got_sha) != 64:
+                sha_bad.append(f"{sc.name}:sha_mismatch(len={len(got_sha)})")
+
+        schema_docs = [
+            skills_root / "pcb-schematic-datasheet" / "references" / "SCHEMAS.md",
+            skills_root / "pcb-floorplan" / "references" / "SCHEMAS.md",
+            skills_root / "pcb-route" / "references" / "SCHEMAS.md",
+            skills_root / "pcb-verify-sim" / "references" / "SCHEMAS.md",
+        ]
+        gotchas_doc = skills_root / "pcb-floorplan" / "references" / "TOOLCHAIN_GOTCHAS.md"
+        doc_errors: list[str] = []
+        json_blocks_verified = 0
+        for sd in schema_docs:
+            if not sd.is_file() or sd.stat().st_size == 0:
+                doc_errors.append(f"missing:{sd.name}")
+                continue
+            blocks = re.findall(r"```json\s*\n(.*?)```", sd.read_text(encoding="utf-8"), re.DOTALL)
+            if not blocks:
+                doc_errors.append(f"no_json_blocks:{sd.parent.parent.name}/{sd.name}")
+            for idx, blk in enumerate(blocks):
+                try:
+                    json.loads(blk)
+                    json_blocks_verified += 1
+                except Exception as exc:
+                    doc_errors.append(f"bad_json:{sd.parent.parent.name}/{sd.name}#{idx}:{exc}")
+        if not gotchas_doc.is_file() or gotchas_doc.stat().st_size == 0:
+            doc_errors.append("missing:TOOLCHAIN_GOTCHAS.md")
+
+        ok = not example_bad and not sha_bad and not doc_errors and json_blocks_verified >= 10
+        return _case(
+            "34_v61_example_spec_tool_sha256_and_schemas_docs",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "scripts_checked": len(spec_scripts),
+                "example_bad": example_bad,
+                "sha_bad": sha_bad,
+                "json_blocks_verified": json_blocks_verified,
+                "doc_errors": doc_errors,
+            },
+        )
+    run_isolated("34_v61_example_spec_tool_sha256_and_schemas_docs", c34)
+
+    # 35. v6.1.0 Minute-1 workflow: enclosure-only mcad_fit_gate -> unsat_check --height-keepouts (low allowed, tall blocked/moved clear) + auto-grid 0.10->0.05->0.02
+    def c35():
+        t0 = time.monotonic()
+        mcad_py = next(
+            (
+                c for c in (
+                    os.environ.get("MCAD_PYTHON"),
+                    shutil.which("mcad-python"),
+                    str(Path.home() / ".local" / "bin" / "mcad-python"),
+                    str(Path.home() / ".local" / "share" / "pcb-tools" / "venvs" / "mcad-py" / "bin" / "python"),
+                )
+                if c and Path(c).is_file()
+            ),
+            None,
+        )
+        if not mcad_py:
+            return _case("35_v61_minute1_enclosure_keepouts_to_unsat_and_auto_grid", "NOT_RUN", time.monotonic() - t0, {"reason": "mcad-python not found"})
+        with tempfile.TemporaryDirectory(prefix="eval_v61_m1_") as td:
+            tmp = Path(td)
+            enc_step = tmp / "enclosure.step"
+            hk_path = tmp / "height_keepouts.json"
+            export_rep_path = tmp / "mcad_export.json"
+
+            # Build synthetic enclosure STEP (MCAD +Y up -> KiCad Y=-Y_mcad):
+            # 40x40 housing lid + internal lid rib at MCAD X=[18,24], Y=[5,35], Z=[6.0, 12.0]
+            # which projects to KiCad X=[18,24], Y=[-35,-5] with max_height_mm = 6.0 - 1.6 - 0.5 = 3.9 mm
+            gen_code = (
+                "from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\n"
+                "from OCP.gp import gp_Pnt\n"
+                "from OCP.TopoDS import TopoDS_Compound\n"
+                "from OCP.BRep import BRep_Builder\n"
+                "from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs\n"
+                "import sys\n"
+                "b = BRep_Builder(); comp = TopoDS_Compound(); b.MakeCompound(comp)\n"
+                "lid = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 12.0), gp_Pnt(40.0, 40.0, 14.0)).Shape()\n"
+                "rib = BRepPrimAPI_MakeBox(gp_Pnt(18.0, 5.0, 6.0), gp_Pnt(24.0, 35.0, 12.0)).Shape()\n"
+                "b.Add(comp, lid); b.Add(comp, rib)\n"
+                "w = STEPControl_Writer(); w.Transfer(comp, STEPControl_AsIs); w.Write(sys.argv[1])\n"
+            )
+            rc_gen, _, err_gen, _ = _run([mcad_py, "-c", gen_code, str(enc_step)])
+            if rc_gen != 0 or not enc_step.is_file():
+                return _case("35_v61_minute1_enclosure_keepouts_to_unsat_and_auto_grid", "FAIL", time.monotonic() - t0, {"step_gen_rc": rc_gen, "err": err_gen[:200]})
+
+            # Step 1: Enclosure-only export (NO --board-step!)
+            rc_exp, out_exp, _, _ = _run([
+                py, str(s_mcad),
+                "--enclosure-step", str(enc_step),
+                "--export-height-keepouts", str(hk_path),
+                "--board-bounds-mm", "0,-40,40,0",
+                "--out", str(export_rep_path),
+            ])
+            j_exp = json.loads(out_exp) if out_exp.strip().startswith("{") else {}
+
+            # Step 2a: Fixed low component (2.5 mm <= 3.9 mm) under rib -> SAT (rc 0)
+            i_low = tmp / "intent_low.json"
+            i_low.write_text(json.dumps({
+                "board": {"origin_y_mm": -40, "width_mm": 40, "height_mm": 40},
+                "components": [{"ref": "U_LOW", "side": "F.Cu", "width_mm": 2.0, "depth_mm": 2.0, "height_mm": 2.5, "fixed": True, "x_mm": 21.0, "y_mm": -20.0}],
+            }), encoding="utf-8")
+            rc_low, out_low, _, _ = _run([py, str(s_unsat), "--input", str(i_low), "--height-keepouts", str(hk_path)])
+            j_low = json.loads(out_low) if out_low.strip().startswith("{") else {}
+
+            # Step 2b: Fixed tall component (6.0 mm > 3.9 mm) under rib -> UNSAT (rc 3)
+            i_tall_fix = tmp / "intent_tall_fix.json"
+            i_tall_fix.write_text(json.dumps({
+                "board": {"origin_y_mm": -40, "width_mm": 40, "height_mm": 40},
+                "components": [{"ref": "C_TALL", "side": "F.Cu", "width_mm": 2.0, "depth_mm": 2.0, "height_mm": 6.0, "fixed": True, "x_mm": 21.0, "y_mm": -20.0}],
+            }), encoding="utf-8")
+            rc_tall_fix, out_tall_fix, _, _ = _run([py, str(s_unsat), "--input", str(i_tall_fix), "--height-keepouts", str(hk_path)])
+            j_tall_fix = json.loads(out_tall_fix) if out_tall_fix.strip().startswith("{") else {}
+
+            # Step 2c: Movable tall component (6.0 mm) placed automatically clear of rib (X=[18,24], Y=[-35,-5]) -> SAT (rc 0)
+            i_tall_free = tmp / "intent_tall_free.json"
+            i_tall_free.write_text(json.dumps({
+                "board": {"origin_y_mm": -40, "width_mm": 40, "height_mm": 40},
+                "components": [{"ref": "C_MOV", "side": "F.Cu", "width_mm": 4.0, "depth_mm": 4.0, "height_mm": 6.0, "fixed": False}],
+            }), encoding="utf-8")
+            rc_tall_free, out_tall_free, _, _ = _run([py, str(s_unsat), "--input", str(i_tall_free), "--height-keepouts", str(hk_path)])
+            j_tall_free = json.loads(out_tall_free) if out_tall_free.strip().startswith("{") else {}
+            p_mov = (j_tall_free.get("poses") or {}).get("C_MOV") or {}
+            mx, my = p_mov.get("x_mm"), p_mov.get("y_mm")
+            # Clear of rib X=[18,24], Y=[-35,-5] accounting for 2 mm half-width/depth
+            mov_clear_of_rib = (
+                mx is not None and my is not None
+                and ((mx + 2.0) <= 18.0 + 1e-6 or (mx - 2.0) >= 24.0 - 1e-6 or (my + 2.0) <= -35.0 + 1e-6 or (my - 2.0) >= -5.0 - 1e-6)
+            )
+
+            # Step 3: Auto-grid refinement (0.10 -> 0.05 -> 0.02 mm)
+            i_grid = tmp / "intent_grid.json"
+            i_grid.write_text(json.dumps({
+                "board": {"width_mm": 1.04, "height_mm": 10.0},
+                "components": [{"ref": "R1", "width_mm": 1.04, "height_mm": 1.0}],
+            }), encoding="utf-8")
+            rc_grid, out_grid, _, _ = _run([py, str(s_unsat), "--input", str(i_grid)])
+            j_grid = json.loads(out_grid) if out_grid.strip().startswith("{") else {}
+            attempts = j_grid.get("grid_refinement_attempts") or []
+            grid_seq = [a.get("grid_mm") for a in attempts]
+            status_seq = [a.get("status") for a in attempts]
+
+            ok = (
+                rc_exp == 0
+                and j_exp.get("mode") == "enclosure_height_keepouts_only"
+                and j_exp.get("tool_sha256") == _sha256(s_mcad)
+                and hk_path.is_file()
+                and rc_low == 0 and j_low.get("status") == "SAT"
+                and rc_tall_fix == 3 and j_tall_fix.get("status") == "UNSAT"
+                and rc_tall_free == 0 and j_tall_free.get("status") == "SAT" and mov_clear_of_rib
+                and rc_grid == 0 and j_grid.get("grid_mm_used") == 0.02
+                and grid_seq == [0.1, 0.05, 0.02] and status_seq == ["UNSAT", "UNSAT", "SAT"]
+            )
+            return _case(
+                "35_v61_minute1_enclosure_keepouts_to_unsat_and_auto_grid",
+                "PASS" if ok else "FAIL",
+                time.monotonic() - t0,
+                {
+                    "export_rc": rc_exp,
+                    "export_mode": j_exp.get("mode"),
+                    "low_under_rib_rc": rc_low,
+                    "tall_fixed_under_rib_rc": rc_tall_fix,
+                    "tall_free_rc": rc_tall_free,
+                    "tall_free_pose": p_mov,
+                    "tall_free_clear_of_rib": mov_clear_of_rib,
+                    "auto_grid_rc": rc_grid,
+                    "grid_mm_used": j_grid.get("grid_mm_used"),
+                    "grid_attempts": attempts,
+                },
+            )
+    run_isolated("35_v61_minute1_enclosure_keepouts_to_unsat_and_auto_grid", c35)
+
+    # 36. v6.1.0 staged_route Stage-1 diff-pair & unrouted_blockers + em_geometry_ir FootprintRecord.x_mm + extract_datasheet_facts pdftotext -layout / RθJA recovery
+    def c36():
+        t0 = time.monotonic()
+        # 36a. staged_route diagnostics verified via self-test results
+        sr_data = cached_staged_route_self_test
+        if not sr_data:
+            _, out_sr, _, _ = _run([py, str(s_route), "--self-test"])
+            sr_data = json.loads(out_sr) if out_sr.strip().startswith("{") else {}
+        sr_tests = {t.get("name"): t.get("passed") for t in (sr_data.get("tests") or []) if isinstance(t, dict)}
+        sr_ok = (
+            sr_tests.get("DIFF_PAIR_PRELOCKED_LOW_COUPLING") is True
+            and sr_tests.get("unrouted_blockers_two_strike_rotated_pad") is True
+            and sr_tests.get("unrouted_blockers_uuid_via_span_and_ground_track") is True
+            and sr_tests.get("unrouted_blockers_budget_stall") is True
+        )
+
+        # 36b. em_geometry_ir FootprintRecord.x_mm / y_mm public accessors on parsed PCB
+        spec = importlib.util.spec_from_file_location("em_geometry_ir_eval", str(s_emir))
+        assert spec and spec.loader
+        emir_mod = importlib.util.module_from_spec(spec)
+        sys.modules["em_geometry_ir_eval"] = emir_mod
+        spec.loader.exec_module(emir_mod)
+        fp_direct = emir_mod.FootprintRecord(ref="U1", value="IC", layer="F.Cu", center_mm=(12.5, 8.25), rot_deg=0.0)
+        ir_ok = (
+            fp_direct.x_mm == 12.5
+            and fp_direct.y_mm == 8.25
+        )
+        with tempfile.TemporaryDirectory(prefix="eval_v61_c36_") as td:
+            tmp = Path(td)
+            mini_pcb = tmp / "mini_fp.kicad_pcb"
+            mini_pcb.write_text(
+                '(kicad_pcb (version 20260101)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (net 0 "") (net 1 "GND")\n'
+                '  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Pkg:QFN16" (layer "F.Cu") (at 14.75 9.5 90)\n'
+                '    (property "Reference" "U9" (at 0 -2 0))\n'
+                '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "GND"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            board_ir = emir_mod.extract_board_ir(mini_pcb)
+            fp_u9 = board_ir.footprints.get("U9") if isinstance(board_ir.footprints, dict) else next((f for f in board_ir.footprints if f.ref == "U9"), None)
+            ir_ok = ir_ok and fp_u9 is not None and abs(fp_u9.x_mm - 14.75) < 1e-6 and abs(fp_u9.y_mm - 9.5) < 1e-6
+
+            # 36c. extract_datasheet_facts pdftotext -layout fallback & RθJA recovery on synthetic 2-column PDF + Unicode RθJA text
+            syn_pdf = tmp / "twocol_ds.pdf"
+            # Left column written before right column so plain pdftotext separates columns, while pdftotext -layout rejoins rows!
+            stream_cmds = [
+                "BT", "/F1 10 Tf",
+                "1 0 0 1 50 760 Tm (Generic IC Datasheet Rev 2.0) Tj",
+                "1 0 0 1 50 740 Tm (Pin number) Tj",
+                "1 0 0 1 50 725 Tm (1) Tj",
+                "1 0 0 1 50 710 Tm (2) Tj",
+                "1 0 0 1 50 695 Tm (3) Tj",
+                "1 0 0 1 50 660 Tm (Thermal Information) Tj",
+                "1 0 0 1 50 645 Tm (R_thetaJA) Tj",
+                "1 0 0 1 50 630 Tm (R_thetaJC) Tj",
+                "1 0 0 1 180 740 Tm (Signal name) Tj",
+                "1 0 0 1 180 725 Tm (VIN) Tj",
+                "1 0 0 1 180 710 Tm (GND) Tj",
+                "1 0 0 1 180 695 Tm (EN) Tj",
+                "1 0 0 1 260 645 Tm (42.5 \xb0C/W) Tj",
+                "1 0 0 1 260 630 Tm (11.2 \xb0C/W) Tj",
+                "ET",
+            ]
+            sbytes = ("\n".join(stream_cmds) + "\n").encode("latin-1")
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+                f"5 0 obj\n<< /Length {len(sbytes)} >>\nstream\n".encode("ascii") + sbytes + b"endstream\nendobj\n",
+            ]
+            pdf_buf = bytearray(b"%PDF-1.4\n")
+            offs = [0]
+            for o in objs:
+                offs.append(len(pdf_buf))
+                pdf_buf.extend(o)
+            xref_pos = len(pdf_buf)
+            pdf_buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+            for off in offs[1:]:
+                pdf_buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+            pdf_buf.extend(f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+            syn_pdf.write_bytes(bytes(pdf_buf))
+
+            rc_pdf, out_pdf, _, _ = _run([
+                py, str(s_ds), "--input", str(syn_pdf),
+                "--require", "pin_configuration,thermal_resistance", "--strict",
+            ])
+            j_pdf = json.loads(out_pdf) if out_pdf.strip().startswith("{") else {}
+
+            # Also verify Unicode RθJA / K/W recovery directly
+            uni_txt = tmp / "unicode_rtheta.txt"
+            uni_txt.write_text(
+                "Thermal Information\nSymbol   Package   Unit K/W\nR\u03b8JA     QFN-24    38.4\n\u03b8JC      QFN-24    9.5\n",
+                encoding="utf-8",
+            )
+            rc_uni, out_uni, _, _ = _run([
+                py, str(s_ds), "--input", str(uni_txt), "--require", "thermal_resistance", "--strict",
+            ])
+            j_uni = json.loads(out_uni) if out_uni.strip().startswith("{") else {}
+
+            ds_ok = (
+                rc_pdf == 0
+                and j_pdf.get("status") == "VERIFIED"
+                and j_pdf.get("source_type") in ("pdf_pdftotext_layout", "pdf_pdftotext_mixed")
+                and j_pdf.get("tool_sha256") == _sha256(s_ds)
+                and (j_pdf.get("facts") or {}).get("pin_configuration", {}).get("status") == "VERIFIED"
+                and (j_pdf.get("facts") or {}).get("thermal_resistance", {}).get("status") == "VERIFIED"
+                and rc_uni == 0
+                and (j_uni.get("facts") or {}).get("thermal_resistance", {}).get("status") == "VERIFIED"
+            )
+
+        ok = sr_ok and ir_ok and ds_ok
+        return _case(
+            "36_v61_staged_route_diagnostics_ir_accessors_and_datasheet_recovery",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "staged_route_diag_ok": sr_ok,
+                "em_geometry_ir_x_mm_ok": ir_ok,
+                "datasheet_pdf_rc": rc_pdf,
+                "datasheet_pdf_source_type": j_pdf.get("source_type"),
+                "datasheet_unicode_rtheta_rc": rc_uni,
+                "datasheet_ok": ds_ok,
+            },
+        )
+    run_isolated("36_v61_staged_route_diagnostics_ir_accessors_and_datasheet_recovery", c36)
+
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v6.0-eval",
+        "suite": "pcb-agent-skills-v6.1-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,
@@ -1540,7 +1911,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v4.1 self-contained evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v6.1 self-contained evaluation suite.")
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--output", type=Path, help="Optional JSON output report path")
     args = parser.parse_args()

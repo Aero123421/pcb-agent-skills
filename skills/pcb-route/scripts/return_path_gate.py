@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-Copper Connected-Component Return-Path Continuity Gate (v6.0.0).
+"""Real-Copper Connected-Component Return-Path Continuity Gate (v6.1.0).
 
 Imports `em_geometry_ir` (shared layer-by-layer, net-by-net, connected-component
 copper IR) and mechanically audits return-path continuity for declared signals:
@@ -39,6 +39,7 @@ import argparse
 import hashlib
 import json
 import math
+import subprocess
 import sys
 import tempfile
 import time
@@ -47,12 +48,21 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
+EXAMPLE_SPEC = {
+    "signals": [{"net": "CLK"}], "reference_nets": ["GND"],
+    "max_void_mm": 0.5, "max_stitch_via_mm": 2.0,
+}
+TOOL_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
 # Relative import of sibling skill's em_geometry_ir (no hardcoded paths)
 _VERIFY_SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "pcb-verify-sim" / "scripts"
 if str(_VERIFY_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_VERIFY_SCRIPTS_DIR))
 
+dependency_error = None
 try:
+    import shapely
+    from shapely.geometry import LineString, MultiLineString, Point
     import em_geometry_ir as em_ir
     from em_geometry_ir import (
         BoardIR,
@@ -74,35 +84,9 @@ try:
         peak_rss_bytes,
     )
 except ImportError as exc:
-    print(
-        json.dumps(
-            {
-                "schema_version": "v6.0.0",
-                "status": "TOOL_MISSING",
-                "exit_code": 1,
-                "error": f"Failed to import em_geometry_ir from {_VERIFY_SCRIPTS_DIR}: {exc}",
-            },
-            indent=2,
-        )
-    )
-    sys.exit(1)
-
-try:
-    import shapely
-    from shapely.geometry import LineString, MultiLineString, Point
-except ImportError as exc:
-    print(
-        json.dumps(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "status": "TOOL_MISSING",
-                "exit_code": EXIT_TOOL_MISSING,
-                "error": f"Required package 'shapely' missing: {exc}",
-            },
-            indent=2,
-        )
-    )
-    sys.exit(EXIT_TOOL_MISSING)
+    if __name__ != "__main__":
+        raise
+    dependency_error = f"Failed to import return-path geometry dependencies: {exc}"
 
 
 # ---------------------------------------------------------------------------
@@ -581,7 +565,7 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             "status": "VALIDATION_INCOMPLETE",
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "input_hashes": {"pcb_sha256": ir.source_sha256},
-            "solver_version": {"return_path_gate": SCHEMA_VERSION, "em_geometry_ir": SCHEMA_VERSION},
+            "solver_version": {"return_path_gate": "v6.1.0", "em_geometry_ir": SCHEMA_VERSION},
             "expected_scope": {"signals": len(spec.get("signals", [])) if isinstance(spec, dict) else 0},
             "executed_scope": {"signals": 0},
             "validity_band_hz": [0.0, 0.0],
@@ -994,7 +978,7 @@ def run_return_path_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         "exit_code": exit_code,
         "input_hashes": {"pcb_sha256": ir.source_sha256},
         "solver_version": {
-            "return_path_gate": SCHEMA_VERSION,
+            "return_path_gate": "v6.1.0",
             "em_geometry_ir": SCHEMA_VERSION,
             "shapely": shapely.__version__,
         },
@@ -1145,7 +1129,12 @@ def _run_self_test() -> dict[str, Any]:
         # Case 1: Clean 4L clock over continuous In1.Cu GND + valid full-span stitch via -> exit 0
         p1 = tmp / "clean.kicad_pcb"
         p1.write_text(_make_4l_pcb(split_in1=False, stitch_via_layers=("F.Cu", "B.Cu")), encoding="utf-8")
-        r1 = run_return_path_audit(extract_board_ir(p1), base_spec)
+        ir1 = extract_board_ir(p1)
+        example = subprocess.check_output([sys.executable, __file__, "--example-spec"], text=True)
+        errors = validate_return_spec(ir1, json.loads(example))
+        checks.append({"name": "example_spec_passes_strict_validator", "pass": not errors})
+        all_ok = all_ok and not errors
+        r1 = run_return_path_audit(ir1, base_spec)
         ok1 = r1["exit_code"] == EXIT_PASS and len(r1["findings"]) == 0
         checks.append({"name": "clean_4l_continuous_and_valid_stitch", "pass": ok1, "exit_code": r1["exit_code"]})
         all_ok = all_ok and ok1
@@ -1301,7 +1290,7 @@ def _run_self_test() -> dict[str, Any]:
         "exit_code": exit_code,
         "mode": "self_test",
         "solver_version": {
-            "return_path_gate": SCHEMA_VERSION,
+            "return_path_gate": "v6.1.0",
             "em_geometry_ir": SCHEMA_VERSION,
             "shapely": shapely.__version__,
         },
@@ -1324,84 +1313,62 @@ def _run_self_test() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
-    parser = argparse.ArgumentParser(description="Real-Copper Connected-Component Return-Path Continuity Gate (v6.0.0)")
+    parser = argparse.ArgumentParser(description="Real-Copper Connected-Component Return-Path Continuity Gate (v6.1.0)")
     parser.add_argument("--pcb", type=Path, help="Input KiCad 9/10 .kicad_pcb file")
     parser.add_argument("--ir", type=Path, help="Pre-extracted em_geometry_ir JSON file")
     parser.add_argument("--spec", type=Path, help="Return-path intent specification JSON (return_spec.json)")
     parser.add_argument("--out", type=Path, help="Optional output JSON report path")
+    parser.add_argument("--example-spec", action="store_true", help="Print an example return-path spec as JSON")
     parser.add_argument("--self-test", action="store_true", help="Run built-in verification self-tests")
     args = parser.parse_args(argv)
 
-    if args.self_test:
-        res = _run_self_test()
-        print(json.dumps(res, indent=2))
-        return int(res["exit_code"])
-
-    if not args.spec or not args.spec.is_file():
-        print(
-            json.dumps(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "VALIDATION_INCOMPLETE",
-                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": f"Missing or unreadable --spec file: {args.spec}",
-                    "wall_s": round(time.perf_counter() - t0, 4),
-                    "peak_rss_bytes": peak_rss_bytes(),
-                },
-                indent=2,
-            )
-        )
-        return EXIT_VALIDATION_INCOMPLETE
-
-    if not args.pcb and not args.ir:
-        print(
-            json.dumps(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "VALIDATION_INCOMPLETE",
-                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": "Provide either --pcb <board.kicad_pcb> or --ir <ir.json>",
-                    "wall_s": round(time.perf_counter() - t0, 4),
-                    "peak_rss_bytes": peak_rss_bytes(),
-                },
-                indent=2,
-            )
-        )
-        return EXIT_VALIDATION_INCOMPLETE
-
-    spec_raw = args.spec.read_bytes()
-    spec_sha = hashlib.sha256(spec_raw).hexdigest()
-    spec = json.loads(spec_raw.decode("utf-8"))
-    ir = load_board_ir(args.ir) if args.ir else extract_board_ir(args.pcb)
-    res = run_return_path_audit(ir, spec)
-    res.setdefault("input_hashes", {})["spec_sha256"] = spec_sha
-
+    if args.example_spec:
+        print(json.dumps(EXAMPLE_SPEC))
+        return 0
+    try:
+        if dependency_error:
+            res = {"schema_version": "v6.0.0", "status": "TOOL_MISSING", "exit_code": 1, "error": dependency_error}
+        elif args.self_test:
+            res = _run_self_test()
+        else:
+            if not args.spec or not args.spec.is_file():
+                raise ValueError(f"Missing or unreadable --spec file: {args.spec}")
+            if not args.pcb and not args.ir:
+                raise ValueError("Provide either --pcb <board.kicad_pcb> or --ir <ir.json>")
+            spec_raw = args.spec.read_bytes()
+            spec = json.loads(spec_raw.decode("utf-8"))
+            ir = load_board_ir(args.ir) if args.ir else extract_board_ir(args.pcb)
+            res = run_return_path_audit(ir, spec)
+            res.setdefault("input_hashes", {})["spec_sha256"] = hashlib.sha256(spec_raw).hexdigest()
+    except Exception as exc:
+        res = {
+            "schema_version": SCHEMA_VERSION, "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc().splitlines()[-6:],
+            "wall_s": round(time.perf_counter() - t0, 4), "peak_rss_bytes": peak_rss_bytes(),
+        }
+    res["tool_sha256"] = TOOL_SHA256
+    res.setdefault("findings", [])
+    if res["exit_code"] and not res["findings"]:
+        details = res.get("validation_errors") or [res.get("error", res["status"])]
+        res["findings"].extend({"code": res["status"], "detail": detail} for detail in details)
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
         res.setdefault("artifacts", {})["report_json"] = str(args.out)
-
-    print(json.dumps(res, indent=2))
+    output = json.dumps(res, indent=2)
+    if args.out:
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(output + "\n", encoding="utf-8")
+        except OSError as exc:
+            res["artifacts"].pop("report_json")
+            if res["exit_code"] not in (1, 5):
+                res.update(status="VALIDATION_INCOMPLETE", exit_code=4)
+            res["error"] = f"Failed to write report: {exc}"
+            res["findings"].append({"code": "REPORT_WRITE_FAILED", "detail": res["error"]})
+            output = json.dumps(res, indent=2)
+    print(output)
     return int(res["exit_code"])
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except SystemExit:
-        raise
-    except Exception as exc:
-        print(
-            json.dumps(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "status": "VALIDATION_INCOMPLETE",
-                    "exit_code": EXIT_VALIDATION_INCOMPLETE,
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "traceback": traceback.format_exc().splitlines()[-6:],
-                    "peak_rss_bytes": peak_rss_bytes(),
-                },
-                indent=2,
-            )
-        )
-        sys.exit(EXIT_VALIDATION_INCOMPLETE)
+    sys.exit(main())

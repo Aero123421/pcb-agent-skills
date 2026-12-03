@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic CP-SAT feasibility checker, pose exporter, atomic PCB applier & cutline congestion gate (v5.0.0).
+"""Deterministic CP-SAT feasibility checker, pose exporter, atomic PCB applier & cutline congestion gate (v6.1.0).
 
 Key v5 capabilities (universal physics & EDA contracts; zero project hardcoding):
 1. Pure-feasibility OR-Tools CP-SAT (`num_search_workers=1`, conservative `ceil` bounds) with exact
@@ -44,24 +44,24 @@ EXIT_UNSAT = 3
 EXIT_INCOMPLETE = 4
 
 
-def _mm_to_units_floor(val_mm: float, scale: int) -> int:
+def _mm_to_units_floor(val_mm: float, scale: float) -> int:
     return int(math.floor(val_mm * scale + 1e-9))
 
 
-def _mm_to_units_ceil(val_mm: float, scale: int) -> int:
+def _mm_to_units_ceil(val_mm: float, scale: float) -> int:
     return int(math.ceil(val_mm * scale - 1e-9))
 
 
-def _mm_to_units_round(val_mm: float, scale: int) -> int:
+def _mm_to_units_round(val_mm: float, scale: float) -> int:
     return int(round(val_mm * scale))
 
 
-def _units_to_mm(val_u: int, scale: int) -> float:
-    return round(val_u / scale, 4)
+def _units_to_mm(val_u: int, scale: float) -> float:
+    return round(val_u / scale, 12)
 
 
 def _fmt_num(val: float) -> str:
-    s = f"{val:.4f}".rstrip("0").rstrip(".")
+    s = f"{val:.9f}".rstrip("0").rstrip(".")
     return "0" if s in ("", "-0") else s
 
 
@@ -100,6 +100,11 @@ def _find_nonfinite_path(obj: Any, path: str = "$") -> str | None:
             if bad is not None:
                 return bad
     return None
+
+
+def _footprint_depth(component: dict[str, Any]) -> Any:
+    """Legacy intent used height_mm for the Y dimension of the footprint."""
+    return component.get("depth_mm", component.get("height_mm"))
 
 
 def _rotated_bbox_wh(w: float, h: float, rot_deg: float) -> tuple[float, float]:
@@ -272,7 +277,7 @@ def check_courtyard_utilization(spec: dict[str, Any]) -> tuple[bool, dict[str, A
     for c in spec.get("components", []):
         lay = str(c.get("layer", "F.Cu"))
         cw = _finite_float(c.get("courtyard_width_mm", c["width_mm"]), name="courtyard_width_mm", lo=0.0, strict_lo=True)
-        ch = _finite_float(c.get("courtyard_height_mm", c["height_mm"]), name="courtyard_height_mm", lo=0.0, strict_lo=True)
+        ch = _finite_float(c.get("courtyard_height_mm", _footprint_depth(c)), name="courtyard_height_mm", lo=0.0, strict_lo=True)
         comp_area_by_layer[lay] = comp_area_by_layer.get(lay, 0.0) + cw * ch
 
     report: dict[str, Any] = {}
@@ -432,7 +437,7 @@ def evaluate_cutline_capacity(
         if not pose:
             continue
         cw_raw = float(c["width_mm"])
-        ch_raw = float(c["height_mm"])
+        ch_raw = float(_footprint_depth(c))
         rot_deg = float(pose.get("rotation_deg", c.get("rotation_deg", 0.0)))
         cw, ch = _rotated_bbox_wh(cw_raw, ch_raw, rot_deg)
         is_tht = bool(c.get("through_hole", False)) or bool(c.get("block_routing_all_layers", False))
@@ -668,7 +673,7 @@ def evaluate_escape_ring_capacity(
         op = poses.get(oref)
         if not op:
             continue
-        ow, oh = _rotated_bbox_wh(float(oc["width_mm"]), float(oc["height_mm"]), float(op.get("rotation_deg", oc.get("rotation_deg", 0.0))))
+        ow, oh = _rotated_bbox_wh(float(oc["width_mm"]), float(_footprint_depth(oc)), float(op.get("rotation_deg", oc.get("rotation_deg", 0.0))))
         is_tht = bool(oc.get("through_hole", False)) or bool(oc.get("block_routing_all_layers", False))
         olay = str(oc.get("layer", "F.Cu"))
         blays = set(sig_layer_names) if is_tht else ({olay} & set(sig_layer_names))
@@ -704,7 +709,7 @@ def evaluate_escape_ring_capacity(
         if c.get("signal_pin_count") is None and pin_count < 24 and (pin_pitch is None or pin_pitch > 0.65):
             continue
 
-        cw, ch = _rotated_bbox_wh(float(c["width_mm"]), float(c["height_mm"]), float(pose.get("rotation_deg", c.get("rotation_deg", 0.0))))
+        cw, ch = _rotated_bbox_wh(float(c["width_mm"]), float(_footprint_depth(c)), float(pose.get("rotation_deg", c.get("rotation_deg", 0.0))))
         px, py = float(pose["x_mm"]), float(pose["y_mm"])
         rx0, ry0 = px - cw / 2.0 - ring_mm, py - ch / 2.0 - ring_mm
         rx1, ry1 = px + cw / 2.0 + ring_mm, py + ch / 2.0 + ring_mm
@@ -793,8 +798,38 @@ def evaluate_escape_ring_capacity(
 
 def solve_feasibility(
     spec: dict[str, Any],
-    grid_mm: float = 0.1,
+    grid_mm: float | None = None,
     timeout_s: float = 15.0,
+    *,
+    min_grid_mm: float | None = None,
+    auto_refine_grid: bool | None = None,
+    height_keepouts: list[dict[str, Any]] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    try:
+        initial = _finite_float(0.1 if grid_mm is None else grid_mm, name="grid_mm", lo=0, strict_lo=True)
+        minimum = _finite_float(0.02 if min_grid_mm is None else min_grid_mm, name="min_grid_mm", lo=0, strict_lo=True)
+        if min_grid_mm is not None and minimum > initial:
+            raise ValueError("min_grid_mm exceeds the initial grid.")
+    except ValueError as exc:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
+    if auto_refine_grid is None:
+        auto_refine_grid = grid_mm is None or min_grid_mm is not None
+    grids = [initial]
+    if auto_refine_grid:
+        grids.extend(sorted({g for g in (0.05, 0.02, minimum) if minimum <= g < initial}, reverse=True))
+    attempts = []
+    for grid in grids:
+        rc, result = _solve_on_grid(spec, grid, timeout_s, height_keepouts or [])
+        attempts.append({"grid_mm": grid, "status": result["status"]})
+        if result["status"] != "UNSAT":
+            break
+    result["grid_mm_used"] = grid
+    result["grid_refinement_attempts"] = attempts
+    return rc, result
+
+
+def _solve_on_grid(
+    spec: dict[str, Any], grid_mm: float, timeout_s: float, height_keepouts: list[dict[str, Any]]
 ) -> tuple[int, dict[str, Any]]:
     if not isinstance(spec, dict):
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Input spec must be a JSON object."}
@@ -802,7 +837,6 @@ def solve_feasibility(
     if bad_nf is not None:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Non-finite number (NaN/Inf) rejected at {bad_nf}."}
     try:
-        grid_mm = _finite_float(grid_mm, name="grid_mm", lo=0.0, strict_lo=True)
         timeout_s = _finite_float(timeout_s, name="timeout_s", lo=0.0, strict_lo=True)
     except ValueError as exc:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": str(exc)}
@@ -831,6 +865,9 @@ def solve_feasibility(
     if not isinstance(comps, list) or not comps:
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "components list is empty."}
 
+    comps = list(comps)
+    spec = {**spec, "components": comps}
+    side_layers = {"top": "F.Cu", "bottom": "B.Cu", "F.Cu": "F.Cu", "B.Cu": "B.Cu"}
     seen_refs: set[str] = set()
     try:
         default_clr_val = _finite_float(spec.get("default_clearance_mm", 0.0), name="default_clearance_mm", lo=0.0)
@@ -840,6 +877,13 @@ def solve_feasibility(
     for idx, c in enumerate(comps):
         if not isinstance(c, dict):
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"components[{idx}] must be an object."}
+        if "side" in c:
+            layer = side_layers.get(str(c["side"]))
+            if layer is None or c.get("layer", layer) != layer:
+                return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE",
+                                         "error": f"Invalid or conflicting mounting side for {c.get('ref')}."}
+            c = {**c, "layer": layer}
+            comps[idx] = c
         ref = str(c.get("ref") or "").strip()
         if not ref:
             return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Component entry missing 'ref'."}
@@ -848,7 +892,11 @@ def solve_feasibility(
         seen_refs.add(ref)
         try:
             _finite_float(c.get("width_mm"), name=f"{ref}.width_mm", lo=0.0, strict_lo=True)
-            _finite_float(c.get("height_mm"), name=f"{ref}.height_mm", lo=0.0, strict_lo=True)
+            _finite_float(_footprint_depth(c), name=f"{ref}.footprint depth", lo=0.0, strict_lo=True)
+            if "height_mm" in c:
+                _finite_float(c["height_mm"], name=f"{ref}.height_mm", lo=0.0)
+            if height_keepouts and c.get("layer", "F.Cu") not in ("F.Cu", "B.Cu"):
+                raise ValueError(f"{ref}.layer must be F.Cu or B.Cu for enclosure height checks.")
             _finite_float(c.get("clearance_mm", default_clr_val), name=f"{ref}.clearance_mm", lo=0.0)
             _finite_float(c.get("rotation_deg", 0.0), name=f"{ref}.rotation_deg")
             if c.get("fixed"):
@@ -915,7 +963,7 @@ def solve_feasibility(
             "density": density_info,
         }
 
-    scale = max(1, int(round(1.0 / grid_mm)))
+    scale = 1.0 / grid_mm
     ox = _mm_to_units_round(ox_mm, scale)
     oy = _mm_to_units_round(oy_mm, scale)
     bw = _mm_to_units_floor(bw_mm, scale)
@@ -946,7 +994,7 @@ def solve_feasibility(
     for c in comps:
         ref = str(c["ref"])
         rot_deg = float(c.get("rotation_deg", 0.0))
-        eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(c["height_mm"]), rot_deg)
+        eff_w, eff_h = _rotated_bbox_wh(float(c["width_mm"]), float(_footprint_depth(c)), rot_deg)
         hw = _mm_to_units_ceil(eff_w / 2.0, scale)
         hh = _mm_to_units_ceil(eff_h / 2.0, scale)
         half_w[ref] = hw
@@ -956,7 +1004,7 @@ def solve_feasibility(
 
         a_bounds = new_assumption(
             f"bounds:{ref}",
-            f"{ref} ({c['width_mm']}x{c['height_mm']}mm) must lie inside board outline",
+            f"{ref} ({c['width_mm']}x{_footprint_depth(c)}mm) must lie inside board outline",
         )
         eff_ko = 0 if (c.get("edge") or c.get("fixed")) else edge_ko
         model.Add(x_vars[ref] - hw >= ox + eff_ko).OnlyEnforceIf(a_bounds)
@@ -1009,6 +1057,29 @@ def solve_feasibility(
             model.Add(y_vars[ref] + half_h[ref] <= ky0).OnlyEnforceIf(below)
             model.Add(y_vars[ref] - half_h[ref] >= ky1).OnlyEnforceIf(above)
             model.AddBoolOr([left, right, below, above]).OnlyEnforceIf(a_ko)
+
+    # Rectangles may overlap each other and low parts may occupy the entire region.
+    # Each independent two-box constraint applies to one over-height part on one side.
+    for ko in height_keepouts:
+        kx = _mm_to_units_floor(ko["x_min_mm"], scale)
+        ky = _mm_to_units_floor(ko["y_min_mm"], scale)
+        kw = _mm_to_units_ceil(ko["x_min_mm"] + ko["width_mm"], scale) - kx
+        kh = _mm_to_units_ceil(ko["y_min_mm"] + ko["height_mm"], scale) - ky
+        kid = ko["id"]
+        rib_x = model.new_fixed_size_interval_var(kx, kw, f"rib_x_{kid}")
+        rib_y = model.new_fixed_size_interval_var(ky, kh, f"rib_y_{kid}")
+        for c in comps:
+            if c.get("layer", "F.Cu") not in ko["layers"] or "height_mm" not in c:
+                continue
+            if float(c["height_mm"]) <= ko["max_height_mm"]:
+                continue
+            ref = str(c["ref"])
+            active = new_assumption(f"height_keepout:{ref}:{kid}", f"{ref} exceeds {kid}'s {ko['max_height_mm']:g} mm limit")
+            part_x = model.new_optional_fixed_size_interval_var(
+                x_vars[ref] - half_w[ref], 2 * half_w[ref], active, f"height_x_{ref}_{kid}")
+            part_y = model.new_optional_fixed_size_interval_var(
+                y_vars[ref] - half_h[ref], 2 * half_h[ref], active, f"height_y_{ref}_{kid}")
+            model.AddNoOverlap2D([part_x, rib_x], [part_y, rib_y])
 
     intra_block_clr: dict[tuple[str, str], float] = {}
     for blk in spec.get("rigid_blocks", []):
@@ -1612,18 +1683,46 @@ def apply_poses_to_pcb(
     }
 
 
-def run_self_test() -> int:
+def _read_height_keepouts(path: Path) -> list[dict[str, Any]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("keepouts"), list):
+        raise ValueError("Expected a height-keepout object containing a keepouts array.")
+    if data.get("xy_frame", "kicad_board_mm") != "kicad_board_mm":
+        raise ValueError("Height keepouts require KiCad board coordinates in mm.")
+    rects = []
+    for i, rect in enumerate(data["keepouts"]):
+        if not isinstance(rect, dict) or not isinstance(rect.get("id"), str) or not rect["id"].strip():
+            raise ValueError(f"keepouts[{i}] requires an id.")
+        layers = rect.get("layers")
+        if layers not in (["F.Cu"], ["B.Cu"]):
+            raise ValueError(f"keepouts[{i}].layers must identify one mounting side.")
+        clean = {"id": rect["id"], "layers": layers}
+        for key in ("x_min_mm", "y_min_mm", "width_mm", "height_mm", "max_height_mm"):
+            size = key in ("width_mm", "height_mm")
+            clean[key] = _finite_float(rect.get(key), name=f"keepouts[{i}].{key}", lo=0 if size else None, strict_lo=size)
+        rects.append(clean)
+    return rects
+
+
+def _emit_report(report: dict[str, Any], out: Path | None) -> None:
+    report["tool_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    data = json.dumps(report, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(data + "\n", encoding="utf-8")
+    print(data)
+
+
+def run_self_test(out: Path | None = None) -> int:
     if _load_ortools() is None:
-        print(
-            json.dumps(
-                {
-                    "self_test": "TOOL_MISSING",
-                    "status": "TOOL_MISSING_FAIL_CLOSED",
-                    "exit_code": EXIT_TOOL_MISSING,
-                    "error": "ortools is not installed in the active Python environment. Use `pcb-python`.",
-                },
-                indent=2,
-            )
+        _emit_report(
+            {
+                "self_test": "TOOL_MISSING",
+                "status": "TOOL_MISSING_FAIL_CLOSED",
+                "exit_code": EXIT_TOOL_MISSING,
+                "error": "ortools is not installed in the active Python environment. Use `pcb-python`.",
+            },
+            out,
         )
         return EXIT_TOOL_MISSING
 
@@ -1800,8 +1899,16 @@ def run_self_test() -> int:
         sha_after_rb = hashlib.sha256(mini_pcb.read_bytes()).hexdigest()
         rollback_ok = rc_rb == EXIT_INCOMPLETE and rb_res.get("rolled_back") is True and sha_before_rb == sha_after_rb
 
+    fine_spec = {"board": {"width_mm": 1.04, "height_mm": 10},
+                 "components": [{"ref": "R1", "width_mm": 1.04, "height_mm": 1}]}
+    rc_fine, fine = solve_feasibility(fine_spec)
+    rc_locked, locked = solve_feasibility(fine_spec, grid_mm=0.1)
     ok = (
-        rc_sat == EXIT_SAT
+        rc_fine == EXIT_SAT and fine["grid_mm_used"] == 0.02
+        and [a["status"] for a in fine["grid_refinement_attempts"]] == ["UNSAT", "UNSAT", "SAT"]
+        and rc_locked == EXIT_UNSAT and len(locked["grid_refinement_attempts"]) == 1
+        and [a["grid_mm"] for a in out_bad_blk["grid_refinement_attempts"]] == [0.1, 0.05, 0.02]
+        and rc_sat == EXIT_SAT
         and rc_bad_blk == EXIT_UNSAT
         and any("overlap:U1:U2" in c["id"] for c in out_bad_blk.get("sufficient_conflict_core", []))
         and rc_ovf == EXIT_UNSAT
@@ -1822,37 +1929,37 @@ def run_self_test() -> int:
         and side_fail_ok
         and rollback_ok
     )
-    print(
-        json.dumps(
-            {
-                "self_test": "PASS" if ok else "FAIL",
-                "sat_tight_rigid_rc": rc_sat,
-                "same_coord_rigid_overlap_rc": rc_bad_blk,
-                "courtyard_overflow_rc": rc_ovf,
-                "cutline_congestion_overflow_rc": rc_cong_fail,
-                "cutline_congestion_pass_4l_rc": rc_cong_ok,
-                "nan_rejected_rc": rc_nan,
-                "rotated_bbox_oob_rc": rc_rot_oob,
-                "escape_ring_overflow_rc": rc_esc_ovf,
-                "export_poses_ok": export_ok,
-                "apply_pcb_ok": apply_ok,
-                "apply_child_angles_ok": child_rot_ok,
-                "apply_missing_ref_fail_closed_ok": missing_fail_ok,
-                "apply_side_mismatch_fail_closed_ok": side_fail_ok,
-                "apply_pcb_rollback_ok": rollback_ok,
-            },
-            indent=2,
-        )
+    _emit_report(
+        {
+            "self_test": "PASS" if ok else "FAIL",
+            "sat_tight_rigid_rc": rc_sat,
+            "grid_refinement_attempts": fine["grid_refinement_attempts"],
+            "locked_grid_rc": rc_locked,
+            "same_coord_rigid_overlap_rc": rc_bad_blk,
+            "courtyard_overflow_rc": rc_ovf,
+            "cutline_congestion_overflow_rc": rc_cong_fail,
+            "cutline_congestion_pass_4l_rc": rc_cong_ok,
+            "nan_rejected_rc": rc_nan,
+            "rotated_bbox_oob_rc": rc_rot_oob,
+            "escape_ring_overflow_rc": rc_esc_ovf,
+            "export_poses_ok": export_ok,
+            "apply_pcb_ok": apply_ok,
+            "apply_child_angles_ok": child_rot_ok,
+            "apply_missing_ref_fail_closed_ok": missing_fail_ok,
+            "apply_side_mismatch_fail_closed_ok": side_fail_ok,
+            "apply_pcb_rollback_ok": rollback_ok,
+        },
+        out,
     )
     return 0 if ok else EXIT_INCOMPLETE
 
 
-def _main_inner() -> int:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="OR-Tools CP-SAT feasibility, pose exporter, atomic PCB applier, cutline & escape-ring gate (v5.1)."
+        description="OR-Tools CP-SAT feasibility, pose exporter, atomic PCB applier, cutline & escape-ring gate (v6.1.0)."
     )
     parser.add_argument("--input", type=Path, help="Path to intent.json constraint file")
-    parser.add_argument("--grid-mm", type=float, default=0.1, help="Discretization grid in mm (default: 0.1)")
+    parser.add_argument("--grid-mm", type=float, help="Discretization grid in mm (default: 0.1)")
     parser.add_argument("--timeout", type=float, default=15.0, help="Solver timeout in seconds")
     parser.add_argument("--export-poses", type=Path, default=None, help="Optional output JSON path for SAT component poses")
     parser.add_argument("--apply-pcb", type=Path, default=None, help="Optional .kicad_pcb file to atomically apply SAT poses into")
@@ -1860,20 +1967,39 @@ def _main_inner() -> int:
     parser.add_argument("--allow-missing-refs", action="store_true", help="Allow --apply-pcb when some pose refs are absent from PCB")
     parser.add_argument("--kicad-cli", dest="kicad_cli", default=None, help="Explicit kicad-cli / kicad10-cli binary for --apply-pcb reload check")
     parser.add_argument("--skip-kicad-reload", action="store_true", help="Skip kicad-cli reload check during --apply-pcb")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in v5.1 SAT/UNSAT/overflow/cutline/escape-ring/export/apply self-tests")
-    args = parser.parse_args()
+    parser.add_argument("--self-test", action="store_true", help="Run built-in SAT/UNSAT/overflow/cutline/escape-ring/export/apply self-tests")
+    parser.add_argument("--auto-refine-grid", action=argparse.BooleanOptionalAction, default=None,
+                        help="Retry geometric UNSAT on finer grids (default on with an unlocked grid)")
+    parser.add_argument("--min-grid-mm", type=float, help="Finest retry grid in mm (default 0.02)")
+    parser.add_argument("--height-keepouts", type=Path, help="MCAD height-keepout JSON in KiCad coordinates")
+    parser.add_argument("--out", type=Path, help="Also write the JSON report here")
+    parser.add_argument("--example-spec", action="store_true", help="Print a valid example intent and exit")
+    return parser.parse_args()
+
+
+def _main_inner(args: argparse.Namespace) -> int:
+    if args.example_spec:
+        print(json.dumps({"board": {"width_mm": 65, "height_mm": 45}, "components": [
+            {"ref": "U1", "width_mm": 4, "depth_mm": 3, "height_mm": 1.2, "layer": "F.Cu"}]}))
+        return EXIT_SAT
+    if _load_ortools() is None and not os.environ.get("_UNSAT_PCB_REEXEC"):
+        fallback = shutil.which("pcb-python")
+        if fallback:
+            os.execve(fallback, [fallback, *sys.argv], {**os.environ, "_UNSAT_PCB_REEXEC": "1"})
 
     if args.self_test:
-        return run_self_test()
+        return run_self_test(args.out)
     if not args.input:
-        parser.error("--input is required unless --self-test is specified")
+        raise ValueError("--input is required")
     try:
         spec = json.loads(args.input.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to read input JSON: {exc}"}))
+        rects = _read_height_keepouts(args.height_keepouts) if args.height_keepouts else []
+    except (ValueError, OSError) as exc:
+        _emit_report({"status": "VALIDATION_INCOMPLETE", "error": str(exc)}, args.out)
         return EXIT_INCOMPLETE
 
-    rc, result = solve_feasibility(spec, grid_mm=args.grid_mm, timeout_s=args.timeout)
+    rc, result = solve_feasibility(spec, grid_mm=args.grid_mm, timeout_s=args.timeout,
+                                   min_grid_mm=args.min_grid_mm, auto_refine_grid=args.auto_refine_grid, height_keepouts=rects)
 
     if rc == EXIT_SAT and "poses" in result:
         if args.export_poses:
@@ -1881,7 +2007,7 @@ def _main_inner() -> int:
                 export_poses_file(args.export_poses, spec, result)
                 result["exported_poses_path"] = str(args.export_poses)
             except Exception as exc:
-                print(json.dumps({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to export poses: {exc}"}))
+                _emit_report({"status": "VALIDATION_INCOMPLETE", "error": f"Failed to export poses: {exc}"}, args.out)
                 return EXIT_INCOMPLETE
         if args.apply_pcb:
             ap_rc, ap_res = apply_poses_to_pcb(
@@ -1895,20 +2021,25 @@ def _main_inner() -> int:
             result["pcb_apply"] = ap_res
             if ap_rc != EXIT_SAT:
                 result["status"] = ap_res.get("status", "VALIDATION_INCOMPLETE")
-                print(json.dumps(result, indent=2))
+                _emit_report(result, args.out)
                 return ap_rc
 
-    print(json.dumps(result, indent=2))
+    _emit_report(result, args.out)
     return rc
 
 
 def main() -> int:
+    args = _parse_args()
     try:
-        return _main_inner()
+        return _main_inner(args)
     except SystemExit:
         raise
     except Exception as exc:
-        print(json.dumps({"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}))
+        report = {"status": "ERROR", "exit_code": EXIT_INCOMPLETE, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            _emit_report(report, args.out)
+        except OSError:
+            _emit_report(report, None)
         return EXIT_INCOMPLETE
 
 
