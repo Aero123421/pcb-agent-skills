@@ -5283,6 +5283,79 @@ def _extract_copper_zones_from_root(
     return by_nl
 
 
+def _extract_netclass_track_widths(pro_path: Path | None) -> tuple[dict[str, float], list[tuple[str, float]], float | None]:
+    """Read per-net and pattern netclass track widths from a KiCad `.kicad_pro` file.
+
+    Returns `(exact_net_widths, pattern_widths, default_class_width)`.
+    """
+    exact: dict[str, float] = {}
+    patterns: list[tuple[str, float]] = []
+    default_w: float | None = None
+    if pro_path is None or not pro_path.is_file():
+        return exact, patterns, default_w
+    try:
+        pro = json.loads(pro_path.read_text(encoding="utf-8"))
+        ns = pro.get("net_settings") or {}
+        class_w: dict[str, float] = {}
+        for cls in ns.get("classes") or []:
+            if not isinstance(cls, dict):
+                continue
+            cname = str(cls.get("name") or "").strip()
+            tw = cls.get("track_width")
+            if cname and tw is not None:
+                try:
+                    tw_f = float(tw)
+                    if math.isfinite(tw_f) and tw_f > 0.0:
+                        class_w[cname] = tw_f
+                        if cname == "Default":
+                            default_w = tw_f
+                except Exception:
+                    pass
+        assigns = ns.get("netclass_assignments") or {}
+        if isinstance(assigns, dict):
+            for net_name, cls_val in assigns.items():
+                cls_names = cls_val if isinstance(cls_val, list) else [cls_val]
+                widths = [class_w[str(c)] for c in cls_names if str(c) in class_w]
+                if widths:
+                    norm = str(net_name).strip().lstrip("/")
+                    exact[str(net_name).strip()] = max(widths)
+                    if norm:
+                        exact[norm] = max(widths)
+        for pat_entry in ns.get("netclass_patterns") or []:
+            if not isinstance(pat_entry, dict):
+                continue
+            pat = str(pat_entry.get("pattern") or "").strip()
+            cname = str(pat_entry.get("netclass") or "").strip()
+            if pat and cname in class_w:
+                patterns.append((pat, class_w[cname]))
+    except Exception:
+        pass
+    return exact, patterns, default_w
+
+
+def _resolve_netclass_track_width(
+    net_name: str,
+    exact: dict[str, float],
+    patterns: list[tuple[str, float]],
+    default_w: float | None,
+) -> float | None:
+    import fnmatch
+
+    raw = str(net_name or "").strip()
+    norm = raw.lstrip("/")
+    if raw in exact:
+        return exact[raw]
+    if norm in exact:
+        return exact[norm]
+    matched: list[float] = []
+    for pat, w in patterns:
+        if fnmatch.fnmatchcase(raw, pat) or fnmatch.fnmatchcase(norm, pat):
+            matched.append(w)
+    if matched:
+        return max(matched)
+    return default_w
+
+
 def nudge_vippos_off_pads(
     pcb_text: str,
     clearance_mm: float = 0.20,
@@ -5290,15 +5363,20 @@ def nudge_vippos_off_pads(
     *,
     rules: dict[str, float] | None = None,
     allowed_layers: list[str] | None = None,
+    baseline_vippos: list[Any] | set[Any] | tuple[Any, ...] | None = None,
+    pro_path: Path | None = None,
+    net_track_widths: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Deterministic pure-MIT off-pad VIPPO nudger.
 
-    Detects every unlocked `(via ...)` whose drill circle overlaps any SMD pad on
-    `F.Cu`/`B.Cu`, searches deterministic radial/octilinear offsets outside ALL SMD
+    Detects unlocked newly-introduced `(via ...)` elements whose drill circle overlaps any
+    SMD pad on `F.Cu`/`B.Cu` (skipping any pre-existing intentional vias-in-pad supplied via
+    `baseline_vippos`), searches deterministic radial/octilinear offsets outside ALL SMD
     pads, foreign tracks/arcs/vias/pads, drills, keepouts, and board edge margin,
     relocates the via, cleanly re-attaches/bridges incident segments on every layer,
-    adds a short same-layer neck segment from the SMD pad to the new via center, and
-    verifies connectivity + zero pad-overlap on all repaired vias.
+    adds a short same-layer neck segment inheriting the net's track width (or `.kicad_pro`
+    netclass width, falling back to `0.25 mm`), and verifies connectivity + zero pad-overlap
+    on all repaired vias.
     """
     emir = _load_em_geometry_ir()
     tree = _parse_kicad_sexpr(emir, pcb_text)
@@ -5327,7 +5405,19 @@ def nudge_vippos_off_pads(
     edge_clr = float(base_rules.get("edge_clearance_mm", 0.30))
     hole_to_hole = float(base_rules.get("min_hole_to_hole_mm", 0.25))
     hole_clr = max(float(base_rules.get("min_hole_clearance_mm", 0.20)), eff_clr)
-    default_track_w = max(0.15, min(0.30, float(base_rules.get("track_width_mm", 0.20))))
+    nc_exact, nc_patterns, nc_default_w = _extract_netclass_track_widths(pro_path)
+    if isinstance(net_track_widths, dict):
+        for nk, nw_val in net_track_widths.items():
+            try:
+                nw_f = float(nw_val)
+                if math.isfinite(nw_f) and nw_f > 0.0:
+                    nc_exact[str(nk).strip()] = nw_f
+                    nc_exact[str(nk).strip().lstrip("/")] = nw_f
+            except Exception:
+                pass
+    default_track_w = float(nc_default_w) if nc_default_w is not None else float(base_rules.get("track_width_mm", 0.25))
+    if not (math.isfinite(default_track_w) and default_track_w > 0.0):
+        default_track_w = 0.25
 
     board_cu_layers: list[str] = []
     lyrs_node = _find_child(root, "layers")
@@ -5484,11 +5574,46 @@ def nudge_vippos_off_pads(
             )
 
     segs_by_layer: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seg_widths_by_net: dict[str, list[float]] = defaultdict(list)
     for sr in seg_records:
         segs_by_layer[sr["layer"]].append(sr)
+        sn_norm = str(sr["net"] or "").strip().lstrip("/")
+        if sn_norm and sr["width"] > 0.0:
+            seg_widths_by_net[sn_norm].append(float(sr["width"]))
 
-    # Identify all VIPPO vias (matching extract_vippo_contacts drill_r = 0.5*drill + 0.02)
+    # Normalize optional baseline_vippos (pre-existing intentional thermal/pad vias that must NEVER be evicted)
+    baseline_xy_mm: list[tuple[float, float]] = []
+    if baseline_vippos:
+        for entry in baseline_vippos:
+            try:
+                if isinstance(entry, dict):
+                    if isinstance(entry.get("via_xy"), (list, tuple)) and len(entry["via_xy"]) >= 2:
+                        baseline_xy_mm.append((float(entry["via_xy"][0]), float(entry["via_xy"][1])))
+                    elif "x_mm" in entry and "y_mm" in entry:
+                        baseline_xy_mm.append((float(entry["x_mm"]), float(entry["y_mm"])))
+                    elif "vx" in entry and "vy" in entry:
+                        baseline_xy_mm.append((float(entry["vx"]), float(entry["vy"])))
+                elif isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                    # Standard extract_vippo_contacts format: [via_x_nm, via_y_nm, pad_key, layer]
+                    baseline_xy_mm.append((float(entry[0]) / 1_000_000.0, float(entry[1]) / 1_000_000.0))
+                elif isinstance(entry, (list, tuple)) and len(entry) == 2:
+                    x0, y0 = float(entry[0]), float(entry[1])
+                    if isinstance(entry[0], int) and isinstance(entry[1], int) and (abs(x0) > 10000 or abs(y0) > 10000):
+                        baseline_xy_mm.append((x0 / 1_000_000.0, y0 / 1_000_000.0))
+                    else:
+                        baseline_xy_mm.append((x0, y0))
+            except Exception:
+                continue
+
+    def _is_baseline_vippo(vx_mm: float, vy_mm: float) -> bool:
+        for bx, by in baseline_xy_mm:
+            if math.hypot(vx_mm - bx, vy_mm - by) <= 0.025:
+                return True
+        return False
+
+    # Identify newly-introduced VIPPO vias (matching extract_vippo_contacts drill_r = 0.5*drill + 0.02)
     vippo_vias: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    baseline_vippos_preserved = 0
     for vr in via_records:
         drill_r = 0.5 * vr["drill"] + 0.02
         vpt = Point(vr["vx"], vr["vy"])
@@ -5504,6 +5629,9 @@ def nudge_vippos_off_pads(
             if sp["polygon"].distance(vpt) < drill_r:
                 hits.append(sp)
         if hits:
+            if _is_baseline_vippo(vr["vx"], vr["vy"]):
+                baseline_vippos_preserved += 1
+                continue
             vippo_vias.append((vr, hits))
 
     if not vippo_vias:
@@ -5513,6 +5641,7 @@ def nudge_vippos_off_pads(
             "vippos_detected": 0,
             "vippos_repaired": 0,
             "vippos_remaining": 0,
+            "baseline_vippos_preserved": baseline_vippos_preserved,
             "repaired_vias": [],
             "unrepaired_vias": [],
         }
@@ -5674,12 +5803,33 @@ def nudge_vippos_off_pads(
         # Combined overlapping pad union (to compute exact pad exit distance along each ray)
         hit_union = _safe_union([sp["polygon"] for sp in hit_pads])
 
-        # Determine preferred neck width per layer
+        # Determine preferred neck width per layer: inherit net's existing track width
+        # (or .kicad_pro netclass width, falling back to 0.25 mm) — never clamp power nets to 0.15-0.35 mm!
+        nc_w_for_net = _resolve_netclass_track_width(v_net, nc_exact, nc_patterns, nc_default_w)
+        all_inc_widths = [
+            float(sr["width"])
+            for lst in incident_by_layer.values()
+            for sr, _ in lst
+            if sr["width"] > 0.0
+        ]
+        net_existing_widths = seg_widths_by_net.get(v_net_norm) or []
+
         def _neck_width_for_layer(lyr: str) -> float:
             inc = incident_by_layer.get(lyr) or []
             if inc:
-                return max(0.15, min(0.35, min(sr["width"] for sr, _ in inc)))
-            return default_track_w
+                w = min(float(sr["width"]) for sr, _ in inc if sr["width"] > 0.0)
+            elif all_inc_widths:
+                w = min(all_inc_widths)
+            elif net_existing_widths:
+                s_ws = sorted(net_existing_widths)
+                w = s_ws[len(s_ws) // 2]
+            elif nc_w_for_net is not None:
+                w = float(nc_w_for_net)
+            else:
+                w = default_track_w if default_track_w > 0.0 else 0.25
+            if nc_w_for_net is not None and w < float(nc_w_for_net):
+                w = float(nc_w_for_net)
+            return round(max(0.10, w), 4)
 
         # Inset board outline for via center
         via_inset_board = (
@@ -6052,7 +6202,18 @@ def nudge_vippos_off_pads(
         tf_ver.write(out_text)
         tf_ver.flush()
         ver = extract_vippo_contacts(Path(tf_ver.name))
-    remaining_cnt = int(ver.get("vippo_count", len(unrepaired_vias))) if ver.get("ok") else len(unrepaired_vias)
+    if ver.get("ok"):
+        ver_contacts = ver.get("vippo_contacts") or []
+        if baseline_xy_mm:
+            remaining_cnt = sum(
+                1
+                for c in ver_contacts
+                if not _is_baseline_vippo(float(c[0]) / 1_000_000.0, float(c[1]) / 1_000_000.0)
+            )
+        else:
+            remaining_cnt = int(ver.get("vippo_count", len(unrepaired_vias)))
+    else:
+        remaining_cnt = len(unrepaired_vias)
 
     return {
         "ok": bool(ver.get("ok", True)),
@@ -6060,6 +6221,7 @@ def nudge_vippos_off_pads(
         "vippos_detected": len(vippo_vias),
         "vippos_repaired": len(repaired_vias),
         "vippos_remaining": remaining_cnt,
+        "baseline_vippos_preserved": baseline_vippos_preserved,
         "repaired_vias": repaired_vias,
         "unrepaired_vias": unrepaired_vias,
     }

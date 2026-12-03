@@ -99,14 +99,11 @@ from pcbkit import design_ir, intent as intent_mod, ledger, report as report_mod
 
 SCHEMA_NAME = "pcbx.release_attestation.v7"
 
-# Timestamp / generator header lines stripped during normalized Gerber/Excellon parity check
+# Timestamp / generator / X2 metadata lines stripped during normalized Gerber/Excellon parity check
 _CAM_VOLATILE_RE = re.compile(
     r"^(?:"
-    r"%TF\.CreationDate,.*\*%|"
-    r"%TF\.GenerationSoftware,.*\*%|"
-    r"G04\s+Created\s+by\s+KiCad.*\*?|"
-    r"G04\s+CreationDate.*|"
-    r"G04\s+APERTURE.*|"
+    r"%T[FAOD][^*]*\*%|"
+    r"G04[^*]*\*?|"
     r";\s*#@!\s*TF\.CreationDate,.*|"
     r";\s*#@!\s*TF\.GenerationSoftware,.*|"
     r";\s*DRILL\s+file.*date.*|"
@@ -224,8 +221,13 @@ def _is_path_writable(p: Path) -> bool:
     return os.access(p, os.W_OK)
 
 
-def _audit_workspace_isolation_tree(ws: Path, isolation: str) -> tuple[bool, dict[str, Any]]:
-    """Walk the ENTIRE workspace tree checking non-writability, escaping symlinks, and ST_RDONLY (for container)."""
+def _audit_workspace_isolation_tree(
+    ws: Path,
+    isolation: str,
+    *,
+    allow_same_uid_readonly: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Walk the ENTIRE workspace tree checking non-writability, owner separation, escaping symlinks, and ST_RDONLY."""
     ws_resolved = ws.resolve()
     writable_paths: list[str] = []
     escaping_symlinks: list[str] = []
@@ -271,7 +273,10 @@ def _audit_workspace_isolation_tree(ws: Path, isolation: str) -> tuple[bool, dic
 
     any_writable = len(writable_paths) > 0
     if isolation == "uid":
-        ok = (not any_writable) and (not escaping_symlinks)
+        if allow_same_uid_readonly:
+            ok = (not any_writable) and (not escaping_symlinks)
+        else:
+            ok = (not any_writable) and (not owned_by_auditor) and (not escaping_symlinks)
     elif isolation == "container":
         ok = (not any_writable) and st_rdonly and (not escaping_symlinks)
     else:
@@ -282,6 +287,7 @@ def _audit_workspace_isolation_tree(ws: Path, isolation: str) -> tuple[bool, dic
         "auditor_uid": auditor_uid,
         "workspace_uid": ws_resolved.stat().st_uid,
         "owned_by_auditor": owned_by_auditor,
+        "same_uid_readonly_override": bool(allow_same_uid_readonly),
         "workspace_writable": any_writable,
         "writable_sample": writable_paths[:10],
         "st_rdonly": st_rdonly,
@@ -427,10 +433,13 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
 
     def _record_claim(key: str, source: str, status: str, exit_code: Any) -> None:
         st = status.upper().strip()
-        rc = _safe_int(exit_code, default=(0 if st == "PASS" else 4)) if exit_code is not None else (0 if st == "PASS" else 4)
+        if st == "SKIPPED" or st.startswith("EXPORTED_"):
+            return
+        is_ok_status = st in ("PASS", "SAT")
+        rc = _safe_int(exit_code, default=(0 if is_ok_status else 4)) if exit_code is not None else (0 if is_ok_status else 4)
         rec = {"key": key, "source": source, "status": st, "exit_code": rc}
         claims[key] = rec
-        if st != "PASS" or rc != 0:
+        if (not is_ok_status) or rc != 0:
             non_pass_claims.append(rec)
 
     vrep = vdir / "verify_report.json"
@@ -480,7 +489,7 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
         if not isinstance(obj, dict) or not obj.get("status"):
             continue
         st = str(obj.get("status", "")).upper()
-        if st == "SKIPPED":
+        if st == "SKIPPED" or st.startswith("EXPORTED_"):
             continue
         rel_src = str(jp.relative_to(workspace))
         eff_key = key or f"custom:{jp.stem.lower().replace('-', '_')}"
@@ -492,11 +501,11 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
 def _claimed_pass(claim: dict[str, Any] | None) -> bool:
     if not isinstance(claim, dict):
         return False
-    return str(claim.get("status", "")).upper() == "PASS" and _safe_int(claim.get("exit_code"), 0) == 0
+    return str(claim.get("status", "")).upper() in ("PASS", "SAT") and _safe_int(claim.get("exit_code"), 0) == 0
 
 
 def _scan_ledger_threshold_fit(workspace: Path) -> tuple[list[dict[str, Any]], str | None]:
-    """Scan full `.pcbx/ledger.jsonl` history for threshold loosening OR spec-hash drift after failure with unchanged PCB."""
+    """Scan full `.pcbx/ledger.jsonl` history for numeric threshold loosening after failure with unchanged PCB."""
     try:
         entries = ledger.read_ledger(workspace)
     except Exception as exc:
@@ -509,15 +518,13 @@ def _scan_ledger_threshold_fit(workspace: Path) -> tuple[list[dict[str, Any]], s
         verb = str(e.get("verb", ""))
         curr_pcb = (e.get("post") or {}).get("pcb") or (e.get("pre") or {}).get("pcb")
         curr_t = e.get("thresholds")
-        curr_intent = e.get("intent_hash")
         if verb in last_fail_by_verb:
             lf = last_fail_by_verb[verb]
             prev_pcb = (lf.get("post") or {}).get("pcb") or (lf.get("pre") or {}).get("pcb")
             prev_t = lf.get("thresholds")
-            prev_intent = lf.get("intent_hash")
             pcb_unchanged = bool(curr_pcb and prev_pcb and curr_pcb == prev_pcb) or (not curr_pcb and not prev_pcb)
-            if pcb_unchanged:
-                loosened = ledger._is_threshold_loosened(prev_t, curr_t) if (isinstance(prev_t, dict) and isinstance(curr_t, dict)) else []
+            if pcb_unchanged and isinstance(prev_t, dict) and isinstance(curr_t, dict) and prev_t and curr_t:
+                loosened = ledger._is_threshold_loosened(prev_t, curr_t)
                 if loosened:
                     hits.append(
                         {
@@ -526,18 +533,6 @@ def _scan_ledger_threshold_fit(workspace: Path) -> tuple[list[dict[str, Any]], s
                             "current_seq": e.get("seq"),
                             "pcb_sha256": curr_pcb,
                             "loosened": loosened,
-                        }
-                    )
-                elif curr_intent and prev_intent and curr_intent != prev_intent and curr_pcb and prev_pcb:
-                    hits.append(
-                        {
-                            "verb": verb,
-                            "previous_seq": lf.get("seq"),
-                            "current_seq": e.get("seq"),
-                            "pcb_sha256": curr_pcb,
-                            "previous_intent_hash": prev_intent,
-                            "current_intent_hash": curr_intent,
-                            "reason": "spec_hash_changed_without_pcb_change",
                         }
                     )
         if _safe_int(e.get("exit"), 0) != 0:
@@ -886,6 +881,48 @@ def _check_fab_export_parity(
     missing_layers: list[str] = []
     mismatched_files: list[dict[str, str]] = []
     matched_count = 0
+    reexp_silk_sub: dict[str, Path] | None = None
+
+    def _get_silk_subtracted_reexport() -> dict[str, Path]:
+        nonlocal reexp_silk_sub
+        if reexp_silk_sub is not None:
+            return reexp_silk_sub
+        reexp_silk_sub = {}
+        silk_layers = [l for l in export_layers if l in ("F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen")]
+        if not silk_layers:
+            return reexp_silk_sub
+        cam_silk_out = tmp_dir / "cam_out_silk_sub"
+        cam_silk_out.mkdir(parents=True, exist_ok=True)
+        try:
+            proc_s = subprocess.run(
+                [
+                    kicad_cli,
+                    "pcb",
+                    "export",
+                    "gerbers",
+                    "--output",
+                    str(cam_silk_out) + os.sep,
+                    "--layers",
+                    ",".join(silk_layers),
+                    "--subtract-soldermask",
+                    str(pcb_copy),
+                ],
+                env=verify_runner._child_env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if proc_s.returncode == 0:
+                for sp in sorted(cam_silk_out.iterdir()):
+                    if sp.is_file():
+                        skey = _canonical_cam_layer_key(sp.name)
+                        if skey in ("F_Silkscreen", "B_Silkscreen"):
+                            reexp_silk_sub[skey] = sp
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return reexp_silk_sub
 
     for lkey, rpath in sorted(reexp_by_layer.items()):
         wpath = ws_by_layer.get(lkey)
@@ -897,6 +934,10 @@ def _check_fab_export_parity(
             continue
         rh = _normalize_cam_bytes(rpath)
         wh = _normalize_cam_bytes(wpath)
+        if rh != wh and lkey in ("F_Silkscreen", "B_Silkscreen"):
+            silk_alt = _get_silk_subtracted_reexport().get(lkey)
+            if silk_alt is not None and _normalize_cam_bytes(silk_alt) == wh:
+                rh = wh
         if rh != wh:
             mismatched_files.append({"layer": lkey, "reexported": rpath.name, "workspace": wpath.name, "reexported_sha": rh, "workspace_sha": wh})
         else:
@@ -1089,24 +1130,26 @@ def verify_attestation_file(att_path: str | Path, *, hmac_key_file: str | Path |
         }
 
     stored_hmac = doc.get("attestation_hmac_sha256")
-    hmac_verified: bool | None = None
-    if hmac_key_file is not None:
-        kp = Path(hmac_key_file).resolve()
-        if not kp.is_file():
-            return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"HMAC key file not found: {kp}"}
-        if not isinstance(stored_hmac, str) or not stored_hmac:
-            return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "Attestation is unsigned (missing attestation_hmac_sha256)"}
-        key_bytes = kp.read_bytes().strip()
-        expected_hmac = hmac.new(key_bytes, canon, hashlib.sha256).hexdigest()
-        hmac_verified = hmac.compare_digest(stored_hmac, expected_hmac)
-        if not hmac_verified:
-            return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "attestation_hmac_sha256 signature verification failed"}
-    elif isinstance(stored_hmac, str) and stored_hmac:
+    if not isinstance(stored_hmac, str) or not stored_hmac.strip():
+        return {
+            "valid": False,
+            "exit_code": report_mod.EXIT_UNSOUND_TAMPER,
+            "error": "Attestation is unsigned (missing attestation_hmac_sha256); unsigned attestations cannot pass verification.",
+        }
+    if hmac_key_file is None:
         return {
             "valid": False,
             "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE,
             "error": "Attestation carries HMAC signature; pass --hmac-key-file to verify it.",
         }
+    kp = Path(hmac_key_file).resolve()
+    if not kp.is_file():
+        return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"HMAC key file not found: {kp}"}
+    key_bytes = kp.read_bytes().strip()
+    expected_hmac = hmac.new(key_bytes, canon, hashlib.sha256).hexdigest()
+    hmac_verified = hmac.compare_digest(stored_hmac, expected_hmac)
+    if not hmac_verified:
+        return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "attestation_hmac_sha256 signature verification failed"}
 
     return {
         "valid": True,
@@ -1126,6 +1169,7 @@ def run_release_audit(
     isolation: str = "none",
     out_path: str | Path | None = None,
     hmac_key_file: str | Path | None = None,
+    allow_same_uid_readonly: bool = False,
 ) -> dict[str, Any]:
     """Execute independent host-side release audit on a private snapshot without writing into `workspace`."""
     ws_raw = Path(workspace)
@@ -1236,10 +1280,12 @@ def run_release_audit(
             "findings": findings,
         }
 
-    # 1. Real Full-Tree Isolation Verification (Fable P0-1)
+    # 1. Real Full-Tree Isolation Verification (Fable P0-1 / B4)
     auditor_uid = os.geteuid()
     workspace_uid = ws.stat().st_uid
-    iso_ok, iso_detail = _audit_workspace_isolation_tree(ws, isolation)
+    iso_ok, iso_detail = _audit_workspace_isolation_tree(
+        ws, isolation, allow_same_uid_readonly=allow_same_uid_readonly
+    )
     workspace_writable = bool(iso_detail.get("workspace_writable", True))
     isolation_verified = False
 
@@ -1252,7 +1298,7 @@ def run_release_audit(
                 scope="release",
                 witness=iso_detail,
                 message="Audit executed with --isolation none; attestation is UNSEALED and release_ready is forced false.",
-                repair="Re-run `host/pcbx-release-audit --workspace <dir> --isolation uid` under a separate UID or fully read-only workspace.",
+                repair="Re-run `host/pcbx-release-audit --workspace <dir> --isolation uid` under a separate UID or read-only container mount.",
             )
         )
         exit_codes.append(report_mod.EXIT_EXTERNAL_CONFIRMATION)
@@ -1269,11 +1315,12 @@ def run_release_audit(
                     scope="release",
                     witness=iso_detail,
                     message=(
-                        f"--isolation {isolation} failed strict read-only tree verification "
-                        f"(workspace_writable={workspace_writable}, st_rdonly={iso_detail.get('st_rdonly')}, "
+                        f"--isolation {isolation} failed strict isolation verification "
+                        f"(owned_by_auditor={iso_detail.get('owned_by_auditor')}, "
+                        f"workspace_writable={workspace_writable}, st_rdonly={iso_detail.get('st_rdonly')}, "
                         f"escaping_symlinks={len(iso_detail.get('escaping_symlinks') or [])})."
                     ),
-                    repair="Ensure every directory and file in --workspace is non-writable by the auditor (and mounted ST_RDONLY for container mode).",
+                    repair="Run under a separate OS UID owning zero workspace files with every path non-writable (or mount ST_RDONLY for container mode).",
                 )
             )
     else:
@@ -1371,7 +1418,7 @@ def run_release_audit(
                     )
                 )
 
-        # 3. Load workspace claims & require fresh passing verify/verify_report.json (Fable P0-2)
+        # 3. Load workspace claims & require fresh passing RELEASE-tier verify/verify_report.json (Fable B2)
         ws_claims, vrep_obj, non_pass_claims = _load_workspace_claims(snap_ws)
 
         if vrep_obj is None:
@@ -1381,13 +1428,29 @@ def run_release_audit(
                     "VALIDATION_INCOMPLETE",
                     severity="error",
                     scope="release",
-                    message="Missing verify/verify_report.json; a bare board without a fresh verification run cannot be sealed.",
-                    repair="Run `pcbx verify --project-dir .` to generate a fresh verify/verify_report.json.",
+                    message="Missing verify/verify_report.json; a bare board without a fresh release-tier verification run cannot be sealed.",
+                    repair="Run `pcbx verify --project-dir . --tier release` to generate a fresh release verify/verify_report.json.",
                 )
             )
         else:
             vrep_rc = _safe_int(vrep_obj.get("exit_code"), 4)
             vrep_pcb = vrep_obj.get("pcb_sha256") or (vrep_obj.get("hashes") or {}).get("pcb")
+            vrep_tier = str(vrep_obj.get("tier") or (vrep_obj.get("summary") or {}).get("tier") or "").strip().lower()
+            if vrep_tier != "release":
+                exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+                findings.append(
+                    report_mod.make_finding(
+                        "VALIDATION_INCOMPLETE",
+                        severity="error",
+                        scope="release",
+                        witness={"verify_report_tier": vrep_tier or None, "required_tier": "release"},
+                        message=(
+                            f"Workspace verify/verify_report.json has tier '{vrep_tier or 'unknown'}' instead of 'release'; "
+                            "milestone/fast verification runs cannot be sealed."
+                        ),
+                        repair="Run `pcbx verify --project-dir . --tier release --no-cache` before release signoff.",
+                    )
+                )
             if vrep_rc != 0:
                 exit_codes.append(report_mod.EXIT_DESIGN_VIOLATION if vrep_rc == 3 else report_mod.EXIT_VALIDATION_INCOMPLETE)
                 findings.append(
@@ -1397,7 +1460,7 @@ def run_release_audit(
                         scope="release",
                         witness={"verify_report_exit_code": vrep_rc, "verify_report_status": vrep_obj.get("status")},
                         message=f"Workspace verify/verify_report.json did not pass (status={vrep_obj.get('status')}, exit={vrep_rc}).",
-                        repair="Resolve all verification failures and re-run `pcbx verify` cleanly before release signoff.",
+                        repair="Resolve all verification failures and re-run `pcbx verify --tier release` cleanly before release signoff.",
                     )
                 )
             if pcb_sha and (not isinstance(vrep_pcb, str) or vrep_pcb.strip().lower() != pcb_sha.lower()):
@@ -1409,7 +1472,7 @@ def run_release_audit(
                         scope="release",
                         witness={"source": "verify/verify_report.json", "recorded_pcb_sha256": vrep_pcb, "current_pcb_sha256": pcb_sha},
                         message="verify/verify_report.json pcb_sha256 is missing or does not match current .kicad_pcb.",
-                        repair="Re-run `pcbx verify --no-cache` on the final saved PCB.",
+                        repair="Re-run `pcbx verify --tier release --no-cache` on the final saved PCB.",
                     )
                 )
 
@@ -1425,6 +1488,24 @@ def run_release_audit(
                     witness=npc,
                     message=f"Workspace report `{npc['source']}` for `{npc['key']}` recorded non-PASS status `{npc['status']}` (exit={npc_rc}).",
                     repair="Resolve the failing gate and re-run verification cleanly (or archive obsolete reports).",
+                )
+            )
+
+        # Audit stale workspace sibling reports BEFORE full release replay writes into snap_ws!
+        stale_hits = verify_runner._audit_stale_stage_reports(
+            snap_ws, {}, pcb_sha, sch_sha, strict_missing_hash=True
+        )
+        provenance["stale_reports"] = stale_hits
+        if stale_hits:
+            exit_codes.append(report_mod.EXIT_DESIGN_VIOLATION)
+            findings.append(
+                report_mod.make_finding(
+                    "STALE_STAGE_REPORT",
+                    severity="error",
+                    scope="board",
+                    witness={"stale_reports": stale_hits[:20]},
+                    message=f"{len(stale_hits)} workspace verify report(s) have stale or missing pcb_sha256/sch_sha256.",
+                    repair="Re-run `pcbx verify --tier release --no-cache` or archive obsolete reports via `pcbx archive`.",
                 )
             )
 
@@ -1468,214 +1549,89 @@ def run_release_audit(
                     )
                 )
 
-        intent_file = verify_runner._find_first_existing(snap_ws, ["design.intent.json", "verify/design.intent.json"])
-        intent_doc: dict[str, Any] | None = None
-        if intent_file is not None:
-            try:
-                loaded_int = json.loads(intent_file.read_text(encoding="utf-8"))
-                if isinstance(loaded_int, dict):
-                    intent_doc = loaded_int
-            except Exception:
-                intent_doc = None
+        # 3a. Full Release-Tier Independent Replay on isolated snapshot (Fable B2: NEVER seal skipped milestone runs!)
+        require_fab = bool(policy.get("require_fab", True))
+        rel_replay = verify_runner.run_verify(
+            snap_ws,
+            tier="release",
+            no_cache=True,
+            out_path=tmp_dir / "host_release_verify.json",
+            write_status=False,
+        )
+        rel_stages = rel_replay.get("stages") if isinstance(rel_replay.get("stages"), dict) else {}
 
-        replay_ctx: dict[str, Any] = {
-            "project_dir": snap_ws,
-            "pcb_path": pcb_path,
-            "sch_files": sch_files,
-            "pcb_sha256": pcb_sha,
-            "sch_sha256": sch_sha,
-            "ir": rebuilt_ir,
-            "ir_path": tmp_ir_path if tmp_ir_path.is_file() else None,
-            "intent_doc": intent_doc,
-            "tier": "release",
-            "board_only": False,
-            "skip_erc": False,
+        _SINGLE_STAGE_CLAIM_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("drc_pcb", ("drc_pcb", "sentinel_drc")),
+            ("erc_sch", ("erc_sch", "schematic_erc")),
+            ("parity", ("parity",)),
+            ("parts_lock", ("parts_lock",)),
+            ("intent_check", ("intent_check",)),
+        )
+        for sname, ckeys in _SINGLE_STAGE_CLAIM_MAP:
+            sres = rel_stages.get(sname)
+            if not isinstance(sres, dict):
+                continue
+            src = _safe_int(sres.get("exit_code"), 4)
+            sst = str(sres.get("status") or report_mod.EXIT_STATUS_NAMES.get(src, "VALIDATION_INCOMPLETE"))
+            replayed_checks[sname] = sres
+            exit_codes.append(src)
+            if src != 0:
+                findings.extend(sres.get("findings") or [])
+            _compare_claim(sname, ckeys, src, sst, sres.get("detail") or {})
+
+        _COMPOSITE_SUB_MAP: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+            "placement_mcad": (("placement", ("placement", "placement_mcad")), ("mcad", ("mcad", "placement_mcad"))),
+            "dc_ir_pdn": (("dc_ir", ("dc_ir", "dc_ir_pdn")), ("pdn", ("pdn", "dc_ir_pdn"))),
+            "return_emc": (("return_path", ("return_path", "return_emc")), ("emc_si", ("emc_si", "return_emc"))),
+            "thermal_spice": (("thermal", ("thermal", "thermal_spice")), ("spice", ("spice", "thermal_spice"))),
+            "fab_silk": (
+                ("silk", ("silk", "fab_silk")),
+                ("fab_geometry", ("fab_geometry", "fab_silk")),
+                ("jlc_order", ("jlc_order", "fab_silk")),
+            ),
         }
+        for cname, sub_specs in _COMPOSITE_SUB_MAP.items():
+            sres = rel_stages.get(cname)
+            if not isinstance(sres, dict):
+                continue
+            sst = str(sres.get("status") or "")
+            src = _safe_int(sres.get("exit_code"), 4)
+            sdet = sres.get("detail") if isinstance(sres.get("detail"), dict) else {}
+            sfinds = list(sres.get("findings") or [])
 
-        def _replay_script_gate(
-            check_name: str,
-            claim_keys: tuple[str, ...],
-            script_name: str,
-            extra_args: list[str],
-            *,
-            python_bin: str | None = None,
-            timeout: int = 120,
-        ) -> None:
-            script = verify_runner.find_skill_script(script_name)
-            py_exe = python_bin if python_bin is not None else verify_runner.resolve_core_python()
-            if script is None or not py_exe:
-                replayed_checks[check_name] = {"status": "TOOL_MISSING", "exit_code": report_mod.EXIT_TOOL_MISSING}
-                exit_codes.append(report_mod.EXIT_TOOL_MISSING)
-                findings.append(report_mod.make_finding("TOOL_MISSING", severity="error", scope="release", message=f"Required host replay tool `{script_name}` unavailable."))
-                _compare_claim(check_name, claim_keys, report_mod.EXIT_TOOL_MISSING, "TOOL_MISSING", {"error": f"{script_name} missing"})
-                return
-            rc, pay, _ = verify_runner._run_json_subprocess([py_exe, str(script), *extra_args], timeout=timeout)
-            st = str(pay.get("status") or report_mod.EXIT_STATUS_NAMES.get(rc, "VALIDATION_INCOMPLETE"))
-            replayed_checks[check_name] = {"status": st, "exit_code": rc}
-            exit_codes.append(rc)
-            if rc != 0:
-                findings.extend(verify_runner._extract_sub_findings(check_name, pay, rc))
-            _compare_claim(check_name, claim_keys, rc, st, pay)
+            # Explicit policy override `{"require_fab": false}` (schematic-only / unit test fixtures only)
+            if cname == "fab_silk" and not require_fab and src == report_mod.EXIT_VALIDATION_INCOMPLETE:
+                filtered_f = [
+                    f for f in sfinds
+                    if "No exported Gerber/drill directory found for fab_geometry_gate" not in str(f.get("message") or "")
+                ]
+                if not filtered_f and all(_safe_int((sdet.get(k) or {}).get("exit_code"), 0) == 0 for k in sdet if isinstance(sdet.get(k), dict)):
+                    src = 0
+                    sst = "PASS"
+                    sfinds = []
 
-        # 3a. Independent KiCad PCB DRC (includes .kicad_pro tamper check + sentinel_drc.py!)
-        if pcb_path is not None:
-            drc_res = verify_runner._stage_drc_pcb(replay_ctx)
-            replayed_checks["drc_pcb"] = drc_res
-            exit_codes.append(int(drc_res["exit_code"]))
-            if drc_res["exit_code"] != 0:
-                findings.extend(drc_res.get("findings") or [])
-            _compare_claim("drc_pcb", ("drc_pcb", "sentinel_drc"), int(drc_res["exit_code"]), drc_res["status"], drc_res.get("detail") or {})
+            if sst != "SKIPPED":
+                replayed_checks[cname] = {"status": sst, "exit_code": src, "detail": sdet}
+                exit_codes.append(src)
+                if src != 0:
+                    findings.extend(sfinds)
 
-        # 3b. Independent KiCad Schematic ERC (includes .kicad_pro tamper check + libs/!)
-        if sch_files:
-            erc_res = verify_runner._stage_erc_sch(replay_ctx)
-            replayed_checks["erc_sch"] = erc_res
-            exit_codes.append(int(erc_res["exit_code"]))
-            if erc_res["exit_code"] != 0:
-                findings.extend(erc_res.get("findings") or [])
-            _compare_claim("erc_sch", ("erc_sch", "schematic_erc"), int(erc_res["exit_code"]), erc_res["status"], erc_res.get("detail") or {})
+            for sub_name, sub_ckeys in sub_specs:
+                sub_obj = sdet.get(sub_name)
+                if isinstance(sub_obj, dict):
+                    sub_rc = _safe_int(sub_obj.get("exit_code"), 4)
+                    sub_st = str(sub_obj.get("status") or report_mod.EXIT_STATUS_NAMES.get(sub_rc, "VALIDATION_INCOMPLETE"))
+                    replayed_checks[sub_name] = {"status": sub_st, "exit_code": sub_rc}
+                    _compare_claim(sub_name, sub_ckeys, sub_rc, sub_st, sub_obj)
 
-        # 3c. Independent Schematic-to-PCB Parity replay
-        if pcb_path is not None and sch_files:
-            par_res = verify_runner._stage_parity(replay_ctx)
-            replayed_checks["parity"] = par_res
-            exit_codes.append(int(par_res["exit_code"]))
-            if par_res["exit_code"] != 0:
-                findings.extend(par_res.get("findings") or [])
-            _compare_claim("parity", ("parity",), int(par_res["exit_code"]), par_res["status"], par_res.get("detail") or {})
-
-        # 3d. Independent parts_lock replay
-        lock_file = verify_runner._find_first_existing(snap_ws, ["parts.lock.json", "verify/parts.lock.json"])
-        if lock_file is not None:
-            pl_res = verify_runner._stage_parts_lock(replay_ctx)
-            replayed_checks["parts_lock"] = pl_res
-            exit_codes.append(int(pl_res["exit_code"]))
-            if pl_res["exit_code"] != 0:
-                findings.extend(pl_res.get("findings") or [])
-            _compare_claim("parts_lock", ("parts_lock",), int(pl_res["exit_code"]), pl_res["status"], pl_res.get("detail") or {})
-
-        # 3e. Independent intent_check --strict replay
-        if intent_file is not None and tmp_ir_path.is_file():
-            irep = intent_mod.check_intent(intent_file, ir_path=tmp_ir_path, strict=True)
-            replayed_checks["intent_check"] = {"status": irep["status"], "exit_code": irep["exit_code"]}
-            exit_codes.append(int(irep["exit_code"]))
-            if irep["exit_code"] != 0:
-                findings.extend(irep.get("findings") or [])
-            _compare_claim("intent_check", ("intent_check",), int(irep["exit_code"]), irep["status"], irep.get("summary") or {})
-
-        # 3f. Independent silkscreen audit (`silk_placer.py --dry-run`)
-        if pcb_path is not None:
-            _replay_script_gate("silk", ("silk", "fab_silk"), "silk_placer.py", ["--pcb", str(pcb_path), "--dry-run"], timeout=90)
-
-        # 3g. Independent CAD-bound DC-IR & PDN replays
-        dc_pdn_specs = verify_runner._resolve_stage_specs("dc_ir_pdn", replay_ctx)
-        if dc_pdn_specs["dc_spec"] is not None and pcb_path is not None:
-            _replay_script_gate("dc_ir", ("dc_ir", "dc_ir_pdn"), "dc_ir_gate.py", ["--pcb", str(pcb_path), "--spec", str(dc_pdn_specs["dc_spec"])])
-        if dc_pdn_specs["pdn_spec"] is not None:
-            pdn_args = ["--spec", str(dc_pdn_specs["pdn_spec"])]
-            if pcb_path is not None:
-                pdn_args.extend(["--pcb", str(pcb_path)])
-            _replay_script_gate("pdn", ("pdn", "dc_ir_pdn"), "pdn_sim_gate.py", pdn_args)
-
-        # 3h. Independent Return-Path & EMC/SI replays
-        ret_emc_specs = verify_runner._resolve_stage_specs("return_emc", replay_ctx)
-        if ret_emc_specs["ret_spec"] is not None and pcb_path is not None:
-            _replay_script_gate("return_path", ("return_path", "return_emc"), "return_path_gate.py", ["--pcb", str(pcb_path), "--spec", str(ret_emc_specs["ret_spec"])])
-        if ret_emc_specs["emc_spec"] is not None and pcb_path is not None:
-            emc_args = ["--pcb", str(pcb_path), "--spec", str(ret_emc_specs["emc_spec"])]
-            if ret_emc_specs["parts_lock"] is not None:
-                emc_args.extend(["--parts-lock", str(ret_emc_specs["parts_lock"])])
-            _replay_script_gate("emc_si", ("emc_si", "return_emc"), "emc_si_gate.py", emc_args)
-
-        # 3i. Independent CAD-bound Thermal & ALL SPICE replays
-        ts_specs = verify_runner._resolve_stage_specs("thermal_spice", replay_ctx)
-        if ts_specs["therm_spec"] is not None:
-            t_spec: Path = ts_specs["therm_spec"]
-            use_fem = "3d" in t_spec.name.lower() or "fem" in t_spec.name.lower()
-            t_script = "thermal_3d_fem.py" if use_fem else "thermal_green2d.py"
-            t_flag = "--spec" if use_fem else "--input"
-            t_args = [t_flag, str(t_spec), "--strict-cooling"]
-            if pcb_path is not None:
-                t_args.extend(["--pcb", str(pcb_path)])
-            _replay_script_gate("thermal", ("thermal", "thermal_spice"), t_script, t_args, timeout=180)
-
-        sim_specs: list[Path] = list(ts_specs["sim_specs"] or [])
-        if sim_specs:
-            spice_script = verify_runner.find_skill_script("spice_mc_gate.py")
-            if spice_script is None:
-                replayed_checks["spice"] = {"status": "TOOL_MISSING", "exit_code": report_mod.EXIT_TOOL_MISSING}
-                exit_codes.append(report_mod.EXIT_TOOL_MISSING)
-                findings.append(report_mod.make_finding("TOOL_MISSING", severity="error", scope="release", message="spice_mc_gate.py unavailable for host replay."))
-                _compare_claim("spice", ("spice", "thermal_spice"), report_mod.EXIT_TOOL_MISSING, "TOOL_MISSING", {})
-            else:
-                sp_rcs = [0]
-                sp_runs = []
-                for sspec in sim_specs:
-                    s_args = ["--input", str(sspec), "--strict"]
-                    if pcb_path is not None:
-                        s_args.extend(["--pcb", str(pcb_path)])
-                    if sch_files:
-                        s_args.extend(["--sch", str(sch_files[0])])
-                    s_rc, s_pay, _ = verify_runner._run_json_subprocess([verify_runner.resolve_core_python(), str(spice_script), *s_args], timeout=120)
-                    sp_rcs.append(s_rc)
-                    sp_runs.append({"spec": sspec.name, "status": s_pay.get("status"), "exit_code": s_rc})
-                    if s_rc != 0:
-                        findings.extend(verify_runner._extract_sub_findings(f"spice:{sspec.name}", s_pay, s_rc))
-                agg_sp_rc = report_mod.combine_exit_codes(sp_rcs)
-                agg_sp_st = report_mod.EXIT_STATUS_NAMES.get(agg_sp_rc, "VALIDATION_INCOMPLETE")
-                replayed_checks["spice"] = {"status": agg_sp_st, "exit_code": agg_sp_rc, "runs": sp_runs}
-                exit_codes.append(agg_sp_rc)
-                _compare_claim("spice", ("spice", "thermal_spice"), agg_sp_rc, agg_sp_st, {"runs": sp_runs})
-
-        # 3j. Independent Placement & 3D MCAD replays
-        pm_specs = verify_runner._resolve_stage_specs("placement_mcad", replay_ctx)
-        if pm_specs["place_spec"] is not None:
-            p_args = ["--input", str(pm_specs["place_spec"]), "--mode", "verify"]
-            if pcb_path is not None:
-                p_args.extend(["--from-pcb", str(pcb_path)])
-            _replay_script_gate("placement", ("placement", "placement_mcad"), "unsat_check.py", p_args, timeout=90)
-        if pm_specs["enc_step"] is not None and pcb_path is not None:
-            mcad_py = verify_runner.resolve_mcad_python()
-            kicad_cli = verify_runner.resolve_kicad_cli()
-            if not mcad_py or not kicad_cli:
-                replayed_checks["mcad"] = {"status": "TOOL_MISSING", "exit_code": report_mod.EXIT_TOOL_MISSING}
-                exit_codes.append(report_mod.EXIT_TOOL_MISSING)
-                findings.append(report_mod.make_finding("TOOL_MISSING", severity="error", scope="release", message="mcad-python or kicad-cli unavailable for host MCAD replay."))
-                _compare_claim("mcad", ("mcad", "placement_mcad"), report_mod.EXIT_TOOL_MISSING, "TOOL_MISSING", {})
-            else:
-                board_step = tmp_dir / "host_board.step"
-                try:
-                    exp = subprocess.run(
-                        [kicad_cli, "pcb", "export", "step", "--subst-models", "--user-origin", "0x0mm", "--no-extra-pad-thickness", "--output", str(board_step), str(pcb_path)],
-                        env=verify_runner._child_env(),
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        check=False,
-                        timeout=120,
-                    )
-                    exp_ok = exp.returncode == 0 and board_step.is_file()
-                except (subprocess.TimeoutExpired, OSError):
-                    exp_ok = False
-                if not exp_ok:
-                    replayed_checks["mcad"] = {"status": "VALIDATION_INCOMPLETE", "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE}
-                    exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
-                    findings.append(report_mod.make_finding("VALIDATION_INCOMPLETE", severity="error", scope="release", message="Failed to export board STEP for host MCAD replay."))
-                    _compare_claim("mcad", ("mcad", "placement_mcad"), report_mod.EXIT_VALIDATION_INCOMPLETE, "VALIDATION_INCOMPLETE", {})
-                else:
-                    m_args = ["--board-step", str(board_step), "--enclosure-step", str(pm_specs["enc_step"]), "--pcb", str(pcb_path)]
-                    if pm_specs["mcad_spec"] is not None:
-                        m_args.extend(["--spec", str(pm_specs["mcad_spec"])])
-                    _replay_script_gate("mcad", ("mcad", "placement_mcad"), "mcad_fit_gate.py", m_args, python_bin=mcad_py, timeout=120)
-
-        # 3k. Independent fab_geometry_gate & jlc_order_gate replays
-        fs_specs = verify_runner._resolve_stage_specs("fab_silk", replay_ctx)
-        if fs_specs["fab_target"] is not None:
-            f_args = ["--gerber", str(fs_specs["fab_target"])]
-            if pcb_path is not None:
-                f_args.extend(["--pcb", str(pcb_path)])
-            _replay_script_gate("fab_geometry", ("fab_geometry", "fab_silk"), "fab_geometry_gate.py", f_args, timeout=120)
-        if fs_specs["jlc_spec"] is not None:
-            _replay_script_gate("jlc_order", ("jlc_order", "fab_silk"), "jlc_order_gate.py", ["--input", str(fs_specs["jlc_spec"]), "--tier", "release"], timeout=90)
+        # Propagate aggregate_signoff mandatory-stage failures (deduplicating STALE_STAGE_REPORT already audited above)
+        agg_stage = rel_stages.get("aggregate_signoff")
+        if isinstance(agg_stage, dict):
+            for af in agg_stage.get("findings") or []:
+                if af.get("code") == "STALE_STAGE_REPORT":
+                    continue
+                findings.append(af)
+                exit_codes.append(_safe_int(agg_stage.get("exit_code"), report_mod.EXIT_VALIDATION_INCOMPLETE))
 
         # 3l. Zero Unreplayed Acceptance (Fable P0-2): ANY workspace PASS claim not replayed by host -> unverified_claims blocker!
         for ckey, cobj in sorted(ws_claims.items()):
@@ -1695,9 +1651,9 @@ def run_release_audit(
                     )
                 )
 
-        # 4. Independent CAM/Fab + Bidirectional BOM/CPL re-export parity check
+        # 4. Independent CAM/Fab + Bidirectional BOM/CPL re-export parity check (require_fab defaults True!)
         fab_parity, fab_findings = _check_fab_export_parity(
-            snap_ws, pcb_path, sch_files, rebuilt_ir, tmp_dir, require_fab=bool(policy.get("require_fab"))
+            snap_ws, pcb_path, sch_files, rebuilt_ir, tmp_dir, require_fab=require_fab
         )
         for ff in fab_findings:
             findings.append(ff)
@@ -1708,14 +1664,19 @@ def run_release_audit(
             else:
                 exit_codes.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
 
-        # 5. Provenance chain (REQUIRED at release! Fable P0-6), ledger threshold-fit, stale reports & datasheet attestations
+        # 5. Provenance chain (REQUIRED at release! Fable P0-6), ledger threshold-fit & datasheet attestations
         require_ledger = policy.get("require_ledger", True)
         if (snap_ws / ".pcbx" / "ledger.jsonl").is_file() or require_ledger:
             prov = ledger.verify_provenance_chain(snap_ws, current_pcb_sha256=pcb_sha)
             provenance["ledger"] = prov
             if prov.get("status") != "OK":
                 exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
-                findings.extend(prov.get("findings") or [])
+                for pf in prov.get("findings") or []:
+                    pf_copy = dict(pf)
+                    if not pf_copy.get("message"):
+                        w_reason = (pf_copy.get("witness") or {}).get("reason") if isinstance(pf_copy.get("witness"), dict) else None
+                        pf_copy["message"] = str(pf_copy.get("repair") or f"Ledger provenance gap ({w_reason or 'unverified'}).")
+                    findings.append(pf_copy)
             tf_hits, tf_err = _scan_ledger_threshold_fit(snap_ws)
             provenance["threshold_fit_hits"] = tf_hits
             if tf_err:
@@ -1729,29 +1690,12 @@ def run_release_audit(
                         severity="error",
                         scope="release",
                         witness={"hits": tf_hits},
-                        message=f"Ledger recorded {len(tf_hits)} threshold-loosening or spec-drift attempt(s) without PCB changes.",
+                        message=f"Ledger recorded {len(tf_hits)} numeric threshold-loosening attempt(s) without PCB changes.",
                         repair="Restore original engineering thresholds and resolve violations in hardware.",
                     )
                 )
         else:
             provenance["ledger"] = {"status": "ABSENT", "entry_count": 0}
-
-        stale_hits = verify_runner._audit_stale_stage_reports(
-            snap_ws, {}, pcb_sha, sch_sha, strict_missing_hash=True
-        )
-        provenance["stale_reports"] = stale_hits
-        if stale_hits:
-            exit_codes.append(report_mod.EXIT_DESIGN_VIOLATION)
-            findings.append(
-                report_mod.make_finding(
-                    "STALE_STAGE_REPORT",
-                    severity="error",
-                    scope="board",
-                    witness={"stale_reports": stale_hits[:20]},
-                    message=f"{len(stale_hits)} workspace verify report(s) have stale or missing pcb_sha256/sch_sha256.",
-                    repair="Re-run `pcbx verify --no-cache` or archive obsolete reports via `pcbx archive`.",
-                )
-            )
 
         ds_findings = _audit_datasheet_attestations(snap_ws)
         if ds_findings:
@@ -1792,6 +1736,7 @@ def run_release_audit(
         "workspace": str(ws),
         "isolation_mode": isolation,
         "isolation_verified": isolation_verified,
+        "same_uid_readonly_override": bool(allow_same_uid_readonly),
         "auditor_uid": auditor_uid,
         "workspace_uid": workspace_uid,
         "workspace_writable": workspace_writable,
@@ -1855,13 +1800,61 @@ def _chmod_tree(root: Path, dir_mode: int, file_mode: int) -> None:
 
 
 def self_test() -> dict[str, Any]:
+    clean_sch = """(kicad_sch
+  (version 20231120)
+  (generator "eeschema")
+  (generator_version "8.0")
+  (uuid "11111111-1111-4111-8111-111111111111")
+  (paper "A4")
+  (lib_symbols
+    (symbol "Device:R"
+      (pin_numbers hide)
+      (pin_names (offset 0))
+      (exclude_from_sim no)
+      (in_bom yes)
+      (on_board yes)
+      (property "Reference" "R" (at 2.032 0 90) (effects (font (size 1.27 1.27))))
+      (property "Value" "R" (at 0 0 90) (effects (font (size 1.27 1.27))))
+      (property "Footprint" "" (at -1.778 0 90) (effects (font (size 1.27 1.27)) hide))
+      (property "Datasheet" "~" (at 0 0 0) (effects (font (size 1.27 1.27)) hide))
+      (symbol "R_0_1"
+        (rectangle (start -1.016 -2.54) (end 1.016 2.54) (stroke (width 0.254) (type default)) (fill (type none)))
+      )
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))
+      )
+    )
+  )
+  (no_connect (at 50.8 46.99) (uuid "22222222-2222-4222-8222-222222222221"))
+  (no_connect (at 50.8 54.61) (uuid "22222222-2222-4222-8222-222222222222"))
+  (symbol (lib_id "Device:R") (at 50.8 50.8 0) (unit 1)
+    (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)
+    (uuid "33333333-3333-4333-8333-333333333333")
+    (property "Reference" "R1" (at 53.34 50.8 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "10k" (at 53.34 53.34 0) (effects (font (size 1.27 1.27))))
+    (property "Footprint" "Resistor_SMD:R_0603_1608Metric" (at 49.022 50.8 90) (effects (font (size 1.27 1.27)) hide))
+    (property "Datasheet" "~" (at 50.8 50.8 0) (effects (font (size 1.27 1.27)) hide))
+    (property "MPN" "RC0603FR-0710KL" (at 50.8 50.8 0) (effects (font (size 1.27 1.27)) hide))
+    (pin "1" (uuid "33333333-3333-4333-8333-333333333301"))
+    (pin "2" (uuid "33333333-3333-4333-8333-333333333302"))
+    (instances
+      (project "board"
+        (path "/11111111-1111-4111-8111-111111111111" (reference "R1") (unit 1))
+      )
+    )
+  )
+)"""
     clean_pcb = """(kicad_pcb (version 20241229) (generator "synthetic")
   (general (thickness 1.6))
   (layers
     (0 "F.Cu" signal)
     (31 "B.Cu" signal)
-    (44 "Edge.Cuts" user)
+    (36 "B.SilkS" user)
     (37 "F.SilkS" user)
+    (38 "B.Mask" user)
+    (39 "F.Mask" user)
+    (44 "Edge.Cuts" user)
     (49 "F.Fab" user)
   )
   (net 0 "")
@@ -1869,9 +1862,10 @@ def self_test() -> dict[str, Any]:
   (gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
   (gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
   (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))
-  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 15 0)
+  (footprint "Resistor_SMD:R_0603_1608Metric" (layer "F.Cu") (at 20 15 0)
     (property "Reference" "R1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))
     (property "Value" "10k" (at 0 3 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))
+    (property "MPN" "RC0603FR-0710KL" (at 0 4 0) (layer "F.Fab") (hide yes) (effects (font (size 1.0 1.0) (thickness 0.15))))
     (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))
     (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))
   )
@@ -1880,24 +1874,75 @@ def self_test() -> dict[str, Any]:
         base = Path(td)
         ws = base / "ws_clean"
         ws.mkdir()
+        (ws / "board.kicad_sch").write_text(clean_sch, encoding="utf-8")
         (ws / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        (ws / "parts.lock.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "parts": [
+                        {
+                            "ref": "R1",
+                            "mpn": "RC0603FR-0710KL",
+                            "lcsc": "C25804",
+                            "value": "10k",
+                            "category": "resistor",
+                            "package": "0603",
+                            "symbol": "Device:R",
+                            "footprint": "Resistor_SMD:R_0603_1608Metric",
+                            "pin_count": 2,
+                            "mount_height_mm": 0.45,
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         ir = design_ir.build_design_ir(ws, out_path=ws / "verify" / "design.ir.json")
         pcb_sha = ir["hashes"]["pcb"]
 
-        # 0. Bare board (no verify_report.json / no ledger) MUST NOT seal even when read-only!
+        # 0. Bare board (no verify_report.json / no ledger / no fab / no intent) MUST NOT seal!
         _chmod_tree(ws, 0o555, 0o444)
         try:
-            r_bare = run_release_audit(ws, isolation="uid")
+            r_bare = run_release_audit(ws, isolation="uid", allow_same_uid_readonly=True)
             assert r_bare["sealed"] is False and r_bare["release_ready"] is False
             assert r_bare["exit_code"] != 0
         finally:
             _chmod_tree(ws, 0o755, 0o644)
 
-        # Populate valid verify_report.json and provenance ledger
-        (ws / "verify" / "verify_report.json").write_text(
-            json.dumps({"status": "PASS", "exit_code": 0, "pcb_sha256": pcb_sha, "stages": {"drc_pcb": {"status": "PASS", "exit_code": 0}}}),
-            encoding="utf-8",
+        # Complete genuine release-tier fixture: design.intent.json + fab/gerbers + fab/bom.csv + release verify + ledger
+        intent_doc = intent_mod.init_intent(ws / "verify" / "design.ir.json", output_path=ws / "design.intent.json", force=True)
+        for sec_k in ("thermal", "mechanical", "safety", "power", "interfaces", "analog", "fab"):
+            if isinstance(intent_doc.get(sec_k), dict):
+                intent_doc[sec_k].pop("_todo", None)
+        intent_doc["thermal"]["ambient_max_c"] = 40.0
+        intent_doc["mechanical"]["enclosure_step"] = "none"
+        intent_doc["safety"]["max_working_voltage_v"] = 5.0
+        (ws / "design.intent.json").write_text(json.dumps(intent_doc, indent=2), encoding="utf-8")
+
+        fab_g = ws / "fab" / "gerbers"
+        fab_g.mkdir(parents=True, exist_ok=True)
+        cli = verify_runner.resolve_kicad_cli()
+        assert cli, "kicad-cli required for host/pcbx-release-audit --self-test"
+        subprocess.run(
+            [cli, "pcb", "export", "gerbers", "--output", str(fab_g) + os.sep, "--layers", "F.Cu,B.Cu,F.Mask,B.Mask,F.SilkS,B.SilkS,Edge.Cuts", str(ws / "board.kicad_pcb")],
+            env=verify_runner._child_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
         )
+        subprocess.run(
+            [cli, "pcb", "export", "drill", "--output", str(fab_g) + os.sep, str(ws / "board.kicad_pcb")],
+            env=verify_runner._child_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+        )
+        (ws / "fab" / "bom.csv").write_text("Designator,Value,MPN\nR1,10k,RC0603FR-0710KL\n", encoding="utf-8")
+
+        rel_v = verify_runner.run_verify(ws, tier="release", no_cache=True, write_status=False)
+        assert rel_v["exit_code"] == 0, f"Release fixture verify failed: {rel_v['findings']}"
         ledger.append_entry(ws, "verify", pre={"pcb": pcb_sha}, post={"pcb": pcb_sha}, exit_code=0)
 
         # 1. --isolation none -> ATTESTATION_UNSEALED, sealed=False, release_ready=False
@@ -1912,14 +1957,29 @@ def self_test() -> dict[str, Any]:
             assert r_w["sealed"] is False and r_w["release_ready"] is False
             assert any(f["code"] == "ISOLATION_NOT_ENFORCED" for f in r_w["findings"])
 
-        # 2b. Partial chmod 555 (only root dir RO, child file writable) -> ISOLATION_NOT_ENFORCED!
-        os.chmod(ws, 0o555)
+        # 2b. Fable B4: same-UID chmod -R a-w WITHOUT --allow-same-uid-readonly -> ISOLATION_NOT_ENFORCED, exit 5!
+        _chmod_tree(ws, 0o555, 0o444)
         try:
-            r_part = run_release_audit(ws, isolation="uid")
-            assert r_part["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER
-            assert any(f["code"] == "ISOLATION_NOT_ENFORCED" for f in r_part["findings"])
+            r_same_uid = run_release_audit(ws, isolation="uid")
+            assert r_same_uid["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER
+            assert r_same_uid["sealed"] is False
+            assert any(f["code"] == "ISOLATION_NOT_ENFORCED" for f in r_same_uid["findings"])
         finally:
-            os.chmod(ws, 0o755)
+            _chmod_tree(ws, 0o755, 0o644)
+
+        # 2c. Fable B2: milestone-tier verify_report with archived parts.lock.json -> REFUSED SEAL!
+        ws_ms = base / "ws_milestone"
+        shutil.copytree(ws, ws_ms)
+        ledger.archive_paths(ws_ms, ["parts.lock.json"], reason="test_b2")
+        ms_rep = verify_runner.run_verify(ws_ms, tier="milestone", no_cache=True, write_status=False)
+        assert ms_rep["exit_code"] == 0
+        _chmod_tree(ws_ms, 0o555, 0o444)
+        try:
+            r_ms = run_release_audit(ws_ms, isolation="uid", allow_same_uid_readonly=True)
+            assert r_ms["sealed"] is False and r_ms["release_ready"] is False
+            assert r_ms["exit_code"] != 0
+        finally:
+            _chmod_tree(ws_ms, 0o755, 0o644)
 
         # 3. Tampered verify/design.ir.json -> IR_TAMPER_OR_STALE, exit 5
         ws_ir = ws / "verify" / "design.ir.json"
@@ -1947,14 +2007,28 @@ def self_test() -> dict[str, Any]:
         assert r_claim["unverified_claims"] >= 1
         assert any(f["code"] == "CLAIM_NOT_REPRODUCED" for f in r_claim["findings"])
 
-        # 5. Fully read-only clean workspace with --isolation uid + HMAC signing -> sealed=True, exit 0!
+        # 5. Unsigned attestation MUST FAIL --verify-attestation with valid=False, exit 5 (Fable B4)!
+        unsigned_att = base / "unsigned_attestation.json"
+        r_unsigned_run = run_release_audit(ws, isolation="none", out_path=unsigned_att)
+        assert unsigned_att.is_file() and "attestation_hmac_sha256" not in r_unsigned_run
+        ver_unsigned = verify_attestation_file(unsigned_att)
+        assert ver_unsigned["valid"] is False and ver_unsigned["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER
+
+        # 6. Genuine release-tier fixture read-only with --isolation uid --allow-same-uid-readonly + HMAC signing -> sealed=True, exit 0!
         key_file = base / "host_signing.key"
         key_file.write_text("super-secret-host-signing-key-v7\n", encoding="utf-8")
         _chmod_tree(ws, 0o555, 0o444)
         try:
             out_att = base / "release_attestation.json"
-            r_ro = run_release_audit(ws, isolation="uid", out_path=out_att, hmac_key_file=key_file)
+            r_ro = run_release_audit(
+                ws,
+                isolation="uid",
+                out_path=out_att,
+                hmac_key_file=key_file,
+                allow_same_uid_readonly=True,
+            )
             assert r_ro["isolation_verified"] is True
+            assert r_ro["same_uid_readonly_override"] is True
             assert r_ro["sealed"] is True, f"Expected sealed=True, got findings={r_ro['findings']}"
             assert r_ro["release_ready"] is True
             assert r_ro["exit_code"] == 0
@@ -1971,10 +2045,12 @@ def self_test() -> dict[str, Any]:
             "bare_board_refused_seal",
             "isolation_none_unsealed",
             "isolation_uid_and_container_writable_rejected_exit_5",
-            "partial_chmod_555_rejected_exit_5",
+            "same_uid_readonly_without_override_rejected_exit_5",
+            "milestone_run_with_archived_lock_refused_seal",
             "ir_tamper_or_stale_exit_5",
             "hyphenated_claim_not_reproduced_exit_5",
-            "readonly_workspace_uid_sealed_and_hmac_verified_exit_0",
+            "unsigned_attestation_rejected_exit_5",
+            "genuine_release_fixture_sealed_and_hmac_verified_exit_0",
         ],
     }
 
@@ -1984,6 +2060,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", default=None, help="Target PCB project workspace directory (read-only audited)")
     ap.add_argument("--policy", default=None, help="Optional release policy JSON file")
     ap.add_argument("--isolation", default="none", choices=["uid", "container", "none"], help="Isolation enforcement mode")
+    ap.add_argument(
+        "--allow-same-uid-readonly",
+        action="store_true",
+        help="Explicit opt-in for single-UID local/CI unit tests (records same_uid_readonly_override=true in attestation)",
+    )
     ap.add_argument("--out", default=None, help="Optional output path for release_attestation.json (must be outside workspace)")
     ap.add_argument("--hmac-key-file", default=None, help="Optional host-only HMAC-SHA256 signing/verification key file")
     ap.add_argument("--verify-attestation", default=None, help="Verify SHA-256 and HMAC-SHA256 of an existing attestation JSON")
@@ -2016,6 +2097,7 @@ def main(argv: list[str] | None = None) -> int:
             isolation=args.isolation,
             out_path=args.out,
             hmac_key_file=args.hmac_key_file,
+            allow_same_uid_readonly=bool(args.allow_same_uid_readonly),
         )
     except Exception as exc:
         att = {

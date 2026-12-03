@@ -837,6 +837,183 @@ def _extract_pcb_silk_texts(pcb_path: Path) -> list[dict[str, Any]]:
     return texts
 
 
+def _extract_pcb_fp_silk_shapes(pcb_path: Path) -> list[dict[str, Any]]:
+    """Extract footprint body/courtyard graphic primitives (`fp_line`, `fp_rect`, `fp_arc`, `fp_circle`, `fp_poly`) on SilkS."""
+    shapes: list[dict[str, Any]] = []
+    try:
+        raw = pcb_path.read_text(encoding="utf-8", errors="replace")
+        nodes = _parse_pcb_sexpr_simple(raw)
+    except Exception:
+        return shapes
+    pcb_node = next((n for n in nodes if isinstance(n, list) and n and n[0] == "kicad_pcb"), None)
+    if pcb_node is None:
+        return shapes
+
+    def _silk_side(lstr: str) -> str | None:
+        if lstr in ("F.SilkS", "F.Silkscreen"):
+            return "Top"
+        if lstr in ("B.SilkS", "B.Silkscreen"):
+            return "Bot"
+        return None
+
+    for fp in _s_children(pcb_node, "footprint") + _s_children(pcb_node, "module"):
+        fat = _s_child(fp, "at")
+        try:
+            fx = float(_unq_tok(fat[1])) if fat and len(fat) >= 3 else 0.0
+            fy = float(_unq_tok(fat[2])) if fat and len(fat) >= 3 else 0.0
+            frot = float(_unq_tok(fat[3])) if fat and len(fat) >= 4 else 0.0
+        except Exception:
+            fx, fy, frot = 0.0, 0.0, 0.0
+        frad = math.radians(frot)
+        cos_r, sin_r = math.cos(frad), math.sin(frad)
+
+        def _to_world(lx: float, ly: float) -> tuple[float, float]:
+            return (fx + lx * cos_r + ly * sin_r, fy - lx * sin_r + ly * cos_r)
+
+        for tag in ("fp_line", "fp_rect", "fp_arc", "fp_circle", "fp_poly"):
+            for g in _s_children(fp, tag):
+                lay = _s_child(g, "layer")
+                side = _silk_side(_unq_tok(lay[1]) if lay and len(lay) >= 2 else "")
+                if side is None:
+                    continue
+                if tag == "fp_rect":
+                    sn = _s_child(g, "start")
+                    en = _s_child(g, "end")
+                    if sn and en and len(sn) >= 3 and len(en) >= 3:
+                        try:
+                            x1, y1 = float(_unq_tok(sn[1])), float(_unq_tok(sn[2]))
+                            x2, y2 = float(_unq_tok(en[1])), float(_unq_tok(en[2]))
+                            corners = [_to_world(x1, y1), _to_world(x2, y1), _to_world(x2, y2), _to_world(x1, y2), _to_world(x1, y1)]
+                            shapes.append({"side": side, "kind": "poly", "pts": corners})
+                        except Exception:
+                            pass
+                    continue
+                if tag == "fp_circle":
+                    cn = _s_child(g, "center")
+                    en = _s_child(g, "end")
+                    if cn and en and len(cn) >= 3 and len(en) >= 3:
+                        try:
+                            cx, cy = float(_unq_tok(cn[1])), float(_unq_tok(cn[2]))
+                            ex, ey = float(_unq_tok(en[1])), float(_unq_tok(en[2]))
+                            rad = math.hypot(ex - cx, ey - cy)
+                            shapes.append({"side": side, "kind": "circle", "center": _to_world(cx, cy), "radius": rad})
+                        except Exception:
+                            pass
+                    continue
+                pts: list[tuple[float, float]] = []
+                for k in ("start", "mid", "end", "center"):
+                    n = _s_child(g, k)
+                    if n and len(n) >= 3:
+                        try:
+                            pts.append(_to_world(float(_unq_tok(n[1])), float(_unq_tok(n[2]))))
+                        except Exception:
+                            pass
+                pts_n = _s_child(g, "pts")
+                if pts_n:
+                    for xy in _s_children(pts_n, "xy"):
+                        if len(xy) >= 3:
+                            try:
+                                pts.append(_to_world(float(_unq_tok(xy[1])), float(_unq_tok(xy[2]))))
+                            except Exception:
+                                pass
+                if pts:
+                    shapes.append({"side": side, "kind": tag, "pts": pts})
+    return shapes
+
+
+def _filter_excellon_plated_only(drl_text: str) -> tuple[str | None, int]:
+    """Parse KiCad 10 X2 Excellon `; #@! TA.AperFunction,NonPlated,NPTH` / `Plated,PTH` tool headers.
+
+    Returns `(filtered_text, skipped_npth_hits)`:
+    - If the entire file is declared `NonPlated` (and no tool is marked `Plated`), returns `(None, 0)`.
+    - If a `MixedPlating` file contains `NonPlated`/`NPTH` tools (e.g. T7..T9), strips those NPTH tool
+      sections from the body while preserving all plated PTH tools (even when an NPTH tool shares a
+      diameter with a PTH tool!) and returns `(plated_only_text, skipped_npth_hits)`.
+    - Otherwise returns `(drl_text, 0)` unchanged.
+    """
+    file_nonplated = False
+    current_aper_plated: bool | None = None
+    tool_plated: dict[int, bool | None] = {}
+    in_header = True
+    tool_def_re = re.compile(r"^T0*(\d+)(?:[^0-9].*)?C", re.IGNORECASE)
+    tool_sel_re = re.compile(r"^T0*(\d+)\s*$", re.IGNORECASE)
+    hit_line_re = re.compile(r"^[XY][-+]?\d", re.IGNORECASE)
+
+    lines = drl_text.splitlines()
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        if in_header:
+            if s == "%" or s.upper() == "M95":
+                in_header = False
+                continue
+            low = s.lower()
+            if "tf.filefunction" in low:
+                toks = [t.strip().lower() for t in s.split(",")]
+                if "nonplated" in toks or "npth" in toks:
+                    file_nonplated = True
+            elif "ta.aperfunction" in low:
+                toks = [t.strip().lower() for t in s.split(",")]
+                if "nonplated" in toks or "npth" in toks:
+                    current_aper_plated = False
+                elif "plated" in toks or "pth" in toks:
+                    current_aper_plated = True
+            elif "#@!" in low and low.endswith("td"):
+                current_aper_plated = None
+            else:
+                m_def = tool_def_re.match(s)
+                if m_def:
+                    tnum = int(m_def.group(1))
+                    if current_aper_plated is not None:
+                        tool_plated[tnum] = current_aper_plated
+                    elif file_nonplated:
+                        tool_plated[tnum] = False
+                    else:
+                        tool_plated[tnum] = None
+
+    if file_nonplated and not any(v is True for v in tool_plated.values()):
+        return None, 0
+
+    npth_tools = {t for t, pl in tool_plated.items() if pl is False}
+    if not npth_tools:
+        return drl_text, 0
+
+    out_lines: list[str] = []
+    in_header = True
+    active_npth = False
+    skipped_hits = 0
+    for raw in lines:
+        s = raw.strip()
+        if in_header:
+            out_lines.append(raw)
+            if s == "%" or s.upper() == "M95":
+                in_header = False
+            continue
+        m_sel = tool_sel_re.match(s)
+        if m_sel:
+            tnum = int(m_sel.group(1))
+            active_npth = tnum in npth_tools
+            if not active_npth:
+                out_lines.append(raw)
+            continue
+        if active_npth:
+            if hit_line_re.match(s):
+                skipped_hits += 1
+                continue
+            if s.upper().startswith(("M30", "M00", "M02")):
+                active_npth = False
+                out_lines.append(raw)
+                continue
+            if s.upper().startswith(("G05", "G90", "G91")):
+                out_lines.append(raw)
+                continue
+            continue
+        out_lines.append(raw)
+
+    return "\n".join(out_lines) + "\n", skipped_hits
+
+
 def _compute_gerber_sha256(
     gerber_path: Path,
     raw_files: list[tuple[str, bytes]],
@@ -969,6 +1146,7 @@ def _measure_silk_glyph_heights(
     side: str,
     min_silk_height_mm: float,
     pcb_silk_texts: list[dict[str, Any]] | None = None,
+    pcb_fp_silk_shapes: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Measure true baseline-orthogonal glyph heights for silkscreen clusters (v7.0.0).
 
@@ -1051,9 +1229,11 @@ def _measure_silk_glyph_heights(
     if not raw_clusters:
         return []
 
-    # 1. Match ALL clusters against `--pcb` SilkS text oriented bounding boxes FIRST
-    #    (before any primitive-count or Pin-1 marker exclusion!)
+    # 1. Build spatial index of footprint body/courtyard `fp_*` SilkS graphics FIRST (when `--pcb` supplied)
+    #    so exact footprint body ticks (e.g. 0402/0603 parallel `fp_line` bars that may sit near a RefDes OBB)
+    #    are exempted from SILK_HEIGHT_BELOW_MIN while real RefDes/text glyphs remain strictly audited.
     side_texts = [t for t in (pcb_silk_texts or []) if t.get("side") == side]
+    inferred_y_sign: float | None = None
     if side_texts:
         def _total_min_obb_dist(y_sign: float) -> float:
             tot = 0.0
@@ -1061,7 +1241,86 @@ def _measure_silk_glyph_heights(
                 tot += min(_pcb_text_obb_distance(cl["cx"], cl["cy"], t, y_sign)[0] for t in side_texts)
             return tot
 
-        y_sign = -1.0 if _total_min_obb_dist(-1.0) <= _total_min_obb_dist(1.0) else 1.0
+        inferred_y_sign = -1.0 if _total_min_obb_dist(-1.0) <= _total_min_obb_dist(1.0) else 1.0
+
+    fp_silk_geoms: list[Any] = []
+    fp_silk_idx: Any = None
+    side_fp_shapes = [s for s in (pcb_fp_silk_shapes or []) if s.get("side") == side]
+    if side_fp_shapes:
+        def _build_fp_geoms(ys: float) -> list[Any]:
+            built: list[Any] = []
+            for sh in side_fp_shapes:
+                kind = sh.get("kind")
+                if kind == "circle":
+                    cx, cy = sh["center"]
+                    rad = float(sh.get("radius", 0.0))
+                    if rad > 1e-4:
+                        built.append(Point(cx, ys * cy).buffer(rad, quad_segs=12).exterior)
+                    else:
+                        built.append(Point(cx, ys * cy))
+                else:
+                    pts = [(x, ys * y) for x, y in (sh.get("pts") or [])]
+                    if kind == "fp_poly" and len(pts) >= 3:
+                        try:
+                            poly = Polygon(pts)
+                            if not poly.is_valid:
+                                poly = poly.buffer(0)
+                            if not poly.is_empty:
+                                built.append(poly)
+                                continue
+                        except Exception:
+                            pass
+                    if len(pts) >= 2:
+                        built.append(LineString(pts))
+                    elif len(pts) == 1:
+                        built.append(Point(pts[0]))
+            return built
+
+        if inferred_y_sign is None:
+            g_neg = _build_fp_geoms(-1.0)
+            g_pos = _build_fp_geoms(1.0)
+            u_neg = unary_union(g_neg) if g_neg else None
+            u_pos = unary_union(g_pos) if g_pos else None
+            if u_neg is not None and u_pos is not None:
+                d_neg = sum(Point(cl["cx"], cl["cy"]).distance(u_neg) for cl in raw_clusters)
+                d_pos = sum(Point(cl["cx"], cl["cy"]).distance(u_pos) for cl in raw_clusters)
+                fp_silk_geoms = g_neg if d_neg <= d_pos else g_pos
+            else:
+                fp_silk_geoms = g_neg or g_pos
+        else:
+            fp_silk_geoms = _build_fp_geoms(inferred_y_sign)
+
+        if fp_silk_geoms:
+            fp_silk_idx = rtree_index.Index()
+            for fi, fg in enumerate(fp_silk_geoms):
+                fp_silk_idx.insert(fi, fg.bounds)
+
+    # Filter out exact footprint body/courtyard `fp_*` graphics (>= 90% of cluster ink covered by fp_* stroke)
+    # BEFORE text OBB matching so a nearby RefDes OBB cannot falsely claim an adjacent 0402/0603 body tick!
+    non_fp_clusters: list[dict[str, Any]] = []
+    for cl in raw_clusters:
+        if fp_silk_idx is not None:
+            x0, y0, x1, y1 = cl["bbox"]
+            pad_fp = 0.25
+            fp_hits = list(fp_silk_idx.intersection((x0 - pad_fp, y0 - pad_fp, x1 + pad_fp, y1 + pad_fp)))
+            if fp_hits:
+                u_poly = cl["u_poly"]
+                u_area = float(u_poly.area)
+                if u_area > 1e-6:
+                    fp_cov = unary_union([fp_silk_geoms[fi].buffer(0.18, quad_segs=6) for fi in fp_hits])
+                    rem = u_poly.difference(fp_cov)
+                    if (float(rem.area) / u_area) <= 0.10:
+                        continue
+        non_fp_clusters.append(cl)
+    raw_clusters = non_fp_clusters
+
+    if not raw_clusters:
+        return []
+
+    # 1b. Match remaining clusters against `--pcb` SilkS text oriented bounding boxes
+    #     (before any primitive-count or Pin-1 marker exclusion!)
+    if side_texts:
+        y_sign = inferred_y_sign if inferred_y_sign is not None else -1.0
         for cl in raw_clusters:
             best_t: dict[str, Any] | None = None
             best_key = (float("inf"), float("inf"), float("inf"))
@@ -1577,6 +1836,7 @@ def audit_gerbers(
     pcb_zone_layers: set[str] | None = None
     silk_coverage: dict[str, Any] | None = None
     pcb_silk_texts: list[dict[str, Any]] = []
+    pcb_fp_silk_shapes: list[dict[str, Any]] = []
     pcb_sha256: str | None = None
     cov_violations: list[dict[str, Any]] = []
     cov_warnings: list[dict[str, Any]] = []
@@ -1589,6 +1849,7 @@ def audit_gerbers(
             pcb_path, assembly_drawing_only=assembly_drawing_only
         )
         pcb_silk_texts = _extract_pcb_silk_texts(pcb_path)
+        pcb_fp_silk_shapes = _extract_pcb_fp_silk_shapes(pcb_path)
 
     raw_files, drill_files, gbrjob, err = _load_gerber_inputs(gerber_path)
     if err:
@@ -1875,6 +2136,7 @@ def audit_gerbers(
                 side=side,
                 min_silk_height_mm=min_silk_height_mm,
                 pcb_silk_texts=pcb_silk_texts if pcb_path is not None else None,
+                pcb_fp_silk_shapes=pcb_fp_silk_shapes if pcb_path is not None else None,
             )
             tiny_clusters = len(tiny_cluster_samples)
 
@@ -2015,14 +2277,28 @@ def audit_gerbers(
         for dname, draw in drill_files:
             if "npth" in dname.lower():
                 continue
+            drl_text = draw.decode("utf-8", errors="replace")
             try:
-                ef = ExcellonFile.from_string(draw.decode("utf-8", errors="replace"), filename=dname)
+                ef = ExcellonFile.from_string(drl_text, filename=dname)
             except Exception as exc:
                 return EXIT_VALIDATION_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
                     "code": "EXCELLON_PARSE_ERROR",
                     "error": f"Failed to parse Excellon drill file '{dname}': {exc}",
                 }
+            # KiCad 10 X2 MixedPlating support: filter out `; #@! TA.AperFunction,NonPlated,NPTH` tools
+            plated_text, skipped_npth = _filter_excellon_plated_only(drl_text)
+            if plated_text is None:
+                continue
+            if skipped_npth > 0:
+                try:
+                    ef = ExcellonFile.from_string(plated_text, filename=dname)
+                except Exception as exc:
+                    return EXIT_VALIDATION_INCOMPLETE, {
+                        "status": "VALIDATION_INCOMPLETE",
+                        "code": "EXCELLON_PARSE_ERROR",
+                        "error": f"Failed to parse filtered plated Excellon drill file '{dname}': {exc}",
+                    }
             for obj in ef.objects:
                 ap = getattr(obj, "aperture", None)
                 if getattr(ap, "plated", None) is False:
@@ -2790,6 +3066,57 @@ def run_self_test(out: Path | None = None) -> int:
             and out_no_edt.get("code") == "SILK_REGION_EDT_TOOL_MISSING"
         )
 
+        # 13e (Carbon P1-2): MixedPlating Excellon NPTH tool headers skipped & fp_line body ticks exempted
+        mixed_drl_zip = root / "mixed_plating_and_fpline.zip"
+        f_silk_fpline = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n%ADD10C,0.15*%\nG01*\nD10*\n"
+            # Two 0.50 mm parallel fp_line body ticks at x=3.5 and x=4.5, y=-4.0..-4.5 (Gerber Y = -PCB Y)
+            "X3500000Y-4000000D02*\nX3500000Y-4500000D01*\n"
+            "X4500000Y-4000000D02*\nX4500000Y-4500000D01*\nM02*\n"
+        )
+        mixed_drl = (
+            "M48\n"
+            "; #@! TF.FileFunction,MixedPlating,1,4\n"
+            "FMAT,2\nMETRIC\n"
+            "; #@! TA.AperFunction,Plated,PTH,ViaDrill\n"
+            "T1C0.300\n"
+            "; #@! TA.AperFunction,NonPlated,NPTH,ComponentDrill\n"
+            "T2C3.200\n"
+            "%\nG90\nG05\n"
+            "T1\nX8.000Y6.000\n"
+            "T2\nX9.000Y9.000\n"
+            "M30\n"
+        )
+        with zipfile.ZipFile(mixed_drl_zip, "w") as zf:
+            with zipfile.ZipFile(slot_ok_zip, "r") as zin:
+                for info in zin.infolist():
+                    if info.filename == "board-F_Silkscreen.gbr":
+                        zf.writestr(info.filename, f_silk_fpline)
+                    elif info.filename.lower().endswith(".drl"):
+                        continue
+                    else:
+                        zf.writestr(info.filename, zin.read(info))
+            zf.writestr("board.drl", mixed_drl)
+        fpline_pcb = root / "fpline_body.kicad_pcb"
+        fpline_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))\n'
+            '  (footprint "R:0603" (layer "F.Cu") (at 4.0 4.25 0)\n'
+            '    (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (fp_line (start -0.5 -0.25) (end -0.5 0.25) (stroke (width 0.15)) (layer "F.SilkS"))\n'
+            '    (fp_line (start 0.5 -0.25) (end 0.5 0.25) (stroke (width 0.15)) (layer "F.SilkS"))\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_mixed, out_mixed = audit_gerbers(mixed_drl_zip, copper_oz=1.0, mask_color="green", pcb_path=fpline_pcb)
+        mixed_ok = (
+            rc_mixed == EXIT_PASS
+            and out_mixed.get("drills_audited") == 1
+            and not any(v["code"] in ("PTH_MISSING_COPPER_PAD", "SILK_HEIGHT_BELOW_MIN") for v in out_mixed["violations"])
+        )
+
         # Check every chord, including a full turn requiring more than 128 segments.
         arc_errors = []
         for radius, end_angle, clockwise in ((70.0, math.pi / 2, False), (310.0, 0.0, True)):
@@ -2841,6 +3168,7 @@ def run_self_test(out: Path | None = None) -> int:
             and p1_2_ok
             and p1_3_ok
             and p1_4_ok
+            and mixed_ok
         )
         _emit_report(
             {
@@ -2876,6 +3204,7 @@ def run_self_test(out: Path | None = None) -> int:
                 "v7_p1_2_stacked_ones_and_obb_justify_ok": p1_2_ok,
                 "v7_p1_3_flash_010_and_touching_009_ok": p1_3_ok,
                 "v7_p1_4_short_neck_rot10_tri_no_edt_ok": p1_4_ok,
+                "v7_mixed_plating_and_fpline_ok": mixed_ok,
             },
             0 if ok else EXIT_VALIDATION_INCOMPLETE,
             out,

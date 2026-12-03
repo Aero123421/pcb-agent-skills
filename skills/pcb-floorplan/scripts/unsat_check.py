@@ -143,6 +143,58 @@ def _resolve_mount_height(component: dict[str, Any], *, ref: str, require_unambi
 
 
 _MOUNTING_HOLE_REF_RE = re.compile(r"^(H|MH|MTG)\d+$", re.IGNORECASE)
+_GROUND_OR_CHASSIS_NET_RE = re.compile(
+    r"^(?:GND|PGND|AGND|DGND|GNDA|GNDD|GND_?[A-Z0-9_]*|[A-Z0-9_]*_GND|VSS|AVSS|DVSS|CHASSIS|EARTH|PE|SHIELD|FRAME|FG|COM|COM_?[A-Z0-9_]*)$",
+    re.IGNORECASE,
+)
+_EDGE_CONNECTOR_REF_RE = re.compile(r"^(?:CN|TB|USB|CON|J|P)(?:\d+|_|$)", re.IGNORECASE)
+_EDGE_CONNECTOR_FP_TOKENS = (
+    "connector",
+    "conn_",
+    "usb",
+    "rj45",
+    "jack",
+    "header",
+    "terminal",
+    "barrel",
+    "sma",
+    "bnc",
+    "sdcard",
+    "microsd",
+    "sim_card",
+    "card_edge",
+    "edge_launch",
+    "plug",
+    "socket",
+    "receptacle",
+)
+
+
+def _is_edge_connector_comp(comp: dict[str, Any]) -> bool:
+    """Return True if `comp` is an edge-mounted or connector component exempt from non-connector SMD pad edge clearance."""
+    if comp.get("edge") or comp.get("allowed_edge_overhang"):
+        return True
+    ref = str(comp.get("ref") or "").strip()
+    if _EDGE_CONNECTOR_REF_RE.match(ref):
+        return True
+    fp_low = str(comp.get("footprint") or comp.get("package") or "").strip().lower()
+    return any(tok in fp_low for tok in _EDGE_CONNECTOR_FP_TOKENS)
+
+
+def _comp_smd_pad_edge_clearance_mm(comp: dict[str, Any], copper_edge_clr_mm: float) -> float:
+    """Return required pad-to-Edge.Cuts clearance for non-connector unlocked SMD components."""
+    if copper_edge_clr_mm <= 0.0:
+        return 0.0
+    if comp.get("fixed") or comp.get("edge") or comp.get("allowed_edge_overhang"):
+        return 0.0
+    if _is_edge_connector_comp(comp) or _is_mechanical_mounting_hole(comp):
+        return 0.0
+    pads = comp.get("pads")
+    if not isinstance(pads, list) or not pads:
+        return 0.0
+    if not any(isinstance(p, dict) and str(p.get("type", "")).lower() == "smd" for p in pads):
+        return 0.0
+    return float(copper_edge_clr_mm)
 
 
 def _is_mechanical_mounting_hole(comp: dict[str, Any], mount_h: float | None = None) -> bool:
@@ -165,10 +217,24 @@ def _is_mechanical_mounting_hole(comp: dict[str, Any], mount_h: float | None = N
     if mount_h is not None and mount_h > 0.5:
         return False
 
+    # Anti-cheat: NEVER exempt any component whose pads connect to non-ground electrical signal nets
+    # (prevents renaming an electrical SMD capacitor/resistor to `MountingHole_*` to bypass keepouts).
+    pads = comp.get("pads")
+    if isinstance(pads, list) and pads:
+        for p in pads:
+            if not isinstance(p, dict):
+                continue
+            if str(p.get("type", "")).lower() == "np_thru_hole":
+                continue
+            raw_net = str(p.get("net") or "").strip().lstrip("/")
+            if not raw_net or raw_net.lower().startswith("unconnected-"):
+                continue
+            if not _GROUND_OR_CHASSIS_NET_RE.match(raw_net):
+                return False
+
     if fp_low.startswith("mountinghole") or fp_tail_low.startswith("mountinghole") or "mounting_hole" in fp_low:
         return True
 
-    pads = comp.get("pads")
     if isinstance(pads, list) and pads:
         if all(isinstance(p, dict) and str(p.get("type", "")).lower() == "np_thru_hole" for p in pads):
             return True
@@ -885,21 +951,44 @@ def _component_pads_contained_in_board(
     by1: float,
     is_nonrect_board: bool,
     tol: float = 1e-4,
+    edge_clearance_mm: float = 0.0,
 ) -> tuple[bool, str]:
-    """Verify ALL copper pads and drill holes of component `c` lie strictly inside exact `Edge.Cuts`."""
+    """Verify ALL copper pads and drill holes of component `c` lie strictly inside exact `Edge.Cuts`
+    (with optional `edge_clearance_mm` inset for non-connector SMD pads).
+    """
     pads = c.get("pads")
     if not isinstance(pads, list) or not pads:
         return True, ""
     mirror_y = _comp_side_flipped(c)
+    clr = max(0.0, float(edge_clearance_mm))
+    inset_poly = None
+    if clr > 0.0 and is_nonrect_board and board_poly is not None:
+        inset_poly = board_poly.buffer(-clr)
+        if inset_poly.is_empty:
+            return False, f"copper_edge_clearance {clr:.3f} mm collapses board outline"
+    inset_holes = [(hx, hy, hr + clr) for hx, hy, hr in hole_circles] if clr > 0.0 else hole_circles
     for p in pads:
         if not isinstance(p, dict):
             continue
         pnum = str(p.get("num", ""))
+        apply_clr = clr > 0.0 and str(p.get("type", "")).lower() == "smd"
+        p_bx0 = bx0 + clr if apply_clr else bx0
+        p_by0 = by0 + clr if apply_clr else by0
+        p_bx1 = bx1 - clr if apply_clr else bx1
+        p_by1 = by1 - clr if apply_clr else by1
+        p_poly = inset_poly if (apply_clr and inset_poly is not None) else board_poly
+        p_holes = inset_holes if apply_clr else hole_circles
         for shp in _pad_and_drill_world_shapes(p, fx, fy, rot_deg, mirror_y=mirror_y, need_shapely=is_nonrect_board):
             if not _exact_shape_contained_in_board(
-                shp, board_poly, hole_circles, bx0, by0, bx1, by1, is_nonrect_board, tol=tol
+                shp, p_poly, p_holes, p_bx0, p_by0, p_bx1, p_by1, is_nonrect_board, tol=tol
             ):
                 b = shp.bounds
+                if apply_clr:
+                    return (
+                        False,
+                        f"SMD pad '{pnum}' bounds [{b[0]:.4f}, {b[1]:.4f}, {b[2]:.4f}, {b[3]:.4f}] "
+                        f"violate copper_edge_clearance ({clr:.3f} mm) from Edge.Cuts",
+                    )
                 return False, f"pad/drill '{pnum}' bounds [{b[0]:.4f}, {b[1]:.4f}, {b[2]:.4f}, {b[3]:.4f}] protrude outside Edge.Cuts"
     return True, ""
 
@@ -2275,6 +2364,20 @@ def extract_spec_from_pcb(pcb_path: Path) -> tuple[dict[str, Any], str, list[dic
 
         components.append(comp_entry)
 
+    # Read copper_edge_clearance from sibling .kicad_pro (default 0.30 mm per KiCad/fab standard)
+    pro_copper_edge_clr = 0.30
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if pro_path.is_file():
+        try:
+            pro_data = json.loads(pro_path.read_text(encoding="utf-8"))
+            pro_rules = (pro_data.get("board") or {}).get("design_settings", {}).get("rules", {})
+            if isinstance(pro_rules, dict) and pro_rules.get("min_copper_edge_clearance") is not None:
+                val_ec = float(pro_rules["min_copper_edge_clearance"])
+                if math.isfinite(val_ec) and val_ec >= 0.0:
+                    pro_copper_edge_clr = val_ec
+        except Exception:
+            pass
+
     spec: dict[str, Any] = {
         "board": {
             "origin_x_mm": ox_mm,
@@ -2282,6 +2385,7 @@ def extract_spec_from_pcb(pcb_path: Path) -> tuple[dict[str, Any], str, list[dic
             "width_mm": bw_mm,
             "height_mm": bh_mm,
             "copper_layers": len(copper_layers) if copper_layers else 2,
+            "copper_edge_clearance_mm": round(pro_copper_edge_clr, 6),
         },
         "components": components,
         "keepouts": keepouts,
@@ -2311,6 +2415,20 @@ def merge_pcb_and_intent_specs(
     # Merge board overrides
     if isinstance(override_spec.get("board"), dict):
         merged["board"] = {**pcb_spec.get("board", {}), **override_spec["board"]}
+        if (
+            override_spec["board"].get("edge_clearance_mm") is not None
+            and "copper_edge_clearance_mm" not in override_spec["board"]
+        ):
+            merged["board"]["copper_edge_clearance_mm"] = override_spec["board"]["edge_clearance_mm"]
+    if (
+        isinstance(override_spec.get("routing_budget"), dict)
+        and override_spec["routing_budget"].get("edge_clearance_mm") is not None
+        and not (
+            isinstance(override_spec.get("board"), dict)
+            and "copper_edge_clearance_mm" in override_spec["board"]
+        )
+    ):
+        merged.setdefault("board", {})["copper_edge_clearance_mm"] = override_spec["routing_budget"]["edge_clearance_mm"]
 
     # Merge component overrides (matched by ref, refs[], or ref_prefix)
     comps = [dict(c) for c in pcb_spec.get("components", [])]
@@ -3758,6 +3876,7 @@ def _build_comp_rot_geometry(
     is_cegar_nonrect = False
     min_fill_ratio = 1.0
     pad_bounds_u: list[tuple[int, int, int, int] | None] = []
+    pad_bounds_mm: list[tuple[float, float, float, float] | None] = []
 
     for r_deg in allowed_rots:
         dx0, dy0, dx1, dy1 = _component_asym_offsets_mm(c, r_deg)
@@ -3802,6 +3921,7 @@ def _build_comp_rot_geometry(
             inner_u.append(outer_u[-1])
 
         poff = _component_pad_asym_offsets_mm(c, r_deg)
+        pad_bounds_mm.append(poff)
         if poff is not None:
             pad_bounds_u.append((
                 _mm_to_units_ceil(-poff[0], scale),
@@ -3832,6 +3952,7 @@ def _build_comp_rot_geometry(
         "inner_u": inner_u,
         "outer_mm": outer_mm,
         "pad_bounds_u": pad_bounds_u,
+        "pad_bounds_mm": pad_bounds_mm,
         "is_cegar_nonrect": is_cegar_nonrect,
         "fill_ratio": round(min_fill_ratio, 4),
         "pads_by_num": pads_by_num,
@@ -4306,13 +4427,32 @@ def _find_cegar_polygon_overlaps(
                     })
 
     # 4. Exact pad/drill & concave board Edge.Cuts containment (NEVER waive pads/drills!)
+    board_cfg = spec.get("board") or {}
+    raw_cec = board_cfg.get("copper_edge_clearance_mm")
+    if raw_cec is None:
+        raw_cec = board_cfg.get("edge_clearance_mm")
+    if raw_cec is None and isinstance(spec.get("routing_budget"), dict):
+        raw_cec = spec["routing_budget"].get("edge_clearance_mm")
+    copper_edge_clr_mm = max(0.0, float(raw_cec)) if raw_cec is not None else 0.0
     if has_board_dims and (has_any_pads or is_nonrect_board):
         for c in comps:
             ref = str(c["ref"])
             xm, ym, r_deg = world_pos[ref]
             xu, yu, k_rot = solved_xyr[ref]
+            pad_ec_mm = _comp_smd_pad_edge_clearance_mm(c, copper_edge_clr_mm)
             pads_ok, _ = _component_pads_contained_in_board(
-                c, xm, ym, r_deg, board_poly, board_hole_circles, bx0, by0, bx1, by1, is_nonrect_board
+                c,
+                xm,
+                ym,
+                r_deg,
+                board_poly,
+                board_hole_circles,
+                bx0,
+                by0,
+                bx1,
+                by1,
+                is_nonrect_board,
+                edge_clearance_mm=pad_ec_mm,
             )
             if not pads_ok:
                 single_cuts.append({
@@ -4965,12 +5105,40 @@ def _build_and_solve_cpsat_stage(
                 enforce(model.Add(y_vars[ref] - o_bot[ref] <= oy + bh - min_inb_u), a_bounds)
 
         # Pads/drills MUST ALWAYS remain strictly inside Edge.Cuts (never waived by edge_overhang!)
+        # For non-connector unlocked SMD components, also enforce copper_edge_clearance_mm from .kicad_pro (default 0.30 mm).
+        board_cfg_cp = spec.get("board") or {}
+        raw_cec_cp = board_cfg_cp.get("copper_edge_clearance_mm")
+        if raw_cec_cp is None:
+            raw_cec_cp = board_cfg_cp.get("edge_clearance_mm")
+        if raw_cec_cp is None and isinstance(spec.get("routing_budget"), dict):
+            raw_cec_cp = spec["routing_budget"].get("edge_clearance_mm")
+        copper_edge_clr_cp = max(0.0, float(raw_cec_cp)) if raw_cec_cp is not None else 0.0
+        pad_ec_mm = _comp_smd_pad_edge_clearance_mm(c, copper_edge_clr_cp)
         if any(pb is not None for pb in g["pad_bounds_u"]):
-            p_l = _lin_off([pb[0] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
-            p_r = _lin_off([pb[1] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
-            p_b = _lin_off([pb[2] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
-            p_t = _lin_off([pb[3] if pb else 0 for pb in g["pad_bounds_u"]], rot_b[ref])
-            a_pb = new_assumption(f"pad_bounds:{ref}", f"{ref} pads/drills must remain strictly inside Edge.Cuts")
+            if pad_ec_mm > 0.0 and "pad_bounds_mm" in g:
+                pb_eff = [
+                    (
+                        _mm_to_units_ceil(-pm[0] + pad_ec_mm, scale),
+                        _mm_to_units_ceil(pm[2] + pad_ec_mm, scale),
+                        _mm_to_units_ceil(-pm[1] + pad_ec_mm, scale),
+                        _mm_to_units_ceil(pm[3] + pad_ec_mm, scale),
+                    )
+                    if pm is not None
+                    else None
+                    for pm in g["pad_bounds_mm"]
+                ]
+            else:
+                pb_eff = g["pad_bounds_u"]
+            p_l = _lin_off([pb[0] if pb else 0 for pb in pb_eff], rot_b[ref])
+            p_r = _lin_off([pb[1] if pb else 0 for pb in pb_eff], rot_b[ref])
+            p_b = _lin_off([pb[2] if pb else 0 for pb in pb_eff], rot_b[ref])
+            p_t = _lin_off([pb[3] if pb else 0 for pb in pb_eff], rot_b[ref])
+            a_pb = new_assumption(
+                f"pad_bounds:{ref}",
+                f"{ref} pads/drills must remain inside Edge.Cuts (clearance >= {pad_ec_mm:g} mm)"
+                if pad_ec_mm > 0.0
+                else f"{ref} pads/drills must remain strictly inside Edge.Cuts",
+            )
             enforce(model.Add(x_vars[ref] - p_l >= ox), a_pb)
             enforce(model.Add(x_vars[ref] + p_r <= ox + bw), a_pb)
             enforce(model.Add(y_vars[ref] - p_b >= oy), a_pb)
@@ -5459,7 +5627,7 @@ def _build_and_solve_cpsat_stage(
 
         solved_xyr = _extract_sol(solver)
     else:
-        solved_xyr = dict(warm_start) if warm_start else None
+        solved_xyr = None
 
     # Phase B: Deterministic Multi-Objective Optimization (Pin-Center HPWL + Displacement + Rotation-Stability)
     if optimize and opt_det >= 0.1 and len(comps) <= 150:

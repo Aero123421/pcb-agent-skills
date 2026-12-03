@@ -272,6 +272,10 @@ def _infer_preset_from_diff_net_names(p_net: str, n_net: str) -> str | None:
         return "ethernet_100"
     if re.search(r"HDMI|MIPI|CSI|DSI|LVDS", blob):
         return "default_hs"
+    if re.search(r"(?:^|[^A-Z0-9])(?:RS_?485|RS_?422|MODBUS)(?:[^A-Z0-9]|$)|RS485_|_RS485", blob):
+        return "rs485"
+    if re.search(r"(?:^|[^A-Z0-9])(?:CAN_?FD|CANFD|CAN[0-9]?_[HL]|CAN[0-9]?[HL]|CAN_?HIGH|CAN_?LOW|CAN[0-9]?_?[PN])(?:[^A-Z0-9]|$)", blob):
+        return "can_fd"
     return None
 
 
@@ -2548,10 +2552,15 @@ def _audit_spec_relaxations(
         # Enforce effective preset limit whether max_skew_mm is omitted OR explicitly provided
         effective_preset_key = preset_key
         effective_preset_skew = preset_skew
+        has_explicit_iface = bool(str(dp.get("interface") or dp.get("preset") or "").strip())
         if inferred_key is not None:
             _, inferred_skew = _resolve_diff_pair_skew_preset({"interface": inferred_key}, defaults)
+            if not has_explicit_iface:
+                # Adopt inferred interface preset (e.g. rs485/can_fd -> 1.50 mm) when entry omits "interface"
+                effective_preset_key = inferred_key
+                effective_preset_skew = inferred_skew
             # Catch blatant interface downgrades on unmistakable nets (e.g. rs485 on PCIe or Ethernet or USB_HS)
-            if inferred_skew < effective_preset_skew - 1e-9:
+            elif inferred_skew < effective_preset_skew - 1e-9:
                 effective_preset_key = inferred_key
                 effective_preset_skew = inferred_skew
             elif inferred_key == "usb2_fs" and preset_key not in ("usb2_hs", "usb2_fs", "default_hs"):

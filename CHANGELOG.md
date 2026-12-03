@@ -38,7 +38,17 @@ All notable changes to `pcb-agent-skills` are documented in this file.
   - Consolidated 14 boundary specs into 7-section `design.intent.json` (`pcbx intent init/check` with `"_todo"` fail-closed markers), added 12-stage parallel hash-cached `pcbx verify`, `pcbx next`, `pcbx status --write`, and separate-UID / read-only `host/pcbx-release-audit` emitting sealed `release_attestation.json` (`ATTESTATION_UNSEALED`, `CLAIM_NOT_REPRODUCED`).
 - **Slim `<= 12 KB` Skill Docs & Unified Reference Suite**:
   - Slimmed all 4 `SKILL.md` files to `<= 3.0 KB` each (`<= 12.0 KB` total, `<= 250`-char descriptions) with the one-sentence anti-abort rule, unified `pcbx` workflows, and zero host/oracle clutter.
-  - Added consolidated `references/SCHEMAS.md`, `references/HOOKS_AND_CI.md`, and `references/TOOLCHAIN_GOTCHAS.md`, updated `README.md` with the MIT License Boundary Table, and expanded automated regression coverage to 72 deterministic cases + 16-class P0 defect injection suite.
+  - Added consolidated `references/SCHEMAS.md`, `references/HOOKS_AND_CI.md`, and `references/TOOLCHAIN_GOTCHAS.md`, updated `README.md` with the MIT License Boundary Table, and expanded automated regression coverage to 72 deterministic cases + 22-class P0 defect injection suite.
+
+### Hardened — `v7.0.0` Final Release Signoff Polish (`B1`–`B6` & `P1`)
+- **KiCad `.kicad_pro` Sanitized Execution & Severity Audit (`B1`, `core/pcbkit/verify_runner.py`)**: Expanded critical DRC/ERC anti-tamper auditing to block `warning` downgrades and `tracks_crossing` / `annular_width` / `creepage` / `invalid_outline` / `zones_intersect` / `pin_to_pin` tampering, and executes DRC/ERC against a sanitized temporary `.kicad_pro` copy stripping `rule_severities` and exclusions.
+- **Separate-UID Release Auditor, Full Release Replay & HMAC Verification (`B2`–`B4`, `host/pcbx-release-audit`)**:
+  - Refuses sealing `milestone`/`fast` runs or workspaces with archived required artifacts (`parts.lock.json`, `design.intent.json`, `fab/`), running full release-tier replay on an isolated snapshot.
+  - Hardened Gerber/Excellon CAM parity against KiCad 10 X2 attributes and `--subtract-soldermask` while catching copper/drill/BOM tampering (`FAB_EXPORT_MISMATCH`, `exit 5`).
+  - Default `--isolation uid` strictly requires separate OS UID ownership (`not owned_by_auditor`) with explicit `--allow-same-uid-readonly` opt-in for single-UID CI fixtures; `--verify-attestation` requires valid HMAC-SHA256 signatures and rejects unsigned attestations (`exit 5`).
+- **SPICE `testbench_refs` Boundary Enforcement (`B5`, `spice_mc_gate.py`)**: Blocks `testbench_refs` passives from bridging internal non-connector schematic nodes (`SPICE_SCHEMATIC_TOPOLOGY_MISMATCH`, `exit 3`) while accepting legitimate off-board/connector/stimulus boundary loads with explicit `SPICE_TESTBENCH_ELEMENTS_USED` reporting.
+- **Conservative Snug-Box MCAD Keepouts & Placement/Routing/Fab Polish (`B6` & `P1`, `mcad_fit_gate.py`, `unsat_check.py`, `route_algorithms.py`, `staged_route.py`, `fab_geometry_gate.py`, `bin/pcbx`)**:
+  - Guaranteed zero uncovered keepout area and zero full-board over-cover on snug thin-wall enclosures (`0.45 mm` clearance strips), refined VIPPO nudger & 3-router escalation ladder, hardened Excellon/mixed-layer fab CAM parsing, and registered `SPICE_TESTBENCH_ELEMENTS_USED` in `defaults.v7.json`.
 
 ## [6.2.1] — 2026-12-03 (Fail-Closed Thermal Convergence, MCAD Slab/Recess & Harness Sync Patch)
 

@@ -2117,6 +2117,7 @@ def _accept_candidate(
     base_pcb_path: Path | None = None,
     cand_pcb_path: Path | None = None,
     allowed_layers: list[str] | None = None,
+    allow_zone_pour_split: bool = True,
 ) -> tuple[bool, list[str]]:
     """Strict candidate gate: structural integrity + multiset zero-new-DRC + saturation guard + exact nm forbidden-layer + exact VIPPO contact diff."""
     reasons: list[str] = []
@@ -2145,7 +2146,7 @@ def _accept_candidate(
     diff = _compare_drc_pair(best_drc, cand_drc)
     no_new = diff["no_new_violations"]
     zone_nets_ctx = _extract_copper_zone_net_names(cand_pcb_path or base_pcb_path)
-    if no_new is False and _is_zone_pour_split_only_diff(diff, best_drc, cand_drc, zone_nets_ctx):
+    if allow_zone_pour_split and no_new is False and _is_zone_pour_split_only_diff(diff, best_drc, cand_drc, zone_nets_ctx):
         no_new = True
     if no_new is False:
         crit = diff.get("added_critical_types") or []
@@ -2252,6 +2253,8 @@ def _repair_candidate_before_acceptance(
                 clearance_mm=clr_mm,
                 rules=rules,
                 allowed_layers=allowed_layers,
+                baseline_vippos=base_sig.get("vippo_contacts") or [],
+                pro_path=eval_pcb.with_suffix(".kicad_pro"),
             )
             vippo_rep_meta: dict[str, Any] = {
                 "attempted": True,
@@ -2716,12 +2719,14 @@ def _run_bulk_tracemaker(
         cmd.append(arg)
 
     t0 = time.monotonic()
+    tm_env = {"RAYON_NUM_THREADS": os.environ.get("PCB_MAX_THREADS", "4")}
     rc, so, se, timed_out, stagnated = run_subprocess_with_stagnation(
         cmd,
         cwd=iso_pcb.parent,
         timeout=sub_timeout,
         stagnation_timeout_s=stagnation_timeout_s,
         watch_file=cand_pcb,
+        env=tm_env,
     )
     expansions = _parse_tracemaker_expansions(so, se)
     budget_starved = bool((expansions == 0) or (timed_out and not cand_pcb.exists()))
@@ -2806,6 +2811,7 @@ def _run_bulk_krt(
         timeout=sub_timeout,
         stagnation_timeout_s=stagnation_timeout_s,
         watch_file=cand_pcb,
+        env={"PYTHONUNBUFFERED": "1"},
     )
     return {
         "router": "krt",
@@ -2974,6 +2980,10 @@ def _net_exists_in_board(target: str, board_nets: list[str]) -> bool:
     return any(actual == target or actual.strip().lstrip("/") == t_norm for actual in board_nets)
 
 
+def _default_stagnation_timeout_s(timeout: int) -> float:
+    return min(180.0, max(120.0, 0.5 * float(timeout)))
+
+
 def run_staged_route(
     pcb_path: Path,
     *,
@@ -2987,7 +2997,7 @@ def run_staged_route(
     router_args: list[str] | None = None,
     emc_spec: Path | dict[str, Any] | None = None,
     layers: str = "auto",
-    stagnation_timeout_s: float = 45.0,
+    stagnation_timeout_s: float | None = None,
     lock_coupled_diff_pairs: bool | None = None,
     fanout_refs: list[str] | None = None,
     fanout_only: bool = False,
@@ -3049,7 +3059,7 @@ def _run_staged_route_impl(
     router_args: list[str] | None = None,
     emc_spec: Path | dict[str, Any] | None = None,
     layers: str = "auto",
-    stagnation_timeout_s: float = 45.0,
+    stagnation_timeout_s: float | None = None,
     lock_coupled_diff_pairs: bool | None = None,
     fanout_refs: list[str] | None = None,
     fanout_only: bool = False,
@@ -3134,7 +3144,7 @@ def _run_staged_route_locked(
     router_args: list[str] | None,
     emc_spec: Path | dict[str, Any] | None,
     layers: str,
-    stagnation_timeout_s: float,
+    stagnation_timeout_s: float | None,
     lock_coupled_diff_pairs: bool | None,
     fanout_refs: list[str] | None,
     fanout_only: bool,
@@ -3167,6 +3177,8 @@ def _run_staged_route_locked(
             and not fanout_refs
         )
     )
+    if stagnation_timeout_s is None:
+        stagnation_timeout_s = _default_stagnation_timeout_s(timeout)
     standalone_mode = bool(fanout_only or clean_only or stitch_only or via_bank_standalone)
     pair_configs, emc_default_min_cpl, emc_spec_pairs, emc_err = _load_emc_spec_diff_pair_config(emc_spec)
     if emc_err:
@@ -4040,6 +4052,8 @@ def _run_staged_route_locked(
                         kicad_python=kicad_py,
                     )
                     st_res["drc"] = _public_drc_dict(st_drc)
+                    st_diff = _compare_drc_pair(best_drc, st_drc)
+                    st_reg_nets = st_diff.get("regressed_open_nets") or {}
                     ok_st, rej_st = _accept_candidate(
                         st_drc,
                         best_drc,
@@ -4050,7 +4064,18 @@ def _run_staged_route_locked(
                         base_pcb_path=base_pcb_snap,
                         cand_pcb_path=st_pcb,
                         allowed_layers=allowed_layers,
+                        allow_zone_pour_split=False,
                     )
+                    if st_drc.get("ok") and (
+                        int(st_drc.get("unconnected_count") or 0) > int(best_drc.get("unconnected_count") or 0)
+                        or bool(st_reg_nets)
+                    ):
+                        ok_st = False
+                        rej_st.append(
+                            f"STITCH_INTRODUCED_NEW_OPEN: stitching introduced new unconnected open(s) "
+                            f"(opens {best_drc.get('unconnected_count')}->{st_drc.get('unconnected_count')}, "
+                            f"regressed_open_nets={st_reg_nets})"
+                        )
                     if ok_st and st_refill.get("ok") and st_res["islands_merged_confirmed"] > 0:
                         shutil.copy2(st_pcb, iso_pcb)
                         shutil.copy2(st_pcb, best_pcb_snap)
@@ -4245,22 +4270,25 @@ def _run_staged_route_locked(
 
             final_diff = _compare_drc_pair(base_drc, final_drc)
             final_no_new = final_diff["no_new_violations"]
-            if final_no_new is False and _is_zone_pour_split_only_diff(
+            if (not standalone_mode) and final_no_new is False and _is_zone_pour_split_only_diff(
                 final_diff, base_drc, final_drc, _extract_copper_zone_net_names(iso_pcb)
             ):
                 final_no_new = True
+            final_reg_open_nets = final_diff.get("regressed_open_nets") or {}
             report["stages"]["stage4_audit"]["drc_diff_vs_baseline"] = {
                 "no_new_violations": final_no_new,
                 "added_count": final_diff["added_count"],
                 "removed_count": final_diff["removed_count"],
                 "added_types": final_diff["added_types"],
                 "added_critical_types": final_diff["added_critical_types"],
+                "regressed_open_nets": final_reg_open_nets,
                 "unresolved_truncated_types": final_diff["unresolved_truncated_types"],
             }
             if (
                 final_no_new is not True
                 or final_drc["drc_errors"] > base_drc["drc_errors"]
                 or final_drc["unconnected_count"] > base_drc["unconnected_count"]
+                or (stitch_only and bool(final_reg_open_nets))
             ):
                 report["rolled_back"] = True
                 if not isinstance(final_diff["no_new_violations"], bool):
@@ -4397,6 +4425,7 @@ def _run_staged_route_locked(
             has_design_violation = (
                 final_drc["drc_errors"] > 0
                 or ((not standalone_mode) and final_drc["unconnected_count"] > 0)
+                or (stitch_only and (final_drc["unconnected_count"] > base_drc["unconnected_count"] or bool(final_reg_open_nets)))
                 or report["two_strike_triggered"]
                 or (not allow_vippo and (new_final_vippo_cnt > 0 or final_sig["vippo_count"] > base_sig["vippo_count"]))
                 or ((not standalone_mode) and cw_res.get("executed") and not cw_res.get("clean", False))
@@ -6093,8 +6122,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--stagnation-timeout-s",
         type=float,
-        default=45.0,
-        help="Kill & escalate active backend if zero progress for this many seconds (default: 45)",
+        default=None,
+        help="Kill & escalate active backend if zero progress for this many seconds (default: auto = min(180, max(120, 0.5*timeout)))",
     )
     p.add_argument(
         "--lock-coupled-diff-pairs",

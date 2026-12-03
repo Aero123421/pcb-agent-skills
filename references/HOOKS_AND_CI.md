@@ -11,25 +11,26 @@
 | Layer | Runner / Privilege | Entrypoint | Purpose & Output |
 |---|---|---|---|
 | **Layer 1: Milestone (Cooperative)** | Agent inside writable workspace | `pcbx verify --project-dir . --tier milestone` | 12-stage parallel hash-cached engineering checks, actionable `repair` commands, `CONTINUE:` directives, `release_ready: false`. |
-| **Layer 2: Release (Sealed Host)** | Separate UID / `ST_RDONLY` container mount / CI runner | `host/pcbx-release-audit --workspace <ro-dir> --isolation uid\|container [--policy <json>] [--hmac-key-file <key>] [--out <path>] [--json]` | Snapshot + TOCTOU-checked independent replay, `.kicad_pro` tamper & `sentinel_drc.py` replay, timestamp-stripped Gerber/Excellon parity, KiCad BOM/CPL bidirectional parity, ledger provenance, and sealed `release_attestation.json` (`release_ready: true`). |
+| **Layer 2: Release (Sealed Host)** | Separate UID / `ST_RDONLY` container mount / CI runner | `host/pcbx-release-audit --workspace <ro-dir> --isolation uid\|container [--policy <json>] [--hmac-key-file <key>] [--out <path>] [--json]` | Snapshot + TOCTOU-checked full release-tier replay, `.kicad_pro` tamper + sanitized DRC/ERC & `sentinel_drc.py`, normalized Gerber/Excellon parity (with silkscreen `--subtract-soldermask` fallback), BOM/CPL RefDes & MPN parity, ledger provenance, and sealed `release_attestation.json` (`release_ready: true`). |
 
 ### Implemented Host Isolation & Verification Guarantees
 
 Running `host/pcbx-release-audit` under a separate OS UID, read-only container bind-mount (`-v "$BOARD_DIR:/work:ro"`), or isolated CI job enforces:
 
 1. **Separate-UID & `ST_RDONLY` tree-walk isolation**:
-   - `--isolation uid`: walks the entire `--workspace` tree and requires that the auditor effective UID owns no workspace entry and `os.access(..., W_OK)` is false everywhere; otherwise fails closed with `ISOLATION_NOT_ENFORCED` (`exit 5`).
-   - `--isolation container`: enforces the same non-owned / non-writable tree walk **and** requires `statvfs` `ST_RDONLY` on the workspace mount (`ISOLATION_NOT_ENFORCED`, `exit 5` if writable).
+   - `--isolation uid`: walks the entire `--workspace` tree and requires that the auditor effective UID owns no workspace entry (`not owned_by_auditor`), `os.access(..., W_OK)` is false everywhere, and no symlink escapes `--workspace`; otherwise fails closed with `ISOLATION_NOT_ENFORCED` (`exit 5`). For single-UID local/CI unit tests only, `--allow-same-uid-readonly` explicitly relaxes the owner check and records `"same_uid_readonly_override": true` in the attestation.
+   - `--isolation container`: enforces the non-writable, symlink-confined tree walk **and** requires `statvfs` `ST_RDONLY` on the workspace mount (`ISOLATION_NOT_ENFORCED`, `exit 5` if writable or not `ST_RDONLY`).
    - `--isolation none`: diagnostic unsealed mode only — always emits `ATTESTATION_UNSEALED`, `sealed: false`, `release_ready: false` (`exit 6` when clean).
 2. **Workspace snapshot + TOCTOU re-hash**: Copies `--workspace` into a private temporary directory, never writes to `--workspace`, runs every replay against the snapshot, and re-hashes the live source files at the end to detect mid-audit mutation.
-3. **Optional external HMAC-SHA256 signing & verification**: Passing `--hmac-key-file <key>` (a secret file outside the agent's filesystem reach) signs the canonical attestation as `attestation_hmac_sha256`. Downstream CI/release gates verify the signature via:
+3. **Optional external HMAC-SHA256 signing & mandatory-signature verification**: Passing `--hmac-key-file <key>` (a secret file outside the agent's filesystem reach) signs the canonical attestation as `attestation_hmac_sha256`. Downstream CI/release gates verify the signature via:
    ```bash
    host/pcbx-release-audit --verify-attestation release_attestation.json --hmac-key-file /etc/pcbx/release.hmac.key
    ```
-4. **`.kicad_pro` tamper detection & `sentinel_drc.py` replay**: Detects downgraded `rule_severities` or injected `drc_exclusions`/`erc_exclusions` in workspace `.kicad_pro`, and replays `sentinel_drc.py` alongside sanitized KiCad DRC/ERC so rule silencing cannot hide copper shorts or ERC errors.
-5. **Independent Design IR, claim replay & provenance**: Rebuilds `design.ir.json` with a path-independent digest (`IR_TAMPER_OR_STALE`, `exit 5`), validates release-tier `verify_report.json` freshness (`pcb_sha256` match, `exit 0`), replays mandatory stages and flags any unreproduced or failing workspace PASS claims (`CLAIM_NOT_REPRODUCED`, `exit 5`), audits `.pcbx/ledger.jsonl` hash-chain (`PROVENANCE_GAP`, `THRESHOLD_FIT_ACROSS_ATTEMPTS`), confines and re-hashes datasheet attestations, and runs `design.intent.json` strict validation.
-6. **Gerber/Excellon timestamp-stripped parity**: Re-exports Gerbers and Excellon drills via `kicad-cli` in the isolated temp dir, strips volatile KiCad creation-date and generator-software header lines, compares normalized SHA-256 digests against loose files and `.zip` archive members, and fails closed on missing or workspace-only CAM files (`FAB_EXPORT_MISMATCH`, `exit 5`).
-7. **KiCad BOM/CPL regeneration & bidirectional comparison**: Regenerates BOM and CPL directly from the schematic/PCB via `kicad-cli` and compares bidirectionally against submitted CSVs (UTF-8 BOM / delimiter sniffing, grouped RefDes range expansion, DNP handling, MPN match, and component position/rotation).
+   `--verify-attestation` fails closed (`valid: false`, `exit 5`) on any unsigned attestation lacking `attestation_hmac_sha256`.
+4. **`.kicad_pro` tamper detection, sanitized DRC/ERC & `sentinel_drc.py` replay**: Rejects downgraded critical DRC/ERC `rule_severities` (`ignore` or `warning` on critical rules such as `shorting_items`, `tracks_crossing`, `clearance`, `unconnected_items`, `solder_mask_bridge`, `copper_edge_clearance`, `pin_not_connected`, `power_pin_not_driven`) or unwaived `drc_exclusions`/`erc_exclusions` (`UNSOUND_TAMPER`, `exit 5`), strips `rule_severities` and exclusions from the temp `.kicad_pro` copy before running KiCad DRC/ERC, and replays `sentinel_drc.py`.
+5. **Independent Design IR, full release-tier replay & provenance**: Rebuilds `design.ir.json` with a path-independent digest (`IR_TAMPER_OR_STALE`, `exit 5`), requires a fresh release-tier `verify/verify_report.json` (`tier == "release"`, `pcb_sha256` match, `exit 0`), independently replays full release-tier verification (`verify_runner.run_verify(..., tier="release", no_cache=True)`), flags any failing or unreproduced workspace PASS claim (`CLAIM_NOT_REPRODUCED`, `exit 5`), audits `.pcbx/ledger.jsonl` hash-chain and numeric threshold-loosening history (`PROVENANCE_GAP`, `THRESHOLD_FIT_ACROSS_ATTEMPTS`), confines and re-hashes datasheet attestations, and runs `design.intent.json` strict validation.
+6. **Gerber/Excellon normalized parity**: Re-exports board-present Gerbers and Excellon drills via `kicad-cli` in the isolated temp dir, strips Gerber X2 attribute lines (`%T[FAOD]...*%`), `G04` comment lines, and Excellon creation-date/generator headers, retries silkscreen layers with `--subtract-soldermask` (accepting either match), compares normalized SHA-256 digests against workspace loose CAM files (or extracted `.zip` archive members when no loose CAM files exist), and fails closed on missing, mismatched, or extra CAM layers (`FAB_EXPORT_MISMATCH`, `exit 5`). Release policy defaults to `require_fab: true` (overridable via `--policy` only for schematic-only/unit-test fixtures).
+7. **BOM/CPL RefDes & MPN parity**: Regenerates BOM from the schematic via `kicad-cli sch export bom` to supplement IR MPNs and compares workspace assembly CSVs (UTF-8 BOM / `,`/`;` delimiter sniffing, grouped RefDes range expansion like `Q1-Q8`, DNP exclusion) for phantom/unpopulated refs, bidirectional BOM omissions, and MPN mismatches against schematic/`parts.lock.json`.
 
 ---
 
@@ -69,12 +70,13 @@ host/pcbx-release-audit \
   --out /var/lib/pcbx-attestations/board/release_attestation.json \
   --json
 
-# Read-only container bind-mount run (enforces ST_RDONLY mount + tree walk)
+# Read-only container bind-mount run (enforces ST_RDONLY mount + tree walk;
+# supply your own container image containing KiCad + pcb-agent-skills)
 docker run --rm \
   -v "$BOARD_DIR:/work:ro" \
   -v "/etc/pcbx/release.hmac.key:/run/secrets/pcbx.key:ro" \
   -v "/var/lib/pcbx-attestations/board:/out:rw" \
-  pcb-auditor:v7 \
+  <your-pcb-auditor-image> \
   host/pcbx-release-audit \
     --workspace /work \
     --isolation container \
@@ -96,7 +98,7 @@ host/pcbx-release-audit \
 |---|---|
 | `PCB_AGENT_MODE=1` | Enforces anti-tamper guards in workspace tools: blocks `--generate-oracle`, writable/in-workspace oracles, and `new-audit` downgrade when `PCB_ORACLE_DIR` is set (`exit 5`). |
 | `PCB_ORACLE_DIR` | External read-only (`555`/`444`) directory containing the sealed baseline oracle used by `sentinel_drc.py` / `verify.sh`. |
-| `PCB_RUN_BUDGET_S` | Total wall-clock budget in seconds for autonomous runs (used by `pcbx status` and solver/router pacing to reserve time for final verification & CAM export). |
+| `PCB_RUN_BUDGET_S` | Total wall-clock budget in seconds for autonomous runs (appends `budget=<elapsed>s/<total>s` to every `PCBX_RESULT` sentinel via `.pcbx/run_start_epoch` or first ledger entry, and feeds `pcbx status`/`next`). |
 | `PCBX_CORE_DIR` | Override path to pure-MIT `core/` (`core/pcbkit`) for workspace `pcbx` invocations. |
 | `PCBX_SKILLS_DIR` | Override path to installed `skills/` directory for workspace `pcbx` invocations *(ignored by `host/pcbx-release-audit` for tamper resistance)*. |
 | `PCBX_ADAPTERS_DIR` | Override path to isolated `adapters/` (`kicad_edit_safe.py`) for workspace `pcbx` invocations. |
@@ -195,7 +197,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/work:ro" \
             -v "$RUNNER_TEMP/release.hmac.key:/run/secrets/pcbx.key:ro" \
             -v "$RUNNER_TEMP/out:/out:rw" \
-            pcb-auditor:v7 \
+            <your-pcb-auditor-image> \
             host/pcbx-release-audit \
               --workspace /work \
               --isolation container \

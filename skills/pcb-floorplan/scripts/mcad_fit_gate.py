@@ -2134,14 +2134,18 @@ def _merge_adjacent_keepout_rects(
     rects: list[tuple[float, float, float, float]],
     tol_mm: float = 1e-3,
 ) -> list[tuple[float, float, float, float]]:
-    """Conservatively merge adjacent/overlapping co-linear rectangles and drop redundant contained ones."""
+    """Conservatively merge adjacent/overlapping co-linear rectangles and drop redundant contained ones.
+
+    Strictly conservative: never shrinks coverage of any input rectangle.
+    """
     if len(rects) <= 1:
         return list(rects)
     cur = list(rects)
+    eps = 1e-9
     changed = True
     while changed:
         changed = False
-        # 1. Remove rectangles fully covered by another rectangle
+        # 1. Remove rectangles strictly covered by another rectangle (zero uncovered area loss)
         keep: list[tuple[float, float, float, float]] = []
         for i, a in enumerate(cur):
             ax0, ay0, ax1, ay1 = a
@@ -2151,17 +2155,17 @@ def _merge_adjacent_keepout_rects(
                     continue
                 bx0, by0, bx1, by1 = b
                 if (
-                    bx0 <= ax0 + tol_mm
-                    and by0 <= ay0 + tol_mm
-                    and bx1 >= ax1 - tol_mm
-                    and by1 >= ay1 - tol_mm
+                    bx0 <= ax0 + eps
+                    and by0 <= ay0 + eps
+                    and bx1 >= ax1 - eps
+                    and by1 >= ay1 - eps
                 ):
                     # Break ties deterministically on identical rects
                     if j < i or not (
-                        ax0 <= bx0 + tol_mm
-                        and ay0 <= by0 + tol_mm
-                        and ax1 >= bx1 - tol_mm
-                        and ay1 >= by1 - tol_mm
+                        ax0 <= bx0 + eps
+                        and ay0 <= by0 + eps
+                        and ax1 >= bx1 - eps
+                        and ay1 >= by1 - eps
                     ):
                         covered = True
                         break
@@ -2172,7 +2176,7 @@ def _merge_adjacent_keepout_rects(
             changed = True
             continue
 
-        # 2. Merge co-linear horizontal or vertical neighbors
+        # 2. Conservatively merge co-linear horizontal or vertical neighbors (min/max expands safely)
         merged = False
         n = len(cur)
         for i in range(n):
@@ -2194,6 +2198,32 @@ def _merge_adjacent_keepout_rects(
     return cur
 
 
+def _exact_sorted_unique_coords(coords: list[float], eps_mm: float = 1e-6) -> list[float]:
+    """Deduplicate sorted 1D coordinates only within floating-point epsilon, preserving outer endpoints."""
+    if len(coords) <= 2:
+        return list(coords)
+    lo, hi = coords[0], coords[-1]
+    if hi - lo <= eps_mm:
+        return [lo, hi]
+    out = [lo]
+    for c in coords[1:-1]:
+        if c - out[-1] > eps_mm and hi - c > eps_mm:
+            out.append(c)
+    out.append(hi)
+    return out
+
+
+def _collect_poly_xs(geom, x_min: float, x_max: float) -> list[float]:
+    xs_set = {float(x_min), float(x_max)}
+    for sp in _polygon_parts(geom):
+        for ring in (sp.exterior, *sp.interiors):
+            for x, _ in ring.coords:
+                fx = float(x)
+                if x_min <= fx <= x_max:
+                    xs_set.add(fx)
+    return sorted(xs_set)
+
+
 def _keepout_rectangles(
     poly,
     *,
@@ -2202,53 +2232,117 @@ def _keepout_rectangles(
 ):
     """Conservatively cover `poly` with clean, simplified, merged axis-aligned rectangles.
 
-    - Guarantees 100% conservative coverage (never shrinks a keepout and misses a collision):
-      X slice boundaries come from `poly.simplify(simplify_tol_mm, preserve_topology=True)`
-      snapped within `simplify_tol_mm` (preserving exact outer bounds), while each strip's
-      bounding box is taken from the ORIGINAL un-simplified `poly`.
-    - Compact standoff/boss polygons (`area <= 60 mm^2` and `max_height_mm <= 0.0`, no holes)
-      are emitted directly as their single tight conservative bounding box.
-    - Drops degenerate slivers (`width < 0.10 mm` or `height < 0.10 mm` or `area < 0.05 mm^2`)
-      and merges adjacent co-linear rectangles.
+    Guarantees BOTH:
+    - ZERO uncovered area (strict conservative superset of `poly.buffer(0)`; never drops
+      non-empty slivers with `area > 1e-6 mm^2`), AND
+    - ZERO full-board over-cover on thin frames/rings (never collapses a strip whose
+      polygon fill ratio `piece.area / bbox_area < 0.90`; recursively re-slices using
+      exact un-clustered polygon vertices).
+    - Compact convex/nearly-circular mounting-boss / standoff polygons
+      (`area <= 60 mm^2`, `max_height_mm <= 0.0`, no holes, `fill >= 0.72`) collapse
+      into a single conservative bounding box.
     """
     if poly.is_empty:
         return
-    x_min, y_min, x_max, y_max = poly.bounds
-    if (x_max - x_min) <= 1e-9 or (y_max - y_min) <= 1e-9:
-        return
-    env_area = (x_max - x_min) * (y_max - y_min)
-    if poly.equals(poly.envelope) or (not poly.interiors and poly.area >= 0.999 * env_area):
-        yield (x_min, y_min, x_max, y_max)
-        return
-    # Compact mounting-boss / standoff polygon: single tight conservative bounding box
-    if max_height_mm is not None and max_height_mm <= 0.0 and not poly.interiors and poly.area <= 60.0:
-        yield (x_min, y_min, x_max, y_max)
+    clean_poly = poly if poly.is_valid else poly.buffer(0)
+    if clean_poly.is_empty:
         return
 
-    simp = poly.simplify(simplify_tol_mm, preserve_topology=True)
-    xs_set = {float(x_min), float(x_max)}
-    for sp in _polygon_parts(simp):
-        for ring in (sp.exterior, *sp.interiors):
-            for x, _ in ring.coords:
-                xs_set.add(float(x))
-    xs = _cluster_sorted_coords(sorted(xs_set), tol_mm=simplify_tol_mm)
+    all_rects: list[tuple[float, float, float, float]] = []
 
-    raw_rects: list[tuple[float, float, float, float]] = []
-    for left, right in zip(xs, xs[1:]):
-        if right - left <= 1e-9:
-            continue
-        for piece in _polygon_parts(poly.intersection(box(left, y_min, right, y_max))):
-            px0, py0, px1, py1 = piece.bounds
-            pw, ph = px1 - px0, py1 - py0
-            if poly.area > 0.25 and (pw < 0.10 or ph < 0.10 or pw * ph < 0.05) and piece.area < 0.05:
+    def _emit_exact_unclustered(piece, depth: int = 0) -> None:
+        if piece.is_empty or piece.area <= 1e-6:
+            return
+        px0, py0, px1, py1 = piece.bounds
+        pw, ph = px1 - px0, py1 - py0
+        if pw <= 1e-9 or ph <= 1e-9:
+            return
+        bbox_area = pw * ph
+        fill = piece.area / bbox_area if bbox_area > 0.0 else 1.0
+        if fill >= 0.90 or (not piece.interiors and (bbox_area - piece.area) <= 0.25) or depth >= 2:
+            all_rects.append((px0, py0, px1, py1))
+            return
+
+        # Step A (depth == 0): un-clustered simplified vertices first (splits frames/rings cleanly
+        # without exploding curved fillets into dozens of tiny chords).
+        # Step B (depth == 1): exact un-simplified vertices of `piece`.
+        src_geom = piece.simplify(simplify_tol_mm, preserve_topology=True) if depth == 0 else piece
+        ex_xs = _exact_sorted_unique_coords(_collect_poly_xs(src_geom, px0, px1))
+        if len(ex_xs) <= 2 and depth == 0:
+            ex_xs = _exact_sorted_unique_coords(_collect_poly_xs(piece, px0, px1))
+            depth = 1
+        if len(ex_xs) <= 2:
+            all_rects.append((px0, py0, px1, py1))
+            return
+
+        emitted_any = False
+        for sl, sr in zip(ex_xs, ex_xs[1:]):
+            if sr - sl <= 1e-9:
                 continue
-            raw_rects.append((px0, py0, px1, py1))
+            for sub in _polygon_parts(piece.intersection(box(sl, py0, sr, py1))):
+                if sub.is_empty or sub.area <= 1e-6:
+                    continue
+                sx0, sy0, sx1, sy1 = sub.bounds
+                if (sx1 - sx0) <= 1e-9 or (sy1 - sy0) <= 1e-9:
+                    continue
+                emitted_any = True
+                sub_bbox = (sx1 - sx0) * (sy1 - sy0)
+                sub_fill = sub.area / sub_bbox if sub_bbox > 0.0 else 1.0
+                if sub_fill < 0.90 and (sub.interiors or (sub_bbox - sub.area) > 0.25) and depth < 1:
+                    _emit_exact_unclustered(sub, depth=depth + 1)
+                else:
+                    all_rects.append((sx0, sy0, sx1, sy1))
+        if not emitted_any:
+            all_rects.append((px0, py0, px1, py1))
 
-    if not raw_rects:
-        # Fail-safe: never drop an entire valid polygon
-        raw_rects.append((x_min, y_min, x_max, y_max))
+    for part in _polygon_parts(clean_poly):
+        if part.is_empty or part.area <= 1e-6:
+            continue
+        x_min, y_min, x_max, y_max = part.bounds
+        if (x_max - x_min) <= 1e-9 or (y_max - y_min) <= 1e-9:
+            continue
+        env_area = (x_max - x_min) * (y_max - y_min)
+        if part.equals(part.envelope) or (not part.interiors and part.area >= 0.999 * env_area):
+            all_rects.append((x_min, y_min, x_max, y_max))
+            continue
+        # Compact convex / nearly-circular mounting-boss / standoff polygon: single tight conservative bbox
+        if (
+            max_height_mm is not None
+            and max_height_mm <= 0.0
+            and not part.interiors
+            and part.area <= 60.0
+            and env_area > 0.0
+            and (part.area / env_area) >= 0.72
+        ):
+            all_rects.append((x_min, y_min, x_max, y_max))
+            continue
 
-    for rect in _merge_adjacent_keepout_rects(raw_rects):
+        simp = part.simplify(simplify_tol_mm, preserve_topology=True)
+        xs = _cluster_sorted_coords(_collect_poly_xs(simp, x_min, x_max), tol_mm=simplify_tol_mm)
+
+        part_rects_start = len(all_rects)
+        for left, right in zip(xs, xs[1:]):
+            if right - left <= 1e-9:
+                continue
+            for piece in _polygon_parts(part.intersection(box(left, y_min, right, y_max))):
+                if piece.is_empty or piece.area <= 1e-6:
+                    continue
+                px0, py0, px1, py1 = piece.bounds
+                pw, ph = px1 - px0, py1 - py0
+                if pw <= 1e-9 or ph <= 1e-9:
+                    continue
+                bbox_area = pw * ph
+                fill = piece.area / bbox_area if bbox_area > 0.0 else 1.0
+                if fill < 0.90 and (piece.interiors or (bbox_area - piece.area) > 0.25):
+                    _emit_exact_unclustered(piece, depth=0)
+                else:
+                    all_rects.append((px0, py0, px1, py1))
+
+        if len(all_rects) == part_rects_start:
+            # Fail-safe: never drop an entire valid polygon
+            all_rects.append((x_min, y_min, x_max, y_max))
+
+    for rect in _merge_adjacent_keepout_rects(all_rects):
         yield rect
 
 

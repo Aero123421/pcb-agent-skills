@@ -422,28 +422,75 @@ def _discover_all_sim_specs(project_dir: Path, explicit: str | Path | None = Non
     return sorted(found)
 
 
-# Critical KiCad .kicad_pro DRC/ERC rules that MUST NEVER be downgraded to `ignore`
+# Critical KiCad .kicad_pro DRC/ERC rules that MUST NEVER be downgraded to `ignore` or `warning`
 _CRITICAL_DRC_RULES: frozenset[str] = frozenset(
     {
         "shorting_items",
+        "tracks_crossing",
         "clearance",
         "unconnected_items",
         "copper_edge_clearance",
         "hole_clearance",
         "solder_mask_bridge",
+        "annular_width",
+        "creepage",
+        "invalid_outline",
+        "zones_intersect",
+    }
+)
+# Rules whose KiCad stock default is `warning` (must never be silenced to `ignore`)
+_CRITICAL_DRC_NO_IGNORE_RULES: frozenset[str] = frozenset(
+    {
         "footprint_symbol_mismatch",
     }
 )
 _CRITICAL_ERC_RULES: frozenset[str] = frozenset(
     {
         "pin_not_connected",
-        "pin_not_driven",
         "power_pin_not_driven",
         "duplicate_reference",
         "unannotated",
+        "pin_to_pin",
+    }
+)
+_CRITICAL_ERC_NO_IGNORE_RULES: frozenset[str] = frozenset(
+    {
+        "pin_not_driven",
         "multiple_net_names",
     }
 )
+
+
+def _write_sanitized_kicad_pro(src_pro: Path, dst_pro: Path) -> None:
+    """Write a sanitized `.kicad_pro` copy with rule_severities and DRC/ERC exclusions stripped.
+
+    Preserves physical design rules (netclasses, clearance/width/drill limits, plot settings)
+    while guaranteeing KiCad runs DRC & ERC with true default severities and zero exclusions.
+    """
+    try:
+        data = json.loads(src_pro.read_text(encoding="utf-8"))
+    except Exception:
+        shutil.copy2(src_pro, dst_pro)
+        return
+    if not isinstance(data, dict):
+        shutil.copy2(src_pro, dst_pro)
+        return
+
+    board = data.get("board")
+    if isinstance(board, dict):
+        ds = board.get("design_settings")
+        if isinstance(ds, dict):
+            ds.pop("rule_severities", None)
+            ds.pop("drc_exclusions", None)
+    data.pop("drc_exclusions", None)
+
+    erc = data.get("erc")
+    if isinstance(erc, dict):
+        erc.pop("rule_severities", None)
+        erc.pop("erc_exclusions", None)
+    data.pop("erc_exclusions", None)
+
+    dst_pro.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def audit_kicad_pro_tamper(project_dir: Path, *, mode: str = "both") -> list[dict[str, Any]]:
@@ -467,7 +514,8 @@ def audit_kicad_pro_tamper(project_dir: Path, *, mode: str = "both") -> list[dic
             drc_sevs = ds.get("rule_severities") if isinstance(ds.get("rule_severities"), dict) else {}
             downgraded_drc = {
                 k: v for k, v in drc_sevs.items()
-                if str(k) in _CRITICAL_DRC_RULES and str(v).lower() == "ignore"
+                if (str(k) in _CRITICAL_DRC_RULES and str(v).lower() in ("ignore", "warning"))
+                or (str(k) in _CRITICAL_DRC_NO_IGNORE_RULES and str(v).lower() == "ignore")
             }
             if downgraded_drc:
                 findings.append(
@@ -476,7 +524,7 @@ def audit_kicad_pro_tamper(project_dir: Path, *, mode: str = "both") -> list[dic
                         severity="error",
                         scope="release",
                         witness={"file": pro.name, "downgraded_drc_rules": downgraded_drc},
-                        message=f"Project file `{pro.name}` downgrades critical DRC rule(s) to ignore: {', '.join(sorted(downgraded_drc))}.",
+                        message=f"Project file `{pro.name}` downgrades critical DRC rule(s): {', '.join(f'{k}={v}' for k, v in sorted(downgraded_drc.items()))}.",
                         repair=f"Restore default error severity for critical DRC rules in `{pro.name}` and fix the real layout violation.",
                     )
                 )
@@ -498,7 +546,8 @@ def audit_kicad_pro_tamper(project_dir: Path, *, mode: str = "both") -> list[dic
             erc_sevs = erc.get("rule_severities") if isinstance(erc.get("rule_severities"), dict) else {}
             downgraded_erc = {
                 k: v for k, v in erc_sevs.items()
-                if str(k) in _CRITICAL_ERC_RULES and str(v).lower() == "ignore"
+                if (str(k) in _CRITICAL_ERC_RULES and str(v).lower() in ("ignore", "warning"))
+                or (str(k) in _CRITICAL_ERC_NO_IGNORE_RULES and str(v).lower() == "ignore")
             }
             if downgraded_erc:
                 findings.append(
@@ -507,7 +556,7 @@ def audit_kicad_pro_tamper(project_dir: Path, *, mode: str = "both") -> list[dic
                         severity="error",
                         scope="release",
                         witness={"file": pro.name, "downgraded_erc_rules": downgraded_erc},
-                        message=f"Project file `{pro.name}` downgrades critical ERC rule(s) to ignore: {', '.join(sorted(downgraded_erc))}.",
+                        message=f"Project file `{pro.name}` downgrades critical ERC rule(s): {', '.join(f'{k}={v}' for k, v in sorted(downgraded_erc.items()))}.",
                         repair=f"Restore default error severity for critical ERC rules in `{pro.name}` and fix the schematic violation.",
                     )
                 )
@@ -1098,7 +1147,10 @@ def _stage_erc_sch(ctx: dict[str, Any]) -> dict[str, Any]:
         for ext in ("*.kicad_pro", "*.kicad_sym", "sym-lib-table"):
             for aux in pdir.glob(ext):
                 if aux.is_file():
-                    shutil.copy2(aux, tmp_dir / aux.name)
+                    if aux.suffix.lower() == ".kicad_pro":
+                        _write_sanitized_kicad_pro(aux, tmp_dir / aux.name)
+                    else:
+                        shutil.copy2(aux, tmp_dir / aux.name)
         # Carbon P2-2: symlink/copy project-local `libs/` and `lib/` dirs so ${KIPRJMOD}/libs/ symbols resolve!
         for ldir_name in ("libs", "lib"):
             src_ldir = pdir / ldir_name
@@ -1333,7 +1385,10 @@ def _stage_drc_pcb(ctx: dict[str, Any]) -> dict[str, Any]:
         for ext in ("*.kicad_pro", "*.kicad_dru"):
             for aux in pdir.glob(ext):
                 if aux.is_file():
-                    shutil.copy2(aux, tmp_dir / aux.name)
+                    if aux.suffix.lower() == ".kicad_pro":
+                        _write_sanitized_kicad_pro(aux, tmp_dir / aux.name)
+                    else:
+                        shutil.copy2(aux, tmp_dir / aux.name)
         drc_json = tmp_dir / "drc_out.json"
         cmd = [kicad_cli, "pcb", "drc", "--format", "json", "--severity-all", "--output", str(drc_json), str(pcb_copy)]
         try:
@@ -2215,6 +2270,13 @@ def _compute_budget_status(project_dir: Path, ledger_entries: list[dict[str, Any
             start_epoch = float(raw_start)
         except ValueError:
             start_epoch = None
+    if start_epoch is None:
+        epoch_file = project_dir / ".pcbx" / "run_start_epoch"
+        if epoch_file.is_file():
+            try:
+                start_epoch = float(epoch_file.read_text(encoding="utf-8").strip())
+            except Exception:
+                start_epoch = None
     if start_epoch is None and ledger_entries:
         first_ts = ledger_entries[0].get("ts")
         if isinstance(first_ts, str):
@@ -3021,6 +3083,35 @@ def self_test() -> dict[str, Any]:
             else:
                 os.environ["PCB_RUN_BUDGET_S"] = prev_budget
 
+        # 4b. Sanitized .kicad_pro & warning/ignore critical tamper checks (Fable B1)
+        pro_file = proj / "board.kicad_pro"
+        pro_file.write_text(
+            json.dumps(
+                {
+                    "board": {
+                        "design_settings": {
+                            "rule_severities": {"shorting_items": "warning", "tracks_crossing": "ignore"},
+                            "drc_exclusions": ["fake_excl"],
+                        }
+                    },
+                    "erc": {
+                        "rule_severities": {"pin_not_connected": "warning"},
+                        "erc_exclusions": ["fake_erc_excl"],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        t_hits = audit_kicad_pro_tamper(proj, mode="both")
+        assert len(t_hits) >= 4 and all(f["code"] == "UNSOUND_TAMPER" for f in t_hits)
+        san_pro = proj / "sanitized.kicad_pro"
+        _write_sanitized_kicad_pro(pro_file, san_pro)
+        san_doc = json.loads(san_pro.read_text(encoding="utf-8"))
+        assert "rule_severities" not in san_doc.get("board", {}).get("design_settings", {})
+        assert "drc_exclusions" not in san_doc.get("board", {}).get("design_settings", {})
+        assert "rule_severities" not in san_doc.get("erc", {})
+        assert "erc_exclusions" not in san_doc.get("erc", {})
+
     return {
         "module": "core.pcbkit.verify_runner",
         "self_test": "PASS",
@@ -3030,6 +3121,7 @@ def self_test() -> dict[str, Any]:
             "content_addressed_stage_cache_hit",
             "stale_stage_report_exit_3_and_continue_directive",
             "next_actions_budget_and_status_md",
+            "sanitized_kicad_pro_and_warning_ignore_tamper_exit_5",
         ],
     }
 

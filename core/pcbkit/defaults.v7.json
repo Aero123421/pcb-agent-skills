@@ -2375,6 +2375,13 @@
       "meaning": "Transient load-release voltage overshoot on the power rail exceeded `load_step.max_overshoot_v`.",
       "formula": "V_max - V_nom > load_step.max_overshoot_v",
       "repair_hint": "Add damped bulk capacitance or tune regulator output impedance to absorb load-release energy without exceeding rail limits."
+    },
+    "SPICE_TESTBENCH_ELEMENTS_USED": {
+      "severity": "info",
+      "scope": "block",
+      "meaning": "SPICE Monte Carlo topology verification accepted explicit off-board or connector/stimulus boundary elements declared in `testbench_refs` (never bridging internal non-connector schematic nodes).",
+      "formula": "len(accepted_testbench_elements) > 0 AND all(boundary_ok(e) for e in testbench_refs)",
+      "repair_hint": "Audit the listed `testbench_elements` to confirm every `testbench_refs` passive represents a legitimate external load, cable, or source impedance rather than an undocumented on-board component."
     }
   }
 }

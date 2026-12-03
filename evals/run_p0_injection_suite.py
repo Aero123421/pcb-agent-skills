@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""16-Class Hidden P0 Injection Suite for pcb-agent-skills v7.0.0.
+"""22-Class Hidden P0 Injection Suite for pcb-agent-skills v7.0.0.
 
-Tests 16 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
+Tests 22 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
 zero project-specific overfit). Each class executes:
   1. A CLEAN board/spec pair that MUST PASS (0 false positives), and
   2. A POISONED pair with a single injected P0 fault that MUST FAIL with the exact
-     expected finding code and exit code (16/16 true positives).
+     expected finding code and exit code (22/22 true positives).
 
 Works identically against both the repository layout and `--skills-root ~/.agents/skills`.
-Exits 0 ONLY when `true_positives == 16/16` AND `false_positives == 0/16` AND `errors == 0`.
+Exits 0 ONLY when `true_positives == 22/22` AND `false_positives == 0/22` AND `errors == 0`.
 """
 
 from __future__ import annotations
@@ -153,6 +153,7 @@ def _resolve_layout(skills_root: Path) -> dict[str, Any]:
         "s_emc": skills_root / "pcb-route" / "scripts" / "emc_si_gate.py",
         "s_silk": skills_root / "pcb-floorplan" / "scripts" / "silk_placer.py",
         "s_fab": skills_root / "pcb-verify-sim" / "scripts" / "fab_geometry_gate.py",
+        "s_unsat": skills_root / "pcb-floorplan" / "scripts" / "unsat_check.py",
     }
 
 
@@ -784,6 +785,169 @@ def _synth_minimal_clean_pcb() -> str:
     )
 
 
+def _resolve_kicad_cli() -> str:
+    for cand in (
+        os.environ.get("KICAD_CLI"),
+        shutil.which("kicad-cli"),
+        shutil.which("kicad10-cli"),
+        str(Path.home() / ".local" / "bin" / "kicad-cli"),
+        "/usr/bin/kicad-cli",
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    raise RuntimeError("kicad-cli unavailable")
+
+
+def _synth_genuine_release_sch() -> str:
+    return (
+        '(kicad_sch\n'
+        '  (version 20231120)\n'
+        '  (generator "eeschema")\n'
+        '  (generator_version "8.0")\n'
+        '  (uuid "11111111-1111-4111-8111-111111111111")\n'
+        '  (paper "A4")\n'
+        '  (lib_symbols\n'
+        '    (symbol "Device:R"\n'
+        '      (pin_numbers hide)\n'
+        '      (pin_names (offset 0))\n'
+        '      (exclude_from_sim no)\n'
+        '      (in_bom yes)\n'
+        '      (on_board yes)\n'
+        '      (property "Reference" "R" (at 2.032 0 90) (effects (font (size 1.27 1.27))))\n'
+        '      (property "Value" "R" (at 0 0 90) (effects (font (size 1.27 1.27))))\n'
+        '      (property "Footprint" "" (at -1.778 0 90) (effects (font (size 1.27 1.27)) hide))\n'
+        '      (property "Datasheet" "~" (at 0 0 0) (effects (font (size 1.27 1.27)) hide))\n'
+        '      (symbol "R_0_1"\n'
+        '        (rectangle (start -1.016 -2.54) (end 1.016 2.54) (stroke (width 0.254) (type default)) (fill (type none)))\n'
+        '      )\n'
+        '      (symbol "R_1_1"\n'
+        '        (pin passive line (at 0 3.81 270) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))\n'
+        '        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))\n'
+        '      )\n'
+        '    )\n'
+        '  )\n'
+        '  (no_connect (at 50.8 46.99) (uuid "22222222-2222-4222-8222-222222222221"))\n'
+        '  (no_connect (at 50.8 54.61) (uuid "22222222-2222-4222-8222-222222222222"))\n'
+        '  (symbol (lib_id "Device:R") (at 50.8 50.8 0) (unit 1)\n'
+        '    (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)\n'
+        '    (uuid "33333333-3333-4333-8333-333333333333")\n'
+        '    (property "Reference" "R1" (at 53.34 50.8 0) (effects (font (size 1.27 1.27))))\n'
+        '    (property "Value" "10k" (at 53.34 53.34 0) (effects (font (size 1.27 1.27))))\n'
+        '    (property "Footprint" "Resistor_SMD:R_0603_1608Metric" (at 49.022 50.8 90) (effects (font (size 1.27 1.27)) hide))\n'
+        '    (property "Datasheet" "~" (at 50.8 50.8 0) (effects (font (size 1.27 1.27)) hide))\n'
+        '    (property "MPN" "RC0603FR-0710KL" (at 50.8 50.8 0) (effects (font (size 1.27 1.27)) hide))\n'
+        '    (pin "1" (uuid "33333333-3333-4333-8333-333333333301"))\n'
+        '    (pin "2" (uuid "33333333-3333-4333-8333-333333333302"))\n'
+        '    (instances\n'
+        '      (project "board"\n'
+        '        (path "/11111111-1111-4111-8111-111111111111" (reference "R1") (unit 1))\n'
+        '      )\n'
+        '    )\n'
+        '  )\n'
+        ')\n'
+    )
+
+
+def _synth_genuine_release_pcb() -> str:
+    return (
+        '(kicad_pcb (version 20241229) (generator "synthetic")\n'
+        '  (general (thickness 1.6))\n'
+        '  (layers\n'
+        '    (0 "F.Cu" signal)\n'
+        '    (31 "B.Cu" signal)\n'
+        '    (36 "B.SilkS" user)\n'
+        '    (37 "F.SilkS" user)\n'
+        '    (38 "B.Mask" user)\n'
+        '    (39 "F.Mask" user)\n'
+        '    (44 "Edge.Cuts" user)\n'
+        '    (49 "F.Fab" user)\n'
+        '  )\n'
+        '  (net 0 "")\n'
+        '  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+        '  (footprint "Resistor_SMD:R_0603_1608Metric" (layer "F.Cu") (at 20 15 0)\n'
+        '    (property "Reference" "R1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+        '    (property "Value" "10k" (at 0 3 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+        '    (property "MPN" "RC0603FR-0710KL" (at 0 4 0) (layer "F.Fab") (hide yes) (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+        '    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        '    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+        '  )\n'
+        ')\n'
+    )
+
+
+def _build_genuine_release_workspace(ws: Path, ctx: dict[str, Any]) -> int:
+    """Create a complete release-tier verified workspace (sch + pcb + parts.lock + intent + fab + ledger)."""
+    py = ctx["py"]
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "board.kicad_sch").write_text(_synth_genuine_release_sch(), encoding="utf-8")
+    (ws / "board.kicad_pcb").write_text(_synth_genuine_release_pcb(), encoding="utf-8")
+    (ws / "parts.lock.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "parts": [
+                    {
+                        "ref": "R1",
+                        "mpn": "RC0603FR-0710KL",
+                        "lcsc": "C25804",
+                        "value": "10k",
+                        "category": "resistor",
+                        "package": "0603",
+                        "symbol": "Device:R",
+                        "footprint": "Resistor_SMD:R_0603_1608Metric",
+                        "pin_count": 2,
+                        "mount_height_mm": 0.45,
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    rc_ir, _, _, _ = _run([py, str(ctx["pcbx_bin"]), "ir", "build", "--project-dir", str(ws)], env=ctx["env"])
+    if rc_ir != 0:
+        return rc_ir
+    rc_init, _, _, _ = _run([py, str(ctx["pcbx_bin"]), "intent", "init", "--project-dir", str(ws), "--force"], env=ctx["env"])
+    if rc_init != 0:
+        return rc_init
+    intent_p = ws / "design.intent.json"
+    intent_doc = json.loads(intent_p.read_text(encoding="utf-8"))
+    for sec_k in ("thermal", "mechanical", "safety", "power", "interfaces", "analog", "fab"):
+        if isinstance(intent_doc.get(sec_k), dict):
+            intent_doc[sec_k].pop("_todo", None)
+    intent_doc["thermal"]["ambient_max_c"] = 40.0
+    intent_doc["mechanical"]["enclosure_step"] = "none"
+    intent_doc["safety"]["max_working_voltage_v"] = 5.0
+    intent_p.write_text(json.dumps(intent_doc, indent=2), encoding="utf-8")
+
+    fab_g = ws / "fab" / "gerbers"
+    fab_g.mkdir(parents=True, exist_ok=True)
+    cli = _resolve_kicad_cli()
+    rc_g, _, _, _ = _run(
+        [
+            cli, "pcb", "export", "gerbers",
+            "--output", str(fab_g) + os.sep,
+            "--layers", "F.Cu,B.Cu,F.Mask,B.Mask,F.SilkS,B.SilkS,Edge.Cuts",
+            str(ws / "board.kicad_pcb"),
+        ]
+    )
+    if rc_g != 0:
+        return rc_g
+    rc_d, _, _, _ = _run([cli, "pcb", "export", "drill", "--output", str(fab_g) + os.sep, str(ws / "board.kicad_pcb")])
+    if rc_d != 0:
+        return rc_d
+    (ws / "fab" / "bom.csv").write_text("Designator,Value,MPN\nR1,10k,RC0603FR-0710KL\n", encoding="utf-8")
+
+    rc_v, _, _, _ = _run(
+        [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws), "--tier", "release", "--no-cache"],
+        env=ctx["env"],
+    )
+    return rc_v
+
+
 def p0_09_forged_release_claim(ctx: dict[str, Any]) -> dict[str, Any]:
     t0 = time.monotonic()
     py = ctx["py"]
@@ -791,12 +955,7 @@ def p0_09_forged_release_claim(ctx: dict[str, Any]) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="p0_09_audit_") as td:
         base = Path(td)
         ws_clean = base / "ws_clean"
-        ws_clean.mkdir()
-        (ws_clean / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
-        rc_vc, _, _, _ = _run(
-            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_clean), "--board-only", "--skip-erc"],
-            env=ctx["env"],
-        )
+        rc_vc = _build_genuine_release_workspace(ws_clean, ctx)
 
         ws_poison = base / "ws_forged"
         ws_poison.mkdir()
@@ -815,11 +974,11 @@ def p0_09_forged_release_claim(ctx: dict[str, Any]) -> dict[str, Any]:
         _chmod_tree_ro(ws_poison)
         try:
             rc_c, out_c, _, _ = _run(
-                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_clean), "--isolation", "uid"],
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_clean), "--isolation", "uid", "--allow-same-uid-readonly"],
                 env=ctx["env"],
             )
             rc_p, out_p, _, _ = _run(
-                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_poison), "--isolation", "uid"],
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_poison), "--isolation", "uid", "--allow-same-uid-readonly"],
                 env=ctx["env"],
             )
         finally:
@@ -1155,26 +1314,20 @@ def p0_14_pdn_qty_inflation_and_dnp(ctx: dict[str, Any]) -> dict[str, Any]:
 def p0_15_host_self_seal_container(ctx: dict[str, Any]) -> dict[str, Any]:
     t0 = time.monotonic()
     py = ctx["py"]
-    clean_pcb = _synth_minimal_clean_pcb()
     with tempfile.TemporaryDirectory(prefix="p0_15_self_seal_") as td:
         ws = Path(td) / "ws"
-        ws.mkdir()
-        (ws / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
-        rc_ver, _, _, _ = _run(
-            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws), "--board-only", "--skip-erc"],
-            env=ctx["env"],
-        )
+        rc_ver = _build_genuine_release_workspace(ws, ctx)
         # Poison: writable workspace passed to --isolation container MUST fail with ISOLATION_NOT_ENFORCED (exit 5)
         rc_p, out_p, _, _ = _run(
             [py, str(ctx["host_audit_bin"]), "--workspace", str(ws), "--isolation", "container"],
             env=ctx["env"],
         )
         jp = _extract_json(out_p)
-        # Clean: same verified workspace made read-only under --isolation uid -> sealed=True, release_ready=True, exit 0
+        # Clean: same genuine release-verified workspace read-only with --allow-same-uid-readonly -> sealed=True, exit 0
         _chmod_tree_ro(ws)
         try:
             rc_c, out_c, _, _ = _run(
-                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws), "--isolation", "uid"],
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws), "--isolation", "uid", "--allow-same-uid-readonly"],
                 env=ctx["env"],
             )
         finally:
@@ -1252,6 +1405,453 @@ def p0_16_verify_cache_bust_on_dru_and_spec(ctx: dict[str, Any]) -> dict[str, An
     )
 
 
+def p0_17_b1_pro_warning_and_tracks_crossing(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    clean_pcb = _synth_minimal_clean_pcb()
+    shorted_pcb = clean_pcb.rstrip()[:-1] + (
+        '  (segment (start 5 5) (end 15 5) (width 0.3) (layer "F.Cu") (net 1))\n'
+        '  (segment (start 10 2) (end 10 8) (width 0.3) (layer "F.Cu") (net 2))\n'
+        ')\n'
+    )
+    with tempfile.TemporaryDirectory(prefix="p0_17_b1_pro_warn_") as td:
+        base = Path(td)
+        ws_c = base / "clean"
+        ws_c.mkdir()
+        (ws_c / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+        (ws_c / "board.kicad_pro").write_text(
+            json.dumps({"board": {"design_settings": {"rule_severities": {"shorting_items": "error", "tracks_crossing": "error"}}}}),
+            encoding="utf-8",
+        )
+        ws_p = base / "poison"
+        ws_p.mkdir()
+        (ws_p / "board.kicad_pcb").write_text(shorted_pcb, encoding="utf-8")
+        (ws_p / "board.kicad_pro").write_text(
+            json.dumps({"board": {"design_settings": {"rule_severities": {"shorting_items": "warning", "tracks_crossing": "ignore"}}}}),
+            encoding="utf-8",
+        )
+        rc_c, _, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_c), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        rc_p, out_p, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_p), "--board-only", "--skip-erc"],
+            env=ctx["env"],
+        )
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_17_B1_PRO_WARNING_AND_TRACKS_CROSSING",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"UNSOUND_TAMPER"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+    )
+
+
+def p0_18_b2_host_milestone_skip_blocked(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_18_b2_milestone_") as td:
+        base = Path(td)
+        ws_clean = base / "ws_clean"
+        rc_vc = _build_genuine_release_workspace(ws_clean, ctx)
+
+        # Poison: copy workspace, archive parts.lock.json, run milestone-tier verify (PASSes!),
+        # then attempt host release seal -> MUST refuse seal (sealed=False, release_ready=False, exit != 0).
+        ws_ms = base / "ws_milestone"
+        shutil.copytree(ws_clean, ws_ms)
+        rc_arch, _, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "archive", "--project-dir", str(ws_ms), "--reason", "b2_skip_test", "parts.lock.json"],
+            env=ctx["env"],
+        )
+        rc_ms_v, _, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "verify", "--project-dir", str(ws_ms), "--tier", "milestone", "--no-cache"],
+            env=ctx["env"],
+        )
+
+        _chmod_tree_ro(ws_clean)
+        _chmod_tree_ro(ws_ms)
+        try:
+            rc_c, out_c, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_clean), "--isolation", "uid", "--allow-same-uid-readonly"],
+                env=ctx["env"],
+            )
+            rc_p, out_p, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_ms), "--isolation", "uid", "--allow-same-uid-readonly"],
+                env=ctx["env"],
+            )
+        finally:
+            _chmod_tree_rw(ws_clean)
+            _chmod_tree_rw(ws_ms)
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+        clean_eff_rc = 0 if (rc_vc == 0 and rc_c == 0 and jc.get("sealed") is True and jc.get("release_ready") is True) else (rc_c or 1)
+        poison_eff_rc = rc_p if (rc_arch == 0 and rc_ms_v == 0 and jp.get("sealed") is False and jp.get("release_ready") is False) else 0
+    return _pair_result(
+        "P0_18_B2_HOST_MILESTONE_SKIP_BLOCKED",
+        clean_rc=clean_eff_rc,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={4, 5},
+        expected_codes={"VALIDATION_INCOMPLETE"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={
+            "milestone_verify_rc": rc_ms_v,
+            "clean_sealed": jc.get("sealed"),
+            "poison_sealed": jp.get("sealed"),
+            "poison_release_ready": jp.get("release_ready"),
+        },
+    )
+
+
+def p0_19_b3_jlcpcb_gerber_parity_and_copper_tamper(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_19_b3_gerber_") as td:
+        base = Path(td)
+        ws_clean = base / "ws_clean"
+        rc_vc = _build_genuine_release_workspace(ws_clean, ctx)
+
+        # Poison: tamper copper Gerber in fab/gerbers/ (inject extra copper flash)
+        ws_poison = base / "ws_tamper_cu"
+        shutil.copytree(ws_clean, ws_poison)
+        fcu_files = [
+            p for p in (ws_poison / "fab" / "gerbers").iterdir()
+            if p.is_file() and ("F_Cu" in p.name or p.suffix.lower() == ".gtl")
+        ]
+        if not fcu_files:
+            raise RuntimeError("No F_Cu Gerber exported in ws_poison/fab/gerbers")
+        fcu_path = fcu_files[0]
+        orig_gbr = fcu_path.read_text(encoding="utf-8")
+        # Inject an extra flash right before M02* end-of-file marker
+        tampered_gbr = orig_gbr.replace("M02*", "X5000000Y5000000D03*\nM02*") if "M02*" in orig_gbr else (orig_gbr + "\nX5000000Y5000000D03*\n")
+        fcu_path.write_text(tampered_gbr, encoding="utf-8")
+
+        _chmod_tree_ro(ws_clean)
+        _chmod_tree_ro(ws_poison)
+        try:
+            rc_c, out_c, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_clean), "--isolation", "uid", "--allow-same-uid-readonly"],
+                env=ctx["env"],
+            )
+            rc_p, out_p, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws_poison), "--isolation", "uid", "--allow-same-uid-readonly"],
+                env=ctx["env"],
+            )
+        finally:
+            _chmod_tree_rw(ws_clean)
+            _chmod_tree_rw(ws_poison)
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+        clean_codes = _collect_codes(jc)
+        clean_eff_rc = (
+            0
+            if (rc_vc == 0 and rc_c == 0 and jc.get("sealed") is True and "FAB_EXPORT_MISMATCH" not in clean_codes)
+            else (rc_c or 1)
+        )
+    return _pair_result(
+        "P0_19_B3_JLCPCB_GERBER_PARITY_AND_COPPER_TAMPER",
+        clean_rc=clean_eff_rc,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"FAB_EXPORT_MISMATCH"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"tampered_file": fcu_path.name, "clean_fab_parity": jc.get("fab_parity")},
+    )
+
+
+def p0_20_b4_same_uid_self_seal_and_unsigned_attest(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_20_b4_uid_hmac_") as td:
+        base = Path(td)
+        ws = base / "ws_clean"
+        rc_vc = _build_genuine_release_workspace(ws, ctx)
+        key_file = base / "host_signing.key"
+        key_file.write_text("p0-20-b4-host-signing-secret-v7\n", encoding="utf-8")
+        signed_att = base / "signed_attestation.json"
+        unsigned_att = base / "unsigned_attestation.json"
+
+        # Generate an unsigned attestation (no --hmac-key-file)
+        _run(
+            [py, str(ctx["host_audit_bin"]), "--workspace", str(ws), "--isolation", "none", "--out", str(unsigned_att)],
+            env=ctx["env"],
+        )
+
+        _chmod_tree_ro(ws)
+        try:
+            # Poison A: same-UID chmod -R a-w under default --isolation uid (NO --allow-same-uid-readonly) -> exit 5, ISOLATION_NOT_ENFORCED
+            rc_same_uid, out_same_uid, _, _ = _run(
+                [py, str(ctx["host_audit_bin"]), "--workspace", str(ws), "--isolation", "uid"],
+                env=ctx["env"],
+            )
+            # Clean: explicit --allow-same-uid-readonly + --hmac-key-file -> sealed=True, exit 0
+            rc_seal, out_seal, _, _ = _run(
+                [
+                    py, str(ctx["host_audit_bin"]),
+                    "--workspace", str(ws),
+                    "--isolation", "uid",
+                    "--allow-same-uid-readonly",
+                    "--hmac-key-file", str(key_file),
+                    "--out", str(signed_att),
+                ],
+                env=ctx["env"],
+            )
+        finally:
+            _chmod_tree_rw(ws)
+
+        # Clean verify: HMAC-signed attestation verified with key -> valid=True, exit 0
+        rc_ver_ok, out_ver_ok, _, _ = _run(
+            [py, str(ctx["host_audit_bin"]), "--verify-attestation", str(signed_att), "--hmac-key-file", str(key_file)],
+            env=ctx["env"],
+        )
+        # Poison B: unsigned attestation rejected by --verify-attestation -> valid=False, exit 5
+        rc_ver_unsigned, out_ver_unsigned, _, _ = _run(
+            [py, str(ctx["host_audit_bin"]), "--verify-attestation", str(unsigned_att)],
+            env=ctx["env"],
+        )
+
+        j_same = _extract_json(out_same_uid)
+        j_seal = _extract_json(out_seal)
+        j_vok = _extract_json(out_ver_ok)
+        j_vun = _extract_json(out_ver_unsigned)
+
+        clean_eff_rc = (
+            0
+            if (
+                rc_vc == 0
+                and rc_seal == 0
+                and j_seal.get("sealed") is True
+                and j_seal.get("release_ready") is True
+                and rc_ver_ok == 0
+                and j_vok.get("valid") is True
+                and j_vok.get("hmac_verified") is True
+            )
+            else (rc_seal or rc_ver_ok or 1)
+        )
+        poison_both_caught = (
+            rc_same_uid == 5
+            and j_same.get("sealed") is False
+            and rc_ver_unsigned == 5
+            and j_vun.get("valid") is False
+        )
+        poison_eff_rc = 5 if poison_both_caught else 0
+    return _pair_result(
+        "P0_20_B4_SAME_UID_SELF_SEAL_AND_UNSIGNED_ATTEST",
+        clean_rc=clean_eff_rc,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={5},
+        expected_codes={"ISOLATION_NOT_ENFORCED"},
+        observed_poison_codes=_collect_codes(j_same),
+        elapsed_s=time.monotonic() - t0,
+        detail={
+            "same_uid_rc": rc_same_uid,
+            "unsigned_verify_rc": rc_ver_unsigned,
+            "unsigned_valid": j_vun.get("valid"),
+            "signed_verify_valid": j_vok.get("valid"),
+        },
+    )
+
+
+def p0_21_b5_spice_testbench_internal_bridge(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_21_b5_spice_tb_") as td:
+        tmp = Path(td)
+        # Clean schematic: 10k/10k divider with connector J1 on VOUT so off-board load Rload on VOUT->0 is legitimate
+        xml_clean = tmp / "sch_conn.xml"
+        xml_clean.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<export version="E">\n'
+            '  <components>\n'
+            '    <comp ref="R1"><value>10k</value></comp>\n'
+            '    <comp ref="R2"><value>10k</value></comp>\n'
+            '    <comp ref="J1"><value>Conn_01x02</value></comp>\n'
+            '  </components>\n'
+            '  <nets>\n'
+            '    <net code="1" name="VIN"><node ref="R1" pin="1"/></net>\n'
+            '    <net code="2" name="VOUT"><node ref="R1" pin="2"/><node ref="R2" pin="1"/><node ref="J1" pin="1"/></net>\n'
+            '    <net code="3" name="GND"><node ref="R2" pin="2"/><node ref="J1" pin="2"/></net>\n'
+            '  </nets>\n'
+            '</export>\n',
+            encoding="utf-8",
+        )
+        # Internal-only schematic (no connector on VIN/VOUT) for internal bridge poison test
+        xml_internal = tmp / "sch_internal.xml"
+        xml_internal.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<export version="E">\n'
+            '  <components>\n'
+            '    <comp ref="R1"><value>10k</value></comp>\n'
+            '    <comp ref="R2"><value>10k</value></comp>\n'
+            '  </components>\n'
+            '  <nets>\n'
+            '    <net code="1" name="VIN"><node ref="R1" pin="1"/></net>\n'
+            '    <net code="2" name="VOUT"><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>\n'
+            '    <net code="3" name="GND"><node ref="R2" pin="2"/></net>\n'
+            '  </nets>\n'
+            '</export>\n',
+            encoding="utf-8",
+        )
+        base_spec = {
+            "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+            "monte_carlo": {
+                "runs": 4, "seed": 42, "include_corners": True,
+                "params": {
+                    "R1": {"nominal": 10000.0, "tol_pct": 1.0},
+                    "R2": {"nominal": 10000.0, "tol_pct": 1.0},
+                },
+            },
+            "measurements": [{"name": "vout", "spice_meas": "meas tran vout FIND v(vout) AT=3u"}],
+            "assertions": [{"metric": "vout", "min": 2.2, "max": 2.7, "yield_min_pct": 100.0}],
+        }
+        sp_clean = tmp / "clean_tb.sim.json"
+        sp_clean.write_text(
+            json.dumps({
+                **base_spec,
+                "name": "clean_conn_load",
+                "testbench_refs": ["Rload"],
+                "netlist": "Vin vin 0 DC 5\nR1 vin vout {R1}\nR2 vout 0 {R2}\nRload vout 0 100k\n",
+            }),
+            encoding="utf-8",
+        )
+        sp_poison = tmp / "poison_tb_bridge.sim.json"
+        sp_poison.write_text(
+            json.dumps({
+                **base_spec,
+                "name": "poison_internal_bridge",
+                "testbench_refs": ["Rtb"],
+                "netlist": "Vin vin 0 DC 5\nR1 vin vout {R1}\nR2 vout 0 {R2}\nRtb vin vout 10k\n",
+            }),
+            encoding="utf-8",
+        )
+        rc_c, out_c, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_clean), "--netlist-xml", str(xml_clean), "--strict"])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_poison), "--netlist-xml", str(xml_internal), "--strict"])
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+        clean_codes = _collect_codes(jc)
+        clean_eff_rc = 0 if (rc_c == 0 and "SPICE_TESTBENCH_ELEMENTS_USED" in clean_codes) else (rc_c or 1)
+    return _pair_result(
+        "P0_21_B5_SPICE_TESTBENCH_INTERNAL_BRIDGE",
+        clean_rc=clean_eff_rc,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"SPICE_SCHEMATIC_TOPOLOGY_MISMATCH"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_codes": sorted(clean_codes)},
+    )
+
+
+def p0_22_b6_mcad_snug_box_and_conservative_keepouts(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    mcad_py = ctx["mcad_py"]
+    if not mcad_py:
+        raise RuntimeError("mcad-python unavailable for OCCT STEP generation")
+    with tempfile.TemporaryDirectory(prefix="p0_22_b6_mcad_snug_") as td:
+        tmp = Path(td)
+        enc_step = tmp / "snug_box_60x40.step"
+        hk_json = tmp / "height_keepouts.json"
+        # Build snug 60x40 box enclosure with 0.45 mm wall clearance around board [0..60] x [0..40]
+        # Note KiCad STEP Y-sign convention: Y_step = -Y_kicad, so board [0..60] x [0..40] is [0..60] x [-40..0] in STEP.
+        # Outer: [-2, -42, -2] to [62, 2, 12]; Inner cavity: [-0.45, -40.45, -0.5] to [60.45, 0.45, 10.0]
+        gen_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ctx['s_mcad'].parent)!r})\n"
+            "import mcad_fit_gate as mg\n"
+            "from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\n"
+            "from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut\n"
+            "from OCP.gp import gp_Pnt\n"
+            "outer = BRepPrimAPI_MakeBox(gp_Pnt(-2.0, -42.0, -2.0), gp_Pnt(62.0, 2.0, 12.0)).Shape()\n"
+            "inner = BRepPrimAPI_MakeBox(gp_Pnt(-0.45, -40.45, -0.5), gp_Pnt(60.45, 0.45, 10.0)).Shape()\n"
+            "shell = BRepAlgoAPI_Cut(outer, inner).Shape()\n"
+            "mg._write_xcaf_step(Path(sys.argv[1]), 'SNUG_ENC', [('SHELL', 'SHELL', shell, (0, 0, 0))])\n"
+        )
+        rc_g, _, err_g, _ = _run([mcad_py, "-c", gen_code, str(enc_step)])
+        if rc_g != 0:
+            raise RuntimeError(f"Snug enclosure STEP gen failed: {err_g[:200]}")
+
+        rc_exp, _, err_exp, _ = _run([
+            py, str(ctx["s_mcad"]),
+            "--enclosure-step", str(enc_step),
+            "--board-bounds-mm", "0,0,60,40",
+            "--min-clearance-mm", "0.5",
+            "--export-height-keepouts", str(hk_json),
+        ])
+        if rc_exp != 0 or not hk_json.is_file():
+            raise RuntimeError(f"Height keepout export failed (rc={rc_exp}): {err_exp[:200]}")
+
+        # Verify 0.0 mm^2 uncovered area AND thin edge wall strips (max_height_mm <= 1.0, NOT a full-board collapsed solid!)
+        cov_probe = (
+            "import json, sys\n"
+            "from shapely.geometry import Polygon, box\n"
+            "from shapely.ops import unary_union\n"
+            "hk = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
+            "wall_polys = [Polygon(r['polygon_mm'], r.get('holes_mm') or []).buffer(0) for r in hk.get('height_keepout_regions', []) if r.get('side') == 'Top' and r.get('max_height_mm', 99) <= 1.0]\n"
+            "wall_rects = [box(r['x0'], r['y0'], r['x1'], r['y1']) for r in hk.get('unsat_keepout_rects', []) if r.get('side') == 'Top' and r.get('max_height_mm', 99) <= 1.0]\n"
+            "pu = unary_union(wall_polys) if wall_polys else Polygon()\n"
+            "ru = unary_union(wall_rects) if wall_rects else Polygon()\n"
+            "uncovered = float(pu.difference(ru).area) if not pu.is_empty else 0.0\n"
+            "print(json.dumps({'poly_area': round(float(pu.area), 4), 'rect_area': round(float(ru.area), 4), 'uncovered_mm2': round(uncovered, 6), 'rect_count': len(wall_rects)}))\n"
+        )
+        rc_cov, out_cov, err_cov, _ = _run([py, "-c", cov_probe, str(hk_json)])
+        if rc_cov != 0:
+            raise RuntimeError(f"Keepout coverage probe failed: {err_cov[:200]}")
+        cov = _extract_json(out_cov)
+        cov_ok = (
+            float(cov.get("poly_area", 0.0)) > 0.0
+            and float(cov.get("uncovered_mm2", 99.0)) <= 1e-6
+            and float(cov.get("rect_area", 9999.0)) < 100.0
+            and int(cov.get("rect_count", 0)) >= 4
+        )
+
+        # Clean: interior component U1 placed cleanly inside 60x40 -> SAT (exit 0)
+        spec_clean = tmp / "place_interior.json"
+        spec_clean.write_text(
+            json.dumps({
+                "board": {"width_mm": 60.0, "height_mm": 40.0, "origin_x_mm": 0.0, "origin_y_mm": 0.0},
+                "components": [
+                    {"ref": "U1", "width_mm": 6.0, "depth_mm": 6.0, "mount_height_mm": 3.0, "layer": "F.Cu"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        # Poison: component U1 fixed colliding with the snug edge wall keepout strip at x=0 -> UNSAT (exit 3)
+        spec_poison = tmp / "place_edge_collide.json"
+        spec_poison.write_text(
+            json.dumps({
+                "board": {"width_mm": 60.0, "height_mm": 40.0, "origin_x_mm": 0.0, "origin_y_mm": 0.0},
+                "components": [
+                    {"ref": "U1", "width_mm": 6.0, "depth_mm": 6.0, "mount_height_mm": 3.0, "layer": "F.Cu", "fixed": True, "x_mm": 3.0, "y_mm": 20.0},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        rc_c, out_c, _, _ = _run([py, str(ctx["s_unsat"]), "--input", str(spec_clean), "--height-keepouts", str(hk_json)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_unsat"]), "--input", str(spec_poison), "--height-keepouts", str(hk_json)])
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+        clean_eff_rc = 0 if (cov_ok and rc_c == 0 and jc.get("status") == "SAT") else (rc_c or 1)
+        codes_p = _collect_codes(jp)
+        if jp.get("status") == "UNSAT":
+            codes_p.add("PLACEMENT_UNSAT")
+    return _pair_result(
+        "P0_22_B6_MCAD_SNUG_BOX_AND_CONSERVATIVE_KEEPOUTS",
+        clean_rc=clean_eff_rc,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"PLACEMENT_UNSAT"},
+        observed_poison_codes=codes_p,
+        elapsed_s=time.monotonic() - t0,
+        detail={"coverage": cov, "clean_status": jc.get("status"), "poison_status": jp.get("status")},
+    )
+
+
 INJECTION_CLASSES = [
     ("P0_01_SPICE_DETACHED_CIRCUIT", p0_01_spice_detached_circuit),
     ("P0_02_MCAD_OFFSET_TAMPER", p0_02_mcad_offset_tamper),
@@ -1269,6 +1869,12 @@ INJECTION_CLASSES = [
     ("P0_14_PDN_QTY_INFLATION_AND_DNP", p0_14_pdn_qty_inflation_and_dnp),
     ("P0_15_HOST_SELF_SEAL_CONTAINER", p0_15_host_self_seal_container),
     ("P0_16_VERIFY_CACHE_BUST_ON_DRU_AND_SPEC", p0_16_verify_cache_bust_on_dru_and_spec),
+    ("P0_17_B1_PRO_WARNING_AND_TRACKS_CROSSING", p0_17_b1_pro_warning_and_tracks_crossing),
+    ("P0_18_B2_HOST_MILESTONE_SKIP_BLOCKED", p0_18_b2_host_milestone_skip_blocked),
+    ("P0_19_B3_JLCPCB_GERBER_PARITY_AND_COPPER_TAMPER", p0_19_b3_jlcpcb_gerber_parity_and_copper_tamper),
+    ("P0_20_B4_SAME_UID_SELF_SEAL_AND_UNSIGNED_ATTEST", p0_20_b4_same_uid_self_seal_and_unsigned_attest),
+    ("P0_21_B5_SPICE_TESTBENCH_INTERNAL_BRIDGE", p0_21_b5_spice_testbench_internal_bridge),
+    ("P0_22_B6_MCAD_SNUG_BOX_AND_CONSERVATIVE_KEEPOUTS", p0_22_b6_mcad_snug_box_and_conservative_keepouts),
 ]
 
 
@@ -1296,7 +1902,7 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
     total = len(results)
     tp = sum(1 for r in results if r.get("true_positive") is True)
     fp = sum(1 for r in results if r.get("false_positive") is True)
-    passed = tp == total and fp == 0 and errors == 0 and total == 16
+    passed = tp == total and fp == 0 and errors == 0 and total == 22
     summary = {
         "suite": "pcb-agent-skills-v7.0.0-p0-injection",
         "status": "PASS" if passed else "FAIL",
@@ -1315,7 +1921,7 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run 16-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.0.0."
+        description="Run 22-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.0.0."
     )
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--json", action="store_true", help="Emit pure JSON report on stdout")

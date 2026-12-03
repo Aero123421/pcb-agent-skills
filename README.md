@@ -2,7 +2,7 @@
 
 **Full-stack cross-harness (Antigravity / Claude Code / Codex) 0→1 and ECO PCB synthesis, repair, multi-physics verification, and two-layer release signoff for KiCad 9 & 10 — centered on a unified `pcbx` CLI and pure-stdlib MIT `core/pcbkit` engine.**
 
-自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けに、**単一入口 `pcbx` CLI・純 MIT 標準ライブラリ `core/pcbkit`（統一 Design IR / 単一 `design.intent.json` / 単一既定値表 `defaults.v7.json` / 原子的 `BoardTransaction` / ハッシュ鎖来歴台帳）**、**3 段配置合成エンジン**、**6 アルゴリズム配線＆銅箔修復スイート**、**大域 CP-SAT シルク配置**、**CAD 直結マルチフィジックス＆アンチチート検証（12 段並列キャッシュ）**、**別 UID ホスト封印監査 (`host/pcbx-release-audit`)**、**合計 `<= 12 KB` 軽量 `SKILL.md`（4 本）**、および **72 ケース自己完結回帰スイート＋10 クラス P0 注入欠陥スイート** を提供する OSS リポジトリです。特定基板・特定 IC への過学習は完全に排除されています。
+自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けに、**単一入口 `pcbx` CLI・純 MIT 標準ライブラリ `core/pcbkit`（統一 Design IR / 単一 `design.intent.json` / 単一既定値表 `defaults.v7.json` / 原子的 `BoardTransaction` / ハッシュ鎖来歴台帳）**、**3 段配置合成エンジン**、**6 アルゴリズム配線＆銅箔修復スイート**、**大域 CP-SAT シルク配置**、**CAD 直結マルチフィジックス＆アンチチート検証（12 段並列キャッシュ）**、**別 UID ホスト封印監査 (`host/pcbx-release-audit`)**、**合計 `<= 12 KB` 軽量 `SKILL.md`（4 本）**、および **72 ケース自己完結回帰スイート＋22 クラス P0 注入欠陥スイート** を提供する OSS リポジトリです。特定基板・特定 IC への過学習は完全に排除されています。
 
 ---
 
@@ -109,7 +109,7 @@ jlc-catalog sync
 # 72-case self-contained deterministic & live-solver regression suite (0 FAIL, 0 NOT_RUN, 0 ERROR)
 pcb-python evals/run_skill_eval.py
 
-# 16-class P0 hardware/anti-cheat defect injection benchmark
+# 22-class P0 hardware/anti-cheat defect injection benchmark
 pcb-python evals/run_p0_injection_suite.py
 ```
 
@@ -133,8 +133,10 @@ pcbx next --project-dir .
 pcbx status --project-dir . --write
 
 # 4. External separate-UID / CI sealed release attestation (human/CI only)
-PCB_ORACLE_DIR="$ORACLE_DIR" host/pcbx-release-audit \
-  --project-dir . \
+host/pcbx-release-audit \
+  --workspace . \
+  --isolation uid \
+  --hmac-key-file "$HOME/.local/state/pcb-attestations/host_hmac.key" \
   --out "$HOME/.local/state/pcb-attestations/release_attestation.json"
 ```
 

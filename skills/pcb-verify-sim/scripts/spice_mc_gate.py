@@ -724,6 +724,9 @@ def _check_bipartite_topology_isomorphism(
     return False, None
 
 
+_CONNECTOR_OR_TP_REF_RE = re.compile(r"^(?:CN|TP|TB|J|P)(?:\d+|_|$)", re.IGNORECASE)
+
+
 def _verify_spice_against_schematic(
     spec: dict[str, Any],
     params_cfg: dict[str, dict[str, Any]],
@@ -776,7 +779,8 @@ def _verify_spice_against_schematic(
                 continue
             tb_set.add(tbu)
 
-    tb_passives_present = [p["ref"] for p in spice_passives if p["ref_upper"] in tb_set]
+    tb_passives_objs = [p for p in spice_passives if p["ref_upper"] in tb_set]
+    tb_passives_present = [p["ref"] for p in tb_passives_objs]
     dut_spice_passives = [p for p in spice_passives if p["ref_upper"] not in tb_set]
 
     declared_refs = spec.get("dut_refs") or spec.get("schematic_refs")
@@ -966,12 +970,122 @@ def _verify_spice_against_schematic(
                         "detail": f"Source '{src['ref']}' connects to floating/unconnected schematic net '{mapped}'.",
                     })
 
+    # Validate that every accepted testbench_refs passive connects to at least one off-board / external boundary node
+    # (prevents bridging internal schematic nodes like `Rtb vin vout 10k` to fake divider/filter measurements).
+    accepted_tb_elements: list[dict[str, Any]] = []
+    if tb_passives_objs:
+        connector_sch_nets: set[str] = set()
+        connector_san_nets: set[str] = set()
+        all_sch_san_nets: set[str] = set()
+        for ref_u, sc in sch_comps.items():
+            if sc.get("dnp"):
+                continue
+            is_conn_comp = bool(_CONNECTOR_OR_TP_REF_RE.match(ref_u))
+            for cnet in (sc.get("pins") or {}).values():
+                if not cnet or cnet == "0" or _is_unconnected_net(cnet):
+                    continue
+                san = _sanitize_spice_node(cnet)
+                all_sch_san_nets.add(san)
+                all_sch_san_nets.add(cnet.lower())
+                if is_conn_comp:
+                    connector_sch_nets.add(cnet)
+                    connector_san_nets.add(san)
+                    connector_san_nets.add(cnet.lower())
+
+        stimulus_nodes: set[str] = set()
+        for src in spice_sources:
+            for sn in (src["n1"], src["n2"]):
+                if sn != "0":
+                    stimulus_nodes.add(sn)
+        for snet in (spec.get("stimulus_nets") or []):
+            sn_raw = _canon_gnd(str(snet))
+            if sn_raw and sn_raw != "0":
+                stimulus_nodes.add(_sanitize_spice_node(sn_raw))
+                stimulus_nodes.add(sn_raw.lower())
+                if node_map:
+                    for sp_k, sch_v in node_map.items():
+                        if sch_v == sn_raw and sp_k != "0":
+                            stimulus_nodes.add(sp_k)
+
+        def _is_internal_sch_node(sp_node: str) -> bool:
+            if sp_node == "0":
+                return False
+            if node_map and sp_node in node_map:
+                return True
+            return sp_node in all_sch_san_nets
+
+        def _is_connector_node(sp_node: str) -> bool:
+            if sp_node == "0":
+                return False
+            if node_map and sp_node in node_map:
+                return node_map[sp_node] in connector_sch_nets
+            return sp_node in connector_san_nets
+
+        for tbp in tb_passives_objs:
+            n1, n2 = tbp["n1"], tbp["n2"]
+            n1_offboard = (n1 != "0") and (not _is_internal_sch_node(n1))
+            n2_offboard = (n2 != "0") and (not _is_internal_sch_node(n2))
+            n1_conn = _is_connector_node(n1)
+            n2_conn = _is_connector_node(n2)
+            n1_stim = (n1 != "0") and (n1 in stimulus_nodes)
+            n2_stim = (n2 != "0") and (n2 in stimulus_nodes)
+
+            boundary_ok = False
+            boundary_reason = ""
+            if n1 == "0" and n2 == "0":
+                boundary_ok = False
+            elif n1 == "0":
+                if n2_offboard:
+                    boundary_ok, boundary_reason = True, "ground_to_offboard_node"
+                elif n2_conn:
+                    boundary_ok, boundary_reason = True, "ground_to_connector_or_testpoint_net"
+                elif n2_stim:
+                    boundary_ok, boundary_reason = True, "ground_to_stimulus_node"
+            elif n2 == "0":
+                if n1_offboard:
+                    boundary_ok, boundary_reason = True, "ground_to_offboard_node"
+                elif n1_conn:
+                    boundary_ok, boundary_reason = True, "ground_to_connector_or_testpoint_net"
+                elif n1_stim:
+                    boundary_ok, boundary_reason = True, "ground_to_stimulus_node"
+            else:
+                if n1_offboard or n2_offboard:
+                    boundary_ok, boundary_reason = True, "offboard_node"
+                elif n1_conn or n2_conn:
+                    boundary_ok, boundary_reason = True, "connector_or_testpoint_net"
+
+            if not boundary_ok:
+                mismatches.append({
+                    "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+                    "reason": "testbench_ref_bridges_internal_nodes",
+                    "ref": tbp["ref"],
+                    "nodes": [n1, n2],
+                    "mapped_schematic_nets": [
+                        node_map.get(n1) if node_map else None,
+                        node_map.get(n2) if node_map else None,
+                    ],
+                    "detail": (
+                        f"testbench_refs passive '{tbp['ref']}' ({n1}, {n2}) bridges internal non-connector "
+                        "schematic nodes; every testbench_refs element must terminate on an off-board node, "
+                        "a connector/testpoint net (J*/P*/CN*/TP*/TB*), or ground paired with a connector/stimulus node."
+                    ),
+                })
+            else:
+                accepted_tb_elements.append({
+                    "ref": tbp["ref"],
+                    "nodes": [n1, n2],
+                    "boundary_reason": boundary_reason,
+                })
+
     audit_out: dict[str, Any] = {
         "verified_refs": matched_refs,
         "isomorphic": is_iso and not mismatches,
         "node_mapping": node_map,
     }
-    if tb_passives_present:
+    if accepted_tb_elements:
+        audit_out["testbench_refs"] = sorted(e["ref"] for e in accepted_tb_elements)
+        audit_out["testbench_elements"] = sorted(accepted_tb_elements, key=lambda e: e["ref"])
+    elif tb_passives_present:
         audit_out["testbench_refs"] = sorted(tb_passives_present)
     return mismatches, audit_out
 
@@ -2338,6 +2452,18 @@ def run_monte_carlo(
     }
     if topology_audit is not None:
         out_report["schematic_topology"] = topology_audit
+        tb_elems = topology_audit.get("testbench_elements") or []
+        if tb_elems:
+            out_report["findings"].append({
+                "code": "SPICE_TESTBENCH_ELEMENTS_USED",
+                "severity": "info",
+                "refs": [e["ref"] for e in tb_elems],
+                "elements": tb_elems,
+                "detail": (
+                    "Accepted off-board/boundary testbench_refs element(s): "
+                    + ", ".join(f"{e['ref']}({e['nodes'][0]}, {e['nodes'][1]})" for e in tb_elems)
+                ),
+            })
     return rc, _stamp_hashes(out_report)
 
 

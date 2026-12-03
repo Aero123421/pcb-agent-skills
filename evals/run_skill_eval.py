@@ -8078,26 +8078,84 @@ sys.exit(0)
         )
     run_isolated("69_intent_v7_and_12stage_parallel_verify_runner", c69)
 
-    # 70. host/pcbx-release-audit (and pcbx audit): --isolation none -> ATTESTATION_UNSEALED
-    #     (sealed=false, release_ready=false); --isolation uid on writable dir -> ISOLATION_NOT_ENFORCED (exit 5);
-    #     --isolation uid on read-only clean workspace -> sealed=true, release_ready=true, exit 0;
+    # 70. host/pcbx-release-audit (and pcbx audit): --isolation none -> ATTESTATION_UNSEALED;
+    #     --isolation uid on writable OR same-UID chmod -R a-w without --allow-same-uid-readonly -> ISOLATION_NOT_ENFORCED (exit 5);
+    #     genuine release-tier fixture with --allow-same-uid-readonly --hmac-key-file -> sealed=true, release_ready=true, exit 0,
+    #     and --verify-attestation passes with key (valid=true, exit 0) while unsigned attestation fails (valid=false, exit 5);
     #     forged PASS report -> CLAIM_NOT_REPRODUCED (exit 5); tampered design.ir.json -> IR_TAMPER_OR_STALE (exit 5)
     def c70():
         t0 = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="eval_v7c_c70_") as td:
             base = Path(td)
+            clean_sch = (
+                '(kicad_sch\n'
+                '  (version 20231120)\n'
+                '  (generator "eeschema")\n'
+                '  (generator_version "8.0")\n'
+                '  (uuid "11111111-1111-4111-8111-111111111111")\n'
+                '  (paper "A4")\n'
+                '  (lib_symbols\n'
+                '    (symbol "Device:R"\n'
+                '      (pin_numbers hide)\n'
+                '      (pin_names (offset 0))\n'
+                '      (exclude_from_sim no)\n'
+                '      (in_bom yes)\n'
+                '      (on_board yes)\n'
+                '      (property "Reference" "R" (at 2.032 0 90) (effects (font (size 1.27 1.27))))\n'
+                '      (property "Value" "R" (at 0 0 90) (effects (font (size 1.27 1.27))))\n'
+                '      (property "Footprint" "" (at -1.778 0 90) (effects (font (size 1.27 1.27)) hide))\n'
+                '      (property "Datasheet" "~" (at 0 0 0) (effects (font (size 1.27 1.27)) hide))\n'
+                '      (symbol "R_0_1"\n'
+                '        (rectangle (start -1.016 -2.54) (end 1.016 2.54) (stroke (width 0.254) (type default)) (fill (type none)))\n'
+                '      )\n'
+                '      (symbol "R_1_1"\n'
+                '        (pin passive line (at 0 3.81 270) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))\n'
+                '        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))\n'
+                '      )\n'
+                '    )\n'
+                '  )\n'
+                '  (no_connect (at 50.8 46.99) (uuid "22222222-2222-4222-8222-222222222221"))\n'
+                '  (no_connect (at 50.8 54.61) (uuid "22222222-2222-4222-8222-222222222222"))\n'
+                '  (symbol (lib_id "Device:R") (at 50.8 50.8 0) (unit 1)\n'
+                '    (exclude_from_sim no) (in_bom yes) (on_board yes) (dnp no)\n'
+                '    (uuid "33333333-3333-4333-8333-333333333333")\n'
+                '    (property "Reference" "R1" (at 53.34 50.8 0) (effects (font (size 1.27 1.27))))\n'
+                '    (property "Value" "10k" (at 53.34 53.34 0) (effects (font (size 1.27 1.27))))\n'
+                '    (property "Footprint" "Resistor_SMD:R_0603_1608Metric" (at 49.022 50.8 90) (effects (font (size 1.27 1.27)) hide))\n'
+                '    (property "Datasheet" "~" (at 50.8 50.8 0) (effects (font (size 1.27 1.27)) hide))\n'
+                '    (property "MPN" "RC0603FR-0710KL" (at 50.8 50.8 0) (effects (font (size 1.27 1.27)) hide))\n'
+                '    (pin "1" (uuid "33333333-3333-4333-8333-333333333301"))\n'
+                '    (pin "2" (uuid "33333333-3333-4333-8333-333333333302"))\n'
+                '    (instances\n'
+                '      (project "board"\n'
+                '        (path "/11111111-1111-4111-8111-111111111111" (reference "R1") (unit 1))\n'
+                '      )\n'
+                '    )\n'
+                '  )\n'
+                ')\n'
+            )
             clean_pcb = (
                 '(kicad_pcb (version 20241229) (generator "synthetic")\n'
                 '  (general (thickness 1.6))\n'
-                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (37 "F.SilkS" user) (49 "F.Fab" user))\n'
+                '  (layers\n'
+                '    (0 "F.Cu" signal)\n'
+                '    (31 "B.Cu" signal)\n'
+                '    (36 "B.SilkS" user)\n'
+                '    (37 "F.SilkS" user)\n'
+                '    (38 "B.Mask" user)\n'
+                '    (39 "F.Mask" user)\n'
+                '    (44 "Edge.Cuts" user)\n'
+                '    (49 "F.Fab" user)\n'
+                '  )\n'
                 '  (net 0 "")\n'
                 '  (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
                 '  (gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
                 '  (gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
                 '  (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
-                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 15 0)\n'
+                '  (footprint "Resistor_SMD:R_0603_1608Metric" (layer "F.Cu") (at 20 15 0)\n'
                 '    (property "Reference" "R1" (at 0 -3 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
                 '    (property "Value" "10k" (at 0 3 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (property "MPN" "RC0603FR-0710KL" (at 0 4 0) (layer "F.Fab") (hide yes) (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
                 '    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
                 '  )\n'
@@ -8105,12 +8163,38 @@ sys.exit(0)
             )
             ws = base / "ws_clean"
             ws.mkdir()
+            (ws / "board.kicad_sch").write_text(clean_sch, encoding="utf-8")
             (ws / "board.kicad_pcb").write_text(clean_pcb, encoding="utf-8")
+            (ws / "parts.lock.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "parts": [
+                            {
+                                "ref": "R1",
+                                "mpn": "RC0603FR-0710KL",
+                                "lcsc": "C25804",
+                                "value": "10k",
+                                "category": "resistor",
+                                "package": "0603",
+                                "symbol": "Device:R",
+                                "footprint": "Resistor_SMD:R_0603_1608Metric",
+                                "pin_count": 2,
+                                "mount_height_mm": 0.45,
+                            }
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             rc_ir, _, _, _ = _run([py, str(pcbx_bin), "ir", "build", "--project-dir", str(ws)], env=pcbx_env)
 
             # 70a. --isolation none via `pcbx audit` -> ATTESTATION_UNSEALED, sealed=False, release_ready=False
+            unsigned_att = base / "unsigned_attestation.json"
             rc_none, out_none, err_none, _ = _run(
-                [py, str(pcbx_bin), "audit", "--workspace", str(ws), "--isolation", "none"], env=pcbx_env
+                [py, str(pcbx_bin), "audit", "--workspace", str(ws), "--isolation", "none", "--out", str(unsigned_att)],
+                env=pcbx_env,
             )
             j_none, _ = _parse_pcbx_output(out_none, err_none)
             none_codes = {f.get("code") for f in (j_none.get("findings") or []) if isinstance(f, dict)}
@@ -8119,6 +8203,7 @@ sys.exit(0)
                 and j_none.get("sealed") is False
                 and j_none.get("release_ready") is False
                 and "ATTESTATION_UNSEALED" in none_codes
+                and unsigned_att.is_file()
             )
 
             # 70b. --isolation uid on writable workspace -> ISOLATION_NOT_ENFORCED (exit 5)
@@ -8152,11 +8237,11 @@ sys.exit(0)
                     for fn in files:
                         os.chmod(rp / fn, 0o644)
 
-            # 70b2. Bare workspace (no verify_report.json / no ledger) MUST NOT seal even when read-only
+            # 70b2. Bare workspace (no verify_report.json / no ledger / no intent / no fab) MUST NOT seal even with --allow-same-uid-readonly
             _chmod_tree_ro(ws)
             try:
                 rc_bare, out_bare, _, _ = _run(
-                    [py, str(host_audit_bin), "--workspace", str(ws), "--isolation", "uid"],
+                    [py, str(host_audit_bin), "--workspace", str(ws), "--isolation", "uid", "--allow-same-uid-readonly"],
                     env=pcbx_env,
                 )
             finally:
@@ -8170,30 +8255,98 @@ sys.exit(0)
                 and ("VALIDATION_INCOMPLETE" in bare_codes or "PROVENANCE_GAP" in bare_codes)
             )
 
-            # 70c. Verified workspace (fresh verify_report.json + ledger) under read-only --isolation uid -> sealed=True, exit 0
+            # Build genuine release-tier fixture: design.intent.json + fab/gerbers + fab/bom.csv + release verify + ledger
+            rc_init, _, _, _ = _run([py, str(pcbx_bin), "intent", "init", "--project-dir", str(ws), "--force"], env=pcbx_env)
+            intent_p = ws / "design.intent.json"
+            if intent_p.is_file():
+                intent_doc = json.loads(intent_p.read_text(encoding="utf-8"))
+                for sec_k in ("thermal", "mechanical", "safety", "power", "interfaces", "analog", "fab"):
+                    if isinstance(intent_doc.get(sec_k), dict):
+                        intent_doc[sec_k].pop("_todo", None)
+                intent_doc["thermal"]["ambient_max_c"] = 40.0
+                intent_doc["mechanical"]["enclosure_step"] = "none"
+                intent_doc["safety"]["max_working_voltage_v"] = 5.0
+                intent_p.write_text(json.dumps(intent_doc, indent=2), encoding="utf-8")
+
+            fab_g = ws / "fab" / "gerbers"
+            fab_g.mkdir(parents=True, exist_ok=True)
+            kcli = shutil.which("kicad-cli") or shutil.which("kicad10-cli") or "/usr/bin/kicad-cli"
+            _run([kcli, "pcb", "export", "gerbers", "--output", str(fab_g) + os.sep, "--layers", "F.Cu,B.Cu,F.Mask,B.Mask,F.SilkS,B.SilkS,Edge.Cuts", str(ws / "board.kicad_pcb")])
+            _run([kcli, "pcb", "export", "drill", "--output", str(fab_g) + os.sep, str(ws / "board.kicad_pcb")])
+            (ws / "fab" / "bom.csv").write_text("Designator,Value,MPN\nR1,10k,RC0603FR-0710KL\n", encoding="utf-8")
+
             rc_ver, _, _, _ = _run(
-                [py, str(pcbx_bin), "verify", "--project-dir", str(ws), "--board-only", "--skip-erc"],
+                [py, str(pcbx_bin), "verify", "--project-dir", str(ws), "--tier", "release", "--no-cache"],
                 env=pcbx_env,
             )
+
+            key_file = base / "host_signing.key"
+            key_file.write_text("eval-c70-host-hmac-signing-key-v7\n", encoding="utf-8")
             out_att = base / "release_attestation.json"
             ws_ir = ws / "verify" / "design.ir.json"
+
             _chmod_tree_ro(ws)
             try:
+                # 70c1. Default --isolation uid on same-UID chmod -R a-w MUST be REJECTED (ISOLATION_NOT_ENFORCED, exit 5)
+                rc_same_uid, out_same_uid, _, _ = _run(
+                    [py, str(host_audit_bin), "--workspace", str(ws), "--isolation", "uid"],
+                    env=pcbx_env,
+                )
+                # 70c2. Genuine release-tier read-only fixture with --allow-same-uid-readonly --hmac-key-file SEALS (exit 0)
                 rc_ro, out_ro, _, _ = _run(
-                    [py, str(host_audit_bin), "--workspace", str(ws), "--isolation", "uid", "--out", str(out_att)],
+                    [
+                        py, str(host_audit_bin),
+                        "--workspace", str(ws),
+                        "--isolation", "uid",
+                        "--allow-same-uid-readonly",
+                        "--hmac-key-file", str(key_file),
+                        "--out", str(out_att),
+                    ],
                     env=pcbx_env,
                 )
             finally:
                 _chmod_tree_rw(ws)
+
+            j_same_uid = json.loads(out_same_uid) if out_same_uid.strip().startswith("{") else {}
+            same_uid_codes = {f.get("code") for f in (j_same_uid.get("findings") or []) if isinstance(f, dict)}
+            same_uid_rejected_ok = (
+                rc_same_uid == 5
+                and j_same_uid.get("sealed") is False
+                and j_same_uid.get("release_ready") is False
+                and "ISOLATION_NOT_ENFORCED" in same_uid_codes
+            )
+
+            # 70c3. --verify-attestation verifies HMAC-signed attestation (valid=True, exit 0) AND rejects unsigned (valid=False, exit 5)
+            rc_ver_signed, out_ver_signed, _, _ = _run(
+                [py, str(host_audit_bin), "--verify-attestation", str(out_att), "--hmac-key-file", str(key_file)],
+                env=pcbx_env,
+            )
+            rc_ver_unsigned, out_ver_unsigned, _, _ = _run(
+                [py, str(host_audit_bin), "--verify-attestation", str(unsigned_att)],
+                env=pcbx_env,
+            )
+            j_vsig = json.loads(out_ver_signed) if out_ver_signed.strip().startswith("{") else {}
+            j_vuns = json.loads(out_ver_unsigned) if out_ver_unsigned.strip().startswith("{") else {}
+            attest_verify_ok = (
+                rc_ver_signed == 0
+                and j_vsig.get("valid") is True
+                and j_vsig.get("hmac_verified") is True
+                and rc_ver_unsigned == 5
+                and j_vuns.get("valid") is False
+            )
+
             j_ro = json.loads(out_ro) if out_ro.strip().startswith("{") else {}
             uid_ro_ok = (
-                rc_ver == 0
+                rc_init == 0
+                and rc_ver == 0
                 and bare_refused_ok
+                and same_uid_rejected_ok
                 and rc_ro == 0
                 and j_ro.get("sealed") is True
                 and j_ro.get("release_ready") is True
                 and j_ro.get("isolation_verified") is True
                 and out_att.is_file()
+                and attest_verify_ok
             )
 
             # 70d. Tampered verify/design.ir.json on read-only workspace -> IR_TAMPER_OR_STALE (exit 5)
@@ -8204,7 +8357,8 @@ sys.exit(0)
             _chmod_tree_ro(ws)
             try:
                 rc_tir, out_tir, _, _ = _run(
-                    [py, str(host_audit_bin), "--workspace", str(ws), "--isolation", "uid"], env=pcbx_env
+                    [py, str(host_audit_bin), "--workspace", str(ws), "--isolation", "uid", "--allow-same-uid-readonly"],
+                    env=pcbx_env,
                 )
             finally:
                 _chmod_tree_rw(ws)
@@ -8226,7 +8380,8 @@ sys.exit(0)
             _chmod_tree_ro(ws_claim)
             try:
                 rc_clm, out_clm, _, _ = _run(
-                    [py, str(host_audit_bin), "--workspace", str(ws_claim), "--isolation", "uid"], env=pcbx_env
+                    [py, str(host_audit_bin), "--workspace", str(ws_claim), "--isolation", "uid", "--allow-same-uid-readonly"],
+                    env=pcbx_env,
                 )
             finally:
                 _chmod_tree_rw(ws_claim)
@@ -8248,8 +8403,11 @@ sys.exit(0)
                 "none_ok": none_ok,
                 "uid_writable_rc": rc_uidw,
                 "uid_writable_ok": uid_writable_ok,
+                "same_uid_rejected_rc": rc_same_uid,
+                "same_uid_rejected_ok": same_uid_rejected_ok,
                 "uid_ro_rc": rc_ro,
                 "uid_ro_ok": uid_ro_ok,
+                "attest_verify_ok": attest_verify_ok,
                 "ir_tamper_rc": rc_tir,
                 "ir_tamper_ok": ir_tamper_ok,
                 "forged_claim_rc": rc_clm,
@@ -8304,7 +8462,7 @@ sys.exit(0)
             "CONCURRENT_EDIT_CONFLICT", "FORBIDDEN_LAYER_TRACKS", "ROUTE_ALREADY_RUNNING",
             "SILK_PARTIAL_PROVEN_UNPLACEABLE", "PLACEMENT_UNSAT",
             # Phase 7C (c65-c70)
-            "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+            "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH", "SPICE_TESTBENCH_ELEMENTS_USED",
             "MCAD_MODEL_OFFSET_MODIFIED", "MCAD_PASS_DEPENDS_ON_MODEL_OFFSET",
             "MCAD_CONNECTOR_DATUM_MISMATCH", "MARGIN_RAZOR_THIN",
             "THERMAL_SPEC_PCB_MISMATCH", "SEALED_ENCLOSURE_AMBIENT_UNDERESTIMATED", "THERMAL_POWER_UNDERSTATED",
@@ -8327,6 +8485,7 @@ sys.exit(0)
         explain_cli_failed: list[str] = []
         for probe_code in (
             "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
+            "SPICE_TESTBENCH_ELEMENTS_USED",
             "MCAD_PASS_DEPENDS_ON_MODEL_OFFSET",
             "SEALED_ENCLOSURE_AMBIENT_UNDERESTIMATED",
             "STALE_STAGE_REPORT",

@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -289,6 +290,84 @@ def _build_child_env() -> dict[str, str]:
     return env
 
 
+_LAST_PROJECT_DIR: Path | None = None
+
+
+def _format_budget_suffix(project_dir: Path | None = None) -> str:
+    """Return ` budget=<elapsed>s/<total>s` when PCB_RUN_BUDGET_S is set, else empty string."""
+    raw_budget = os.environ.get("PCB_RUN_BUDGET_S", "").strip()
+    if not raw_budget:
+        return ""
+    try:
+        budget_s = float(raw_budget)
+    except ValueError:
+        return ""
+    if budget_s <= 0:
+        return ""
+
+    now = time.time()
+    start_epoch: float | None = None
+    raw_start = os.environ.get("PCB_RUN_START_EPOCH", "").strip()
+    if raw_start:
+        try:
+            start_epoch = float(raw_start)
+        except ValueError:
+            start_epoch = None
+
+    pdir = project_dir or _LAST_PROJECT_DIR
+    if pdir is None:
+        cwd = Path.cwd().resolve()
+        if (cwd / ".pcbx").is_dir() or any(cwd.glob("*.kicad_pcb")) or any(cwd.glob("*.kicad_sch")):
+            pdir = cwd
+
+    if start_epoch is None and pdir is not None and pdir.is_dir():
+        epoch_file = pdir / ".pcbx" / "run_start_epoch"
+        if epoch_file.is_file():
+            try:
+                start_epoch = float(epoch_file.read_text(encoding="utf-8").strip())
+            except Exception:
+                start_epoch = None
+        if start_epoch is None:
+            try:
+                entries = ledger.read_ledger(pdir)
+                if entries and isinstance(entries[0].get("ts"), str):
+                    start_epoch = verify_runner._parse_iso_utc(entries[0]["ts"])
+            except Exception:
+                start_epoch = None
+        if start_epoch is None:
+            start_epoch = now
+            try:
+                epoch_file.parent.mkdir(parents=True, exist_ok=True)
+                epoch_file.write_text(f"{start_epoch:.3f}\n", encoding="utf-8")
+            except OSError:
+                pass
+
+    if start_epoch is None:
+        start_epoch = now
+
+    elapsed_i = int(round(max(0.0, now - start_epoch)))
+    total_i = int(round(budget_s))
+    return f" budget={elapsed_i}s/{total_i}s"
+
+
+def _inject_budget_into_sentinel_bytes(data: bytes, budget_suffix: str) -> bytes:
+    if not data or not budget_suffix:
+        return data
+    b_suf = budget_suffix.encode("utf-8")
+    out_lines: list[bytes] = []
+    for line in data.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith(b"PCBX_RESULT ") and b"budget=" not in stripped:
+            if line.endswith(b"\r\n"):
+                line = line[:-2] + b_suf + b"\r\n"
+            elif line.endswith(b"\n"):
+                line = line[:-1] + b_suf + b"\n"
+            else:
+                line = line + b_suf
+        out_lines.append(line)
+    return b"".join(out_lines)
+
+
 def _sentinel(
     verb: str,
     rc: int,
@@ -297,6 +376,7 @@ def _sentinel(
     report_path: str | Path | None = None,
     json_stdout: bool = False,
     status_override: str | None = None,
+    project_dir: Path | None = None,
 ) -> int:
     """Emit unified single-line PCBX_RESULT sentinel (stderr when stdout is JSON)."""
     norm_rc = report.normalize_exit_code(int(rc))
@@ -307,13 +387,31 @@ def _sentinel(
     if scope is None:
         scope = "none" if norm_rc == 0 else ("release" if norm_rc == report.EXIT_UNSOUND_TAMPER else "board")
     rep_str = str(report_path) if report_path else "-"
+    budget_suffix = _format_budget_suffix(project_dir)
     stream = sys.stderr if json_stdout else sys.stdout
     print(
-        f"PCBX_RESULT verb={norm_verb} status={status} exit={norm_rc} scope={scope} report={rep_str}",
+        f"PCBX_RESULT verb={norm_verb} status={status} exit={norm_rc} scope={scope} report={rep_str}{budget_suffix}",
         file=stream,
         flush=True,
     )
     return norm_rc
+
+
+def _emit_report(
+    rep: dict[str, Any],
+    *,
+    brief: bool = False,
+    project_dir: Path | None = None,
+) -> int:
+    rc = report.emit_report(rep, brief=brief, force_sentinel=False)
+    _sentinel(
+        str(rep.get("verb", "pcbx")),
+        rc,
+        scope=str(rep.get("blocking_scope") or ("none" if rc == 0 else "board")),
+        json_stdout=True,
+        project_dir=project_dir,
+    )
+    return rc
 
 
 _INPUT_PCB_FLAGS: tuple[str, ...] = ("--pcb", "--board", "--from-pcb", "--apply-pcb")
@@ -562,8 +660,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     runtime_ok = len(core_missing) == 0 and satisfies_kicad_9
 
     project_status: dict[str, Any] | None = None
+    doc_pdir: Path | None = None
     if args.project:
-        pdir = Path(args.project).resolve()
+        doc_pdir = Path(args.project).resolve()
+        pdir = doc_pdir
         pcb_p = _discover_pcb_in_dir(pdir)
         pcb_sha = report.sha256_file(pcb_p) if pcb_p else None
         prov = ledger.verify_provenance_chain(pdir, current_pcb_sha256=pcb_sha) if pdir.is_dir() else {"status": "MISSING_DIR"}
@@ -616,7 +716,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  KiCad share cache: available={cache_info['available']} source={cache_info['source']} indexed_symbols={cache_info['indexed_symbols']}")
         if project_status:
             print(f"  Project: {project_status['project_dir']} pcb={project_status['pcb']} provenance={project_status['provenance'].get('status')}")
-    return _sentinel("doctor", rc, scope=("none" if runtime_ok else "board"), json_stdout=bool(args.json))
+    return _sentinel("doctor", rc, scope=("none" if runtime_ok else "board"), json_stdout=bool(args.json), project_dir=doc_pdir)
 
 
 def cmd_ir(args: argparse.Namespace) -> int:
@@ -630,7 +730,7 @@ def cmd_ir(args: argparse.Namespace) -> int:
                 exit_code=report.EXIT_VALIDATION_INCOMPLETE,
                 findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=f"Project directory not found: {pdir}")],
             )
-            return report.emit_report(rep, brief=not args.json, force_sentinel=True)
+            return _emit_report(rep, brief=not args.json, project_dir=pdir)
         try:
             ir = design_ir.build_design_ir(pdir, out_path=out_path, force=args.force, pcb_path=pcb_opt)
         except Exception as exc:
@@ -639,7 +739,7 @@ def cmd_ir(args: argparse.Namespace) -> int:
                 exit_code=report.EXIT_VALIDATION_INCOMPLETE,
                 findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=str(exc))],
             )
-            return report.emit_report(rep, brief=not args.json, force_sentinel=True)
+            return _emit_report(rep, brief=not args.json, project_dir=pdir)
 
         rep = report.build_report(
             verb="ir-build",
@@ -653,7 +753,7 @@ def cmd_ir(args: argparse.Namespace) -> int:
                 "derived_counts": {k: len(v) for k, v in ir["derived"].items()},
             },
         )
-        return report.emit_report(rep, brief=not args.json, force_sentinel=True)
+        return _emit_report(rep, brief=not args.json, project_dir=pdir)
     return _sentinel("ir", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
 
 
@@ -691,14 +791,14 @@ def cmd_lib(args: argparse.Namespace) -> int:
             exit_code=report.EXIT_TOOL_MISSING,
             findings=[report.make_finding("TOOL_MISSING", scope="board", message=str(exc), repair="Run `pcbx lib sync-cache`.")],
         )
-        return report.emit_report(rep, brief=False, force_sentinel=True)
+        return _emit_report(rep, brief=False)
     except KeyError as exc:
         rep = report.build_report(
             verb=f"lib-{args.lib_cmd}",
             exit_code=report.EXIT_VALIDATION_INCOMPLETE,
             findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="part", message=str(exc))],
         )
-        return report.emit_report(rep, brief=False, force_sentinel=True)
+        return _emit_report(rep, brief=False)
     return _sentinel("lib", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
 
 
@@ -756,7 +856,7 @@ def cmd_py(args: argparse.Namespace) -> int:
             exit_code=report.EXIT_TOOL_MISSING,
             findings=[report.make_finding("TOOL_MISSING", scope="board", message=err or "Python runtime missing")],
         )
-        return report.emit_report(rep, force_sentinel=True)
+        return _emit_report(rep)
 
     script_path = Path(args.script).resolve()
     if not script_path.is_file():
@@ -765,7 +865,7 @@ def cmd_py(args: argparse.Namespace) -> int:
             exit_code=report.EXIT_VALIDATION_INCOMPLETE,
             findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=f"Script not found: {script_path}")],
         )
-        return report.emit_report(rep, force_sentinel=True)
+        return _emit_report(rep)
 
     script_args = list(args.script_args)
     if script_args and script_args[0] == "--":
@@ -806,7 +906,7 @@ def cmd_py(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
     finally:
-        _sentinel("py", rc, json_stdout=json_out)
+        _sentinel("py", rc, json_stdout=json_out, project_dir=pdir)
     return rc
 
 
@@ -818,7 +918,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             exit_code=report.EXIT_TOOL_MISSING,
             findings=[report.make_finding("TOOL_MISSING", scope="board", message=err or "KiCad Python worker not found")],
         )
-        return report.emit_report(rep, force_sentinel=True)
+        return _emit_report(rep)
 
     worker_script = _discover_adapter_script("kicad_edit_safe.py")
     if worker_script is None:
@@ -834,7 +934,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
                 )
             ],
         )
-        return report.emit_report(rep, force_sentinel=True)
+        return _emit_report(rep)
 
     pcb_path = Path(args.pcb).resolve()
     ops_path = Path(args.ops).resolve()
@@ -868,7 +968,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
     finally:
-        _sentinel("edit", rc, json_stdout=True)
+        _sentinel("edit", rc, json_stdout=True, project_dir=pdir)
     return rc
 
 
@@ -977,7 +1077,7 @@ def _dispatch_tool(
                 )
             ],
         )
-        return report.emit_report(rep, force_sentinel=True)
+        return _emit_report(rep)
 
     env = _build_child_env()
     if pref_env == "shell":
@@ -990,21 +1090,27 @@ def _dispatch_tool(
                 exit_code=report.EXIT_TOOL_MISSING,
                 findings=[report.make_finding("TOOL_MISSING", scope="board", message=err or f"Runtime '{pref_env}' missing")],
             )
-            return report.emit_report(rep, force_sentinel=True)
+            return _emit_report(rep)
         cmd = [py_bin, str(script_path), *passthrough_args]
 
     pdir = _infer_project_dir_from_args(passthrough_args)
+    global _LAST_PROJECT_DIR
+    if pdir is not None and pdir.is_dir():
+        _LAST_PROJECT_DIR = pdir
     explicit_pcb = _extract_explicit_pcb_from_args(passthrough_args)
     pre_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb)) if pdir else None
     spec_path = _extract_spec_path_from_args(passthrough_args)
     spec_hash, spec_thresholds = ledger.extract_spec_thresholds(spec_path) if spec_path else (None, {})
 
     proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
-    _write_stream_bytes(sys.stdout, proc.stdout or b"")
-    _write_stream_bytes(sys.stderr, proc.stderr or b"")
+    budget_suffix = _format_budget_suffix(pdir)
+    out_bytes = _inject_budget_into_sentinel_bytes(proc.stdout or b"", budget_suffix)
+    err_bytes = _inject_budget_into_sentinel_bytes(proc.stderr or b"", budget_suffix)
+    _write_stream_bytes(sys.stdout, out_bytes)
+    _write_stream_bytes(sys.stderr, err_bytes)
 
     rc = report.normalize_exit_code(int(proc.returncode))
-    child_has_sentinel = _has_sentinel_bytes(proc.stderr or b"") or _has_sentinel_bytes(proc.stdout or b"")
+    child_has_sentinel = _has_sentinel_bytes(err_bytes) or _has_sentinel_bytes(out_bytes)
 
     try:
         if pdir is not None and pdir.is_dir() and not _has_help_flag(passthrough_args):
@@ -1034,7 +1140,7 @@ def _dispatch_tool(
         # Always emit PCBX_RESULT to stderr so child JSON stdout is never corrupted,
         # and suppress duplicate parent emission if the child already emitted a sentinel.
         if not child_has_sentinel:
-            _sentinel(norm_verb, rc, json_stdout=True)
+            _sentinel(norm_verb, rc, json_stdout=True, project_dir=pdir)
     return rc
 
 
@@ -1119,8 +1225,90 @@ def cmd_intent(args: argparse.Namespace) -> int:
     return _sentinel("intent", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
 
 
+def _collect_verify_spec_thresholds(pdir: Path, args: argparse.Namespace) -> tuple[str | None, dict[str, float]]:
+    """Extract numeric thresholds & combined hash from all specs discovered for `pcbx verify` (Fable P1-2)."""
+    import hashlib as _hl
+
+    spec_ctx: dict[str, Any] = {
+        "project_dir": pdir,
+        "intent_path": args.intent,
+        "parts_lock": args.parts_lock,
+        "placement_spec": args.placement_spec,
+        "mcad_enclosure": args.mcad_enclosure,
+        "mcad_spec": args.mcad_spec,
+        "dc_ir_spec": args.dc_ir_spec,
+        "pdn_spec": args.pdn_spec,
+        "return_path_spec": args.return_path_spec,
+        "emc_spec": args.emc_spec,
+        "thermal_spec": args.thermal_spec,
+        "thermal_fidelity": args.thermal_fidelity,
+        "sim_spec": args.sim_spec,
+        "fab_gerber": args.fab_gerber,
+        "jlc_order": args.jlc_order,
+    }
+    ip = verify_runner._find_first_existing(pdir, [args.intent, "design.intent.json", "verify/design.intent.json"])
+    if ip is not None:
+        try:
+            loaded_i = json.loads(ip.read_text(encoding="utf-8"))
+            if isinstance(loaded_i, dict):
+                spec_ctx["intent_doc"] = loaded_i
+        except Exception:
+            pass
+
+    spec_paths: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_spec(cand: Any) -> None:
+        if isinstance(cand, (str, Path)):
+            p = Path(cand)
+            rp = (p if p.is_absolute() else (pdir / p)).resolve()
+            if rp.is_file() and rp.suffix.lower() == ".json" and rp not in seen:
+                seen.add(rp)
+                spec_paths.append(rp)
+
+    if ip is not None:
+        _add_spec(ip)
+    for stage_name in ("placement_mcad", "dc_ir_pdn", "return_emc", "thermal_spice"):
+        try:
+            resolved = verify_runner._resolve_stage_specs(stage_name, spec_ctx)
+        except Exception:
+            continue
+        for k, v in resolved.items():
+            if k in ("artifacts", "enc_step", "parts_lock", "use_fem"):
+                continue
+            if isinstance(v, list):
+                for item in v:
+                    _add_spec(item)
+            else:
+                _add_spec(v)
+
+    combined_thresholds: dict[str, float] = {}
+    hash_pairs: list[tuple[str, str]] = []
+    for sp in sorted(spec_paths):
+        sh, thresh = ledger.extract_spec_thresholds(sp)
+        try:
+            rel_key = sp.relative_to(pdir).as_posix()
+        except ValueError:
+            rel_key = sp.name
+        prefix = re.sub(r"[^A-Za-z0-9_]+", "_", rel_key.rsplit(".", 1)[0]).strip("_") or sp.stem
+        if sh:
+            hash_pairs.append((rel_key, sh))
+        for tk, tv in thresh.items():
+            combined_thresholds[f"{prefix}.{tk}"] = tv
+
+    if not hash_pairs:
+        return None, combined_thresholds
+    h = _hl.sha256()
+    for rel_key, sh in sorted(hash_pairs):
+        h.update(f"{rel_key}:{sh}\n".encode("utf-8"))
+    return h.hexdigest(), combined_thresholds
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     pdir = Path(args.project_dir).resolve()
+    global _LAST_PROJECT_DIR
+    if pdir.is_dir():
+        _LAST_PROJECT_DIR = pdir
     try:
         rep = verify_runner.run_verify(
             pdir,
@@ -1154,20 +1342,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
             findings=[report.make_finding("VALIDATION_INCOMPLETE", scope="board", message=f"pcbx verify error: {exc}")],
         )
 
-    if args.brief:
-        print(report._format_brief(rep, out_path=args.out))
-    else:
-        print(json.dumps(rep, indent=2, ensure_ascii=False))
-
     rc = int(rep["exit_code"])
-    cont = verify_runner.format_continue_directive(rep)
-    if cont:
-        print(cont, file=sys.stderr, flush=True)
+    rep_path = Path(args.out).resolve() if args.out else (pdir / "verify" / "verify_report.json")
 
     if pdir.is_dir():
         try:
             pcb_sha = rep.get("pcb_sha256")
-            ledger.append_entry(
+            spec_hash, spec_thresholds = _collect_verify_spec_thresholds(pdir, args)
+            rec = ledger.record_attempt(
                 pdir,
                 verb="verify",
                 args=[f"--tier={args.tier}"],
@@ -1175,12 +1357,47 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 post={"pcb": pcb_sha},
                 exit_code=rc,
                 failure_fingerprint=(rep.get("summary") or {}).get("failure_fingerprint"),
+                intent_hash=spec_hash,
+                thresholds=(spec_thresholds or None),
             )
+            if rec.get("threshold_fit_detected"):
+                tf_findings = []
+                for sf in rec.get("findings") or []:
+                    if sf.get("code") == "THRESHOLD_FIT_ACROSS_ATTEMPTS":
+                        sf_copy = dict(sf)
+                        sf_copy.setdefault(
+                            "message",
+                            "Spec threshold(s) were loosened across consecutive `pcbx verify` runs without modifying the PCB.",
+                        )
+                        tf_findings.append(sf_copy)
+                if tf_findings:
+                    rep.setdefault("findings", []).extend(tf_findings)
+                    rc = report.EXIT_UNSOUND_TAMPER
+                    rep["exit_code"] = rc
+                    rep["status"] = "UNSOUND_TAMPER"
+                    rep["blocking_scope"] = "release"
+                    try:
+                        report._write_json_atomic(rep_path, rep)
+                        default_rep = (pdir / "verify" / "verify_report.json").resolve()
+                        if rep_path != default_rep:
+                            report._write_json_atomic(default_rep, rep)
+                    except OSError:
+                        pass
+            for sf in rec.get("findings") or []:
+                print(f"WARNING [{sf.get('code')}]: {sf.get('repair')}", file=sys.stderr)
         except Exception:
             pass
 
-    rep_path = Path(args.out).resolve() if args.out else (pdir / "verify" / "verify_report.json")
-    _sentinel("verify", rc, scope=rep.get("blocking_scope"), report_path=rep_path, json_stdout=True)
+    if args.brief:
+        print(report._format_brief(rep, out_path=args.out))
+    else:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+
+    cont = verify_runner.format_continue_directive(rep)
+    if cont:
+        print(cont, file=sys.stderr, flush=True)
+
+    _sentinel("verify", rc, scope=rep.get("blocking_scope"), report_path=rep_path, json_stdout=True, project_dir=pdir)
     if getattr(args, "claude_hook", False) and rc != 0:
         print(
             f"PCB verification gate FAILED (semantic exit={rc}). Fix violations/tampering/incomplete checks before stopping.",
@@ -1207,7 +1424,7 @@ def cmd_next(args: argparse.Namespace) -> int:
         for idx, act in enumerate(info["top_actions"], start=1):
             print(f"  {idx}. {act['cmd']}")
             print(f"     ({act['reason']})")
-    return _sentinel("next", 0, scope="none", json_stdout=True)
+    return _sentinel("next", 0, scope="none", json_stdout=True, project_dir=pdir)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -1226,6 +1443,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         report_path=(info["status_md_path"] if args.write else None),
         json_stdout=True,
         status_override=board_status,
+        project_dir=pdir,
     )
     return 0
 
@@ -1250,10 +1468,13 @@ def _dispatch_audit(passthrough_args: list[str]) -> int:
 
     env = _build_child_env()
     proc = subprocess.run([sys.executable, str(audit_bin), *passthrough_args], env=env, capture_output=True, check=False)
-    _write_stream_bytes(sys.stdout, proc.stdout or b"")
-    _write_stream_bytes(sys.stderr, proc.stderr or b"")
+    budget_suffix = _format_budget_suffix(_infer_project_dir_from_args(passthrough_args))
+    out_bytes = _inject_budget_into_sentinel_bytes(proc.stdout or b"", budget_suffix)
+    err_bytes = _inject_budget_into_sentinel_bytes(proc.stderr or b"", budget_suffix)
+    _write_stream_bytes(sys.stdout, out_bytes)
+    _write_stream_bytes(sys.stderr, err_bytes)
     rc = report.normalize_exit_code(int(proc.returncode))
-    child_has_sentinel = _has_sentinel_bytes(proc.stderr or b"") or _has_sentinel_bytes(proc.stdout or b"")
+    child_has_sentinel = _has_sentinel_bytes(err_bytes) or _has_sentinel_bytes(out_bytes)
     if not child_has_sentinel:
         _sentinel("release-audit", rc, scope=("none" if rc == 0 else "release"), json_stdout=True)
     return rc
@@ -1635,7 +1856,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     ],
                 )
-                return report.emit_report(rep, brief=False, force_sentinel=True)
+                return _emit_report(rep, brief=False)
             mapped = _prepend_flag_once("--via-bank-only", mapped)
             return _dispatch_tool("route-via-bank", "route", mapped)
         print(
