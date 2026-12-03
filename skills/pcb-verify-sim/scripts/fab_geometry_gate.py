@@ -1134,18 +1134,50 @@ def audit_gerbers(
                         if j > i and sg.distance(silk_geoms[j]) <= 0.12:
                             union(i, j)
 
-                clusters: dict[int, list[tuple[float, float, float, float]]] = {}
+                clusters: dict[int, list[Any]] = {}
                 for i, sg in enumerate(silk_geoms):
-                    clusters.setdefault(find(i), []).append(sg.bounds)
+                    clusters.setdefault(find(i), []).append(sg)
 
-                for bbs in clusters.values():
-                    if len(bbs) < 2:
+                for c_geoms in clusters.values():
+                    if len(c_geoms) < 2:
                         continue
+                    bbs = [g.bounds for g in c_geoms]
                     x0 = min(b[0] for b in bbs)
                     y0 = min(b[1] for b in bbs)
                     x1 = max(b[2] for b in bbs)
                     y1 = max(b[3] for b in bbs)
                     minor, major = min(x1 - x0, y1 - y0), max(x1 - x0, y1 - y0)
+                    # Exclude small standalone geometric Pin-1 markers (tiny closed triangle/diamond/dot:
+                    # <= 4 primitives, bbox <= 0.9 mm) so real Pin-1 markers aren't flagged as tiny text.
+                    if len(c_geoms) <= 4 and major <= 0.90 + 1e-6:
+                        is_pin1_marker = False
+                        if len(c_geoms) >= 3:
+                            # Closed triangle / diamond / square / arc-circle: every primitive touches >= 2 others
+                            touch_deg = [
+                                sum(
+                                    1
+                                    for j, gj in enumerate(c_geoms)
+                                    if j != idx and gi.distance(gj) <= 0.05
+                                )
+                                for idx, gi in enumerate(c_geoms)
+                            ]
+                            if all(d >= 2 for d in touch_deg):
+                                is_pin1_marker = True
+                        if not is_pin1_marker:
+                            try:
+                                u_poly = unary_union(c_geoms)
+                                bbox_area = max((x1 - x0) * (y1 - y0), 1e-9)
+                                has_interior = False
+                                if u_poly.geom_type == "Polygon":
+                                    has_interior = len(u_poly.interiors) > 0
+                                elif u_poly.geom_type == "MultiPolygon":
+                                    has_interior = any(len(p.interiors) > 0 for p in u_poly.geoms)
+                                if has_interior or (u_poly.area / bbox_area) >= 0.65:
+                                    is_pin1_marker = True
+                            except Exception:
+                                pass
+                        if is_pin1_marker:
+                            continue
                     if 0.35 <= minor < min_silk_height_mm - 0.05 and major < 4.0 * minor:
                         cx = round(0.5 * (x0 + x1), 3)
                         cy = round(0.5 * (y0 + y1), 3)

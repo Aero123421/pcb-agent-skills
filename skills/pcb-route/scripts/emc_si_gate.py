@@ -1104,19 +1104,41 @@ def _angle_diff_deg(a1: float, a2: float) -> float:
 # Check 1: ESD Physical Pass-Through Order (`ESD_TVS_BYPASSED`)
 # ---------------------------------------------------------------------------
 
-def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def check_esd_pass_through(
+    bm: BoardModel, spec: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     violations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     entries = spec.get("esd_nets", [])
     checked = 0
+    skipped_missing_ic = 0
 
-    for entry in entries:
+    for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
         net = str(entry.get("net", "")).strip()
         conn_ref = str(entry.get("connector_ref", "")).strip()
         tvs_ref = str(entry.get("tvs_ref", "")).strip()
         ic_ref = str(entry.get("ic_ref") or entry.get("downstream_ref") or "").strip()
-        if not (net and conn_ref and tvs_ref and ic_ref):
+        if not ic_ref:
+            skipped_missing_ic += 1
+            warnings.append(
+                {
+                    "code": "ESD_SPEC_MISSING_IC_REF",
+                    "severity": "warning",
+                    "index": idx,
+                    "net": net or None,
+                    "connector_ref": conn_ref or None,
+                    "tvs_ref": tvs_ref or None,
+                    "detail": (
+                        f"esd_nets[{idx}] (net='{net or '?'}', connector_ref='{conn_ref or '?'}', "
+                        f"tvs_ref='{tvs_ref or '?'}') omits 'ic_ref' (or 'downstream_ref'); "
+                        "cannot verify ESD pass-through order without the downstream protected IC ref."
+                    ),
+                }
+            )
+            continue
+        if not (net and conn_ref and tvs_ref):
             continue
         checked += 1
 
@@ -1255,7 +1277,12 @@ def check_esd_pass_through(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[d
                 }
             )
 
-    return violations, {"checked_esd_nets": checked, "violations": len(violations)}
+    return violations, warnings, {
+        "checked_esd_nets": checked,
+        "skipped_missing_ic_ref": skipped_missing_ic,
+        "violations": len(violations),
+        "warnings": len(warnings),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2682,7 +2709,7 @@ def evaluate_board(
 
     pro_rules = _load_kicad_pro_rules(pcb_path)
 
-    v1, s1 = check_esd_pass_through(bm, cfg)
+    v1, w1, s1 = check_esd_pass_through(bm, cfg)
     v2, s2 = check_broadside_and_kelvin_sw(bm, cfg, max_broadside_mm2=bs_lim)
     v3, w3, s3 = check_diff_pairs(bm, cfg, min_diff_coupling=dc_lim, pro_rules=pro_rules)
     v4, s4 = check_sw_and_stitch_vias(bm, cfg, max_sw_len_mm=sw_lim, max_stitch_mm=st_lim)
@@ -2693,7 +2720,7 @@ def evaluate_board(
     spec_relaxations, w_relax = _audit_spec_relaxations(cfg, s2, s3, s4, s6)
 
     all_v = v1 + v2 + v3 + v4 + v5 + v6 + v7
-    all_w = w3 + w8 + w_relax
+    all_w = w1 + w3 + w8 + w_relax
     all_findings = [{**v, "severity": v.get("severity", "error")} for v in all_v] + all_w
     rc = EXIT_DESIGN_VIOLATION if all_v else EXIT_PASS
     status_str = "DESIGN_VIOLATION" if all_v else "PASS"

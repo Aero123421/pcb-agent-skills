@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""General-purpose 3D orthotropic PCB thermal FEM runner via Gmsh + ElmerSolver (v5.1).
+"""General-purpose 3D orthotropic PCB thermal FEM runner via Gmsh + ElmerSolver (v6.2.1).
 
 Accepts the same JSON schema as thermal_green2d.py (board + sources) plus optional
 3D extensions (`packages`, `thermal_vias`, `mesh`). Builds a conformal OpenCASCADE
@@ -1124,6 +1124,7 @@ def _evaluate_solution_fields(
     exit_code = EXIT_VIOLATION if error_findings else EXIT_PASS
     report = {
         "schema_version": "1.2",
+        "tool_version": "v6.2.1",
         "tool": "thermal_3d_fem.py",
         "solver": "Gmsh + ElmerSolver (3D Orthotropic Steady-State FEM)",
         "status": "DESIGN_VIOLATION" if error_findings else "PASS",
@@ -1360,10 +1361,28 @@ def run_thermal_3d(
                 deadline=fine_deadline,
             )
             coarse_nodes = int((report.get("mesh") or {}).get("nodes", 0))
-            if fine_rc in (EXIT_PASS, EXIT_VIOLATION) and isinstance(fine_rep.get("summary"), dict):
-                fine_nodes = int((fine_rep.get("mesh") or {}).get("nodes", 0))
-                fine_board = float(fine_rep["summary"]["t_pcb_top_max_c"])
-                fine_pkg = float(fine_rep["summary"]["t_pkg_global_max_c"])
+            fine_summ = fine_rep.get("summary") if isinstance(fine_rep, dict) else None
+            fine_nodes_raw = (fine_rep.get("mesh") or {}).get("nodes") if isinstance(fine_rep, dict) else None
+            has_valid_fine = False
+            if (
+                fine_rc in (EXIT_PASS, EXIT_VIOLATION)
+                and isinstance(fine_summ, dict)
+                and fine_nodes_raw is not None
+                and "t_pcb_top_max_c" in fine_summ
+                and "t_pkg_global_max_c" in fine_summ
+            ):
+                try:
+                    _fn = int(fine_nodes_raw)
+                    _fb = float(fine_summ["t_pcb_top_max_c"])
+                    _fp = float(fine_summ["t_pkg_global_max_c"])
+                    has_valid_fine = _fn > 0 and math.isfinite(_fb) and math.isfinite(_fp)
+                except (TypeError, ValueError):
+                    has_valid_fine = False
+
+            if has_valid_fine:
+                fine_nodes = int(fine_nodes_raw)
+                fine_board = float(fine_summ["t_pcb_top_max_c"])
+                fine_pkg = float(fine_summ["t_pkg_global_max_c"])
                 delta_board = fine_board - t_board
                 delta_pkg = fine_pkg - t_pkg
                 report["mesh_convergence"] = {
@@ -1403,20 +1422,41 @@ def run_thermal_3d(
                         {
                             "rule_id": "THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY",
                             "code": "THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY",
-                            "severity": "warning",
+                            "severity": "error",
                             "detail": msg,
                         }
                     )
-                    report.setdefault("warnings", []).append(msg)
+                    report["status"] = "DESIGN_VIOLATION"
+                    report["exit_code"] = EXIT_VIOLATION
+                    rc = EXIT_VIOLATION
             else:
+                reason = (
+                    (fine_rep.get("error") if isinstance(fine_rep, dict) else None)
+                    or f"fine_mesh_incomplete (rc={fine_rc})"
+                )
+                msg = (
+                    "Mandatory fine-mesh convergence check did not complete when thermal margin < 5.0 C; "
+                    f"refusing to pass on coarse mesh alone ({reason})."
+                )
                 report["mesh_convergence"] = {
                     "coarse_nodes": coarse_nodes,
                     "fine_nodes": None,
-                    "skipped_reason": fine_rep.get("error") or "fine_mesh_incomplete",
+                    "coarse_min_margin_c": round(min_margin, 2),
+                    "fine_rc": fine_rc,
+                    "skipped_reason": reason,
                 }
-                report.setdefault("warnings", []).append(
-                    f"Mesh convergence fine-pass skipped/timed out within 15s cap: {fine_rep.get('error')}"
+                report.setdefault("findings", []).append(
+                    {
+                        "rule_id": "THERMAL_CONVERGENCE_INCOMPLETE",
+                        "code": "THERMAL_CONVERGENCE_INCOMPLETE",
+                        "severity": "error",
+                        "detail": msg,
+                    }
                 )
+                report["error"] = msg
+                report["status"] = "VALIDATION_INCOMPLETE"
+                report["exit_code"] = EXIT_INCOMPLETE
+                rc = EXIT_INCOMPLETE
 
     return rc, report
 
@@ -1550,7 +1590,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def main() -> int:
     try:
-        ap = argparse.ArgumentParser(description="3D orthotropic PCB thermal FEM runner (Gmsh + ElmerSolver, v6.1).")
+        ap = argparse.ArgumentParser(description="3D orthotropic PCB thermal FEM runner (Gmsh + ElmerSolver, v6.2.1).")
         ap.add_argument("--spec", type=Path, help="Path to thermal_spec.json (compatible with thermal_green2d.py)")
         ap.add_argument("--plot", type=Path, default=None, help="Optional PNG output path for top/bottom thermal slices")
         ap.add_argument("--timeout", type=int, default=300, help="Per-step solver timeout in seconds (default: 300)")

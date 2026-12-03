@@ -89,7 +89,18 @@ KiCad PCB coordinates have `+Y` pointing downward, whereas STEP 3D models export
 - `registration` maps the enclosure STEP into the board STEP frame (`direction: "enclosure_to_board"`, default) or inverts a board-to-enclosure transform (`direction: "board_to_enclosure"`). Rotation can be specified via `rotation_deg: [rx, ry, rz]` (intrinsic ZYX Euler degrees), `axis_angle: {"axis": [ax, ay, az], "angle_deg": deg}`, or an explicit orthonormal `matrix_4x4` with `det(R) = +1` (mirror/scale matrices fail with exit 4).
 - `access_envelopes[]` coordinates (`origin_mm` or `center_mm`, `axis`, `sweep_vec_mm`) are in the **board STEP 3D frame**.
   - Optional `connector_ref`: when provided, verifies that the envelope start geometry lies within `1.5 mm` of the named connector's actual 3D bounding box (emits `MCAD_ENVELOPE_UNANCHORED` warning if floating or missing in `--board-step`) and auto-excludes `connector_ref` from self-collision. Omitting `connector_ref` emits an informational `MCAD_ENVELOPE_NO_CONNECTOR_REF` warning.
-  - Optional `preset`: `"usb_c_overmold"` (default `12.35 × 6.5 mm` USB-IF overmold cross-section, `max_recess_mm: 2.5`) or `"terminal_block_plug"` (default `15.0 × 12.0 mm`), or explicit `overmold_width_mm`/`overmold_height_mm`. Checks the overmold cross-section along the insertion axis outside the receptacle; if the connector front face is recessed `> 2.5 mm` behind the enclosure outer wall without sufficient opening width/height for the overmold, emits `MCAD_RECEPTACLE_RECESS` warning. A pure preset envelope may omit `origin_mm`/`size_mm` when `connector_ref` and `sweep_vec_mm` (or `insertion_axis`) are provided.
+  - Optional `preset`: `"usb_c_overmold"` (default `12.35 × 6.5 mm` USB-IF overmold cross-section, `max_recess_mm: 2.5`) or `"terminal_block_plug"` (default `15.0 × 12.0 mm`), or explicit `overmold_width_mm`/`overmold_height_mm`. Checks the overmold cross-section along the insertion axis outside the receptacle; recess is computed from the envelope's `origin_mm` (mating face center) projected along `insertion_axis`/`sweep_vec_mm` relative to the enclosure outer wall (falling back to the connector 3D bbox front face only when `origin_mm` is omitted). Supplying `origin_mm` at the actual mating face prevents through-hole shield legs/pins from shifting the recess check downward into the lower wall and false-triggering `MCAD_RECEPTACLE_RECESS`:
+    ```json
+    {
+      "name": "usb_c_mating_corridor",
+      "connector_ref": "J1",
+      "preset": "usb_c_overmold",
+      "origin_mm": [0.0, -25.0, 3.2],
+      "sweep_vec_mm": [-15.0, 0.0, 0.0],
+      "max_recess_mm": 2.5,
+      "min_clearance_mm": 0.2
+    }
+    ```
 - `tolerances` (`dim_tol_mm`, `place_tol_mm`, `reg_tol_mm`, plus optional `pcb_xy_tol_mm`, `enclosure_tol_mm`, `z_tol_mm`) sum to `total_tolerance_mm`, which reduces available Z headroom and increases XY inflation.
 - `spec_relaxations`:
   - `min_clearance_mm < 0.30` (below the `0.50 mm` engineering default) records an entry in `spec_relaxations[]` and emits a `SPEC_RELAXED` warning.
@@ -157,7 +168,7 @@ Each entry in `envelope_details[]` always reports:
 - `layer` defaults to `F.Cu` (`side` alias accepts `F.Cu`, `B.Cu`, `top`, `bottom`).
 - Fixed parts (`fixed: true`, `x_mm`, `y_mm`) are checked in **exact unrounded floating point** before CP-SAT (sub-grid overlaps fail `UNSAT` even on a `0.1 mm` grid), conservatively expanded outward (`floor`/`ceil`) inside CP-SAT, preserved at exact unrounded coordinates in output poses, and **never moved** during `--apply-pcb`. When `len(components) >= 5` and 100% of components have `fixed: true`, the report emits an informational `SOLVER_VERIFY_ONLY_ALL_FIXED` notice (`solver_mode: "verify_only_all_fixed"`) while keeping exit `0` SAT so verification-only runs are transparent.
 - Optional fine-pitch metadata (`pin_count`, `signal_pin_count`, `pitch_mm`, `pad_width_mm`, `escape_ring_mm`) enables the escape-ring routing capacity gate; `pin_count: 0` is cleanly skipped for mechanical parts (mounting holes, standoffs, shields) instead of failing validation. When no components declare active pin counts, `escape_ring_capacity.status` reports `"NOT_RUN"`.
-- Heavy-copper outer + fine-pitch escape risk: when `routing_budget` (or `design_rules` / `board`) specifies heavy-copper outer rules (`track_width_mm >= 0.18` or `clearance_mm >= 0.18`, or `outer_copper_oz >= 2`) alongside fine-pitch (`pitch_mm <= 0.55`) multi-pin packages where `pad_gap_mm = pitch_mm - pad_width_mm < track_w + 2 * clearance`, `heavy_copper_escape_warnings[]` and `findings[]` emit a `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` warning with exact `pad_gap_mm`, `pass_through_need_mm`, and `via_row_pitch_mm`.
+- Heavy-copper outer + fine-pitch escape risk: when `routing_budget` (or `design_rules` / `board`) specifies true heavy-copper outer rules (`outer_copper_oz >= 2.0`, OR both `track_width_mm >= 0.19` and `clearance_mm >= 0.19`) alongside fine-pitch (`pitch_mm <= 0.55`) multi-pin packages where `pad_gap_mm = pitch_mm - pad_width_mm < track_w + 2 * clearance`, `heavy_copper_escape_warnings[]` and `findings[]` emit a `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` warning with exact `pad_gap_mm`, `pass_through_need_mm`, and `via_row_pitch_mm`. Standard 1 oz boards (e.g., `0.18/0.15 mm`) do not trigger this warning.
 
 A standalone top-side height keepout rectangle has these fields:
 

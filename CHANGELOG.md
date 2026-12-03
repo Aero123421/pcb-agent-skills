@@ -2,6 +2,28 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [6.2.1] — 2026-12-03 (Fail-Closed Thermal Convergence, MCAD Slab/Recess & Harness Sync Patch)
+
+### Fixed
+- **Fail-Closed Thermal 3D FEM Mesh Convergence (`thermal_3d_fem.py`)**:
+  - When coarse thermal margin `< 5.0 °C` triggers the mandatory finer-mesh convergence check and the fine pass fails, errors, or times out (`fine_nodes is None` or non-zero exit without valid fine temperatures), the gate now fails closed with `status: "VALIDATION_INCOMPLETE"`, `exit_code: 4`, and finding `THERMAL_CONVERGENCE_INCOMPLETE` instead of returning coarse `PASS / exit 0`. Passing fine meshes within margin still exit `0`; fine limit violations or discretization delta exceeding margin exit `3` (`THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY`).
+- **3D MCAD Degenerate Slab & Receptacle Recess Precision (`mcad_fit_gate.py`)**:
+  - Guards `_export_height_keepouts` against degenerate zero-thickness slabs (`abs(z_hi - z_lo) <= 1e-3`) so slabs touching enclosure faces with floating-point tolerance noise never raise `Standard_DomainError`, and wraps OCCT slab cuts with explicit `(z_lo, z_hi)` diagnostics.
+  - Computes `MCAD_RECEPTACLE_RECESS` from the envelope's actual `origin_mm` (mating face center) projected along its insertion axis rather than full connector bounding-box center (avoiding false positives from through-hole pins/legs on elevated/edge connectors).
+- **Return-Path Launch Exclusion Audit & Hard Ceiling (`return_path_gate.py`)**:
+  - Audits `launch_pad_exclusion_mm` (top-level and per-signal): `> 0.75 mm` records `SPEC_RELAXED` in `spec_relaxations[]`, and `> 2.5 mm` fails closed with exit `3` (`DESIGN_VIOLATION`, `LAUNCH_EXCLUSION_EXCESSIVE`) so large exclusion radii cannot bypass return-path checking.
+- **Heavy-Copper Fine-Pitch Escape Threshold (`unsat_check.py`)**:
+  - Tightens `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` to require true heavy-copper outer rules (`outer_copper_oz >= 2.0` OR both `track_width_mm >= 0.19` and `clearance_mm >= 0.19`), eliminating false triggers on 1 oz `0.18/0.15 mm` boards.
+- **Unified Harness Alignment & Scoped Audits (`verify.sh`)**:
+  - Aligns `check_complete` with `check_weird`: when `check_complete` fails solely on `weird_copper` and `check_weird` verifies `fatal_count == 0` (only non-fatal redundant loops/removable segments), downgrades `check_complete` to `PASS` with warning `CHECK_COMPLETE_WEIRD_NON_FATAL` while keeping all real connectivity/DRC/fatal defects fail-closed.
+  - Broadens `datasheet_cannot_verify_files` scanning to `verify/datasheet*/*.json`, `evidence/datasheet*/*.json`, and `evidence/*.facts.json`.
+  - Scopes `stale_reports` to project `verify/` and `evidence/` subdirs (excluding shared `/tmp` parent directories) and ignores JSON reports explicitly belonging to a different PCB filename.
+- **Silkscreen Pin-1 Marker Exclusion & ESD Spec Warning (`fab_geometry_gate.py`, `emc_si_gate.py`)**:
+  - Excludes small standalone geometric Pin-1 markers (`<= 4` primitives, `bbox <= 0.9 mm` closed triangle/dot) from `SILK_HEIGHT_BELOW_MIN` tiny-glyph clustering.
+  - Emits warning `ESD_SPEC_MISSING_IC_REF` in `emc_si_gate.py` when an `esd_nets[]` entry omits `ic_ref` (and `downstream_ref`) instead of silently skipping it.
+- **Docs & 43-Case Evaluation Suite (`evals/run_skill_eval.py`)**:
+  - Synced all 4 `SKILL.md` headers, `SCHEMAS.md` examples (`usb_c_overmold` `origin_mm`, `em_eye_gate` `t_mm`/`er`/`tan_delta`, `check_complete`/`check_weird` sync, `stale_reports` scope), `README.md`, and added Case 43 (`43_v621_thermal_failclosed_mcad_slab_launch_cap_and_check_complete_sync`).
+
 ## [6.2.0] — 2026-12-03 (Anti-Cheat Hardening, Spec-Relaxation Audits & Multi-Physics Fidelity)
 
 ### Added & Fixed (Cross-Skill Anti-Cheat, Physics Accuracy & Orchestration Hardening)

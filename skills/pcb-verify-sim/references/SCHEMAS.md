@@ -1,4 +1,4 @@
-# Verification CLI schemas · v6.2.0
+# Verification CLI schemas · v6.2.1
 
 Run these commands from the repository root (or replace `V` with `$HOME/.agents/skills/pcb-verify-sim/scripts`). Every gate script and `verify.sh` accepts `--out REPORT` (writes JSON report to `REPORT` while keeping stdout JSON), `--help`, and `--self-test`. All spec-driven scripts (including `fab_geometry_gate` and `quarantine_review`) accept `--example-spec`.
 
@@ -55,11 +55,11 @@ DC pad IDs use `reference.pad_number` (a string or array of strings for parallel
 
 Single-rail specs may omit `rails[]` and put `v_nom`, `vrm_pos`, `vrm_gnd`, `loads[]` at top level. Setting `max_via_current_a > 1.2` or `max_drop_mv > 100.0` records a `spec_relaxations[]` entry; `summary.top_via_currents` lists the top 5 highest-current vias with exact `(x_mm, y_mm)` locations.
 
-### Thermal 3D FEM package props, `em_eye_gate` presets & `pdn_sim_gate` `rise_ns` (v6.2.0)
+### Thermal 3D FEM convergence, `em_eye_gate` presets & `pdn_sim_gate` `rise_ns` (v6.2.1)
 
-`thermal_3d_fem.py` supports package thermal properties on each `sources[]` item (`pkg_height_mm`, `pkg_k_W_mK`, `pkg_theta_jc`, `pkg_power_w`) and board cooling flags (`forced_airflow`, `heatsink_attached`). When `h_top_W_m2K > 10.0` or `h_bot_W_m2K > 8.0` without active cooling/heatsink, it emits `THERMAL_H_OPTIMISTIC` in `findings` and `spec_relaxations[]` with a conservative-`h` (`9.5 / 7.0 W/m²K`) delta estimate. When a coarse solve passes with `< 5.0 °C` margin (and `mesh_convergence_check` is not `false`), it automatically runs one finer mesh pass (`0.65x`, capped at 15 s) and emits `mesh_convergence` (and `THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY` if fine exceeds limits or discretization delta exceeds margin).
+`thermal_3d_fem.py` supports package thermal properties on each `sources[]` item (`pkg_height_mm`, `pkg_k_W_mK`, `pkg_theta_jc`, `pkg_power_w`) and board cooling flags (`forced_airflow`, `heatsink_attached`). When `h_top_W_m2K > 10.0` or `h_bot_W_m2K > 8.0` without active cooling/heatsink, it emits `THERMAL_H_OPTIMISTIC` in `findings` and `spec_relaxations[]` with a conservative-`h` (`9.5 / 7.0 W/m²K`) delta estimate. When a coarse solve passes with `< 5.0 °C` margin (and `mesh_convergence_check` is not `false`), it runs a mandatory finer mesh pass (`0.65x`, capped at 15 s): passing cleanly returns exit `0`, exceeding limits or mesh-uncertainty delta returns exit `3` (`THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY`), and any fine-mesh error/timeout fails closed with exit `4` (`VALIDATION_INCOMPLETE`, `THERMAL_CONVERGENCE_INCOMPLETE` — never passing on coarse mesh alone).
 
-`em_eye_gate.py` accepts `"preset": "usb2_fs" | "usb2_hs" | "can_fd" | "rs485"` to populate standard swing, impedance, edge-rate, and mask defaults (any explicit fields override the preset):
+`em_eye_gate.py` accepts `"preset": "usb2_fs" | "usb2_hs" | "can_fd" | "rs485"` to populate standard swing, impedance, edge-rate, and mask defaults (any explicit fields override the preset), and `channel.lineforge` accepts copper thickness `t_mm`, dielectric constant `er`, and loss tangent `tan_delta`:
 
 ```json
 {
@@ -70,6 +70,9 @@ Single-rail specs may omit `rails[]` and put `v_nom`, `vrm_pos`, `vrm_gnd`, `loa
       "w_mm": 0.275,
       "s_mm": 0.18,
       "h_mm": 0.2104,
+      "t_mm": 0.035,
+      "er": 4.4,
+      "tan_delta": 0.02,
       "length_mm": 60.0
     }
   }
@@ -92,7 +95,7 @@ bash "$V/verify.sh" --project-dir . --mode new-audit --tier milestone --out veri
 | `em_geometry_ir` | `[--gerber ZIP_OR_DIR] [--via-plating-mm MM] [--xor-tol-mm2 AREA] [--out IR_JSON]` |
 | `fab_geometry_gate` | `[--pcb BOARD] [--copper-oz OZ] [--mask-color COLOR] [--check-stencil] [--stencil-thickness-mm MM] [--stencil-spec JSON] [--min-area-ratio R] [--min-aspect-ratio R] [--min-web-mm MM] [--out REPORT]`. Generate a stencil template with `fab_geometry_gate.py --example-spec` or `stencil_gate.py --example-spec`. |
 | `sentinel_drc` | `[--mode auto\|modify\|new-sealed\|new-audit] [--kicad-cli BIN] [--oracle JSON] [--require-oracle] [--strict-oracle-path] [--allow-in-workspace-oracle] [--allow-writable-oracle] [--board-only] [--allow-empty-board] [--strict-parity-warnings] [--fail-on-warning] [--temp-dir DIR] [--timeout SEC] [--out REPORT]`. `--generate-oracle FILE` is **human/CI only** (forbidden for agents; blocked with exit 5 under `PCB_AGENT_MODE=1`). |
-| `verify.sh` | 17-stage harness: `--project-dir DIR`, `--mode auto\|modify\|new-sealed\|new-audit`, `--tier fast\|milestone\|release`, `--pcb`, `--sch`, `--oracle`, `--parts-lock`, `--emc-spec` (required in `--tier release` unless `--allow-no-emc-spec`), `--dc-ir-spec`, `--return-path-spec`, `--stencil-thickness-mm`, `--stencil-spec`, `--mcad-enclosure`, `--mcad-board-step`, `--mcad-spec`, `--pdn-spec`, `--eye-spec`, `--thermal-3d-spec`, `--sim-spec`, `--jlc-order` (alias `--jlc-spec`), `--fab-gerber` (automatically forwards `--pcb`), `--skip-check-complete` (**only** allowed under `--tier fast`; exits 4 `SKIP_FLAG_DISALLOWED_IN_TIER` in `milestone`/`release`), `--out REPORT`, `--claude-hook`. Summary JSON includes `stale_reports[]` (`STALE_REPORT` warning when sibling `verify/*.json` PCB SHA-256 is stale), `spec_relaxations_total`, `relaxed_gates[]`, and `datasheet_cannot_verify_files[]`. |
+| `verify.sh` | 17-stage harness: `--project-dir DIR`, `--mode auto\|modify\|new-sealed\|new-audit`, `--tier fast\|milestone\|release`, `--pcb`, `--sch`, `--oracle`, `--parts-lock`, `--emc-spec` (required in `--tier release` unless `--allow-no-emc-spec`), `--dc-ir-spec`, `--return-path-spec`, `--stencil-thickness-mm`, `--stencil-spec`, `--mcad-enclosure`, `--mcad-board-step`, `--mcad-spec`, `--pdn-spec`, `--eye-spec`, `--thermal-3d-spec`, `--sim-spec`, `--jlc-order` (alias `--jlc-spec`), `--fab-gerber` (automatically forwards `--pcb`), `--skip-check-complete` (**only** allowed under `--tier fast`; exits 4 `SKIP_FLAG_DISALLOWED_IN_TIER` in `milestone`/`release`), `--out REPORT`, `--claude-hook`. Aligns `check_complete` with `check_weird` (when `check_complete` fails solely on non-fatal `weird_copper` and `check_weird` reports `fatal_count == 0`, downgrades to `PASS` + warning `CHECK_COMPLETE_WEIRD_NON_FATAL`; any real connectivity/DRC/fatal defect stays fail-closed). Summary JSON includes `stale_reports[]` (`STALE_REPORT` warning scoped to project `verify/` and `evidence/` dirs and ignoring reports for a different PCB filename or shared `/tmp` parent dirs), `spec_relaxations_total`, `relaxed_gates[]`, and `datasheet_cannot_verify_files[]` (scanning `verify/datasheet*/*.json`, `evidence/datasheet*/*.json`, and `evidence/*.facts.json`). |
 
 In Python, `extract_board_ir(Path("board.kicad_pcb"))` returns a board with `footprints` keyed by reference and a `pads` list. Both record types expose `x_mm`, `y_mm`, `rot_deg`, `ref`, `value`, and `layer`. Coordinates use the board frame. A pad’s `value` comes from its footprint. A multilayer pad has `layer is None` and lists its copper layers in `layers`. The same accessors work after `load_board_ir()`.
 

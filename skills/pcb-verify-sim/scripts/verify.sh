@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Cross-Harness 17-Stage PCB Verification Gate v6.2.0 (fail-closed, anti-reward-hacking).
+# Unified Cross-Harness 17-Stage PCB Verification Gate v6.2.1 (fail-closed, anti-reward-hacking).
 #
 # Unified Semantic Exit Code Precedence:
 #   5 (UNSOUND_TAMPER) > 1 (TOOL_MISSING) > 4 (VALIDATION_INCOMPLETE) > 3 (DESIGN_VIOLATION) > 6 (EXTERNAL_CONFIRMATION) > 0 (PASS)
@@ -588,11 +588,30 @@ elif [[ -n "$CHECK_COMPLETE_BIN" && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
   "$KRT_PYTHON_BIN" "$CHECK_COMPLETE_BIN" "$PCB_FILE" >"$TMP_DIR/cc.stdout" 2>"$TMP_DIR/cc.stderr"
   CC_RAW=$?
   "$PYTHON_BIN" - "$CC_RAW" "$TMP_DIR/cc.stdout" "$TMP_DIR/cc.stderr" "$CC_OUT" <<'PYEOF'
-import json, sys
+import json, re, sys
 from pathlib import Path
 rc = int(sys.argv[1])
 stdout = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
 stderr = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
+only_weird_copper = False
+if rc in (1, 3, 4):
+    verdict_m = re.search(r"^\s*VERDICT:\s*(\w+)\s*--\s*(.+)$", stdout, re.MULTILINE)
+    if verdict_m:
+        verdict_word = verdict_m.group(1).strip().upper()
+        reason_line = verdict_m.group(2).strip()
+        if verdict_word != "UNSOUND":
+            active_reason = re.split(
+                r"\.\s*(?:DISCLOSED,\s*not counted:|DECLARED,\s*AND BROKEN BY THE REFERENCE TOO|UNEXAMINED,\s*and not passed:)",
+                reason_line,
+                maxsplit=1,
+            )[0].strip()
+            parts = [p.strip() for p in active_reason.split(";") if p.strip()]
+            if len(parts) == 1 and re.fullmatch(r"weird_copper:\s*not\s+clean\s*\(exit\s*1\)", parts[0], re.IGNORECASE):
+                only_weird_copper = True
+    else:
+        non_empty = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        if len(non_empty) == 1 and re.fullmatch(r"weird_copper:\s*not\s+clean\s*\(exit\s*1\)", non_empty[0], re.IGNORECASE):
+            only_weird_copper = True
 if rc == 0:
     status, norm = "PASS", 0
 elif rc in (1, 3):
@@ -601,7 +620,13 @@ elif rc == 5:
     status, norm = "UNSOUND_TAMPER", 5
 else:
     status, norm = "VALIDATION_INCOMPLETE", 4
-Path(sys.argv[4]).write_text(json.dumps({"status": status, "native_rc": rc, "stdout": stdout[:1000], "stderr": stderr[:1000]}), encoding="utf-8")
+Path(sys.argv[4]).write_text(json.dumps({
+    "status": status,
+    "native_rc": rc,
+    "only_weird_copper": only_weird_copper,
+    "stdout": stdout[:1000],
+    "stderr": stderr[:1000],
+}), encoding="utf-8")
 sys.exit(norm)
 PYEOF
   CC_RC=$?
@@ -611,13 +636,16 @@ elif [[ "$REQUIRE_CHECK_COMPLETE" -eq 1 ]]; then
 else
   echo '{"status":"SKIPPED","reason":"check_complete.py not installed"}' > "$CC_OUT"
 fi
-update_rc "$CC_RC"
 
 # Stage 4: Optional KRT check_weird.py copper hygiene (splits fatal copper defects vs non-fatal redundant loops/segments)
 CW_OUT="$TMP_DIR/check_weird.json"
 CW_RC=0
+CW_BIN="${KRT_REPO:-$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools}/py_router/check_weird.py"
+if [[ ! -f "$CW_BIN" && -n "$CHECK_COMPLETE_BIN" ]]; then
+  CW_CAND="$(dirname "$CHECK_COMPLETE_BIN")/py_router/check_weird.py"
+  [[ -f "$CW_CAND" ]] && CW_BIN="$CW_CAND"
+fi
 if [[ "$RUN_CHECK_WEIRD" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
-  CW_BIN="${KRT_REPO:-$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools}/py_router/check_weird.py"
   if [[ -f "$CW_BIN" ]]; then
     "$KRT_PYTHON_BIN" "$CW_BIN" "$PCB_FILE" >"$TMP_DIR/cw.stdout" 2>"$TMP_DIR/cw.stderr"
     CW_RAW=$?
@@ -676,6 +704,86 @@ PYEOF
 else
   echo '{"status":"SKIPPED","reason":"--check-weird not set"}' > "$CW_OUT"
 fi
+
+# Align check_complete with check_weird when check_complete failed SOLELY on non-fatal weird_copper
+if [[ "$CC_RC" -eq 3 || "$CC_RC" -eq 4 ]]; then
+  CW_ALIGN_SRC="$CW_OUT"
+  if [[ "$RUN_CHECK_WEIRD" -ne 1 && -f "$CW_BIN" && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
+    "$KRT_PYTHON_BIN" "$CW_BIN" "$PCB_FILE" >"$TMP_DIR/cw_align.stdout" 2>"$TMP_DIR/cw_align.stderr"
+    CW_ALIGN_RAW=$?
+    "$PYTHON_BIN" - "$CW_ALIGN_RAW" "$TMP_DIR/cw_align.stdout" "$TMP_DIR/cw_align.stderr" "$TMP_DIR/cw_align.json" <<'PYEOF'
+import json, re, sys
+from pathlib import Path
+raw_rc = int(sys.argv[1])
+txt = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+no_weird = "NO WEIRD THINGS FOUND" in txt.upper()
+counts = {}
+for m in re.finditer(r"^\s*([a-z0-9\-]+):\s*(\d+)\b", txt, re.MULTILINE):
+    counts[m.group(1)] = int(m.group(2))
+NON_FATAL_KEYS = {"redundant-cycle", "removable-segment", "collinear-segment", "zero-length-segment"}
+fatal_counts = {k: v for k, v in counts.items() if v > 0 and k not in NON_FATAL_KEYS}
+warning_counts = {k: v for k, v in counts.items() if v > 0 and k in NON_FATAL_KEYS}
+fatal = sum(fatal_counts.values())
+non_fatal = sum(warning_counts.values())
+if fatal > 0 or (raw_rc == 1 and non_fatal == 0):
+    status = "DESIGN_VIOLATION"
+elif raw_rc == 1 and fatal == 0 and non_fatal > 0:
+    status = "PASS"
+elif raw_rc != 0:
+    status = "VALIDATION_INCOMPLETE"
+else:
+    status = "PASS"
+Path(sys.argv[4]).write_text(json.dumps({
+    "status": status,
+    "no_weird": no_weird,
+    "fatal_count": fatal,
+    "non_fatal_count": non_fatal,
+    "warning_counts": warning_counts,
+}), encoding="utf-8")
+PYEOF
+    CW_ALIGN_SRC="$TMP_DIR/cw_align.json"
+  fi
+  "$PYTHON_BIN" - "$CC_OUT" "$CW_ALIGN_SRC" <<'PYEOF'
+import json, sys
+from pathlib import Path
+cc_p, cw_p = Path(sys.argv[1]), Path(sys.argv[2])
+try:
+    cc = json.loads(cc_p.read_text(encoding="utf-8"))
+    cw = json.loads(cw_p.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+if (
+    isinstance(cc, dict)
+    and isinstance(cw, dict)
+    and cc.get("only_weird_copper") is True
+    and cw.get("status") == "PASS"
+    and int(cw.get("fatal_count", 1)) == 0
+    and (int(cw.get("non_fatal_count", 0)) > 0 or cw.get("no_weird") is True)
+):
+    prev_status = cc.get("status")
+    w_counts = cw.get("warning_counts") or {}
+    cc["status"] = "PASS"
+    cc["exit_code"] = 0
+    cc["downgraded_from"] = prev_status
+    cc["weird_copper_non_fatal"] = True
+    cc.setdefault("warnings", []).append({
+        "code": "CHECK_COMPLETE_WEIRD_NON_FATAL",
+        "severity": "warning",
+        "counts": w_counts,
+        "detail": (
+            f"check_complete failed solely due to non-fatal weird_copper (fatal_count=0, "
+            f"non_fatal={w_counts}); downgraded to PASS warning aligned with check_weird."
+        ),
+    })
+    cc_p.write_text(json.dumps(cc), encoding="utf-8")
+    sys.exit(0)
+sys.exit(1)
+PYEOF
+  if [[ $? -eq 0 ]]; then
+    CC_RC=0
+  fi
+fi
+update_rc "$CC_RC"
 update_rc "$CW_RC"
 
 # Stage 5: Optional placement_dfm_gate.py
@@ -932,7 +1040,7 @@ AGG_RC=0
 "$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$BOARD_ONLY" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" "$OUT_FILE" \
   "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$EMC_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" \
   "$SIM_OUT" "$PDN_OUT" "$EYE_OUT" "$T3D_OUT" "$RP_OUT" "$DCIR_OUT" "$STENCIL_OUT" "$MCAD_OUT" <<'PYEOF'
-import hashlib, json, sys
+import hashlib, json, sys, tempfile
 from pathlib import Path
 
 rank = {5: 5, 1: 4, 4: 3, 3: 2, 6: 1, 0: 0}
@@ -996,7 +1104,7 @@ for name, path in zip(names, sys.argv[9:]):
         if isinstance(sr, list) and len(sr) > 0:
             spec_relaxations_total += len(sr)
             relaxed_gates.append({"gate": name, "count": len(sr), "relaxations": sr})
-        if name == "check_weird":
+        if name in ("check_weird", "check_complete"):
             for w in (obj.get("warnings") or []):
                 if isinstance(w, dict):
                     summary_warnings.append(w)
@@ -1016,9 +1124,10 @@ for name, path in zip(names, sys.argv[9:]):
     if rank[cand] > rank[derived_rc]:
         derived_rc = cand
 
-# Audit sibling verify/*.json & out-dir/*.json for STALE_REPORT (recorded PCB SHA-256 != current .kicad_pcb SHA-256)
+# Audit sibling verify/*.json & evidence/*.json for STALE_REPORT (recorded PCB SHA-256 != current .kicad_pcb SHA-256)
 project_root = Path(sys.argv[5]).resolve()
 pcb_path_str = sys.argv[6]
+current_pcb_name = Path(pcb_path_str).name if pcb_path_str else None
 current_pcb_sha = None
 if pcb_path_str and Path(pcb_path_str).is_file():
     try:
@@ -1026,15 +1135,39 @@ if pcb_path_str and Path(pcb_path_str).is_file():
     except OSError:
         current_pcb_sha = None
 
+shared_excluded_dirs = {
+    Path("/").resolve(),
+    Path(tempfile.gettempdir()).resolve(),
+    Path.home().resolve(),
+}
 out_resolved = Path(out_file).resolve() if out_file else None
 scan_dirs = []
-proj_verify = project_root / "verify"
-if proj_verify.is_dir():
-    scan_dirs.append(proj_verify.resolve())
+for sub_name in ("verify", "evidence"):
+    sub_d = project_root / sub_name
+    if sub_d.is_dir() and sub_d.resolve() not in scan_dirs:
+        scan_dirs.append(sub_d.resolve())
 if out_resolved is not None and out_resolved.parent.is_dir():
     od = out_resolved.parent.resolve()
-    if od not in scan_dirs:
+    in_project = (od != project_root) and (project_root in od.parents)
+    named_report_dir = od.name in ("verify", "evidence")
+    if od not in shared_excluded_dirs and (in_project or named_report_dir) and od not in scan_dirs:
         scan_dirs.append(od)
+
+
+def _extract_report_pcb_name(robj):
+    board_meta = robj.get("board_meta") if isinstance(robj.get("board_meta"), dict) else {}
+    board_obj = robj.get("board") if isinstance(robj.get("board"), dict) else {}
+    for cand in (
+        robj.get("pcb_file"),
+        robj.get("pcb"),
+        board_meta.get("source_file"),
+        board_meta.get("pcb_file"),
+        board_obj.get("pcb"),
+    ):
+        if isinstance(cand, str) and cand.strip():
+            return Path(cand.strip()).name
+    return None
+
 
 stale_reports = []
 seen_report_files = set()
@@ -1050,6 +1183,9 @@ if current_pcb_sha:
             except Exception:
                 continue
             if not isinstance(robj, dict):
+                continue
+            rec_pcb_name = _extract_report_pcb_name(robj)
+            if current_pcb_name and rec_pcb_name and rec_pcb_name != current_pcb_name:
                 continue
             rec_sha = (
                 robj.get("pcb_sha256")
@@ -1085,30 +1221,30 @@ if spec_relaxations_total > 0:
         "detail": f"{spec_relaxations_total} spec threshold relaxation(s) recorded across gates: {[g['gate'] for g in relaxed_gates]}.",
     })
 
-# Audit sibling verify/datasheet/*.json for CANNOT_VERIFY notices
+# Audit verify/datasheet*/*.json, evidence/datasheet*/*.json, and evidence/*.facts.json for CANNOT_VERIFY notices
 datasheet_cannot_verify_files = []
-ds_dirs = []
+ds_candidates = []
 for sdir in scan_dirs:
-    dd = sdir / "datasheet"
-    if dd.is_dir() and dd.resolve() not in ds_dirs:
-        ds_dirs.append(dd.resolve())
+    for dd in sorted(sdir.glob("datasheet*")):
+        if dd.is_dir():
+            ds_candidates.extend(sorted(dd.glob("*.json")))
+    ds_candidates.extend(sorted(sdir.glob("*.facts.json")))
 seen_ds_files = set()
-for dd in ds_dirs:
-    for jp in sorted(dd.glob("*.json")):
-        rp = jp.resolve()
-        if rp in seen_ds_files:
-            continue
-        seen_ds_files.add(rp)
+for jp in ds_candidates:
+    rp = jp.resolve()
+    if rp in seen_ds_files:
+        continue
+    seen_ds_files.add(rp)
+    try:
+        dobj = json.loads(rp.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if isinstance(dobj, dict) and str(dobj.get("status", "")).upper() == "CANNOT_VERIFY":
         try:
-            dobj = json.loads(rp.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(dobj, dict) and str(dobj.get("status", "")).upper() == "CANNOT_VERIFY":
-            try:
-                rel_lbl = str(rp.relative_to(project_root))
-            except ValueError:
-                rel_lbl = str(rp)
-            datasheet_cannot_verify_files.append(rel_lbl)
+            rel_lbl = str(rp.relative_to(project_root))
+        except ValueError:
+            rel_lbl = str(rp)
+        datasheet_cannot_verify_files.append(rel_lbl)
 
 if datasheet_cannot_verify_files:
     summary_warnings.append({

@@ -1116,9 +1116,13 @@ def _evaluate_heavy_copper_fine_pitch_warnings(spec: dict[str, Any]) -> list[dic
         clearance = trace_w
 
     is_heavy = (
-        (trace_w is not None and trace_w >= 0.18 - 1e-9)
-        or (clearance is not None and clearance >= 0.18 - 1e-9)
-        or (outer_oz is not None and outer_oz >= 2.0 - 1e-9)
+        (outer_oz is not None and outer_oz >= 2.0 - 1e-9)
+        or (
+            trace_w is not None
+            and clearance is not None
+            and trace_w >= 0.19 - 1e-9
+            and clearance >= 0.19 - 1e-9
+        )
     )
     if not is_heavy:
         return []

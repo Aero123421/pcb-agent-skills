@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-Copper Connected-Component Return-Path Continuity Gate (v6.2.0).
+"""Real-Copper Connected-Component Return-Path Continuity Gate (v6.2.1).
 
 Imports `em_geometry_ir` (shared layer-by-layer, net-by-net, connected-component
 copper IR) and mechanically audits return-path continuity for declared signals:
@@ -55,6 +55,7 @@ EXAMPLE_SPEC = {
     "launch_pad_exclusion_mm": 0.75,
 }
 DEFAULT_LAUNCH_PAD_EXCLUSION_MM = 0.75
+MAX_LAUNCH_PAD_EXCLUSION_MM = 2.5
 RELAXATION_DEFAULTS: dict[str, float] = {
     "max_void_mm": 0.60,
     "max_return_detour_mm": 2.5,
@@ -62,6 +63,7 @@ RELAXATION_DEFAULTS: dict[str, float] = {
     "stitch_via_radius_mm": 2.5,
     "max_stitch_via_mm": 2.5,
     "max_stitch_mm": 2.5,
+    "launch_pad_exclusion_mm": DEFAULT_LAUNCH_PAD_EXCLUSION_MM,
 }
 TOOL_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -1212,6 +1214,12 @@ def run_return_path_audit(
                     "reason": reason,
                 }
             )
+            advice = (
+                f"keep launch_pad_exclusion_mm <= {DEFAULT_LAUNCH_PAD_EXCLUSION_MM:g} mm "
+                f"(hard ceiling {MAX_LAUNCH_PAD_EXCLUSION_MM:g} mm) so only immediate pad antipads are excluded."
+                if key == "launch_pad_exclusion_mm"
+                else "keep strict defaults or use launch_pad_exclusion_mm instead of widening return-path tolerances."
+            )
             findings.append(
                 {
                     "code": "SPEC_RELAXED",
@@ -1220,10 +1228,7 @@ def run_return_path_audit(
                     "scope": scope,
                     "spec_value": val,
                     "default_value": default_val,
-                    "message": (
-                        f"Spec threshold relaxed ({reason}); keep strict defaults or use "
-                        "launch_pad_exclusion_mm instead of widening return-path tolerances."
-                    ),
+                    "message": f"Spec threshold relaxed ({reason}); {advice}",
                 }
             )
             if (
@@ -1254,9 +1259,28 @@ def run_return_path_audit(
         ("stitch_via_radius_mm", worst_stitch_global),
         ("max_stitch_via_mm", worst_stitch_global),
         ("max_stitch_mm", worst_stitch_global),
+        ("launch_pad_exclusion_mm", None),
     ):
         if top_k in spec and spec[top_k] is not None:
-            _audit_relaxation(top_k, float(spec[top_k]), "global", meas_val)
+            val_f = float(spec[top_k])
+            _audit_relaxation(top_k, val_f, "global", meas_val)
+            if top_k == "launch_pad_exclusion_mm" and val_f > MAX_LAUNCH_PAD_EXCLUSION_MM + 1e-9:
+                findings.append(
+                    {
+                        "code": "LAUNCH_EXCLUSION_EXCESSIVE",
+                        "severity": "error",
+                        "key": "launch_pad_exclusion_mm",
+                        "scope": "global",
+                        "spec_value": val_f,
+                        "max_allowed_mm": MAX_LAUNCH_PAD_EXCLUSION_MM,
+                        "default_value": DEFAULT_LAUNCH_PAD_EXCLUSION_MM,
+                        "message": (
+                            f"global launch_pad_exclusion_mm={val_f:g} mm exceeds hard ceiling "
+                            f"{MAX_LAUNCH_PAD_EXCLUSION_MM:g} mm (default {DEFAULT_LAUNCH_PAD_EXCLUSION_MM:g} mm); "
+                            "cannot silently bypass return-path checking with excessive pad exclusion."
+                        ),
+                    }
+                )
 
     for sig in spec["signals"]:
         sn = sig["net"]
@@ -1269,9 +1293,29 @@ def run_return_path_audit(
             ("stitch_via_radius_mm", worst_stitch_by_sig.get(sn)),
             ("max_stitch_via_mm", worst_stitch_by_sig.get(sn)),
             ("max_stitch_mm", worst_stitch_by_sig.get(sn)),
+            ("launch_pad_exclusion_mm", None),
         ):
             if sig_k in sig and sig[sig_k] is not None:
-                _audit_relaxation(sig_k, float(sig[sig_k]), f"signal:{sn}", meas_val)
+                val_f = float(sig[sig_k])
+                _audit_relaxation(sig_k, val_f, f"signal:{sn}", meas_val)
+                if sig_k == "launch_pad_exclusion_mm" and val_f > MAX_LAUNCH_PAD_EXCLUSION_MM + 1e-9:
+                    findings.append(
+                        {
+                            "code": "LAUNCH_EXCLUSION_EXCESSIVE",
+                            "severity": "error",
+                            "net": sn,
+                            "key": "launch_pad_exclusion_mm",
+                            "scope": f"signal:{sn}",
+                            "spec_value": val_f,
+                            "max_allowed_mm": MAX_LAUNCH_PAD_EXCLUSION_MM,
+                            "default_value": DEFAULT_LAUNCH_PAD_EXCLUSION_MM,
+                            "message": (
+                                f"signal:{sn} launch_pad_exclusion_mm={val_f:g} mm exceeds hard ceiling "
+                                f"{MAX_LAUNCH_PAD_EXCLUSION_MM:g} mm (default {DEFAULT_LAUNCH_PAD_EXCLUSION_MM:g} mm); "
+                                "cannot silently bypass return-path checking with excessive pad exclusion."
+                            ),
+                        }
+                    )
 
     error_findings = [f for f in findings if f.get("severity", "error") == "error"]
     exit_code = combine_exit_codes([EXIT_VALIDATION_INCOMPLETE if unavailable else EXIT_PASS,
@@ -1284,7 +1328,7 @@ def run_return_path_audit(
         "spec_sha256": computed_spec_sha,
         "input_hashes": input_hashes,
         "solver_version": {
-            "return_path_gate": "v6.2.0",
+            "return_path_gate": "v6.2.1",
             "em_geometry_ir": SCHEMA_VERSION,
             "shapely": shapely.__version__,
         },
@@ -1692,7 +1736,7 @@ def _run_self_test() -> dict[str, Any]:
         "exit_code": exit_code,
         "mode": "self_test",
         "solver_version": {
-            "return_path_gate": "v6.2.0",
+            "return_path_gate": "v6.2.1",
             "em_geometry_ir": SCHEMA_VERSION,
             "shapely": shapely.__version__,
         },

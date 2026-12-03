@@ -886,6 +886,7 @@ def _build_swept_envelope_shape(
         ins_axis_u = sweep_vec / sweep_norm
 
     start_bbox: tuple[float, float, float, float, float, float] | None = None
+    mating_origin: np.ndarray | None = None
     pure_preset_only = (
         has_overmold
         and shape_kind == "box"
@@ -905,11 +906,13 @@ def _build_swept_envelope_shape(
             if not isinstance(o_raw, list) or len(o_raw) != 3:
                 return None, f"access_envelopes[{idx}].origin_mm must be [x, y, z]."
             face_c = np.array([_finite_float(o_raw[i], name=f"access_envelopes[{idx}].origin_mm[{i}]") for i in range(3)], dtype=float)
+            mating_origin = face_c
         elif env_spec.get("center_mm") is not None:
             c_raw = env_spec["center_mm"]
             if not isinstance(c_raw, list) or len(c_raw) != 3:
                 return None, f"access_envelopes[{idx}].center_mm must be [cx, cy, cz]."
             face_c = np.array([_finite_float(c_raw[i], name=f"access_envelopes[{idx}].center_mm[{i}]") for i in range(3)], dtype=float)
+            mating_origin = face_c
         elif connector_bbox is not None:
             face_c = _bbox_front_face_center(connector_bbox, ins_axis_u)
         else:
@@ -940,6 +943,8 @@ def _build_swept_envelope_shape(
             return None, f"access_envelopes[{idx}] box requires 'origin_mm' or 'center_mm'."
 
         start_bbox = (x0, y0, z0, x0 + dx, y0 + dy, z0 + dz)
+        if ins_axis_u is not None:
+            mating_origin = _bbox_front_face_center(start_bbox, ins_axis_u)
         nz_axes = sum(1 for v in (vx, vy, vz) if abs(v) > 1e-9)
         if nz_axes <= 1:
             # Exact axis-aligned swept box
@@ -980,6 +985,7 @@ def _build_swept_envelope_shape(
 
         base_cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x0, y0, z0), gp_Dir(*ax_u)), rad, length).Shape()
         start_bbox = _shape_bbox(base_cyl)
+        mating_origin = np.array([x0, y0, z0], dtype=float)
 
         sv = np.array([vx, vy, vz], dtype=float)
         axial = float(np.dot(sv, ax_u))
@@ -1036,8 +1042,11 @@ def _build_swept_envelope_shape(
     if has_overmold and (not pure_preset_only) and ins_axis_u is not None:
         assert overmold_w is not None and overmold_h is not None
         ov_len = overmold_len if overmold_len is not None else max(sweep_norm, 15.0)
-        ov_ref_bb = connector_bbox if connector_bbox is not None else (start_bbox or bb)
-        ov_face_c = _bbox_front_face_center(ov_ref_bb, ins_axis_u)
+        if mating_origin is not None:
+            ov_face_c = mating_origin
+        else:
+            ov_ref_bb = connector_bbox if connector_bbox is not None else (start_bbox or bb)
+            ov_face_c = _bbox_front_face_center(ov_ref_bb, ins_axis_u)
         ov_shp = _build_oriented_extrusion_box(ov_face_c, ins_axis_u, overmold_w, overmold_h, ov_len)
         ov_bb = _shape_bbox(ov_shp)
         if ov_bb is not None:
@@ -1058,6 +1067,7 @@ def _build_swept_envelope_shape(
         "overmold_height_mm": overmold_h,
         "max_recess_mm": max_recess_mm,
         "insertion_axis": ins_axis_u,
+        "mating_origin_mm": [float(mating_origin[0]), float(mating_origin[1]), float(mating_origin[2])] if mating_origin is not None else None,
         "overmold_occ": overmold_occ,
         "start_bbox": start_bbox or bb,
         "shape": shp,
@@ -1203,17 +1213,30 @@ def extract_height_keepouts(
         for h in slabs:
             far = plane + direction * (h + z_margin)
             z_lo, z_hi = sorted((near, far))
+            if abs(z_hi - z_lo) <= 1e-3:
+                continue
             near = far
-            slab = BRepPrimAPI_MakeBox(gp_Pnt(ex0, ey0, z_lo), gp_Pnt(ex1, ey1, z_hi)).Shape()
+            try:
+                slab = BRepPrimAPI_MakeBox(gp_Pnt(ex0, ey0, z_lo), gp_Pnt(ex1, ey1, z_hi)).Shape()
+            except Exception as exc:
+                raise ValueError(
+                    f"OCCT failed to construct {side} height-keepout slab ({z_lo:g}, {z_hi:g}) mm: {exc}"
+                ) from exc
             slab_bb = (ex0, ey0, z_lo, ex1, ey1, z_hi)
             footprints = {}
             for enc in enclosure_occs:
                 if not _aabb_overlap(enc["bbox"], slab_bb):
                     continue
-                common = BRepAlgoAPI_Common(enc["shape"], slab)
-                if not common.IsDone():
-                    raise ValueError(f"Could not slice enclosure at {z_lo:g}..{z_hi:g} mm")
-                for solid in _extract_solids(common.Shape()):
+                try:
+                    common = BRepAlgoAPI_Common(enc["shape"], slab)
+                    if not common.IsDone():
+                        raise ValueError(f"BRepAlgoAPI_Common did not finish for {side} slab ({z_lo:g}, {z_hi:g}) mm")
+                    common_shape = common.Shape()
+                except Exception as exc:
+                    raise ValueError(
+                        f"Could not slice enclosure for {side} slab ({z_lo:g}, {z_hi:g}) mm: {exc}"
+                    ) from exc
+                for solid in _extract_solids(common_shape):
                     for low, high, footprint in _project_faces_kicad_xy(solid, mesh_deflection_mm, guard_curves=False):
                         distance = low - plane if direction > 0 else plane - high
                         limit = round(distance - z_margin, 12) if enclosure_only else max(0.0, distance - z_margin)
@@ -1927,19 +1950,23 @@ def audit_mcad_fit(
         # Receptacle recess check for overmold presets / overmold dimensions
         if (
             env_occ.get("has_overmold")
-            and conn_bbox is not None
+            and (env_occ.get("mating_origin_mm") is not None or conn_bbox is not None)
             and enc_union_bb is not None
             and env_occ.get("insertion_axis") is not None
         ):
             u_axis = env_occ["insertion_axis"]
-            _, conn_front = _project_bbox_along_axis(conn_bbox, u_axis)
+            if env_occ.get("mating_origin_mm") is not None:
+                recess_face_c = np.array(env_occ["mating_origin_mm"], dtype=float)
+                conn_front = float(np.dot(recess_face_c, u_axis))
+            else:
+                recess_face_c = _bbox_front_face_center(conn_bbox, u_axis)
+                _, conn_front = _project_bbox_along_axis(conn_bbox, u_axis)
             _, enc_outer = _project_bbox_along_axis(enc_union_bb, u_axis)
             recess_mm = enc_outer - conn_front
             max_recess = float(env_occ.get("max_recess_mm", 2.5))
             if recess_mm > max_recess + 1e-6:
                 ov_w = float(env_occ["overmold_width_mm"])
                 ov_h = float(env_occ["overmold_height_mm"])
-                recess_face_c = _bbox_front_face_center(conn_bbox, u_axis)
                 recess_shp = _build_oriented_extrusion_box(recess_face_c, u_axis, ov_w, ov_h, recess_mm)
                 recess_bb = _shape_bbox(recess_shp)
                 overmold_blocked_by_wall = False
@@ -1957,6 +1984,7 @@ def audit_mcad_fit(
                             overmold_blocked_by_wall = True
                             break
                 if overmold_blocked_by_wall:
+                    conn_label = conn_ref or env_name
                     warnings.append({
                         "code": "MCAD_RECEPTACLE_RECESS",
                         "envelope_name": env_name,
@@ -1965,7 +1993,7 @@ def audit_mcad_fit(
                         "max_recess_mm": round(max_recess, 3),
                         "overmold_mm": [round(ov_w, 2), round(ov_h, 2)],
                         "detail": (
-                            f"Connector '{conn_ref}' front face is recessed {recess_mm:.2f} mm behind the enclosure "
+                            f"Connector '{conn_label}' front face is recessed {recess_mm:.2f} mm behind the enclosure "
                             f"outer wall (> {max_recess:.1f} mm limit) without sufficient opening width/height "
                             f"for the {ov_w:g}x{ov_h:g} mm plug overmold."
                         ),

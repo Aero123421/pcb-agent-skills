@@ -2661,11 +2661,443 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
         )
     run_isolated("42_v62_verify_sh_skip_guard_check_weird_split_stale_and_staged_emc", c42)
 
+    # 43. v6.2.1: thermal_3d_fem fail-closed <5C fine-mesh convergence (exit 4), mcad_fit_gate degenerate slab [2,15] +
+    #     origin_mm recess, return_path_gate launch_pad_exclusion_mm relaxation & >2.5mm exit 3 cap,
+    #     unsat_check 1oz vs 2oz heavy-copper threshold, verify.sh check_complete/check_weird alignment + broadened
+    #     datasheet_cannot_verify & scoped stale_reports, fab_geometry Pin-1 triangle exclusion, emc_si ESD_SPEC_MISSING_IC_REF
+    def c43():
+        t0 = time.monotonic()
+        mcad_py = next(
+            (
+                c for c in (
+                    os.environ.get("MCAD_PYTHON"),
+                    shutil.which("mcad-python"),
+                    str(Path.home() / ".local" / "bin" / "mcad-python"),
+                    str(Path.home() / ".local" / "share" / "pcb-tools" / "venvs" / "mcad-py" / "bin" / "python"),
+                )
+                if c and Path(c).is_file()
+            ),
+            None,
+        )
+        if not mcad_py:
+            return _case(
+                "43_v621_thermal_failclosed_mcad_slab_launch_cap_and_check_complete_sync",
+                "NOT_RUN",
+                time.monotonic() - t0,
+                {"reason": "mcad-python not found"},
+            )
+
+        with tempfile.TemporaryDirectory(prefix="eval_v621_c43_") as td:
+            tmp = Path(td)
+
+            # 43a. thermal_3d_fem: mandatory <5C fine-mesh failure/timeout MUST fail closed with exit 4
+            #      (VALIDATION_INCOMPLETE, THERMAL_CONVERGENCE_INCOMPLETE), NOT exit 0!
+            t3_test_code = (
+                "import json, sys\n"
+                f"sys.path.insert(0, {str(s_t3d.parent)!r})\n"
+                "import thermal_3d_fem as t3\n"
+                "spec = {\n"
+                "  'board': {'width_mm': 30.0, 'height_mm': 25.0, 'thickness_mm': 1.6, 'layers': 4,\n"
+                "            't_ambient_c': 25.0, 'max_board_temp_c': 85.0, 'max_pkg_temp_c': 100.0},\n"
+                "  'sources': [{'ref': 'U1', 'x_mm': 15.0, 'y_mm': 12.5, 'width_mm': 5.0, 'height_mm': 5.0, 'power_w': 0.5}],\n"
+                "}\n"
+                "t3.find_fem_tools = lambda: ({'gmsh': 'gmsh', 'ElmerGrid': 'ElmerGrid', 'ElmerSolver': 'ElmerSolver'}, [])\n"
+                "coarse_rep = {\n"
+                "  'status': 'PASS', 'exit_code': 0, 'mesh': {'nodes': 120},\n"
+                "  'summary': {'t_pcb_top_max_c': 83.0, 't_pkg_global_max_c': 86.0},\n"
+                "  'sources': [{'ref': 'U1', 'max_temp_c': 100.0, 't_pkg_max_c': 86.0, 't_pcb_top_c': 83.0, 't_j_est_c': 86.0}],\n"
+                "  'findings': [], 'warnings': [],\n"
+                "}\n"
+                "calls = [0]\n"
+                "def fake_fail(*a, **kw):\n"
+                "  calls[0] += 1\n"
+                "  if calls[0] == 1:\n"
+                "    import copy\n"
+                "    return (0, copy.deepcopy(coarse_rep))\n"
+                "  return (4, {'status': 'VALIDATION_INCOMPLETE', 'error': 'fine mesh timed out'})\n"
+                "t3._run_fem_pass = fake_fail\n"
+                "rc_inc, rep_inc = t3.run_thermal_3d(spec, timeout_s=15)\n"
+                "calls[0] = 0\n"
+                "def fake_ok(*a, **kw):\n"
+                "  calls[0] += 1\n"
+                "  import copy\n"
+                "  if calls[0] == 1:\n"
+                "    return (0, copy.deepcopy(coarse_rep))\n"
+                "  return (0, {'status': 'PASS', 'exit_code': 0, 'mesh': {'nodes': 320},\n"
+                "              'summary': {'t_pcb_top_max_c': 83.4, 't_pkg_global_max_c': 86.3}})\n"
+                "t3._run_fem_pass = fake_ok\n"
+                "rc_pass, rep_pass = t3.run_thermal_3d(spec, timeout_s=15)\n"
+                "calls[0] = 0\n"
+                "def fake_delta(*a, **kw):\n"
+                "  calls[0] += 1\n"
+                "  import copy\n"
+                "  if calls[0] == 1:\n"
+                "    return (0, copy.deepcopy(coarse_rep))\n"
+                "  return (0, {'status': 'PASS', 'exit_code': 0, 'mesh': {'nodes': 320},\n"
+                "              'summary': {'t_pcb_top_max_c': 80.0, 't_pkg_global_max_c': 82.0}})\n"
+                "t3._run_fem_pass = fake_delta\n"
+                "rc_delta, rep_delta = t3.run_thermal_3d(spec, timeout_s=15)\n"
+                "print(json.dumps({\n"
+                "  'rc_inc': rc_inc, 'status_inc': rep_inc.get('status'),\n"
+                "  'inc_codes': [f.get('code') for f in (rep_inc.get('findings') or [])],\n"
+                "  'rc_pass': rc_pass, 'rc_delta': rc_delta,\n"
+                "}))\n"
+            )
+            rc_t3c, out_t3c, _, _ = _run([py, "-c", t3_test_code])
+            j_t3c = json.loads(out_t3c) if out_t3c.strip().startswith("{") else {}
+            thermal_failclosed_ok = (
+                rc_t3c == 0
+                and j_t3c.get("rc_inc") == 4
+                and j_t3c.get("status_inc") == "VALIDATION_INCOMPLETE"
+                and "THERMAL_CONVERGENCE_INCOMPLETE" in (j_t3c.get("inc_codes") or [])
+                and j_t3c.get("rc_pass") == 0
+                and j_t3c.get("rc_delta") == 3
+            )
+
+            # 43b. mcad_fit_gate: slab touching enclosure face ([2, 15] with roof at Z=15.6 + 1e-12 -> near-duplicate slab)
+            #      must NOT crash with Standard_DomainError, AND origin_mm recess avoids false positive from connector legs!
+            enc_slab_step = tmp / "enc_slab.step"
+            gen_slab_code = (
+                "from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\n"
+                "from OCP.gp import gp_Pnt\n"
+                "from OCP.TopoDS import TopoDS_Compound\n"
+                "from OCP.BRep import BRep_Builder\n"
+                "from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs\n"
+                "import sys\n"
+                "b = BRep_Builder(); comp = TopoDS_Compound(); b.MakeCompound(comp)\n"
+                "lid = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 12.0), gp_Pnt(40.0, 40.0, 15.6000001)).Shape()\n"
+                "rib = BRepPrimAPI_MakeBox(gp_Pnt(10.0, 10.0, 3.6), gp_Pnt(16.0, 30.0, 12.0)).Shape()\n"
+                "b.Add(comp, lid); b.Add(comp, rib)\n"
+                "w = STEPControl_Writer(); w.Transfer(comp, STEPControl_AsIs); w.Write(sys.argv[1])\n"
+            )
+            rc_sg, _, _, _ = _run([mcad_py, "-c", gen_slab_code, str(enc_slab_step)])
+            slab_spec = tmp / "slab_spec.json"
+            slab_spec.write_text(
+                json.dumps({
+                    "top_z_mm": 1.6,
+                    "height_keepout_slabs_mm": [2.0, 15.0],
+                    "board_bounds_mm": [0.0, -40.0, 40.0, 0.0],
+                }),
+                encoding="utf-8",
+            )
+            hk_slab = tmp / "hk_slab.json"
+            rc_ms, out_ms, _, _ = _run([
+                py, str(s_mcad),
+                "--enclosure-step", str(enc_slab_step),
+                "--export-height-keepouts", str(hk_slab),
+                "--spec", str(slab_spec),
+            ])
+            j_ms = json.loads(out_ms) if out_ms.strip().startswith("{") else {}
+
+            # 43b2. Elevated connector with long THT pins (Z=[-2..4.8]) and enclosure outer wall at X=-1.5:
+            #       origin_mm=[0, 20, 3.2] -> recess is 1.5mm <= 2.5mm -> must NOT false-trigger MCAD_RECEPTACLE_RECESS!
+            board_rec_step = tmp / "board_rec.step"
+            enc_rec_step = tmp / "enc_rec.step"
+            gen_rec_code = (
+                "from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox\n"
+                "from OCP.gp import gp_Pnt\n"
+                "from OCP.STEPCAFControl import STEPCAFControl_Writer\n"
+                "from OCP.STEPControl import STEPControl_AsIs\n"
+                "from OCP.TDocStd import TDocStd_Document\n"
+                "from OCP.XCAFDoc import XCAFDoc_DocumentTool\n"
+                "from OCP.TDataStd import TDataStd_Name\n"
+                "from OCP.TCollection import TCollection_ExtendedString\n"
+                "import sys\n"
+                "def write_named(path, items):\n"
+                "  doc = TDocStd_Document(TCollection_ExtendedString('MDTV-XCAF'))\n"
+                "  st = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())\n"
+                "  for nm, shp in items:\n"
+                "    lbl = st.AddShape(shp, False)\n"
+                "    TDataStd_Name.Set_s(lbl, TCollection_ExtendedString(nm))\n"
+                "  w = STEPCAFControl_Writer(); w.SetNameMode(True)\n"
+                "  w.Transfer(doc, STEPControl_AsIs); w.Write(path)\n"
+                "pcb = BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(40, 40, 1.6)).Shape()\n"
+                "j_usb = BRepPrimAPI_MakeBox(gp_Pnt(-0.6, 16, -2.0), gp_Pnt(7.4, 24, 4.8)).Shape()\n"
+                "write_named(sys.argv[1], [('PCB', pcb), ('J_USB', j_usb)])\n"
+                "# Enclosure left wall X=[-4.4..-1.4] (3.8mm recess > 2.5mm) with cutout Z=[-1.0..7.5] around origin Z=3.2\n"
+                "# (Old bbox-center logic gave Z=1.4 -> overmold Z=[-1.85..4.65] -> hit ENC_LO and false-triggered RECESS!)\n"
+                "w_lo = BRepPrimAPI_MakeBox(gp_Pnt(-4.4, 0, -4.0), gp_Pnt(-1.4, 40, -1.0)).Shape()\n"
+                "w_hi = BRepPrimAPI_MakeBox(gp_Pnt(-4.4, 0, 7.5), gp_Pnt(-1.4, 40, 12.0)).Shape()\n"
+                "write_named(sys.argv[2], [('ENC_LO', w_lo), ('ENC_HI', w_hi)])\n"
+            )
+            rc_rg, _, _, _ = _run([mcad_py, "-c", gen_rec_code, str(board_rec_step), str(enc_rec_step)])
+            rec_spec = tmp / "rec_spec.json"
+            rec_spec.write_text(
+                json.dumps({
+                    "min_clearance_mm": 0.3,
+                    "tolerances": {"dim_tol_mm": 0.1, "place_tol_mm": 0.05, "reg_tol_mm": 0.05},
+                    "access_envelopes": [{
+                        "name": "usbc_elevated",
+                        "connector_ref": "J_USB",
+                        "preset": "usb_c_overmold",
+                        "origin_mm": [-0.6, 20.0, 3.2],
+                        "sweep_vec_mm": [-12.0, 0.0, 0.0],
+                        "min_clearance_mm": 0.2,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            rc_mr, out_mr, _, _ = _run([
+                py, str(s_mcad),
+                "--board-step", str(board_rec_step),
+                "--enclosure-step", str(enc_rec_step),
+                "--spec", str(rec_spec),
+            ])
+            j_mr = json.loads(out_mr) if out_mr.strip().startswith("{") else {}
+            mr_warn_codes = {w.get("code") for w in (j_mr.get("warnings") or []) if isinstance(w, dict)}
+            mcad_slab_recess_ok = (
+                rc_sg == 0
+                and rc_ms == 0
+                and j_ms.get("status") == "EXPORTED_NOT_A_FIT_CHECK"
+                and rc_rg == 0
+                and rc_mr == 0
+                and "MCAD_RECEPTACLE_RECESS" not in mr_warn_codes
+            )
+
+            # 43c. return_path_gate: launch_pad_exclusion_mm=1.15 -> SPEC_RELAXED, 6.0 -> exit 3 LAUNCH_EXCLUSION_EXCESSIVE
+            rp_pcb = tmp / "rp_launch.kicad_pcb"
+            rp_pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (net 0 "") (net 1 "GND") (net 2 "SIG1")\n'
+                '  (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "R_0603" (layer "F.Cu") (at 5 10)\n'
+                '    (property "Reference" "R1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "SIG1"))\n'
+                '  )\n'
+                '  (footprint "R_0603" (layer "F.Cu") (at 35 10)\n'
+                '    (property "Reference" "R2")\n'
+                '    (pad "1" smd rect (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "SIG1"))\n'
+                '  )\n'
+                '  (segment (start 5 10) (end 35 10) (width 0.2) (layer "F.Cu") (net 2))\n'
+                '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 1 1) (xy 39 1) (xy 39 19) (xy 1 19)))\n'
+                '    (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 39 1) (xy 39 19) (xy 1 19)))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rp_rel_sp = tmp / "rp_rel.json"
+            rp_rel_sp.write_text(
+                json.dumps({
+                    "signals": [{"net": "SIG1"}],
+                    "reference_nets": ["GND"],
+                    "launch_pad_exclusion_mm": 1.15,
+                }),
+                encoding="utf-8",
+            )
+            rp_bad_sp = tmp / "rp_bad.json"
+            rp_bad_sp.write_text(
+                json.dumps({
+                    "signals": [{"net": "SIG1"}],
+                    "reference_nets": ["GND"],
+                    "launch_pad_exclusion_mm": 6.0,
+                }),
+                encoding="utf-8",
+            )
+            rc_rp_rel, out_rp_rel, _, _ = _run([py, str(s_ret), "--pcb", str(rp_pcb), "--spec", str(rp_rel_sp)])
+            j_rp_rel = json.loads(out_rp_rel) if out_rp_rel.strip().startswith("{") else {}
+            rc_rp_bad, out_rp_bad, _, _ = _run([py, str(s_ret), "--pcb", str(rp_pcb), "--spec", str(rp_bad_sp)])
+            j_rp_bad = json.loads(out_rp_bad) if out_rp_bad.strip().startswith("{") else {}
+            launch_cap_ok = (
+                rc_rp_rel == 0
+                and any(r.get("key") == "launch_pad_exclusion_mm" for r in (j_rp_rel.get("spec_relaxations") or []))
+                and any(f.get("code") == "SPEC_RELAXED" and f.get("key") == "launch_pad_exclusion_mm" for f in (j_rp_rel.get("findings") or []))
+                and rc_rp_bad == 3
+                and j_rp_bad.get("status") == "DESIGN_VIOLATION"
+                and any(f.get("code") == "LAUNCH_EXCLUSION_EXCESSIVE" for f in (j_rp_bad.get("findings") or []))
+            )
+
+            # 43d. unsat_check: 1oz 0.18/0.15 mm must NOT false-trigger FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK,
+            #      while 2oz 0.20/0.20 mm DOES trigger it!
+            u_1oz = tmp / "u_1oz.json"
+            u_1oz.write_text(
+                json.dumps({
+                    "board": {"width_mm": 50.0, "height_mm": 40.0},
+                    "components": [
+                        {"ref": "U1", "width_mm": 7.0, "depth_mm": 7.0, "pin_count": 48, "pitch_mm": 0.50, "package": "LQFP-48"},
+                    ],
+                    "routing_budget": {
+                        "signal_layers": 2, "outer_copper_oz": 1.0,
+                        "track_width_mm": 0.18, "clearance_mm": 0.15, "via_diameter_mm": 0.45,
+                        "net_crossings": [{"axis": "x", "position_mm": 25.0, "required_tracks": 4}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            u_2oz = tmp / "u_2oz.json"
+            u_2oz.write_text(
+                json.dumps({
+                    "board": {"width_mm": 50.0, "height_mm": 40.0},
+                    "components": [
+                        {"ref": "U1", "width_mm": 7.0, "depth_mm": 7.0, "pin_count": 48, "pitch_mm": 0.50, "package": "LQFP-48"},
+                    ],
+                    "routing_budget": {
+                        "signal_layers": 2, "outer_copper_oz": 2.0,
+                        "track_width_mm": 0.20, "clearance_mm": 0.20, "via_diameter_mm": 0.50,
+                        "net_crossings": [{"axis": "x", "position_mm": 25.0, "required_tracks": 4}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            rc_u1, out_u1, _, _ = _run([py, str(s_unsat), "--input", str(u_1oz)])
+            j_u1 = json.loads(out_u1) if out_u1.strip().startswith("{") else {}
+            rc_u2, out_u2, _, _ = _run([py, str(s_unsat), "--input", str(u_2oz)])
+            j_u2 = json.loads(out_u2) if out_u2.strip().startswith("{") else {}
+            unsat_heavy_ok = (
+                rc_u1 == 0
+                and not any(w.get("code") == "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK" for w in (j_u1.get("heavy_copper_escape_warnings") or []))
+                and rc_u2 == 0
+                and any(w.get("code") == "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK" for w in (j_u2.get("heavy_copper_escape_warnings") or []))
+            )
+
+            # 43e. verify.sh: check_complete weird-only failure aligns with check_weird non-fatal -> PASS + warning,
+            #      real connectivity failure still fails, broadened datasheet scan, scoped stale_reports!
+            proj = tmp / "v621_proj"
+            _write_minimal_project(proj)
+            mock_ok = tmp / "mock_kicad"
+            _write_mock_kicad_cli(mock_ok, "ok")
+
+            ev_dir = proj / "evidence"
+            ev_dir.mkdir(parents=True)
+            (ev_dir / "u2.facts.json").write_text(json.dumps({"status": "CANNOT_VERIFY", "part": "U2"}), encoding="utf-8")
+            ver_dir = proj / "verify"
+            ver_dir.mkdir(parents=True)
+            # Report for a DIFFERENT PCB filename -> must be ignored by stale_reports!
+            (ver_dir / "other_board_report.json").write_text(
+                json.dumps({"status": "PASS", "pcb_file": "completely_other.kicad_pcb", "pcb_sha256": "1" * 64}),
+                encoding="utf-8",
+            )
+
+            krt_sync = tmp / "krt_sync"
+            (krt_sync / "py_router").mkdir(parents=True)
+            (krt_sync / "check_complete.py").write_text(
+                "import sys\nprint('VERDICT: INCOMPLETE -- weird_copper: not clean (exit 1). UNEXAMINED, and not passed: floorplan')\nsys.exit(4)\n",
+                encoding="utf-8",
+            )
+            (krt_sync / "py_router" / "check_weird.py").write_text(
+                "import sys\nprint('redundant-cycle: 2\\nremovable-segment: 1')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+
+            krt_real_fail = tmp / "krt_real_fail"
+            (krt_real_fail / "py_router").mkdir(parents=True)
+            (krt_real_fail / "check_complete.py").write_text(
+                "import sys\nprint('VERDICT: INCOMPLETE -- blocking = 2; weird_copper: not clean (exit 1)')\nsys.exit(4)\n",
+                encoding="utf-8",
+            )
+            (krt_real_fail / "py_router" / "check_weird.py").write_text(
+                "import sys\nprint('redundant-cycle: 2')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+
+            rc_sync, out_sync, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "milestone", "--check-weird"],
+                env={"PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_sync)},
+            )
+            j_sync = json.loads(out_sync) if out_sync.strip().startswith("{") else {}
+            sync_warn_codes = {w.get("code") for w in (j_sync.get("warnings") or []) if isinstance(w, dict)}
+
+            rc_rf, out_rf, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "milestone", "--check-weird"],
+                env={"PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_real_fail)},
+            )
+            j_rf = json.loads(out_rf) if out_rf.strip().startswith("{") else {}
+
+            verify_sync_ok = (
+                rc_sync == 0
+                and (j_sync.get("stages") or {}).get("check_complete", {}).get("status") == "PASS"
+                and "CHECK_COMPLETE_WEIRD_NON_FATAL" in sync_warn_codes
+                and any("u2.facts.json" in f for f in (j_sync.get("datasheet_cannot_verify_files") or []))
+                and len(j_sync.get("stale_reports") or []) == 0
+                and rc_rf == 4
+                and (j_rf.get("stages") or {}).get("check_complete", {}).get("status") == "VALIDATION_INCOMPLETE"
+            )
+
+            # 43f. emc_si_gate: warns ESD_SPEC_MISSING_IC_REF when ic_ref is omitted
+            esd_spec = tmp / "esd_no_ic.json"
+            esd_spec.write_text(
+                json.dumps({"esd_nets": [{"net": "SIG1", "connector_ref": "R1", "tvs_ref": "R2"}]}),
+                encoding="utf-8",
+            )
+            rc_esd, out_esd, _, _ = _run([py, str(s_emc), "--pcb", str(rp_pcb), "--spec", str(esd_spec)])
+            j_esd = json.loads(out_esd) if out_esd.strip().startswith("{") else {}
+            esd_warn_ok = (
+                rc_esd == 0
+                and any(w.get("code") == "ESD_SPEC_MISSING_IC_REF" for w in (j_esd.get("warnings") or []))
+            )
+
+            # 43g. fab_geometry_gate: excludes 3-segment Pin-1 triangle (<= 0.9 mm) from SILK_HEIGHT_BELOW_MIN
+            import zipfile
+            pin1_zip = tmp / "pin1_triangle.zip"
+            f_cu = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n"
+                "%ADD10R,1.0X1.0*%\nD10*\nX2000000Y2000000D03*\nM02*\n"
+            )
+            b_cu = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L2,Bot*%\n"
+                "%ADD10R,1.0X1.0*%\nD10*\nX2000000Y2000000D03*\nM02*\n"
+            )
+            f_mask = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Soldermask,Top*%\n"
+                "%ADD10R,1.1X1.1*%\nD10*\nX2000000Y2000000D03*\nM02*\n"
+            )
+            # Closed 3-segment equilateral-ish Pin-1 triangle of ~0.55 mm bbox
+            f_silk_tri = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n"
+                "%ADD10C,0.15*%\nG01*\nD10*\n"
+                "X6000000Y6000000D02*\nX6400000Y6000000D01*\n"
+                "X6400000Y6000000D02*\nX6200000Y6400000D01*\n"
+                "X6200000Y6400000D02*\nX6000000Y6000000D01*\nM02*\n"
+            )
+            profile = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n"
+                "%ADD10C,0.10*%\nG01*\nD10*\n"
+                "X0Y0D02*\nX15000000Y0D01*\nX15000000Y15000000D01*\nX0Y15000000D01*\nX0Y0D01*\nM02*\n"
+            )
+            with zipfile.ZipFile(pin1_zip, "w") as zf:
+                zf.writestr("b-F_Cu.gbr", f_cu)
+                zf.writestr("b-B_Cu.gbr", b_cu)
+                zf.writestr("b-F_Mask.gbr", f_mask)
+                zf.writestr("b-F_Silkscreen.gbr", f_silk_tri)
+                zf.writestr("b-Edge_Cuts.gbr", profile)
+            rc_tri, out_tri, _, _ = _run([py, str(s_fab), "--gerber", str(pin1_zip)])
+            j_tri = json.loads(out_tri) if out_tri.strip().startswith("{") else {}
+            pin1_tri_ok = (
+                rc_tri == 0
+                and not any(v.get("code") == "SILK_HEIGHT_BELOW_MIN" for v in (j_tri.get("violations") or []))
+            )
+
+        ok = (
+            thermal_failclosed_ok
+            and mcad_slab_recess_ok
+            and launch_cap_ok
+            and unsat_heavy_ok
+            and verify_sync_ok
+            and esd_warn_ok
+            and pin1_tri_ok
+        )
+        return _case(
+            "43_v621_thermal_failclosed_mcad_slab_launch_cap_and_check_complete_sync",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "thermal_failclosed_ok": thermal_failclosed_ok,
+                "mcad_slab_recess_ok": mcad_slab_recess_ok,
+                "launch_cap_ok": launch_cap_ok,
+                "unsat_heavy_ok": unsat_heavy_ok,
+                "verify_sync_ok": verify_sync_ok,
+                "esd_warn_ok": esd_warn_ok,
+                "pin1_tri_ok": pin1_tri_ok,
+            },
+        )
+    run_isolated("43_v621_thermal_failclosed_mcad_slab_launch_cap_and_check_complete_sync", c43)
+
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v6.2.0-eval",
+        "suite": "pcb-agent-skills-v6.2.1-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,
@@ -2678,7 +3110,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v6.2.0 self-contained evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v6.2.1 self-contained evaluation suite.")
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--output", type=Path, help="Optional JSON output report path")
     args = parser.parse_args()

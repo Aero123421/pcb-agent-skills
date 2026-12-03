@@ -3,7 +3,7 @@ name: pcb-schematic-datasheet
 description: "Author and audit KiCad 9/10 schematics and ECOs using verified datasheet facts, a parts lock, symbol-to-footprint pin and package checks, deterministic authoring, ERC and firmware pinout comparison."
 ---
 
-# Schematic and datasheet grounding · v6.2.0
+# Schematic and datasheet grounding · v6.2.1
 
 Start a new board by checking the toolchain and datasheets, locking the selected parts, and saving and ERC-reloading the root schematic. For JSON inputs run `<script> --example-spec` or read [SCHEMAS.md](references/SCHEMAS.md). Never read Python source to guess keys. Every `--example-spec` template includes `"_example_template": true`; replace placeholder values with your actual design data and remove `"_example_template"` before running (unmodified templates fail closed with exit 4 `EXAMPLE_SPEC_UNMODIFIED`). Consult [TOOLCHAIN_GOTCHAS.md](../pcb-floorplan/references/TOOLCHAIN_GOTCHAS.md) for KiCad 10, OCCT 8 and `kce` pitfalls.
 
