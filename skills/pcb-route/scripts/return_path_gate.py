@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-Copper Connected-Component Return-Path Continuity Gate (v6.1.0).
+"""Real-Copper Connected-Component Return-Path Continuity Gate (v6.2.0).
 
 Imports `em_geometry_ir` (shared layer-by-layer, net-by-net, connected-component
 copper IR) and mechanically audits return-path continuity for declared signals:
@@ -52,6 +52,16 @@ EXAMPLE_SPEC = {
     "_example_template": True,
     "signals": [{"net": "CLK"}], "reference_nets": ["GND"],
     "max_void_mm": 0.5, "max_stitch_via_mm": 2.0,
+    "launch_pad_exclusion_mm": 0.75,
+}
+DEFAULT_LAUNCH_PAD_EXCLUSION_MM = 0.75
+RELAXATION_DEFAULTS: dict[str, float] = {
+    "max_void_mm": 0.60,
+    "max_return_detour_mm": 2.5,
+    "max_cumulative_void_mm": 2.0,
+    "stitch_via_radius_mm": 2.5,
+    "max_stitch_via_mm": 2.5,
+    "max_stitch_mm": 2.5,
 }
 TOOL_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -103,8 +113,12 @@ ALLOWED_TOP_KEYS: set[str] = {
     "reference_nets",
     "allow_cap_bridge_nets",
     "max_void_mm",
+    "max_cumulative_void_mm",
+    "max_return_detour_mm",
     "max_stitch_via_mm",
     "max_stitch_mm",
+    "stitch_via_radius_mm",
+    "launch_pad_exclusion_mm",
     "cap_bridges",
     "require_filled_zones",
 }
@@ -114,8 +128,12 @@ ALLOWED_SIGNAL_KEYS: set[str] = {
     "reference_nets",
     "allow_cap_bridge_nets",
     "max_void_mm",
+    "max_cumulative_void_mm",
+    "max_return_detour_mm",
     "max_stitch_via_mm",
     "max_stitch_mm",
+    "stitch_via_radius_mm",
+    "launch_pad_exclusion_mm",
     "notes",
 }
 
@@ -130,7 +148,18 @@ ALLOWED_CAP_BRIDGE_KEYS: set[str] = {
 
 
 def _stitch_limit(settings: dict[str, Any], default: float) -> float:
-    return settings.get("max_stitch_via_mm", settings.get("max_stitch_mm", default))
+    for k in ("max_stitch_via_mm", "max_stitch_mm", "stitch_via_radius_mm"):
+        if k in settings and settings[k] is not None:
+            return settings[k]
+    return default
+
+
+def _is_valid_nonneg(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) >= 0.0
+
+
+def _is_valid_pos(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0.0
 
 
 def validate_return_spec(ir: BoardIR, spec: dict[str, Any], *, unavailable: dict[str, str] | None = None) -> list[str]:
@@ -234,10 +263,17 @@ def validate_return_spec(ir: BoardIR, spec: dict[str, Any], *, unavailable: dict
 
         mv = sig.get("max_void_mm", spec.get("max_void_mm", 0.5))
         ms = _stitch_limit(sig, _stitch_limit(spec, 2.0))
-        if not isinstance(mv, (int, float)) or not math.isfinite(mv) or mv < 0:
+        lpe = sig.get("launch_pad_exclusion_mm", spec.get("launch_pad_exclusion_mm", DEFAULT_LAUNCH_PAD_EXCLUSION_MM))
+        if not _is_valid_nonneg(mv):
             errors.append(f"signals[{idx}] ('{net}') has invalid max_void_mm: {mv!r}")
-        if not isinstance(ms, (int, float)) or not math.isfinite(ms) or ms <= 0:
+        if not _is_valid_pos(ms):
             errors.append(f"signals[{idx}] ('{net}') has invalid max_stitch_via_mm: {ms!r}")
+        if not _is_valid_nonneg(lpe):
+            errors.append(f"signals[{idx}] ('{net}') has invalid launch_pad_exclusion_mm: {lpe!r}")
+        for opt_k in ("max_cumulative_void_mm", "max_return_detour_mm"):
+            ov = sig.get(opt_k, spec.get(opt_k))
+            if ov is not None and not _is_valid_nonneg(ov):
+                errors.append(f"signals[{idx}] ('{net}') has invalid {opt_k}: {ov!r}")
 
     if spec.get("require_filled_zones", True):
         for uz in ir.unfilled_copper_zones:
@@ -275,28 +311,62 @@ def _components_connected(adj: dict[str, set[str]], cid_a: str, cid_b: str) -> b
 # ---------------------------------------------------------------------------
 
 
-def _max_gap_and_witness(line: LineString, cover_poly: Any) -> tuple[float, float, tuple[float, float]]:
-    """Return (total_uncovered_mm, max_contiguous_gap_mm, witness_xy) for line vs polygon."""
-    diff = shapely.line_merge(line.difference(cover_poly))
-    if diff.is_empty:
+def _extract_linestrings(geom: Any) -> list[LineString]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, LineString):
+        return [geom] if geom.length > 1e-9 else []
+    if isinstance(geom, MultiLineString):
+        return [g for g in geom.geoms if g.length > 1e-9]
+    return [g for g in getattr(geom, "geoms", []) if isinstance(g, LineString) and g.length > 1e-9]
+
+
+def _build_launch_exclusion_geom(ir: BoardIR, sig_net: str, exclusion_mm: float) -> Any | None:
+    """Build union of launch-pad exclusion zones around same-net terminal PTH/THT/SMD pads."""
+    if exclusion_mm <= 1e-9:
+        return None
+    zones: list[Any] = []
+    for p in ir.pads:
+        if p.net != sig_net:
+            continue
+        base = p.polygon if p.polygon is not None and not p.polygon.is_empty else Point(p.center_mm)
+        zones.append(base.buffer(exclusion_mm, quad_segs=16))
+    if not zones:
+        return None
+    return shapely.union_all(zones)
+
+
+def _max_gap_and_witness(
+    line: LineString,
+    cover_poly: Any,
+    launch_excl_geom: Any | None = None,
+) -> tuple[float, float, tuple[float, float], int]:
+    """Return (total_uncovered_mm, max_contiguous_gap_mm, witness_xy, launch_voids_excluded) for line vs polygon."""
+    raw_diff = shapely.line_merge(line.difference(cover_poly))
+    if raw_diff.is_empty:
         mid = line.interpolate(0.5, normalized=True)
-        return 0.0, 0.0, (float(mid.x), float(mid.y))
-    parts: list[LineString] = []
-    if isinstance(diff, LineString):
-        parts = [diff]
-    elif isinstance(diff, MultiLineString):
-        parts = list(diff.geoms)
+        return 0.0, 0.0, (float(mid.x), float(mid.y)), 0
+
+    raw_parts = _extract_linestrings(raw_diff)
+    excluded_count = 0
+    if launch_excl_geom is not None and raw_parts:
+        for part in raw_parts:
+            if part.intersects(launch_excl_geom):
+                rem = part.difference(launch_excl_geom)
+                if rem.length < part.length - 1e-6:
+                    excluded_count += 1
+        eff_diff = shapely.line_merge(raw_diff.difference(launch_excl_geom))
+        parts = _extract_linestrings(eff_diff)
     else:
-        for g in getattr(diff, "geoms", []):
-            if isinstance(g, LineString):
-                parts.append(g)
+        parts = raw_parts
+
     if not parts:
         mid = line.interpolate(0.5, normalized=True)
-        return 0.0, 0.0, (float(mid.x), float(mid.y))
+        return 0.0, 0.0, (float(mid.x), float(mid.y)), excluded_count
     total_uncov = sum(float(p.length) for p in parts)
     worst = max(parts, key=lambda p: p.length)
     w_mid = worst.interpolate(0.5, normalized=True)
-    return total_uncov, float(worst.length), (float(w_mid.x), float(w_mid.y))
+    return total_uncov, float(worst.length), (float(w_mid.x), float(w_mid.y)), excluded_count
 
 
 def _evaluate_line_against_layer(
@@ -305,6 +375,7 @@ def _evaluate_line_against_layer(
     ref_layer: str,
     ref_nets: list[str],
     max_void_mm: float,
+    launch_excl_geom: Any | None = None,
 ) -> dict[str, Any]:
     """Evaluate a trace centerline against all connected components of ref_nets on ref_layer."""
     line_len = float(line.length)
@@ -329,12 +400,15 @@ def _evaluate_line_against_layer(
             "uncovered_mm": line_len,
             "max_gap_mm": line_len,
             "witness_xy": (float(mid.x), float(mid.y)),
+            "launch_voids_excluded": 0,
         }
 
     # Sort by coverage descending
     touched.sort(key=lambda t: t[1], reverse=True)
     best_comp, best_cov = touched[0]
-    total_uncov, max_gap, witness_xy = _max_gap_and_witness(line, best_comp.polygon)
+    total_uncov, max_gap, witness_xy, launch_excl_cnt = _max_gap_and_witness(
+        line, best_comp.polygon, launch_excl_geom=launch_excl_geom
+    )
 
     # Split crossing: trace meaningfully overlaps >= 2 distinct disconnected components
     significant_touched = [t for t in touched if t[1] > 0.01]
@@ -368,6 +442,7 @@ def _evaluate_line_against_layer(
             "uncovered_mm": total_uncov,
             "max_gap_mm": max_gap,
             "witness_xy": witness_xy,
+            "launch_voids_excluded": launch_excl_cnt,
         }
 
     if max_gap <= max_void_mm + 1e-6:
@@ -382,6 +457,7 @@ def _evaluate_line_against_layer(
             "uncovered_mm": total_uncov,
             "max_gap_mm": max_gap,
             "witness_xy": witness_xy,
+            "launch_voids_excluded": launch_excl_cnt,
         }
 
     return {
@@ -395,11 +471,18 @@ def _evaluate_line_against_layer(
         "uncovered_mm": total_uncov,
         "max_gap_mm": max_gap,
         "witness_xy": witness_xy,
+        "launch_voids_excluded": launch_excl_cnt,
     }
 
 
-def _branched_voids(ir: BoardIR, layer: str, segments: list[SegmentRecord],
-                    ref_nets: list[str], max_void_mm: float) -> list[dict[str, Any]]:
+def _branched_voids(
+    ir: BoardIR,
+    layer: str,
+    segments: list[SegmentRecord],
+    ref_nets: list[str],
+    max_void_mm: float,
+    launch_excl_geom: Any | None = None,
+) -> list[dict[str, Any]]:
     """Measure uninterrupted unbacked paths through same-layer trace junctions."""
     if len(segments) < 2:
         return []
@@ -410,7 +493,10 @@ def _branched_voids(ir: BoardIR, layer: str, segments: list[SegmentRecord],
              for c in ir.conductors.get(lyr, {}).get(net, []) if route.intersects(c.polygon)]
     if not cover:
         return []  # Already reported as missing adjacent reference on each segment.
-    gaps = shapely.line_merge(route.difference(shapely.union_all(cover)))
+    raw_gaps = route.difference(shapely.union_all(cover))
+    if launch_excl_geom is not None:
+        raw_gaps = raw_gaps.difference(launch_excl_geom)
+    gaps = shapely.line_merge(raw_gaps)
     if gaps.length <= max_void_mm + 1e-6:
         return []
     arms = list(shapely.get_parts(gaps))
@@ -653,6 +739,16 @@ def run_return_path_audit(
     global_cap_nets = spec.get("allow_cap_bridge_nets", [])
     global_max_void = float(spec.get("max_void_mm", 0.5))
     global_max_stitch = float(_stitch_limit(spec, 2.0))
+    global_launch_excl = float(spec.get("launch_pad_exclusion_mm", DEFAULT_LAUNCH_PAD_EXCLUSION_MM))
+    global_max_cum_void = float(spec["max_cumulative_void_mm"]) if spec.get("max_cumulative_void_mm") is not None else None
+
+    total_launch_voids_excluded = 0
+    worst_void_global = 0.0
+    worst_cum_void_global = 0.0
+    worst_stitch_global = 0.0
+    worst_void_by_sig: dict[str, float] = {}
+    worst_cum_void_by_sig: dict[str, float] = {}
+    worst_stitch_by_sig: dict[str, float] = {}
 
     for sig in spec["signals"]:
         sig_net = sig["net"]
@@ -663,6 +759,17 @@ def run_return_path_audit(
         all_refs = primary_refs + [n for n in cap_nets if n not in primary_refs]
         max_void_mm = float(sig.get("max_void_mm", global_max_void))
         max_stitch_mm = float(_stitch_limit(sig, global_max_stitch))
+        launch_excl_mm = float(sig.get("launch_pad_exclusion_mm", global_launch_excl))
+        max_cum_void_mm = (
+            float(sig["max_cumulative_void_mm"])
+            if sig.get("max_cumulative_void_mm") is not None
+            else global_max_cum_void
+        )
+        launch_excl_geom = _build_launch_exclusion_geom(ir, sig_net, launch_excl_mm)
+        sig_launch_voids_excluded = 0
+        sig_worst_void = 0.0
+        sig_cum_void = 0.0
+        sig_worst_stitch = 0.0
 
         sig_segs = [s for s in ir.segments if s.net == sig_net]
         sig_vias = [v for v in ir.vias if v.net == sig_net]
@@ -688,12 +795,18 @@ def run_return_path_audit(
                 if members:
                     chains.append((layer, line, [segments[i].segment_id for i in members]))
             if len(merged) > 1:
-                findings.extend(_branched_voids(ir, layer, segments, all_refs, max_void_mm))
+                bf = _branched_voids(ir, layer, segments, all_refs, max_void_mm, launch_excl_geom=launch_excl_geom)
+                for b_item in bf:
+                    sig_worst_void = max(sig_worst_void, float(b_item.get("max_gap_mm", 0.0)))
+                findings.extend(bf)
 
         for layer, line, ids in chains:
             adj_layers = ir.adjacent_copper_layers(layer)
             evals = [
-                _evaluate_line_against_layer(ir, line, r_lyr, all_refs, max_void_mm) for r_lyr in adj_layers
+                _evaluate_line_against_layer(
+                    ir, line, r_lyr, all_refs, max_void_mm, launch_excl_geom=launch_excl_geom
+                )
+                for r_lyr in adj_layers
             ]
             passing = [ev for ev in evals if ev["covered_single_component"]]
             if passing:
@@ -704,8 +817,12 @@ def run_return_path_audit(
                         ev["uncovered_mm"],
                     )
                 )
+                win_ev = passing[0]
+                sig_launch_voids_excluded += int(win_ev.get("launch_voids_excluded", 0))
+                sig_worst_void = max(sig_worst_void, float(win_ev.get("max_gap_mm", 0.0)))
+                sig_cum_void += float(win_ev.get("uncovered_mm", 0.0))
                 for sid in ids:
-                    seg_ref_choice[sid] = passing[0]["best_component"]
+                    seg_ref_choice[sid] = win_ev["best_component"]
                 continue
 
             # Classify worst/most-informative failure across adjacent layers
@@ -714,6 +831,9 @@ def run_return_path_audit(
 
             if split_evals:
                 ev = split_evals[0]
+                sig_launch_voids_excluded += int(ev.get("launch_voids_excluded", 0))
+                sig_worst_void = max(sig_worst_void, float(ev.get("max_gap_mm", 0.0)))
+                sig_cum_void += float(ev.get("uncovered_mm", 0.0))
                 wx, wy = ev["witness_xy"]
                 findings.append(
                     {
@@ -737,6 +857,9 @@ def run_return_path_audit(
                 )
             elif void_evals:
                 ev = min(void_evals, key=lambda e: e["uncovered_mm"])
+                sig_launch_voids_excluded += int(ev.get("launch_voids_excluded", 0))
+                sig_worst_void = max(sig_worst_void, float(ev.get("max_gap_mm", 0.0)))
+                sig_cum_void += float(ev.get("uncovered_mm", 0.0))
                 wx, wy = ev["witness_xy"]
                 findings.append(
                     {
@@ -778,6 +901,21 @@ def run_return_path_audit(
                         ),
                     }
                 )
+
+        if max_cum_void_mm is not None and sig_cum_void > max_cum_void_mm + 1e-6:
+            findings.append(
+                {
+                    "code": "RETURN_VOID_EXCEEDED",
+                    "severity": "error",
+                    "net": sig_net,
+                    "cumulative_uncovered_mm": round(sig_cum_void, 4),
+                    "max_cumulative_void_mm": max_cum_void_mm,
+                    "message": (
+                        f"Signal '{sig_net}' cumulative reference void {sig_cum_void:.3f} mm exceeds "
+                        f"max_cumulative_void_mm={max_cum_void_mm:.3f} mm"
+                    ),
+                }
+            )
 
         # 2. Same-layer segment-to-segment chain split check (prevents splitting a trace at the slot edge!)
         for lyr, lsegs in segs_by_layer.items():
@@ -889,6 +1027,7 @@ def run_return_path_audit(
                         continue
 
                     # Check same-net stitch vias / PTH pads within max_stitch_mm
+                    best_bridge_dist: float | None = None
                     for r1 in refs_l1:
                         for r2 in refs_l2:
                             if r1.net != r2.net:
@@ -906,6 +1045,7 @@ def run_return_path_audit(
                                 touches_r2 = sv.contacts.get(r2.layer) == r2.component_id
                                 if spans_both and touches_r1 and touches_r2:
                                     bridged = True
+                                    best_bridge_dist = dist if best_bridge_dist is None else min(best_bridge_dist, dist)
                                     break
                                 nearby_wrong_vias.append(
                                     {
@@ -930,6 +1070,7 @@ def run_return_path_audit(
                                     and p.component_ids.get(r2.layer) == r2.component_id
                                 ):
                                     bridged = True
+                                    best_bridge_dist = dist if best_bridge_dist is None else min(best_bridge_dist, dist)
                                     break
                             if bridged:
                                 break
@@ -937,6 +1078,8 @@ def run_return_path_audit(
                             break
 
                     if bridged:
+                        if best_bridge_dist is not None:
+                            sig_worst_stitch = max(sig_worst_stitch, best_bridge_dist)
                         continue
 
                     # Check different-net decoupling capacitor bridge within max_stitch_mm
@@ -966,6 +1109,7 @@ def run_return_path_audit(
                                         )
                                         if c1_ok and c2_ok:
                                             bridged = True
+                                            best_bridge_dist = dist if best_bridge_dist is None else min(best_bridge_dist, dist)
                                             break
                                     if bridged:
                                         break
@@ -975,6 +1119,8 @@ def run_return_path_audit(
                                 break
 
                     if bridged:
+                        if best_bridge_dist is not None:
+                            sig_worst_stitch = max(sig_worst_stitch, best_bridge_dist)
                         continue
 
                     if same_net_pair_exists:
@@ -1025,6 +1171,15 @@ def run_return_path_audit(
                             }
                         )
 
+        total_launch_voids_excluded += sig_launch_voids_excluded
+        worst_void_global = max(worst_void_global, sig_worst_void)
+        worst_cum_void_global = max(worst_cum_void_global, sig_cum_void)
+        worst_stitch_global = max(worst_stitch_global, sig_worst_stitch)
+        worst_void_by_sig[sig_net] = sig_worst_void
+        worst_cum_void_by_sig[sig_net] = sig_cum_void
+        worst_stitch_by_sig[sig_net] = sig_worst_stitch
+
+        sig_error_count = sum(1 for f in findings[sig_findings_start:] if f.get("severity", "error") == "error")
         signal_reports.append(
             {
                 "net": sig_net,
@@ -1032,13 +1187,95 @@ def run_return_path_audit(
                 "allow_cap_bridge_nets": cap_nets,
                 "segments_checked": len(sig_segs),
                 "transitions_checked": transitions_checked,
-                "violation_count": len(findings) - sig_findings_start,
-                "pass": (len(findings) - sig_findings_start) == 0,
+                "launch_pad_exclusion_mm": launch_excl_mm,
+                "launch_voids_excluded_count": sig_launch_voids_excluded,
+                "worst_void_mm": round(sig_worst_void, 4),
+                "cumulative_void_mm": round(sig_cum_void, 4),
+                "violation_count": sig_error_count,
+                "pass": sig_error_count == 0,
             }
         )
 
+    # Spec relaxation & threshold-fit-to-measurement audit
+    spec_relaxations: list[dict[str, Any]] = []
+
+    def _audit_relaxation(key: str, val: float, scope: str, measured: float | None) -> None:
+        default_val = RELAXATION_DEFAULTS[key]
+        if val > default_val + 1e-9:
+            reason = f"{scope} sets {key}={val} > engineering default {default_val}"
+            spec_relaxations.append(
+                {
+                    "key": key,
+                    "scope": scope,
+                    "spec_value": val,
+                    "default_value": default_val,
+                    "reason": reason,
+                }
+            )
+            findings.append(
+                {
+                    "code": "SPEC_RELAXED",
+                    "severity": "warning",
+                    "key": key,
+                    "scope": scope,
+                    "spec_value": val,
+                    "default_value": default_val,
+                    "message": (
+                        f"Spec threshold relaxed ({reason}); keep strict defaults or use "
+                        "launch_pad_exclusion_mm instead of widening return-path tolerances."
+                    ),
+                }
+            )
+            if (
+                measured is not None
+                and measured > default_val + 1e-9
+                and measured - 1e-9 <= val <= measured * 1.15 + 1e-9
+            ):
+                findings.append(
+                    {
+                        "code": "THRESHOLD_FIT_TO_MEASUREMENT",
+                        "severity": "warning",
+                        "key": key,
+                        "scope": scope,
+                        "spec_value": val,
+                        "worst_measured": round(measured, 4),
+                        "default_value": default_val,
+                        "message": (
+                            f"Relaxed threshold {key}={val} ({scope}) sits within +15% of worst measured "
+                            f"{measured:.4f} (> default {default_val}); appears fit to board defect rather than spec."
+                        ),
+                    }
+                )
+
+    for top_k, meas_val in (
+        ("max_void_mm", worst_void_global),
+        ("max_return_detour_mm", worst_stitch_global),
+        ("max_cumulative_void_mm", worst_cum_void_global),
+        ("stitch_via_radius_mm", worst_stitch_global),
+        ("max_stitch_via_mm", worst_stitch_global),
+        ("max_stitch_mm", worst_stitch_global),
+    ):
+        if top_k in spec and spec[top_k] is not None:
+            _audit_relaxation(top_k, float(spec[top_k]), "global", meas_val)
+
+    for sig in spec["signals"]:
+        sn = sig["net"]
+        if sn in unavailable:
+            continue
+        for sig_k, meas_val in (
+            ("max_void_mm", worst_void_by_sig.get(sn)),
+            ("max_return_detour_mm", worst_stitch_by_sig.get(sn)),
+            ("max_cumulative_void_mm", worst_cum_void_by_sig.get(sn)),
+            ("stitch_via_radius_mm", worst_stitch_by_sig.get(sn)),
+            ("max_stitch_via_mm", worst_stitch_by_sig.get(sn)),
+            ("max_stitch_mm", worst_stitch_by_sig.get(sn)),
+        ):
+            if sig_k in sig and sig[sig_k] is not None:
+                _audit_relaxation(sig_k, float(sig[sig_k]), f"signal:{sn}", meas_val)
+
+    error_findings = [f for f in findings if f.get("severity", "error") == "error"]
     exit_code = combine_exit_codes([EXIT_VALIDATION_INCOMPLETE if unavailable else EXIT_PASS,
-                                    EXIT_DESIGN_VIOLATION if findings else EXIT_PASS])
+                                    EXIT_DESIGN_VIOLATION if error_findings else EXIT_PASS])
     status_name = EXIT_STATUS_NAMES[exit_code]
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1047,15 +1284,20 @@ def run_return_path_audit(
         "spec_sha256": computed_spec_sha,
         "input_hashes": input_hashes,
         "solver_version": {
-            "return_path_gate": "v6.1.0",
+            "return_path_gate": "v6.2.0",
             "em_geometry_ir": SCHEMA_VERSION,
             "shapely": shapely.__version__,
         },
+        "launch_pad_exclusion_mm": global_launch_excl,
+        "launch_voids_excluded_count": total_launch_voids_excluded,
+        "spec_relaxations": spec_relaxations,
         "expected_scope": {"signals": [s["net"] for s in spec["signals"]]},
         "executed_scope": {
             "signals": [r["net"] for r in signal_reports],
             "total_segments_checked": sum(r["segments_checked"] for r in signal_reports),
             "total_transitions_checked": sum(r["transitions_checked"] for r in signal_reports),
+            "launch_pad_exclusion_mm": global_launch_excl,
+            "launch_voids_excluded_count": total_launch_voids_excluded,
             "cap_bridges_available": [cb["ref"] for cb in cap_bridges],
         },
         "validity_band_hz": [0.0, 0.0],
@@ -1069,6 +1311,10 @@ def run_return_path_audit(
             "signals_expected": len(spec["signals"]),
             "signals_executed": len(signal_reports),
             "finding_count": len(findings),
+            "error_count": len(error_findings),
+            "warning_count": len(findings) - len(error_findings),
+            "spec_relaxation_count": len(spec_relaxations),
+            "launch_voids_excluded_count": total_launch_voids_excluded,
             "validation_error_count": len(unavailable),
         },
         "artifacts": {},
@@ -1382,6 +1628,63 @@ def _run_self_test() -> dict[str, Any]:
         )
         all_ok = all_ok and ok7
 
+        # Case 8 (v6.2): THT launch pad antipad void excluded by default launch_pad_exclusion_mm=0.75, fails at 0.0
+        p8 = tmp / "tht_launch.kicad_pcb"
+        tht_pcb = _make_4l_pcb(split_in1=False, stitch_via_layers=("F.Cu", "B.Cu")).replace(
+            "(pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))",
+            "(pts (xy 0 0) (xy 1.0 0) (xy 1.0 11.2) (xy 3.0 11.2) (xy 3.0 0) (xy 20 0) (xy 20 20) (xy 0 20))",
+            1,
+        ).replace(
+            '  (segment (start 2 10) (end 15 10)',
+            '  (footprint "Conn:Pin1" (layer "F.Cu") (at 2 10)\n'
+            '    (property "Reference" "J1")\n'
+            '    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net 2 "CLK"))\n'
+            '  )\n'
+            '  (segment (start 2 10) (end 15 10)',
+        )
+        p8.write_text(tht_pcb, encoding="utf-8")
+        ir8 = extract_board_ir(p8)
+        r8_excl = run_return_path_audit(ir8, base_spec)
+        r8_noexcl = run_return_path_audit(ir8, {**base_spec, "launch_pad_exclusion_mm": 0.0})
+        ok8 = (
+            r8_excl["exit_code"] == EXIT_PASS
+            and r8_excl.get("launch_voids_excluded_count", 0) >= 1
+            and r8_noexcl["exit_code"] == EXIT_DESIGN_VIOLATION
+            and any(f["code"] == "RETURN_VOID_EXCEEDED" for f in r8_noexcl["findings"])
+        )
+        checks.append(
+            {
+                "name": "tht_launch_pad_exclusion_v62",
+                "pass": ok8,
+                "with_exclusion_rc": r8_excl["exit_code"],
+                "excluded_count": r8_excl.get("launch_voids_excluded_count"),
+                "without_exclusion_rc": r8_noexcl["exit_code"],
+            }
+        )
+        all_ok = all_ok and ok8
+
+        # Case 9 (v6.2): Spec relaxation & threshold-fit-to-measurement audit (0.80 mm void with max_void_mm=0.85)
+        r9 = run_return_path_audit(
+            extract_board_ir(gap_board),
+            {"signals": [{"net": "CLK", "reference_nets": ["GND"]}], "max_void_mm": 0.85, "max_stitch_via_mm": 2.0},
+        )
+        r9_codes = {f["code"] for f in r9["findings"]}
+        ok9 = (
+            r9["exit_code"] == EXIT_PASS
+            and len(r9.get("spec_relaxations", [])) == 1
+            and "SPEC_RELAXED" in r9_codes
+            and "THRESHOLD_FIT_TO_MEASUREMENT" in r9_codes
+        )
+        checks.append(
+            {
+                "name": "spec_relaxation_and_fit_to_measurement_audit_v62",
+                "pass": ok9,
+                "exit_code": r9["exit_code"],
+                "finding_codes": sorted(r9_codes),
+            }
+        )
+        all_ok = all_ok and ok9
+
     exit_code = EXIT_PASS if all_ok else EXIT_VALIDATION_INCOMPLETE
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1389,7 +1692,7 @@ def _run_self_test() -> dict[str, Any]:
         "exit_code": exit_code,
         "mode": "self_test",
         "solver_version": {
-            "return_path_gate": "v6.1.0",
+            "return_path_gate": "v6.2.0",
             "em_geometry_ir": SCHEMA_VERSION,
             "shapely": shapely.__version__,
         },
@@ -1418,7 +1721,7 @@ def _run_self_test() -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
-    parser = argparse.ArgumentParser(description="Real-Copper Connected-Component Return-Path Continuity Gate (v6.1.0)")
+    parser = argparse.ArgumentParser(description="Real-Copper Connected-Component Return-Path Continuity Gate (v6.2.0)")
     parser.add_argument("--pcb", type=Path, help="Input KiCad 9/10 .kicad_pcb file")
     parser.add_argument("--ir", type=Path, help="Pre-extracted em_geometry_ir JSON file")
     parser.add_argument("--spec", type=Path, help="Return-path intent specification JSON (return_spec.json)")

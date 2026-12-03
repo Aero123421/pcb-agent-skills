@@ -123,6 +123,61 @@ DIFF_LINEFORGE_TYPES = {
 # Dual-Dirac Q-factor for BER = 1e-12 (2 * Q(1e-12) = 14.069)
 Q_BER_1E12_PP = 14.069
 
+INTERFACE_PRESETS: dict[str, dict[str, Any]] = {
+    "usb2_fs": {
+        "link": {"name": "USB2_FS", "bit_rate_mbps": 12.0, "z_diff_ohm": 90.0},
+        "tx": {"vod_v": 3.0, "rs_ohm": 90.0, "cout_pf": 2.0, "rise_time_ui": 0.12},
+        "rx": {"rin_ohm": 90.0, "cin_pf": 2.0, "bw_ghz": 0.15, "ctle_enable": False},
+        "mask": {
+            "min_eye_height_mv": 800.0,
+            "min_eye_width_ui": 0.65,
+            "max_bit_errors": 0,
+            "max_nyquist_il_db": 3.0,
+            "z_diff_target_ohm": 90.0,
+            "z_diff_tol_pct": 15.0,
+        },
+    },
+    "usb2_hs": {
+        "link": {"name": "USB2_HS", "bit_rate_mbps": 480.0, "z_diff_ohm": 90.0},
+        "tx": {"vod_v": 0.8, "rs_ohm": 90.0, "cout_pf": 1.0, "rise_time_ui": 0.24},
+        "rx": {"rin_ohm": 90.0, "cin_pf": 1.0, "bw_ghz": 1.5, "ctle_enable": False},
+        "mask": {
+            "min_eye_height_mv": 200.0,
+            "min_eye_width_ui": 0.60,
+            "max_bit_errors": 0,
+            "max_nyquist_il_db": 4.0,
+            "z_diff_target_ohm": 90.0,
+            "z_diff_tol_pct": 10.0,
+        },
+    },
+    "can_fd": {
+        "link": {"name": "CAN_FD", "bit_rate_mbps": 5.0, "z_diff_ohm": 120.0},
+        "tx": {"vod_v": 2.0, "rs_ohm": 120.0, "cout_pf": 10.0, "rise_time_ui": 0.15},
+        "rx": {"rin_ohm": 120.0, "cin_pf": 10.0, "bw_ghz": 0.05, "ctle_enable": False},
+        "mask": {
+            "min_eye_height_mv": 500.0,
+            "min_eye_width_ui": 0.60,
+            "max_bit_errors": 0,
+            "max_nyquist_il_db": 3.0,
+            "z_diff_target_ohm": 120.0,
+            "z_diff_tol_pct": 10.0,
+        },
+    },
+    "rs485": {
+        "link": {"name": "RS485", "bit_rate_mbps": 10.0, "z_diff_ohm": 120.0},
+        "tx": {"vod_v": 2.0, "rs_ohm": 120.0, "cout_pf": 5.0, "rise_time_ui": 0.15},
+        "rx": {"rin_ohm": 120.0, "cin_pf": 5.0, "bw_ghz": 0.10, "ctle_enable": False},
+        "mask": {
+            "min_eye_height_mv": 400.0,
+            "min_eye_width_ui": 0.60,
+            "max_bit_errors": 0,
+            "max_nyquist_il_db": 3.0,
+            "z_diff_target_ohm": 120.0,
+            "z_diff_tol_pct": 10.0,
+        },
+    },
+}
+
 
 def _finite(val: Any) -> float | None:
     if isinstance(val, bool) or val is None:
@@ -235,28 +290,54 @@ def validate_and_normalize_spec(
     if not isinstance(raw, dict):
         return None, "Spec root must be a JSON object.", warnings
 
-    link = raw.get("link")
+    raw_preset = raw.get("preset")
+    if raw_preset is None and isinstance(raw.get("link"), dict):
+        raw_preset = raw["link"].get("preset")
+    preset_name: str | None = None
+    preset_cfg: dict[str, Any] = {}
+    if raw_preset is not None:
+        if not isinstance(raw_preset, str) or raw_preset.strip().lower() not in INTERFACE_PRESETS:
+            return None, f"Unsupported preset {raw_preset!r}. Valid presets: {sorted(INTERFACE_PRESETS)}", warnings
+        preset_name = raw_preset.strip().lower()
+        preset_cfg = INTERFACE_PRESETS[preset_name]
+
+    link_raw = raw.get("link")
     channel_raw = raw.get("channel")
-    mask = raw.get("mask")
-    tx = raw.get("tx")
-    rx = raw.get("rx")
+    mask_raw = raw.get("mask")
+    tx_raw = raw.get("tx")
+    rx_raw = raw.get("rx")
     par_raw = raw.get("parasitics")
 
-    if not isinstance(link, dict) or not isinstance(mask, dict):
-        return None, "'link' and 'mask' must be JSON objects.", warnings
+    if link_raw is not None and not isinstance(link_raw, dict):
+        return None, "'link' must be a JSON object.", warnings
+    if mask_raw is not None and not isinstance(mask_raw, dict):
+        return None, "'mask' must be a JSON object.", warnings
+    if preset_name is None and (not isinstance(link_raw, dict) or not isinstance(mask_raw, dict)):
+        return None, "'link' and 'mask' must be JSON objects (or specify a valid 'preset').", warnings
     if channel_raw is not None and not isinstance(channel_raw, dict):
         return None, "'channel' must be a JSON object.", warnings
-    if tx is not None and not isinstance(tx, dict):
+    if tx_raw is not None and not isinstance(tx_raw, dict):
         return None, "'tx' must be a JSON object.", warnings
-    if rx is not None and not isinstance(rx, dict):
+    if rx_raw is not None and not isinstance(rx_raw, dict):
         return None, "'rx' must be a JSON object.", warnings
     if par_raw is not None and not isinstance(par_raw, dict):
         return None, "'parasitics' must be a JSON object.", warnings
 
+    link = {**preset_cfg.get("link", {}), **(link_raw or {})}
+    mask_user = dict(mask_raw or {})
+    mask = {**preset_cfg.get("mask", {}), **mask_user}
     channel = dict(channel_raw or {})
-    tx = dict(tx or {})
-    rx = dict(rx or {})
+    tx_omitted = tx_raw is None or (isinstance(tx_raw, dict) and len(tx_raw) == 0)
+    tx = {**preset_cfg.get("tx", {}), **(tx_raw or {})}
+    rx = {**preset_cfg.get("rx", {}), **(rx_raw or {})}
     parasitics = dict(par_raw or {})
+
+    if tx_omitted and preset_name is None:
+        warnings.append(
+            "TX_DEFAULTS_USED: 'tx' was omitted from spec; using generic defaults "
+            "(vod_v=0.8 V, rs_ohm=z_diff_ohm, cout_pf=0.5 pF, rise_time_ui=0.15). "
+            "Provide explicit 'tx' parameters or a standard 'preset' (usb2_fs|usb2_hs|can_fd|rs485)."
+        )
 
     # Bit rate (supports bit_rate_gbps or bit_rate_mbps)
     bit_rate_gbps = _finite_pos(link.get("bit_rate_gbps"))
@@ -327,7 +408,7 @@ def validate_and_normalize_spec(
 
     z_target = _finite_pos(mask.get("z_diff_target_ohm", channel.get("z_diff_target_ohm")))
     z_tol_pct = _finite_pos(mask.get("z_diff_tol_pct", channel.get("z_diff_tol_pct")))
-    z_mask_explicit = ("z_diff_target_ohm" in mask) or ("z_diff_tol_pct" in mask)
+    z_mask_explicit = ("z_diff_target_ohm" in mask_user) or ("z_diff_tol_pct" in mask_user)
     if z_mask_explicit and (z_target is None or z_tol_pct is None):
         return None, "z_diff_target_ohm and z_diff_tol_pct must both be finite positive when specified.", warnings
 
@@ -405,6 +486,8 @@ def validate_and_normalize_spec(
     renumber = bool(channel.get("renumber", port_conv in ("1to3_2to4", "1=>3/2=>4")))
 
     return {
+        "preset": preset_name,
+        "tx_defaults_used": bool(tx_omitted and preset_name is None),
         "mode": mode,
         "touchstone": str(ts_path.resolve()) if ts_path is not None else None,
         "lineforge": lf_norm,
@@ -1995,10 +2078,13 @@ def run_em_eye(
     passed = len(findings) == 0
     rc = EXIT_PASS if passed else EXIT_DESIGN_VIOLATION
     report: dict[str, Any] = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "status": "PASS" if passed else "DESIGN_VIOLATION",
         "exit_code": rc,
         "engine": sim_res["engine"],
+        "preset": cfg.get("preset"),
+        "tx_defaults_used": bool(cfg.get("tx_defaults_used", False)),
+        "tx": cfg["tx"],
         "link": cfg["link"],
         "channel_mode": cfg["mode"],
         "pybert_python": worker_py if sim_res["engine"] == "pybert" else None,

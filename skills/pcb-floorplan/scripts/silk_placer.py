@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & placer for KiCad .kicad_pcb (v6.1.0).
+"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & placer for KiCad .kicad_pcb (v6.2.0).
 
 Enforces clean, readable, manufacturable silkscreen typography:
   - Zero overlap between visible silkscreen text and solder-mask openings (+ 0.20 mm buffer).
@@ -43,6 +43,10 @@ EDGE_INSET_MM = 0.50
 MIN_FONT_HEIGHT_MM = 1.00
 MIN_FONT_STROKE_MM = 0.15
 GRID_MM = 0.10
+
+SILK_LAYERS: set[str] = {"F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"}
+NON_ASSEMBLED_REF_RE = re.compile(r"^(?:H|MH|FID|TP|LOGO|MECH)(?:\d*$|[_-].*$)", re.IGNORECASE)
+POLARIZED_OR_IC_REF_RE = re.compile(r"^(?:IC|LED|PS|U|J|D|Q|T|Y)(?:\d|$|_)", re.IGNORECASE)
 
 
 def _tokenize_with_spans(text: str) -> list[tuple[str, int, int]]:
@@ -451,7 +455,141 @@ def _extract_board_silk_and_keepouts(pcb_node: SNode) -> tuple[
     return outline, mask_keepouts, body_obstacles, zone_keepouts, silk_items
 
 
-def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
+def _compute_silk_coverage(
+    pcb_node: SNode,
+    assembly_drawing_only: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    assembled_footprint_count = 0
+    visible_refdes_count = 0
+    polarized_or_ic_count = 0
+    polarized_with_silk_count = 0
+
+    for c in pcb_node.items[1:]:
+        if not isinstance(c, SNode) or c.tag not in ("footprint", "module"):
+            continue
+        fp_ref = ""
+        for prop in _children(c, "property"):
+            if len(prop.items) >= 3 and str(prop.items[1]) == "Reference":
+                fp_ref = str(prop.items[2]).strip()
+                break
+        if not fp_ref:
+            for ft in _children(c, "fp_text"):
+                if len(ft.items) >= 3 and str(ft.items[1]) == "reference":
+                    fp_ref = str(ft.items[2]).strip()
+                    break
+
+        elec_pad_count = 0
+        for p in _children(c, "pad"):
+            ptype = str(p.items[2]).lower() if len(p.items) >= 3 else ""
+            if ptype == "np_thru_hole":
+                continue
+            lay_c = _child(p, "layers")
+            layers = {str(x) for x in lay_c.items[1:]} if lay_c else set()
+            if not layers or any(l.endswith(".Cu") or l == "*.Cu" or l.upper() == "F&B.CU" for l in layers):
+                elec_pad_count += 1
+
+        if elec_pad_count == 0 or (fp_ref and NON_ASSEMBLED_REF_RE.match(fp_ref)):
+            continue
+
+        assembled_footprint_count += 1
+
+        has_visible_ref = False
+        for tag_kind, match_key in (("property", "Reference"), ("fp_text", "reference")):
+            for tnode in _children(c, tag_kind):
+                if len(tnode.items) < 3 or str(tnode.items[1]) != match_key:
+                    continue
+                if _is_hidden(tnode) or not str(tnode.items[2]).strip():
+                    continue
+                lay = _child(tnode, "layer")
+                lstr = str(lay.items[1]) if lay and len(lay.items) >= 2 else ""
+                if lstr in SILK_LAYERS:
+                    has_visible_ref = True
+                    break
+            if has_visible_ref:
+                break
+        if has_visible_ref:
+            visible_refdes_count += 1
+
+        is_pol_or_ic = (bool(fp_ref) and bool(POLARIZED_OR_IC_REF_RE.match(fp_ref))) or elec_pad_count >= 4
+        if is_pol_or_ic:
+            polarized_or_ic_count += 1
+            has_silk_gfx = False
+            for gtag in ("fp_line", "fp_arc", "fp_circle", "fp_poly", "fp_rect"):
+                for gnode in _children(c, gtag):
+                    gl = _child(gnode, "layer")
+                    gl_s = str(gl.items[1]) if gl and len(gl.items) >= 2 else ""
+                    if gl_s in SILK_LAYERS:
+                        has_silk_gfx = True
+                        break
+                if has_silk_gfx:
+                    break
+            if has_silk_gfx:
+                polarized_with_silk_count += 1
+
+    refdes_coverage_ratio = round(visible_refdes_count / max(1, assembled_footprint_count), 4)
+    coverage = {
+        "assembled_footprint_count": assembled_footprint_count,
+        "visible_refdes_count": visible_refdes_count,
+        "refdes_coverage_ratio": refdes_coverage_ratio,
+        "polarized_or_ic_count": polarized_or_ic_count,
+        "polarized_with_silk_count": polarized_with_silk_count,
+        "assembly_drawing_only": bool(assembly_drawing_only),
+    }
+
+    cov_violations: list[dict[str, Any]] = []
+    cov_warnings: list[dict[str, Any]] = []
+    if assembled_footprint_count >= 5 and refdes_coverage_ratio < 0.50:
+        if not assembly_drawing_only:
+            cov_violations.append(
+                {
+                    "code": "SILK_REFDES_STRIPPED",
+                    "assembled_footprint_count": assembled_footprint_count,
+                    "visible_refdes_count": visible_refdes_count,
+                    "refdes_coverage_ratio": refdes_coverage_ratio,
+                    "detail": (
+                        f"Only {visible_refdes_count}/{assembled_footprint_count} ({refdes_coverage_ratio:.1%}) "
+                        "assembled footprints have visible Reference designators on F.SilkS/B.SilkS (< 50%). "
+                        "Restore component Reference designators on F.SilkS/B.SilkS and resize text/stroke to meet "
+                        "min height/stroke instead of moving silk to F.Fab, or explicitly pass "
+                        "--assembly-drawing-only if intentional."
+                    ),
+                }
+            )
+        else:
+            cov_warnings.append(
+                {
+                    "code": "SILK_ASSEMBLY_DRAWING_ONLY",
+                    "assembled_footprint_count": assembled_footprint_count,
+                    "visible_refdes_count": visible_refdes_count,
+                    "refdes_coverage_ratio": refdes_coverage_ratio,
+                    "detail": (
+                        f"Assembly-drawing-only mode enabled: {visible_refdes_count}/{assembled_footprint_count} "
+                        f"({refdes_coverage_ratio:.1%}) assembled footprints have visible Reference designators on SilkS."
+                    ),
+                }
+            )
+
+    if polarized_or_ic_count >= 2 and polarized_with_silk_count == 0 and not assembly_drawing_only:
+        pin1_entry = {
+            "code": "SILK_PIN1_MARKER_MISSING",
+            "polarized_or_ic_count": polarized_or_ic_count,
+            "polarized_with_silk_count": 0,
+            "refdes_coverage_ratio": refdes_coverage_ratio,
+            "detail": (
+                f"0/{polarized_or_ic_count} IC/connector/diode/polarized footprints have silkscreen outlines or "
+                "Pin-1 polarity graphics on F.SilkS/B.SilkS. Restore Pin-1/polarity markings on SilkS instead of "
+                "stripping silkscreen graphics."
+            ),
+        }
+        if refdes_coverage_ratio < 0.50:
+            cov_violations.append(pin1_entry)
+        else:
+            cov_warnings.append(pin1_entry)
+
+    return coverage, cov_violations, cov_warnings
+
+
+def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tuple[int, dict[str, Any]]:
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
@@ -465,17 +603,33 @@ def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
     bx0, by0, bx1, by1 = outline
 
+    silk_coverage, cov_violations, cov_warnings = _compute_silk_coverage(
+        pcb_node, assembly_drawing_only=assembly_drawing_only
+    )
+
     fp_count = sum(1 for c in pcb_node.items[1:] if isinstance(c, SNode) and c.tag in ("footprint", "module"))
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     if fp_count > 0 and len(items) == 0:
-        violations.append(
-            {
-                "code": "SILK_MISSING_ALL_LABELS",
-                "footprint_count": fp_count,
-                "detail": "Board has footprints but ZERO visible silkscreen labels (deleting all silkscreen to score 0 collisions is forbidden).",
-            }
-        )
+        if assembly_drawing_only:
+            if not any(w["code"] == "SILK_ASSEMBLY_DRAWING_ONLY" for w in cov_warnings):
+                warnings.append(
+                    {
+                        "code": "SILK_ASSEMBLY_DRAWING_ONLY",
+                        "footprint_count": fp_count,
+                        "detail": "Assembly-drawing-only mode enabled: board has 0 visible silkscreen labels.",
+                    }
+                )
+        else:
+            violations.append(
+                {
+                    "code": "SILK_MISSING_ALL_LABELS",
+                    "footprint_count": fp_count,
+                    "detail": "Board has footprints but ZERO visible silkscreen labels (deleting all silkscreen to score 0 collisions is forbidden).",
+                }
+            )
+    violations.extend(cov_violations)
+    warnings.extend(cov_warnings)
 
     boxes_by_side: dict[str, list[tuple[SilkItem, tuple[float, float, float, float]]]] = {"F": [], "B": []}
 
@@ -588,6 +742,7 @@ def audit_silkscreen(pcb_path: Path) -> tuple[int, dict[str, Any]]:
         "status": "DESIGN_VIOLATION" if violations else "PASS",
         "pcb": str(pcb_path),
         "silk_items_checked": len(items),
+        "silk_coverage": silk_coverage,
         "violation_count": len(violations),
         "warning_count": len(warnings),
         "violations": violations,
@@ -599,7 +754,11 @@ def _snap(val: float) -> float:
     return round(round(val / GRID_MM) * GRID_MM, 2)
 
 
-def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any]]:
+def place_silkscreen(
+    pcb_path: Path,
+    out_path: Path,
+    assembly_drawing_only: bool = False,
+) -> tuple[int, dict[str, Any]]:
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
@@ -716,7 +875,7 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(new_text)
-        rc_audit, audit_res = audit_silkscreen(Path(tmp_name))
+        rc_audit, audit_res = audit_silkscreen(Path(tmp_name), assembly_drawing_only=assembly_drawing_only)
         if rc_audit == EXIT_PASS:
             if orig_mode is not None:
                 os.chmod(tmp_name, orig_mode)
@@ -737,6 +896,7 @@ def place_silkscreen(pcb_path: Path, out_path: Path) -> tuple[int, dict[str, Any
         "rolled_back": rolled_back,
         "moved_count": moved,
         "unplaceable": unplaceable,
+        "silk_coverage": audit_res.get("silk_coverage"),
         "post_place_audit": audit_res,
     }
 
@@ -801,6 +961,40 @@ def run_self_test(out: Path | None = None) -> int:
         )
         rc_blank, out_blank = audit_silkscreen(blank_silk_pcb)
 
+        # Anti-cheat v2: 6 assembled footprints with only 1 RefDes on F.SilkS & 0 IC silk outlines -> SILK_REFDES_STRIPPED + SILK_PIN1_MARKER_MISSING!
+        stripped_pcb = root / "stripped_silk.kicad_pcb"
+        stripped_fps = [
+            '  (footprint "Pkg:QFN16" (layer "F.Cu") (at 8 10)\n'
+            '    (property "Reference" "U1" (at 0 -4 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n',
+            '  (footprint "Pkg:SOIC8" (layer "F.Cu") (at 16 10)\n'
+            '    (property "Reference" "U2" (at 0 -4 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n',
+        ]
+        for idx_r in range(1, 5):
+            stripped_fps.append(
+                f'  (footprint "R:0603" (layer "F.Cu") (at {6 + idx_r * 5} 20)\n'
+                f'    (property "Reference" "R{idx_r}" (at 0 -2 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                f'    (pad "1" smd rect (at -0.8 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+                f'    (pad "2" smd rect (at 0.8 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+                f'  )\n'
+            )
+        stripped_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            + "".join(stripped_fps)
+            + ')\n',
+            encoding="utf-8",
+        )
+        rc_strip, out_strip = audit_silkscreen(stripped_pcb, assembly_drawing_only=False)
+        rc_ado, out_ado = audit_silkscreen(stripped_pcb, assembly_drawing_only=True)
+        strip_codes = {v["code"] for v in out_strip["violations"]}
+        ado_warn_codes = {w["code"] for w in out_ado["warnings"]}
+
         before_codes = {v["code"] for v in out_before["violations"]}
         ok = (
             rc_before == EXIT_DESIGN_VIOLATION
@@ -810,6 +1004,12 @@ def run_self_test(out: Path | None = None) -> int:
             and out_after["post_place_audit"]["violation_count"] == 0
             and rc_blank == EXIT_DESIGN_VIOLATION
             and any(v["code"] == "SILK_MISSING_ALL_LABELS" for v in out_blank["violations"])
+            and rc_strip == EXIT_DESIGN_VIOLATION
+            and {"SILK_REFDES_STRIPPED", "SILK_PIN1_MARKER_MISSING"}.issubset(strip_codes)
+            and out_strip["silk_coverage"]["assembled_footprint_count"] == 6
+            and out_strip["silk_coverage"]["visible_refdes_count"] == 1
+            and rc_ado == EXIT_PASS
+            and "SILK_ASSEMBLY_DRAWING_ONLY" in ado_warn_codes
         )
         _emit_report(
             {
@@ -820,6 +1020,10 @@ def run_self_test(out: Path | None = None) -> int:
                 "moved_count": out_after["moved_count"],
                 "after_violations": out_after["post_place_audit"]["violation_count"],
                 "zero_silk_cheat_rc": rc_blank,
+                "stripped_refdes_rc": rc_strip,
+                "stripped_refdes_codes": sorted(strip_codes),
+                "assembly_drawing_only_rc": rc_ado,
+                "assembly_drawing_only_warnings": sorted(ado_warn_codes),
             },
             out,
         )
@@ -828,10 +1032,15 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v6.1.0)."
+        description="Zero Silkscreen-on-Pad/Body/Keepout deterministic auditor & placer (v6.2.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--apply", action="store_true", help="Reposition colliding silkscreen labels onto 0.1 mm grid")
+    parser.add_argument(
+        "--assembly-drawing-only",
+        action="store_true",
+        help="Explicitly allow boards without SilkS reference designators (emits SILK_ASSEMBLY_DRAWING_ONLY warning instead of failing SILK_REFDES_STRIPPED)",
+    )
     parser.add_argument("--out", type=Path, help="Audit JSON output, or output .kicad_pcb with --apply (default in-place)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen collision, body & anti-cheat self-tests")
     parser.add_argument("--report-out", type=Path, help="Write a JSON report, including with --apply")
@@ -847,9 +1056,9 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
         raise ValueError("--pcb is required")
 
     if args.apply:
-        rc, res = place_silkscreen(args.pcb, args.out or args.pcb)
+        rc, res = place_silkscreen(args.pcb, args.out or args.pcb, assembly_drawing_only=args.assembly_drawing_only)
     else:
-        rc, res = audit_silkscreen(args.pcb)
+        rc, res = audit_silkscreen(args.pcb, assembly_drawing_only=args.assembly_drawing_only)
     _emit_report(res, report_path)
     return rc
 

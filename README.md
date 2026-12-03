@@ -1,8 +1,8 @@
-# PCB Agent Skills (`pcb-agent-skills` v6.1.0)
+# PCB Agent Skills (`pcb-agent-skills` v6.2.0)
 
 **Full-stack cross-harness (Antigravity / Claude Code / Codex) 0→1 and ECO PCB design, Shift-Left Minute-1 enclosure-to-placement floorplanning, automated staged routing, real-copper return-path & DC IR-drop FEM, mechanical EMC/SI auditing, multi-physics simulation (PDN / 3D Thermal FEM / High-Speed EM+Eye), exact Gerber/paste-stencil CAM, 3D ECAD-MCAD STEP/XCAF fit, and anti-reward-hacking verification skills for KiCad 9 & 10.**
 
-自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けの 4 分割スキルセット＋**23 本の決定論的ゲート＆オーケストレータ（Python 22 本 + 統合 17 ステージ Bash 1 本）**＋**同梱ポータブル CLI 2 本（`jlc-catalog`, `kicad-sym-pack`）**＋**4 スキル共通 `references/SCHEMAS.md`・`TOOLCHAIN_GOTCHAS.md`・全 14 spec 入力 CLI の `--example-spec` 契約**＋**自己完結型 36 ケース回帰・実ソルバー評価スイート**を提供する OSS リポジトリです。特定基板や特定 IC への過学習を完全に排し、普遍的な PCB 物理・EDA 契約・工場 DFM/CAM・3D 筐体適合・フェイルクローズ検証規約のみで構成されています。
+自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けの 4 分割スキルセット＋**23 本の決定論的ゲート＆オーケストレータ（Python 22 本 + 統合 17 ステージ Bash 1 本）**＋**同梱ポータブル CLI 2 本（`jlc-catalog`, `kicad-sym-pack`）**＋**4 スキル共通 `references/SCHEMAS.md`・`TOOLCHAIN_GOTCHAS.md`・全 14 spec 入力 CLI の `--example-spec` 契約**＋**自己完結型 42 ケース回帰・実ソルバー評価スイート**を提供する OSS リポジトリです。特定基板や特定 IC への過学習を完全に排し、普遍的な PCB 物理・EDA 契約・工場 DFM/CAM・3D 筐体適合・フェイルクローズ検証規約のみで構成されています。
 
 ---
 
@@ -93,11 +93,11 @@ jlc-catalog sync
 | `PYBERT_PYTHON` | Explicit Python interpreter with `pybert` + `skrf` installed for `em_eye_gate.py`. |
 | `MCAD_PYTHON` | Explicit Python interpreter with `OCP` (`cadquery-ocp-novtk`) installed for `mcad_fit_gate.py` (auto-discovered via `mcad-python` / `venvs/mcad-py`). |
 
-### 3. Run the Self-Contained Automated Evaluation & Multi-Physics Regression Suite (36 Cases)
+### 3. Run the Self-Contained Automated Evaluation & Multi-Physics Regression Suite (42 Cases)
 ```bash
 pcb-python evals/run_skill_eval.py   # or python3 evals/run_skill_eval.py
 ```
-Runs 36 self-contained positive & negative regression tests (including `--example-spec` + 64-char `tool_sha256` parity across all spec-taking scripts, Minute-1 enclosure-only height-keepout → `unsat_check` + auto-grid refinement, live `ngspice`, `Gmsh + ElmerSolver`, `lineforge + PyBERT`, `scikit-fem` DC IR, `OCP` XCAF 3D MCAD, `staged_route.py` diagnostics, `emc_si_gate.py`, and `extract_datasheet_facts.py` `pdftotext -layout` recovery) with strict `PASS / FAIL / NOT_RUN / ERROR` reporting (zero skips counted as PASS).
+Runs 42 self-contained positive & negative regression tests (including v6.2.0 silk anti-cheat, spec-relaxation/threshold-fit detection, rotated-pad IR, single-reference shared GND DC-IR, 3D thermal mesh convergence, PDN/Eye defaults & presets, MCAD overmold/anchoring, 2 oz fine-pitch escape risk, `verify.sh` tier/stale-report/`check_weird` guards, plus live `ngspice`, `Gmsh + ElmerSolver`, `lineforge + PyBERT`, `scikit-fem` DC IR, and `OCP` XCAF 3D MCAD) with strict `PASS / FAIL / NOT_RUN / ERROR` reporting (zero skips counted as PASS).
 
 ### 4. Verify a 0→1 New Design (`new-audit` vs Sealed `release`)
 > **Note on Mode × Tier**: `--tier release` enforces the strict invariant `exit 0 ⇔ release_ready=true`. Running `--mode new-audit --tier milestone` validates all local gates (`local_checks_passed=true`, `release_ready=false`, `exit 0`); to reach `release_ready=true` (`exit 0`) under `--tier release`, a human or CI harness must first seal an out-of-workspace read-only oracle (`--mode new-sealed` or `--mode modify`).

@@ -51,16 +51,23 @@ Exit `0` means the requested operation succeeded (or fit passed), `3` means a de
   "access_envelopes": [
     {
       "name": "usb_plug_corridor",
+      "connector_ref": "J1",
+      "preset": "usb_c_overmold",
       "shape": "box",
       "origin_mm": [0.0, -25.0, 1.6],
       "size_mm": [8.0, 10.0, 4.0],
       "sweep_vec_mm": [-12.0, 0.0, 0.0],
+      "overmold_width_mm": 12.35,
+      "overmold_height_mm": 6.5,
+      "overmold_length_mm": 15.0,
+      "max_recess_mm": 2.5,
       "exclude_refs": ["J1"],
       "min_clearance_mm": 0.2,
       "check_enclosure": true
     },
     {
       "name": "screw_driver_access",
+      "connector_ref": "J2",
       "shape": "cylinder",
       "origin_mm": [5.0, -5.0, 1.6],
       "axis": [0.0, 0.0, 1.0],
@@ -81,7 +88,12 @@ KiCad PCB coordinates have `+Y` pointing downward, whereas STEP 3D models export
 - `--board-bounds-mm xmin,ymin,xmax,ymax` and `board_bounds_mm` are in **KiCad XY (`kicad_board_mm`)**. For example, an enclosure whose STEP cavity spans `X=[0, 40], Y_step=[0, 40]` maps to KiCad `X=[0, 40], Y_kicad=[-40, 0]`, so pass `--board-bounds-mm 0,-40,40,0` (or shift the enclosure with `registration.translation_mm` in STEP coordinates).
 - `registration` maps the enclosure STEP into the board STEP frame (`direction: "enclosure_to_board"`, default) or inverts a board-to-enclosure transform (`direction: "board_to_enclosure"`). Rotation can be specified via `rotation_deg: [rx, ry, rz]` (intrinsic ZYX Euler degrees), `axis_angle: {"axis": [ax, ay, az], "angle_deg": deg}`, or an explicit orthonormal `matrix_4x4` with `det(R) = +1` (mirror/scale matrices fail with exit 4).
 - `access_envelopes[]` coordinates (`origin_mm` or `center_mm`, `axis`, `sweep_vec_mm`) are in the **board STEP 3D frame**.
-- `tolerances` (`dim_tol_mm`, `place_tol_mm`, `reg_tol_mm`) sum to `total_tolerance_mm`, which reduces available Z headroom and increases XY inflation.
+  - Optional `connector_ref`: when provided, verifies that the envelope start geometry lies within `1.5 mm` of the named connector's actual 3D bounding box (emits `MCAD_ENVELOPE_UNANCHORED` warning if floating or missing in `--board-step`) and auto-excludes `connector_ref` from self-collision. Omitting `connector_ref` emits an informational `MCAD_ENVELOPE_NO_CONNECTOR_REF` warning.
+  - Optional `preset`: `"usb_c_overmold"` (default `12.35 × 6.5 mm` USB-IF overmold cross-section, `max_recess_mm: 2.5`) or `"terminal_block_plug"` (default `15.0 × 12.0 mm`), or explicit `overmold_width_mm`/`overmold_height_mm`. Checks the overmold cross-section along the insertion axis outside the receptacle; if the connector front face is recessed `> 2.5 mm` behind the enclosure outer wall without sufficient opening width/height for the overmold, emits `MCAD_RECEPTACLE_RECESS` warning. A pure preset envelope may omit `origin_mm`/`size_mm` when `connector_ref` and `sweep_vec_mm` (or `insertion_axis`) are provided.
+- `tolerances` (`dim_tol_mm`, `place_tol_mm`, `reg_tol_mm`, plus optional `pcb_xy_tol_mm`, `enclosure_tol_mm`, `z_tol_mm`) sum to `total_tolerance_mm`, which reduces available Z headroom and increases XY inflation.
+- `spec_relaxations`:
+  - `min_clearance_mm < 0.30` (below the `0.50 mm` engineering default) records an entry in `spec_relaxations[]` and emits a `SPEC_RELAXED` warning.
+  - All tolerance keys `0.0` or omitted records an entry in `spec_relaxations[]` and emits `MCAD_ZERO_TOLERANCE_ASSUMED` so nominal-only checks are transparently flagged.
 
 ### Enclosure-only height keepout mode (no `--board-step`)
 
@@ -99,7 +111,10 @@ Keys in `keepouts.json`: `schema` (`mcad_height_keepouts.v1`), `xy_frame` (`kica
 
 ### Full 3D fit mode (`--board-step` + `--enclosure-step`)
 
-Report keys: `status`, `exit_code`, `tool_sha256`, `spec_sha256`, `enclosure_sha256`, `board_step`, `enclosure_step`, `min_clearance_mm`, `tolerances_mm`, `registration_det_r`, `board_occurrences_count`, `board_unique_refs_count`, `board_refs`, `enclosure_parts_count`, `model_coverage`, `pairs_tested_exact`, `envelopes_audited`, `min_distance_mm`, `min_margin_mm`, `closest_pair`, `height_keepouts`, `incomplete_reasons_count`, `incomplete_reasons`, `violation_count`, `violations`, and `findings`.
+Report keys: `status`, `exit_code`, `tool_sha256`, `spec_sha256`, `enclosure_sha256`, `board_step`, `enclosure_step`, `min_clearance_mm`, `tolerances_mm`, `registration_det_r`, `board_occurrences_count`, `board_unique_refs_count`, `board_refs`, `enclosure_parts_count`, `model_coverage`, `pairs_tested_exact`, `envelopes_audited`, `envelope_details`, `min_distance_mm`, `min_margin_mm`, `closest_pair`, `height_keepouts`, `spec_relaxations`, `warning_count`, `warnings`, `incomplete_reasons_count`, `incomplete_reasons`, `violation_count`, `violations`, and `findings`.
+
+Each entry in `envelope_details[]` always reports:
+- `name`, `connector_ref`, `min_distance_mm`, `closest_obstacle`, `required_clearance_mm`, `passed`, and `anchored_to_connector` (`true` if within `1.5 mm` of connector 3D bbox, `false` if unanchored/missing, `null` if `connector_ref` omitted).
 
 ## unsat_check.py
 
@@ -140,8 +155,9 @@ Report keys: `status`, `exit_code`, `tool_sha256`, `spec_sha256`, `enclosure_sha
   - If a component specifies `depth_mm` and omits `mount_height_mm` (and `height_mm`), its ref is listed in `height_unchecked_refs` with a `HEIGHT_UNCHECKED_COMPONENT` warning finding.
   - `keepouts.json` must contain a non-empty `keepouts` array (`exit 4` on empty) and, if `board_bounds_mm` is present, it must match `intent.json`'s `[origin_x_mm, origin_y_mm, origin_x_mm + width_mm, origin_y_mm + height_mm]` within `0.01 mm` (`exit 4 HEIGHT_KEEPOUTS_BOUNDS_MISMATCH`).
 - `layer` defaults to `F.Cu` (`side` alias accepts `F.Cu`, `B.Cu`, `top`, `bottom`).
-- Fixed parts (`fixed: true`, `x_mm`, `y_mm`) are checked in **exact unrounded floating point** before CP-SAT (sub-grid overlaps fail `UNSAT` even on a `0.1 mm` grid), conservatively expanded outward (`floor`/`ceil`) inside CP-SAT, preserved at exact unrounded coordinates in output poses, and **never moved** during `--apply-pcb`.
-- Optional fine-pitch metadata (`pin_count`, `signal_pin_count`, `pitch_mm`, `escape_ring_mm`) enables the escape-ring routing capacity gate; when no components declare pin counts, `escape_ring_capacity.status` reports `"NOT_RUN"`.
+- Fixed parts (`fixed: true`, `x_mm`, `y_mm`) are checked in **exact unrounded floating point** before CP-SAT (sub-grid overlaps fail `UNSAT` even on a `0.1 mm` grid), conservatively expanded outward (`floor`/`ceil`) inside CP-SAT, preserved at exact unrounded coordinates in output poses, and **never moved** during `--apply-pcb`. When `len(components) >= 5` and 100% of components have `fixed: true`, the report emits an informational `SOLVER_VERIFY_ONLY_ALL_FIXED` notice (`solver_mode: "verify_only_all_fixed"`) while keeping exit `0` SAT so verification-only runs are transparent.
+- Optional fine-pitch metadata (`pin_count`, `signal_pin_count`, `pitch_mm`, `pad_width_mm`, `escape_ring_mm`) enables the escape-ring routing capacity gate; `pin_count: 0` is cleanly skipped for mechanical parts (mounting holes, standoffs, shields) instead of failing validation. When no components declare active pin counts, `escape_ring_capacity.status` reports `"NOT_RUN"`.
+- Heavy-copper outer + fine-pitch escape risk: when `routing_budget` (or `design_rules` / `board`) specifies heavy-copper outer rules (`track_width_mm >= 0.18` or `clearance_mm >= 0.18`, or `outer_copper_oz >= 2`) alongside fine-pitch (`pitch_mm <= 0.55`) multi-pin packages where `pad_gap_mm = pitch_mm - pad_width_mm < track_w + 2 * clearance`, `heavy_copper_escape_warnings[]` and `findings[]` emit a `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` warning with exact `pad_gap_mm`, `pass_through_need_mm`, and `via_row_pitch_mm`.
 
 A standalone top-side height keepout rectangle has these fields:
 
@@ -163,7 +179,7 @@ A standalone top-side height keepout rectangle has these fields:
 }
 ```
 
-Solver reports include `status`, `exit_code`, `solver`, `tool_sha256`, `spec_sha256`, `keepouts_sha256`, `findings`, `height_unchecked_refs`, `escape_ring_capacity`, `grid_mm_used`, and `grid_refinement_attempts`. Solved models add `grid_mm`, `wall_time_s`, `density`, and on SAT `placements` and `poses` (or on UNSAT `sufficient_conflict_core` and `conflict_core`). Geometric UNSAT on movable parts retries at `0.05` and `0.02 mm` after the default `0.1 mm` grid unless `--grid-mm` locks the grid or `--no-auto-refine-grid` is passed.
+Solver reports include `status`, `exit_code`, `solver`, `solver_mode`, `tool_sha256`, `spec_sha256`, `keepouts_sha256`, `findings`, `notices`, `height_unchecked_refs`, `escape_ring_capacity`, `heavy_copper_escape_warnings`, `grid_mm_used`, and `grid_refinement_attempts`. Solved models add `grid_mm`, `wall_time_s`, `density`, and on SAT `placements` and `poses` (or on UNSAT `sufficient_conflict_core` and `conflict_core`). Geometric UNSAT on movable parts retries at `0.05` and `0.02 mm` after the default `0.1 mm` grid unless `--grid-mm` locks the grid or `--no-auto-refine-grid` is passed.
 
 ## thermal_green2d.py
 
@@ -201,19 +217,24 @@ Solver reports include `status`, `exit_code`, `solver`, `tool_sha256`, `spec_sha
 }
 ```
 
-Optional board stackup overrides: `board.copper_layers` (`[{"thickness_um": 35.0, "coverage": 0.85}, ...]`) or `board.k_eff_W_mK`. `--strict-cooling` rejects `h_top_W_m2K > 25` or `h_bot_W_m2K > 25` with exit `4` unless `board.cooling` declares `mode` in `forced_air | heatsink | conduction_chassis` with a non-empty `justification`.
+Optional board stackup overrides: `board.copper_layers` (`[{"thickness_um": 35.0, "coverage": 0.85}, ...]`) or `board.k_eff_W_mK`. `--strict-cooling` rejects `h_top_W_m2K > 25` or `h_bot_W_m2K > 25` with exit `4` unless `board.cooling` declares `mode` in `forced_air | heatsink | conduction_chassis` with a non-empty `justification`. Additionally, if `h_top_W_m2K > 10.0` or `h_bot_W_m2K > 8.0` without `forced_airflow: true`, `heatsink_attached: true`, or an explicit cooling declaration, `spec_relaxations[]` and `findings[]` emit a `THERMAL_H_OPTIMISTIC` warning (exit code unchanged).
 
-The report estimates **2D board-surface temperatures** (`model_scope: "2d_board_surface_estimate_not_tj"`, NOT semiconductor junction temperature $T_j$). Output keys: `status`, `exit_code`, `tool_sha256`, `spec_sha256`, `findings`, `model_scope`, `k0_backend`, `warnings`, `board_model` (including `origin_x_mm`, `origin_y_mm`), `peak_temp_c`, `components`, and `top_hotspots`.
+The report estimates **2D board-surface temperatures** (`model_scope: "2d_board_surface_estimate_not_tj"`, NOT semiconductor junction temperature $T_j$). Output keys: `status`, `exit_code`, `tool_sha256`, `spec_sha256`, `findings`, `spec_relaxations`, `model_scope`, `k0_backend`, `warnings`, `board_model` (including `origin_x_mm`, `origin_y_mm`), `peak_temp_c`, `components`, and `top_hotspots`.
 
 ## placement_dfm_gate.py
 
-`--pcb board.kicad_pcb` reads the board directly. Optional `--parts-lock parts.lock.json` classifies parts by reference.
+`--pcb board.kicad_pcb` reads the board directly (and inspects sibling `board.kicad_pro` design rules and `.kicad_pcb` stackup copper thickness). Optional `--parts-lock parts.lock.json` classifies parts by reference (distinguishing ceramic MLCCs from electrolytic, tantalum, polymer, and film capacitors).
 
 ```json
 {"parts":[{"ref":"C1","dielectric":"X7R"}]}
 ```
 
-The result contains `status`, `tool_sha256`, `findings`, `pcb`, `copper_layers`, `board_mm`, `populated_counts`, `vippo_center_hits_count`, `vippo_edge_encroachment_count`, `vippo_hits_count`, `violation_count`, `warning_count`, `violations` and `warnings`. `--out report.json` mirrors stdout.
+Key placement/DFM rules checked:
+- **MLCC edge flex-crack**: ceramic SMD capacitors within `< 1.5 mm` of `Edge.Cuts` fail with `MLCC_EDGE_FLEX_CRACK_RISK`; `< 5.0 mm` emits `MLCC_EDGE_REVIEW`. Non-ceramic capacitors (electrolytic/tantalum/film, or marked in `--parts-lock`) are excluded from MLCC flex-crack rules.
+- **Exposed thermal pad solder paste**: exposed pads `> 4.0 mm²` with estimated paste coverage `> 75%` emit `EP_WINDOW_PANE_PASTE_WARNING` (use 50–70% window-pane apertures).
+- **Heavy-copper outer + fine-pitch escape**: when sibling `.kicad_pro` rules (`min_track_width >= 0.18 mm` or `min_clearance >= 0.18 mm`) or `.kicad_pcb` outer copper stackup (`>= 0.065 mm` / 2oz) combine with fine-pitch (`<= 0.55 mm` pitch) multi-pin QFN/LQFP/TSSOP footprints where `pad_gap_mm < min_track_width + 2 * min_clearance`, emits `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` warning naming the RefDes, pitch, pad gap, required pass-through width, and via row pitch (`via_dia + clearance`).
+
+The result contains `status`, `tool_sha256`, `findings`, `pcb`, `copper_layers`, `board_mm`, `populated_counts`, `design_rules_detected`, `vippo_center_hits_count`, `vippo_edge_encroachment_count`, `vippo_hits_count`, `violation_count`, `warning_count`, `violations` and `warnings`. `--out report.json` mirrors stdout.
 
 ## silk_placer.py
 

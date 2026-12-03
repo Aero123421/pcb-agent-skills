@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless ECAD-MCAD 3D Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.1.0).
+"""Headless ECAD-MCAD 3D Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.2.0).
 
 Powered by OpenCASCADE Technology (OCCT 8.0.1 via `cadquery-ocp-novtk` / `OCP`) in an isolated
 `mcad-python` venv, with automatic transparent re-exec when invoked from `pcb-python` or `python3`.
@@ -309,6 +309,135 @@ def _aabb_overlap(
         or b1[5] + pad < b2[2]
         or b2[5] + pad < b1[2]
     )
+
+
+def _aabb_distance(
+    b1: tuple[float, float, float, float, float, float],
+    b2: tuple[float, float, float, float, float, float],
+) -> float:
+    """Exact minimum Euclidean distance between two 3D AABBs (0.0 if overlapping or touching)."""
+    dx = max(0.0, b1[0] - b2[3], b2[0] - b1[3])
+    dy = max(0.0, b1[1] - b2[4], b2[1] - b1[4])
+    dz = max(0.0, b1[2] - b2[5], b2[2] - b1[5])
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _union_bboxes(
+    bboxes: list[tuple[float, float, float, float, float, float]],
+) -> tuple[float, float, float, float, float, float] | None:
+    if not bboxes:
+        return None
+    return (
+        min(b[0] for b in bboxes),
+        min(b[1] for b in bboxes),
+        min(b[2] for b in bboxes),
+        max(b[3] for b in bboxes),
+        max(b[4] for b in bboxes),
+        max(b[5] for b in bboxes),
+    )
+
+
+def _project_bbox_along_axis(
+    bb: tuple[float, float, float, float, float, float],
+    u: np.ndarray,
+) -> tuple[float, float]:
+    """Return (min_proj, max_proj) of a 3D AABB projected onto unit vector u."""
+    xs = (bb[0], bb[3])
+    ys = (bb[1], bb[4])
+    zs = (bb[2], bb[5])
+    projs = [
+        float(u[0]) * x + float(u[1]) * y + float(u[2]) * z
+        for x in xs
+        for y in ys
+        for z in zs
+    ]
+    return min(projs), max(projs)
+
+
+def _build_oriented_extrusion_box(
+    face_center: np.ndarray,
+    u: np.ndarray,
+    width_mm: float,
+    height_mm: float,
+    length_mm: float,
+) -> Any:
+    """Build a 3D box starting at `face_center` extending `length_mm` along unit vector `u`
+    with transverse cross-section `width_mm` (board-parallel) x `height_mm` (board-normal/Z).
+    """
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    cx, cy, cz = float(face_center[0]), float(face_center[1]), float(face_center[2])
+    if abs(ux) > 1.0 - 1e-6:
+        x0, x1 = (cx, cx + length_mm) if ux > 0 else (cx - length_mm, cx)
+        return BRepPrimAPI_MakeBox(
+            gp_Pnt(x0, cy - width_mm / 2.0, cz - height_mm / 2.0),
+            gp_Pnt(x1, cy + width_mm / 2.0, cz + height_mm / 2.0),
+        ).Shape()
+    if abs(uy) > 1.0 - 1e-6:
+        y0, y1 = (cy, cy + length_mm) if uy > 0 else (cy - length_mm, cy)
+        return BRepPrimAPI_MakeBox(
+            gp_Pnt(cx - width_mm / 2.0, y0, cz - height_mm / 2.0),
+            gp_Pnt(cx + width_mm / 2.0, y1, cz + height_mm / 2.0),
+        ).Shape()
+    if abs(uz) > 1.0 - 1e-6:
+        z0, z1 = (cz, cz + length_mm) if uz > 0 else (cz - length_mm, cz)
+        return BRepPrimAPI_MakeBox(
+            gp_Pnt(cx - width_mm / 2.0, cy - height_mm / 2.0, z0),
+            gp_Pnt(cx + width_mm / 2.0, cy + height_mm / 2.0, z1),
+        ).Shape()
+
+    z_ref = np.array([0.0, 0.0, 1.0], dtype=float)
+    w_dir = np.cross(z_ref, u)
+    w_norm = float(np.linalg.norm(w_dir))
+    if w_norm < 1e-6:
+        w_dir = np.array([1.0, 0.0, 0.0], dtype=float)
+    else:
+        w_dir = w_dir / w_norm
+    h_dir = np.cross(u, w_dir)
+    h_dir = h_dir / max(float(np.linalg.norm(h_dir)), 1e-9)
+
+    local_box = BRepPrimAPI_MakeBox(
+        gp_Pnt(0.0, -width_mm / 2.0, -height_mm / 2.0),
+        gp_Pnt(length_mm, width_mm / 2.0, height_mm / 2.0),
+    ).Shape()
+    trsf = gp_Trsf()
+    trsf.SetValues(
+        float(u[0]), float(w_dir[0]), float(h_dir[0]), cx,
+        float(u[1]), float(w_dir[1]), float(h_dir[1]), cy,
+        float(u[2]), float(w_dir[2]), float(h_dir[2]), cz,
+    )
+    return BRepBuilderAPI_Transform(local_box, trsf, True).Shape()
+
+
+def _bbox_front_face_center(
+    bb: tuple[float, float, float, float, float, float],
+    u: np.ndarray,
+) -> np.ndarray:
+    """Return center of the face of `bb` extremal in unit direction `u`."""
+    cx = 0.5 * (bb[0] + bb[3])
+    cy = 0.5 * (bb[1] + bb[4])
+    cz = 0.5 * (bb[2] + bb[5])
+    ux, uy, uz = float(u[0]), float(u[1]), float(u[2])
+    if abs(ux) >= abs(uy) and abs(ux) >= abs(uz):
+        return np.array([bb[3] if ux >= 0 else bb[0], cy, cz], dtype=float)
+    if abs(uy) >= abs(ux) and abs(uy) >= abs(uz):
+        return np.array([cx, bb[4] if uy >= 0 else bb[1], cz], dtype=float)
+    return np.array([cx, cy, bb[5] if uz >= 0 else bb[2]], dtype=float)
+
+
+_OVERMOLD_PRESETS: dict[str, dict[str, float]] = {
+    "usb_c_overmold": {
+        "overmold_width_mm": 12.35,
+        "overmold_height_mm": 6.5,
+        "overmold_length_mm": 15.0,
+        "max_recess_mm": 2.5,
+    },
+    "terminal_block_plug": {
+        "overmold_width_mm": 15.0,
+        "overmold_height_mm": 12.0,
+        "overmold_length_mm": 15.0,
+        "max_recess_mm": 2.5,
+    },
+}
 
 
 def _build_rigid_matrix(reg: dict[str, Any]) -> tuple[Any | None, Any | None, str | None]:
@@ -673,23 +802,125 @@ def _check_pair_exact(
     }
 
 
-def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dict[str, Any] | None, str | None]:
-    """Build exact 3D OCCT solid for a swept access envelope (box or cylinder)."""
+def _build_swept_envelope_shape(
+    env_spec: dict[str, Any],
+    idx: int,
+    connector_bbox: tuple[float, float, float, float, float, float] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Build exact 3D OCCT solid for a swept access envelope (box, cylinder, or overmold preset)."""
     if not isinstance(env_spec, dict):
         return None, f"access_envelopes[{idx}] must be an object."
     if not isinstance(env_spec.get("check_enclosure", True), bool):
         return None, f"access_envelopes[{idx}].check_enclosure must be a boolean."
     name = str(env_spec.get("name") or f"access_envelope_{idx}")
     shape_kind = str(env_spec.get("shape", "box")).strip().lower()
+    connector_ref_raw = env_spec.get("connector_ref")
+    connector_ref = str(connector_ref_raw).strip() if connector_ref_raw is not None and str(connector_ref_raw).strip() else None
     exclude_refs = {str(r).strip() for r in (env_spec.get("exclude_refs") or []) if str(r).strip()}
+    if connector_ref:
+        exclude_refs.add(connector_ref)
     min_clr = _finite_float(env_spec.get("min_clearance_mm", 0.0), name=f"access_envelopes[{idx}].min_clearance_mm", non_negative=True)
+
+    preset_raw = env_spec.get("preset")
+    preset = str(preset_raw).strip().lower() if preset_raw is not None and str(preset_raw).strip() else None
+    if preset is not None and preset not in _OVERMOLD_PRESETS:
+        return None, (
+            f"Unsupported access_envelopes[{idx}].preset '{preset}'; "
+            f"expected one of {sorted(_OVERMOLD_PRESETS.keys())}."
+        )
+
+    has_explicit_overmold = (
+        env_spec.get("overmold_width_mm") is not None
+        or env_spec.get("overmold_height_mm") is not None
+    )
+    has_overmold = (preset is not None) or has_explicit_overmold
+    overmold_w: float | None = None
+    overmold_h: float | None = None
+    overmold_len: float | None = None
+    max_recess_mm = 2.5
+    if has_overmold:
+        pdef = _OVERMOLD_PRESETS.get(preset or "usb_c_overmold", _OVERMOLD_PRESETS["usb_c_overmold"])
+        try:
+            overmold_w = _finite_float(
+                env_spec.get("overmold_width_mm", pdef["overmold_width_mm"]),
+                name=f"access_envelopes[{idx}].overmold_width_mm",
+                strict_positive=True,
+            )
+            overmold_h = _finite_float(
+                env_spec.get("overmold_height_mm", pdef["overmold_height_mm"]),
+                name=f"access_envelopes[{idx}].overmold_height_mm",
+                strict_positive=True,
+            )
+            max_recess_mm = _finite_float(
+                env_spec.get("max_recess_mm", pdef["max_recess_mm"]),
+                name=f"access_envelopes[{idx}].max_recess_mm",
+                non_negative=True,
+            )
+            if env_spec.get("overmold_length_mm") is not None:
+                overmold_len = _finite_float(
+                    env_spec["overmold_length_mm"],
+                    name=f"access_envelopes[{idx}].overmold_length_mm",
+                    strict_positive=True,
+                )
+        except ValueError as exc:
+            return None, str(exc)
 
     sweep_raw = env_spec.get("sweep_vec_mm", [0.0, 0.0, 0.0])
     if not isinstance(sweep_raw, list) or len(sweep_raw) != 3:
         return None, f"access_envelopes[{idx}].sweep_vec_mm must be [vx, vy, vz]."
     vx, vy, vz = (_finite_float(sweep_raw[i], name=f"access_envelopes[{idx}].sweep_vec_mm[{i}]") for i in range(3))
+    sweep_vec = np.array([vx, vy, vz], dtype=float)
+    sweep_norm = float(np.linalg.norm(sweep_vec))
 
-    if shape_kind == "box":
+    ins_axis_u: np.ndarray | None = None
+    if env_spec.get("insertion_axis") is not None:
+        ia_raw = env_spec["insertion_axis"]
+        if not isinstance(ia_raw, list) or len(ia_raw) != 3:
+            return None, f"access_envelopes[{idx}].insertion_axis must be [ax, ay, az]."
+        ia_v = np.array([_finite_float(ia_raw[i], name=f"access_envelopes[{idx}].insertion_axis[{i}]") for i in range(3)], dtype=float)
+        ia_n = float(np.linalg.norm(ia_v))
+        if ia_n < 1e-9:
+            return None, f"access_envelopes[{idx}].insertion_axis must be non-zero."
+        ins_axis_u = ia_v / ia_n
+    elif sweep_norm > 1e-9:
+        ins_axis_u = sweep_vec / sweep_norm
+
+    start_bbox: tuple[float, float, float, float, float, float] | None = None
+    pure_preset_only = (
+        has_overmold
+        and shape_kind == "box"
+        and env_spec.get("size_mm") is None
+    )
+
+    if pure_preset_only:
+        if ins_axis_u is None:
+            return None, (
+                f"access_envelopes[{idx}] preset '{preset}' without explicit size_mm requires "
+                "non-zero 'sweep_vec_mm' or 'insertion_axis'."
+            )
+        assert overmold_w is not None and overmold_h is not None
+        eff_len = overmold_len if overmold_len is not None else (sweep_norm if sweep_norm > 1e-6 else 15.0)
+        if env_spec.get("origin_mm") is not None:
+            o_raw = env_spec["origin_mm"]
+            if not isinstance(o_raw, list) or len(o_raw) != 3:
+                return None, f"access_envelopes[{idx}].origin_mm must be [x, y, z]."
+            face_c = np.array([_finite_float(o_raw[i], name=f"access_envelopes[{idx}].origin_mm[{i}]") for i in range(3)], dtype=float)
+        elif env_spec.get("center_mm") is not None:
+            c_raw = env_spec["center_mm"]
+            if not isinstance(c_raw, list) or len(c_raw) != 3:
+                return None, f"access_envelopes[{idx}].center_mm must be [cx, cy, cz]."
+            face_c = np.array([_finite_float(c_raw[i], name=f"access_envelopes[{idx}].center_mm[{i}]") for i in range(3)], dtype=float)
+        elif connector_bbox is not None:
+            face_c = _bbox_front_face_center(connector_bbox, ins_axis_u)
+        else:
+            return None, (
+                f"access_envelopes[{idx}] preset '{preset}' requires 'origin_mm'/'center_mm' or "
+                "a valid 'connector_ref' present in --board-step."
+            )
+        shp = _build_oriented_extrusion_box(face_c, ins_axis_u, overmold_w, overmold_h, eff_len)
+        start_shp = _build_oriented_extrusion_box(face_c, ins_axis_u, overmold_w, overmold_h, min(0.5, eff_len))
+        start_bbox = _shape_bbox(start_shp)
+    elif shape_kind == "box":
         size_raw = env_spec.get("size_mm")
         if not isinstance(size_raw, list) or len(size_raw) != 3:
             return None, f"access_envelopes[{idx}].size_mm must be [dx, dy, dz]."
@@ -708,6 +939,7 @@ def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dic
         else:
             return None, f"access_envelopes[{idx}] box requires 'origin_mm' or 'center_mm'."
 
+        start_bbox = (x0, y0, z0, x0 + dx, y0 + dy, z0 + dz)
         nz_axes = sum(1 for v in (vx, vy, vz) if abs(v) > 1e-9)
         if nz_axes <= 1:
             # Exact axis-aligned swept box
@@ -745,6 +977,9 @@ def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dic
         ax_u = ax_v / ax_n
         rad = _finite_float(env_spec.get("radius_mm"), name=f"access_envelopes[{idx}].radius_mm", strict_positive=True)
         length = _finite_float(env_spec.get("length_mm"), name=f"access_envelopes[{idx}].length_mm", strict_positive=True)
+
+        base_cyl = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x0, y0, z0), gp_Dir(*ax_u)), rad, length).Shape()
+        start_bbox = _shape_bbox(base_cyl)
 
         sv = np.array([vx, vy, vz], dtype=float)
         axial = float(np.dot(sv, ax_u))
@@ -796,8 +1031,35 @@ def _build_swept_envelope_shape(env_spec: dict[str, Any], idx: int) -> tuple[dic
     if bb is None:
         return None, f"Failed to construct geometry for access_envelopes[{idx}] '{name}'."
 
+    # Build supplementary overmold solid when explicit box/cylinder ALSO requests overmold checking
+    overmold_occ: dict[str, Any] | None = None
+    if has_overmold and (not pure_preset_only) and ins_axis_u is not None:
+        assert overmold_w is not None and overmold_h is not None
+        ov_len = overmold_len if overmold_len is not None else max(sweep_norm, 15.0)
+        ov_ref_bb = connector_bbox if connector_bbox is not None else (start_bbox or bb)
+        ov_face_c = _bbox_front_face_center(ov_ref_bb, ins_axis_u)
+        ov_shp = _build_oriented_extrusion_box(ov_face_c, ins_axis_u, overmold_w, overmold_h, ov_len)
+        ov_bb = _shape_bbox(ov_shp)
+        if ov_bb is not None:
+            overmold_occ = {
+                "ref_des": f"{name}__overmold",
+                "shape": ov_shp,
+                "solids": _extract_solids(ov_shp),
+                "bbox": ov_bb,
+                "volume_mm3": _shape_volume(ov_shp),
+            }
+
     return {
         "ref_des": name,
+        "connector_ref": connector_ref,
+        "preset": preset,
+        "has_overmold": has_overmold,
+        "overmold_width_mm": overmold_w,
+        "overmold_height_mm": overmold_h,
+        "max_recess_mm": max_recess_mm,
+        "insertion_axis": ins_axis_u,
+        "overmold_occ": overmold_occ,
+        "start_bbox": start_bbox or bb,
         "shape": shp,
         "solids": _extract_solids(shp),
         "bbox": bb,
@@ -1100,7 +1362,10 @@ def audit_mcad_fit(
         dim_tol = _finite_float(tols.get("dim_tol_mm", spec.get("dim_tol_mm", 0.0)), name="dim_tol_mm", non_negative=True)
         place_tol = _finite_float(tols.get("place_tol_mm", spec.get("place_tol_mm", 0.0)), name="place_tol_mm", non_negative=True)
         reg_tol = _finite_float(tols.get("reg_tol_mm", spec.get("reg_tol_mm", 0.0)), name="reg_tol_mm", non_negative=True)
-        total_tol = dim_tol + place_tol + reg_tol
+        pcb_xy_tol = _finite_float(tols.get("pcb_xy_tol_mm", spec.get("pcb_xy_tol_mm", 0.0)), name="pcb_xy_tol_mm", non_negative=True)
+        enclosure_tol = _finite_float(tols.get("enclosure_tol_mm", spec.get("enclosure_tol_mm", 0.0)), name="enclosure_tol_mm", non_negative=True)
+        z_tol = _finite_float(tols.get("z_tol_mm", spec.get("z_tol_mm", 0.0)), name="z_tol_mm", non_negative=True)
+        total_tol = dim_tol + place_tol + reg_tol + pcb_xy_tol + enclosure_tol + z_tol
 
         ref_clr_overrides: dict[str, float] = {}
         for rkey, rval in (spec.get("ref_clearance_overrides_mm") or {}).items():
@@ -1113,6 +1378,45 @@ def audit_mcad_fit(
             "spec_sha256": spec_sha256,
             "error": str(exc),
         }
+
+    # Audit spec relaxations & zero-tolerance nominal-only assumptions
+    spec_relaxations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    if eff_min_clr < 0.30 - 1e-9:
+        relax_msg = (
+            f"min_clearance_mm={eff_min_clr:.3f} mm is relaxed below 0.30 mm "
+            "(engineering default 0.50 mm); verify assembly & molding tolerances."
+        )
+        spec_relaxations.append({
+            "code": "SPEC_RELAXED",
+            "field": "min_clearance_mm",
+            "value": round(eff_min_clr, 4),
+            "threshold_mm": 0.30,
+            "default_mm": 0.50,
+            "message": relax_msg,
+        })
+        warnings.append({
+            "code": "SPEC_RELAXED",
+            "field": "min_clearance_mm",
+            "value": round(eff_min_clr, 4),
+            "detail": relax_msg,
+        })
+    if total_tol <= 1e-12:
+        zero_tol_msg = (
+            "All tolerance keys (dim_tol_mm, place_tol_mm, reg_tol_mm, pcb_xy_tol_mm, "
+            "enclosure_tol_mm, z_tol_mm) are 0.0 or omitted; nominal-only 3D check assumed."
+        )
+        spec_relaxations.append({
+            "code": "MCAD_ZERO_TOLERANCE_ASSUMED",
+            "field": "tolerances",
+            "value": 0.0,
+            "message": zero_tol_msg,
+        })
+        warnings.append({
+            "code": "MCAD_ZERO_TOLERANCE_ASSUMED",
+            "field": "tolerances",
+            "detail": zero_tol_msg,
+        })
 
     # Validate rigid registration transform (det(R) = +1, R^T R = I)
     reg_mat, reg_trsf, reg_err = _build_rigid_matrix(spec.get("registration") or {})
@@ -1269,6 +1573,12 @@ def audit_mcad_fit(
             }
         hk_summary = write_keepouts(hk_data)
         export_findings: list[dict[str, Any]] = []
+        for w in warnings:
+            export_findings.append({
+                "code": w["code"],
+                "severity": "warning",
+                "message": w["detail"],
+            })
         if overlap_ratio is not None and overlap_ratio < 0.5:
             export_findings.append({
                 "code": "MCAD_PARTIAL_BOARD_OVERLAP",
@@ -1288,6 +1598,8 @@ def audit_mcad_fit(
             "enclosure_parts_count": len(enc_occs),
             "board_bounds_mm": list(eff_board_bounds) if eff_board_bounds is not None else None,
             "height_keepouts": hk_summary,
+            "spec_relaxations": spec_relaxations,
+            "warnings": warnings,
             "findings": export_findings,
         }
 
@@ -1462,7 +1774,7 @@ def audit_mcad_fit(
                             "witness_other_mm": [round(float(p2.X()), 4), round(float(p2.Y()), 4), round(float(p2.Z()), 4)],
                         }
 
-    # 3. Swept Access Envelopes check
+    # 3. Swept Access Envelopes check (with per-envelope distance, connector anchoring & overmold/recess audit)
     raw_envelopes = spec.get("access_envelopes") or []
     if not isinstance(raw_envelopes, list):
         return EXIT_VALIDATION_INCOMPLETE, {
@@ -1473,9 +1785,20 @@ def audit_mcad_fit(
             "error": "spec.access_envelopes must be a JSON list.",
         }
 
+    # Index board component 3D bounding boxes by RefDes for connector anchoring & overmold recess checks
+    board_bboxes_by_ref: dict[str, list[tuple[float, float, float, float, float, float]]] = {}
+    for occ in board_occs:
+        board_bboxes_by_ref.setdefault(occ["ref_des"], []).append(occ["bbox"])
+    enc_union_bb = _union_bboxes([o["bbox"] for o in enc_occs])
+
     envelopes_audited = 0
+    envelope_details: list[dict[str, Any]] = []
     for eidx, env_spec in enumerate(raw_envelopes):
-        env_occ, env_err = _build_swept_envelope_shape(env_spec, eidx)
+        raw_conn_ref = env_spec.get("connector_ref") if isinstance(env_spec, dict) else None
+        conn_ref_key = str(raw_conn_ref).strip() if raw_conn_ref is not None and str(raw_conn_ref).strip() else None
+        conn_bbox = _union_bboxes(board_bboxes_by_ref.get(conn_ref_key, [])) if conn_ref_key else None
+
+        env_occ, env_err = _build_swept_envelope_shape(env_spec, eidx, connector_bbox=conn_bbox)
         if env_err or env_occ is None:
             return EXIT_VALIDATION_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
@@ -1485,36 +1808,178 @@ def audit_mcad_fit(
                 "error": env_err or f"Invalid access_envelopes[{eidx}].",
             }
         envelopes_audited += 1
+        env_name = env_occ["ref_des"]
         env_clr = float(env_occ["min_clearance_mm"])
         env_pad = env_clr + total_tol + 0.05
         excl = env_occ["exclude_refs"]
+        conn_ref = env_occ["connector_ref"]
+
+        # Connector anchoring check (1.5 mm threshold against actual connector 3D bounding box)
+        anchored_to_connector: bool | None
+        if conn_ref is None:
+            anchored_to_connector = None
+            warnings.append({
+                "code": "MCAD_ENVELOPE_NO_CONNECTOR_REF",
+                "envelope_name": env_name,
+                "detail": (
+                    f"Access envelope '{env_name}' omits 'connector_ref'; cannot verify "
+                    "that the corridor starts anchored to the mating connector."
+                ),
+            })
+        elif conn_bbox is None:
+            anchored_to_connector = False
+            warnings.append({
+                "code": "MCAD_ENVELOPE_UNANCHORED",
+                "envelope_name": env_name,
+                "connector_ref": conn_ref,
+                "detail": (
+                    f"Access envelope '{env_name}' references connector_ref '{conn_ref}', "
+                    "which was not found in --board-step."
+                ),
+            })
+        else:
+            anchor_dist = _aabb_distance(env_occ["start_bbox"], conn_bbox)
+            if anchor_dist > 1.5 + 1e-6:
+                anchored_to_connector = False
+                warnings.append({
+                    "code": "MCAD_ENVELOPE_UNANCHORED",
+                    "envelope_name": env_name,
+                    "connector_ref": conn_ref,
+                    "anchor_distance_mm": round(anchor_dist, 4),
+                    "max_anchor_distance_mm": 1.5,
+                    "detail": (
+                        f"Access envelope '{env_name}' starts {anchor_dist:.2f} mm away from "
+                        f"connector '{conn_ref}' 3D bounding box (> 1.5 mm limit); "
+                        "verify envelope origin is anchored at the connector face."
+                    ),
+                })
+            else:
+                anchored_to_connector = True
 
         obstacles = [("component", occ) for occ in board_occs
                      if occ["ref_des"] not in excl and not (exclude_pcb_substrate and occ["is_pcb_substrate"])]
         if env_spec.get("check_enclosure", True):
             obstacles.extend(("enclosure", occ) for occ in enc_occs)
-        for kind, obstacle in obstacles:
-            if not _aabb_overlap(obstacle["bbox"], env_occ["bbox"], pad=env_pad):
-                continue
-            res = _check_pair_exact(obstacle, env_occ, env_clr, total_tol)
-            if "error" in res:
-                incomplete_reasons.append({"code": "MCAD_EXACT_QUERY_ERROR", "detail": res["error"]})
-                continue
-            cls = res["classification"]
-            if cls in ("COLLISION", "CONTAINMENT") or res["margin_mm"] < -1e-6:
-                violations.append(
-                    {
-                        "code": "MCAD_ACCESS_ENVELOPE_VIOLATION",
-                        "envelope_name": env_occ["ref_des"],
-                        "obstacle_type": kind,
-                        "ref_des": obstacle["ref_des"],
-                        **res,
+
+        targets_to_audit: list[tuple[str, dict[str, Any]]] = [("envelope", env_occ)]
+        if env_occ.get("overmold_occ") is not None:
+            targets_to_audit.append(("overmold", env_occ["overmold_occ"]))
+
+        env_min_dist: float | None = None
+        env_closest_obstacle: str | None = None
+        env_had_violation = False
+
+        for target_tag, target_occ in targets_to_audit:
+            tested_ids: set[int] = set()
+            for oidx, (kind, obstacle) in enumerate(obstacles):
+                if not _aabb_overlap(obstacle["bbox"], target_occ["bbox"], pad=env_pad):
+                    continue
+                tested_ids.add(oidx)
+                res = _check_pair_exact(obstacle, target_occ, env_clr, total_tol)
+                if "error" in res:
+                    incomplete_reasons.append({"code": "MCAD_EXACT_QUERY_ERROR", "detail": res["error"]})
+                    continue
+                d_val = float(res["dist_mm"])
+                if env_min_dist is None or d_val < env_min_dist:
+                    env_min_dist = round(d_val, 5)
+                    env_closest_obstacle = obstacle["ref_des"]
+                cls = res["classification"]
+                if cls in ("COLLISION", "CONTAINMENT") or res["margin_mm"] < -1e-6:
+                    env_had_violation = True
+                    target_desc = (
+                        f"overmold envelope ({env_occ['overmold_width_mm']:g}x{env_occ['overmold_height_mm']:g} mm) of '{env_name}'"
+                        if target_tag == "overmold"
+                        else f"swept access envelope '{env_name}'"
+                    )
+                    violations.append(
+                        {
+                            "code": "MCAD_ACCESS_ENVELOPE_VIOLATION",
+                            "envelope_name": env_name,
+                            "envelope_part": target_tag,
+                            "obstacle_type": kind,
+                            "ref_des": obstacle["ref_des"],
+                            **res,
+                            "detail": (
+                                f"{kind.title()} '{obstacle['ref_des']}' blocks {target_desc} "
+                                f"({cls}, dist={res['dist_mm']:.4f} mm, vol={res['interference_volume_mm3']:.4f} mm^3)."
+                            ),
+                        }
+                    )
+
+            # Exact AABB-pruned minimum distance sweep so passing envelopes also report true min_distance_mm & closest_obstacle
+            remaining = [
+                (_aabb_distance(obstacle["bbox"], target_occ["bbox"]), obstacle)
+                for oidx, (_, obstacle) in enumerate(obstacles)
+                if oidx not in tested_ids
+            ]
+            remaining.sort(key=lambda item: item[0])
+            for lb_dist, obstacle in remaining:
+                if env_min_dist is not None and lb_dist >= env_min_dist - 1e-6:
+                    break
+                ex = BRepExtrema_DistShapeShape(obstacle["shape"], target_occ["shape"])
+                if not ex.IsDone() or ex.NbSolution() < 1:
+                    continue
+                d_val = float(ex.Value())
+                if env_min_dist is None or d_val < env_min_dist:
+                    env_min_dist = round(d_val, 5)
+                    env_closest_obstacle = obstacle["ref_des"]
+
+        # Receptacle recess check for overmold presets / overmold dimensions
+        if (
+            env_occ.get("has_overmold")
+            and conn_bbox is not None
+            and enc_union_bb is not None
+            and env_occ.get("insertion_axis") is not None
+        ):
+            u_axis = env_occ["insertion_axis"]
+            _, conn_front = _project_bbox_along_axis(conn_bbox, u_axis)
+            _, enc_outer = _project_bbox_along_axis(enc_union_bb, u_axis)
+            recess_mm = enc_outer - conn_front
+            max_recess = float(env_occ.get("max_recess_mm", 2.5))
+            if recess_mm > max_recess + 1e-6:
+                ov_w = float(env_occ["overmold_width_mm"])
+                ov_h = float(env_occ["overmold_height_mm"])
+                recess_face_c = _bbox_front_face_center(conn_bbox, u_axis)
+                recess_shp = _build_oriented_extrusion_box(recess_face_c, u_axis, ov_w, ov_h, recess_mm)
+                recess_bb = _shape_bbox(recess_shp)
+                overmold_blocked_by_wall = False
+                if recess_bb is not None:
+                    for e_occ in enc_occs:
+                        if not _aabb_overlap(e_occ["bbox"], recess_bb, pad=1e-4):
+                            continue
+                        common_r = BRepAlgoAPI_Common(e_occ["shape"], recess_shp)
+                        common_r.Build()
+                        if common_r.IsDone() and _shape_volume(common_r.Shape()) > 1e-6:
+                            overmold_blocked_by_wall = True
+                            break
+                        ex_r = BRepExtrema_DistShapeShape(e_occ["shape"], recess_shp)
+                        if ex_r.IsDone() and ex_r.NbSolution() >= 1 and float(ex_r.Value()) <= 1e-4:
+                            overmold_blocked_by_wall = True
+                            break
+                if overmold_blocked_by_wall:
+                    warnings.append({
+                        "code": "MCAD_RECEPTACLE_RECESS",
+                        "envelope_name": env_name,
+                        "connector_ref": conn_ref,
+                        "recess_mm": round(recess_mm, 3),
+                        "max_recess_mm": round(max_recess, 3),
+                        "overmold_mm": [round(ov_w, 2), round(ov_h, 2)],
                         "detail": (
-                            f"{kind.title()} '{obstacle['ref_des']}' blocks swept access envelope '{env_occ['ref_des']}' "
-                            f"({cls}, dist={res['dist_mm']:.4f} mm, vol={res['interference_volume_mm3']:.4f} mm^3)."
+                            f"Connector '{conn_ref}' front face is recessed {recess_mm:.2f} mm behind the enclosure "
+                            f"outer wall (> {max_recess:.1f} mm limit) without sufficient opening width/height "
+                            f"for the {ov_w:g}x{ov_h:g} mm plug overmold."
                         ),
-                    }
-                )
+                    })
+
+        envelope_details.append({
+            "name": env_name,
+            "connector_ref": conn_ref,
+            "min_distance_mm": env_min_dist,
+            "closest_obstacle": env_closest_obstacle,
+            "required_clearance_mm": round(env_clr, 4),
+            "passed": not env_had_violation,
+            "anchored_to_connector": anchored_to_connector,
+        })
 
     height_keepouts_summary = write_keepouts(build_keepouts_data()) if export_height_keepouts is not None else None
 
@@ -1535,6 +2000,19 @@ def audit_mcad_fit(
         EXIT_EXTERNAL_CONFIRMATION: "EXTERNAL_CONFIRMATION",
     }
 
+    tolerances_report: dict[str, float] = {
+        "dim_tol_mm": dim_tol,
+        "place_tol_mm": place_tol,
+        "reg_tol_mm": reg_tol,
+        "total_tol_mm": total_tol,
+    }
+    if pcb_xy_tol > 0.0:
+        tolerances_report["pcb_xy_tol_mm"] = pcb_xy_tol
+    if enclosure_tol > 0.0:
+        tolerances_report["enclosure_tol_mm"] = enclosure_tol
+    if z_tol > 0.0:
+        tolerances_report["z_tol_mm"] = z_tol
+
     report: dict[str, Any] = {
         "status": status_map.get(rc, "VALIDATION_INCOMPLETE"),
         "exit_code": rc,
@@ -1543,12 +2021,7 @@ def audit_mcad_fit(
         "enclosure_sha256": enclosure_sha256,
         "spec_sha256": spec_sha256,
         "min_clearance_mm": eff_min_clr,
-        "tolerances_mm": {
-            "dim_tol_mm": dim_tol,
-            "place_tol_mm": place_tol,
-            "reg_tol_mm": reg_tol,
-            "total_tol_mm": total_tol,
-        },
+        "tolerances_mm": tolerances_report,
         "registration_det_r": round(float(np.linalg.det(reg_mat[:3, :3])), 6),
         "board_occurrences_count": len(board_occs),
         "board_unique_refs_count": len(found_refs),
@@ -1561,10 +2034,14 @@ def audit_mcad_fit(
         },
         "pairs_tested_exact": pairs_tested_exact,
         "envelopes_audited": envelopes_audited,
+        "envelope_details": envelope_details,
         "min_distance_mm": min_observed_dist_mm,
         "min_margin_mm": min_observed_margin_mm,
         "closest_pair": closest_pair_summary,
         "height_keepouts": height_keepouts_summary,
+        "spec_relaxations": spec_relaxations,
+        "warning_count": len(warnings),
+        "warnings": warnings,
         "incomplete_reasons_count": len(incomplete_reasons),
         "incomplete_reasons": incomplete_reasons,
         "violation_count": len(violations),
@@ -1622,6 +2099,13 @@ def _emit_report(report: dict[str, Any], out: Path | None, *, exit_code: int | N
                 "severity": "error",
                 "ref": v.get("ref_des"),
                 "message": v.get("detail") or str(v.get("code", "MCAD_VIOLATION")),
+            })
+        for w in report.get("warnings") or []:
+            findings.append({
+                "code": w.get("code", "MCAD_WARNING"),
+                "severity": "warning",
+                "ref": w.get("connector_ref") or w.get("ref_des"),
+                "message": w.get("detail") or str(w.get("code", "MCAD_WARNING")),
             })
         for ir in report.get("incomplete_reasons") or []:
             findings.append({
@@ -1970,6 +2454,56 @@ def run_self_test(out: Path | None = None) -> int:
                 "rib_touching": [3, "UNSAT"],
                 "bottom_at_limit": [0, "SAT"], "bottom_over_limit": [3, "UNSAT"]}
         )
+        # v6.2.0 checks: envelope_details, connector anchoring, usb_c_overmold + recess, spec_relaxations
+        plug_det = out_plug.get("envelope_details") or []
+        plug_warn_codes = {w["code"] for w in (out_plug.get("warnings") or [])}
+        # Floating unanchored envelope + recessed USB-C connector + relaxed clearance (0.20 mm) & zero tol
+        spec_v62 = root / "spec_v62.json"
+        spec_v62.write_text(
+            json.dumps(
+                {
+                    "min_clearance_mm": 0.20,
+                    "access_envelopes": [
+                        {
+                            "name": "floating_env",
+                            "connector_ref": "J_USB",
+                            "shape": "box",
+                            "origin_mm": [25.0, 11.0, 0.5],  # > 1.5 mm from J_USB [10..16]
+                            "size_mm": [2.0, 4.0, 2.0],
+                            "sweep_vec_mm": [0.0, 0.0, 0.0],
+                            "min_clearance_mm": 0.2,
+                        },
+                        {
+                            "name": "usbc_overmold_recessed",
+                            "connector_ref": "J_USB",
+                            "preset": "usb_c_overmold",
+                            "sweep_vec_mm": [-18.0, 0.0, 0.0],  # J_USB front is x=10, enc outer wall is x=-5 -> 15 mm recess!
+                            "min_clearance_mm": 0.2,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _, out_v62 = audit_mcad_fit(board_plug_step, enc_step, spec_path=spec_v62)
+        v62_warn_codes = {w["code"] for w in (out_v62.get("warnings") or [])}
+        v62_relax_codes = {r["code"] for r in (out_v62.get("spec_relaxations") or [])}
+        v62_det_map = {d["name"]: d for d in (out_v62.get("envelope_details") or [])}
+        v62_ok = (
+            len(plug_det) == 1
+            and plug_det[0]["name"] == "usb_plug_insertion_corridor"
+            and plug_det[0]["closest_obstacle"] == "C_BLOCK"
+            and plug_det[0]["passed"] is False
+            and plug_det[0]["anchored_to_connector"] is None
+            and "MCAD_ENVELOPE_NO_CONNECTOR_REF" in plug_warn_codes
+            and "MCAD_ENVELOPE_UNANCHORED" in v62_warn_codes
+            and v62_det_map.get("floating_env", {}).get("anchored_to_connector") is False
+            and v62_det_map.get("usbc_overmold_recessed", {}).get("anchored_to_connector") is True
+            and "MCAD_RECEPTACLE_RECESS" in v62_warn_codes
+            and "SPEC_RELAXED" in v62_relax_codes
+            and "MCAD_ZERO_TOLERANCE_ASSUMED" in v62_relax_codes
+        )
+
         shared_refs_ok = all(f"C{i}" in out_clean["board_refs"] for i in range(1, 6))
         ok = (
             rc_clean == EXIT_PASS
@@ -1989,7 +2523,7 @@ def run_self_test(out: Path | None = None) -> int:
             and "J_MISSING" in out_missing["model_coverage"]["missing_critical_refs"]
             and rc_mirror == EXIT_VALIDATION_INCOMPLETE
             and out_mirror.get("code") == "MCAD_INVALID_REGISTRATION_TRANSFORM"
-            and rib_keepout_hit and ring_ok and sweep_ok and preplacement_ok
+            and rib_keepout_hit and ring_ok and sweep_ok and preplacement_ok and v62_ok
         )
         _emit_report(
             {
@@ -1999,6 +2533,7 @@ def run_self_test(out: Path | None = None) -> int:
                 "enclosure_only_guards_ok": enclosure_only_guards_ok,
                 "enclosure_bounds_clipped": clipped,
                 "enclosure_height_cases": rib_cases,
+                "v62_envelope_overmold_relaxation_ok": v62_ok,
                 "shared_proto_occurrences_count": out_clean["board_occurrences_count"],
                 "shared_proto_refs": out_clean["board_refs"],
                 "clean_clearance_rc": rc_clean,
@@ -2026,7 +2561,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Headless ECAD-MCAD 3D XCAF Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.1.0)."
+        description="Headless ECAD-MCAD 3D XCAF Collision, Exact Clearance, Swept-Access & Height-Keepout Gate (v6.2.0)."
     )
     parser.add_argument("--example-spec", action="store_true", help="Print a valid example MCAD spec and exit")
     parser.add_argument("--board-thickness-mm", type=float, help="Board thickness in mm (default 1.6)")

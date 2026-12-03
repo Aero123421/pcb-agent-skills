@@ -106,7 +106,7 @@ ALLOWED_TOP_KEYS = {
     "load_step",
 }
 
-ALLOWED_SOURCE_KEYS = {"r_ohm", "l_nh", "description", "notes"}
+ALLOWED_SOURCE_KEYS = {"r_ohm", "r_mohm", "l_nh", "description", "notes"}
 ALLOWED_PLANE_KEYS = {"c_pf", "c_nf", "esr_ohm", "l_nh", "description"}
 ALLOWED_CAP_KEYS = {"label", "ref", "qty", "c_uf", "dc_bias_factor", "esr_ohm", "esl_nh", "l_mount_nh", "notes"}
 ALLOWED_BAND_KEYS = {"f_min_hz", "f_max_hz", "z_max_ohm", "label"}
@@ -114,7 +114,11 @@ ALLOWED_LOAD_STEP_KEYS = {
     "i_low_a",
     "i_high_a",
     "rise_us",
+    "rise_ns",
+    "rise_time_ns",
     "fall_us",
+    "fall_ns",
+    "fall_time_ns",
     "max_droop_v",
     "max_overshoot_v",
     "sim_duration_us",
@@ -240,19 +244,29 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
         bands.append({"f_min_hz": f_min, "f_max_hz": f_max, "z_max_ohm": zt})
 
     raw_src = spec.get("source", spec.get("vrm"))
+    vrm_defaults_used = False
     if raw_src is None:
         src: dict[str, Any] = {}
+        vrm_defaults_used = True
     elif isinstance(raw_src, dict):
         src = raw_src
+        if "r_ohm" not in src and "r_mohm" not in src and "l_nh" not in src:
+            vrm_defaults_used = True
     else:
         return None, "source must be a JSON object."
     ek = _check_unknown_keys(src, ALLOWED_SOURCE_KEYS, "source")
     if ek:
         return None, ek
-    r_src = _pos(src.get("r_ohm", 0.02))
+    if "r_ohm" in src and src["r_ohm"] is not None:
+        r_src = _pos(src["r_ohm"])
+    elif "r_mohm" in src and src["r_mohm"] is not None:
+        r_m = _pos(src["r_mohm"])
+        r_src = (r_m * 1e-3) if r_m is not None else None
+    else:
+        r_src = 0.02
     l_src_nh = _nonneg(src.get("l_nh", 20.0))
     if r_src is None or l_src_nh is None:
-        return None, "source.r_ohm (>0) and source.l_nh (>=0) must be finite."
+        return None, "source.r_ohm/r_mohm (>0) and source.l_nh (>=0) must be finite."
 
     # Optional power/ground plane inter-plane capacitance
     plane_cfg: dict[str, float] | None = None
@@ -323,8 +337,27 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
         return None, ek
     i_low = _nonneg(ls.get("i_low_a", 0.0))
     i_high = _pos(ls.get("i_high_a"))
-    rise_us = _pos(ls.get("rise_us", 1.0))
-    fall_us = _pos(ls.get("fall_us", rise_us if rise_us is not None else 1.0))
+    if "rise_us" in ls and ls["rise_us"] is not None:
+        rise_us = _pos(ls["rise_us"])
+    elif "rise_ns" in ls and ls["rise_ns"] is not None:
+        r_ns = _pos(ls["rise_ns"])
+        rise_us = (r_ns * 1e-3) if r_ns is not None else None
+    elif "rise_time_ns" in ls and ls["rise_time_ns"] is not None:
+        r_ns = _pos(ls["rise_time_ns"])
+        rise_us = (r_ns * 1e-3) if r_ns is not None else None
+    else:
+        rise_us = 1.0
+
+    if "fall_us" in ls and ls["fall_us"] is not None:
+        fall_us = _pos(ls["fall_us"])
+    elif "fall_ns" in ls and ls["fall_ns"] is not None:
+        f_ns = _pos(ls["fall_ns"])
+        fall_us = (f_ns * 1e-3) if f_ns is not None else None
+    elif "fall_time_ns" in ls and ls["fall_time_ns"] is not None:
+        f_ns = _pos(ls["fall_time_ns"])
+        fall_us = (f_ns * 1e-3) if f_ns is not None else None
+    else:
+        fall_us = rise_us if rise_us is not None else 1.0
     max_droop = _pos(ls.get("max_droop_v"))
     if "max_overshoot_v" in ls and ls["max_overshoot_v"] is not None:
         max_over = _pos(ls["max_overshoot_v"])
@@ -361,7 +394,8 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
         "f_max_hz": f_max,
         "points_per_decade": pts_dec,
         "z_target_bands": bands,
-        "source": {"r_ohm": r_src, "l_nh": l_src_nh},
+        "source": {"r_ohm": r_src, "r_mohm": round(r_src * 1e3, 3), "l_nh": l_src_nh},
+        "vrm_defaults_used": vrm_defaults_used,
         "plane": plane_cfg,
         "capacitors": caps,
         "load_step": {
@@ -741,6 +775,40 @@ def run_pdn_gate(
         overshoot_from_pre_v = max(0.0, v_max - v_pre)
 
         findings: list[dict[str, Any]] = []
+        warnings: list[dict[str, Any]] = []
+        if cfg["vrm_defaults_used"]:
+            warnings.append(
+                {
+                    "code": "VRM_DEFAULTS_USED",
+                    "severity": "warning",
+                    "r_mohm": round(r_src * 1e3, 3),
+                    "l_nh": round(cfg["source"]["l_nh"], 3),
+                    "detail": (
+                        f"VRM/source omitted from spec; using default VRM impedance "
+                        f"(r_mohm={r_src*1e3:.2f} mOhm, l_nh={cfg['source']['l_nh']:.2f} nH)."
+                    ),
+                }
+            )
+        f_lo_sample = ac_pts[0][0]
+        f_hi_sample = ac_pts[-1][0]
+        at_lo_edge = abs(f_at_z_max - f_lo_sample) <= max(1e-6, 1e-4 * f_lo_sample)
+        at_hi_edge = abs(f_at_z_max - f_hi_sample) <= max(1e-6, 1e-4 * f_hi_sample)
+        if at_lo_edge or at_hi_edge:
+            edge_lbl = "low" if at_lo_edge else "high"
+            warnings.append(
+                {
+                    "code": "Z_MAX_AT_BAND_EDGE",
+                    "severity": "warning",
+                    "edge": edge_lbl,
+                    "f_at_z_max_hz": round(f_at_z_max, 2),
+                    "f_min_hz": cfg["f_min_hz"],
+                    "f_max_hz": cfg["f_max_hz"],
+                    "detail": (
+                        f"Peak |Z_PDN| occurs at the {edge_lbl} frequency sweep edge ({f_at_z_max:.2f} Hz); "
+                        "widen [f_min_hz, f_max_hz] if the true impedance peak lies beyond the swept band."
+                    ),
+                }
+            )
         if worst_exceed is not None:
             findings.append(
                 {
@@ -797,12 +865,19 @@ def run_pdn_gate(
 
         exit_code = EXIT_VIOLATION if findings else EXIT_PASS
         report = {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "tool": "pdn_sim_gate.py",
             "solver": ng,
             "rail_name": cfg["rail_name"],
             "status": "DESIGN_VIOLATION" if findings else "PASS",
             "exit_code": exit_code,
+            "vrm": {
+                "r_ohm": round(r_src, 6),
+                "r_mohm": round(r_src * 1e3, 3),
+                "l_nh": round(cfg["source"]["l_nh"], 3),
+                "vrm_defaults_used": cfg["vrm_defaults_used"],
+            },
+            "vrm_defaults_used": cfg["vrm_defaults_used"],
             "ac_impedance": {
                 "points_evaluated": len(ac_pts),
                 "refinement_windows": len(refine_windows),
@@ -825,6 +900,7 @@ def run_pdn_gate(
                 }
                 for c in cfg["capacitors"]
             ],
+            "warnings": warnings,
             "findings": findings,
             "plot": plot_info if plot_path is not None else None,
         }

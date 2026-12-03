@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic CP-SAT feasibility checker, pose exporter, atomic PCB applier & cutline congestion gate (v6.1.0).
+"""Deterministic CP-SAT feasibility checker, pose exporter, atomic PCB applier & cutline congestion gate (v6.2.0).
 
 Key v5 capabilities (universal physics & EDA contracts; zero project hardcoding):
 1. Pure-feasibility OR-Tools CP-SAT (`num_search_workers=1`, conservative `ceil` bounds) with exact
@@ -948,15 +948,29 @@ def evaluate_escape_ring_capacity(
         if not pose:
             continue
         try:
-            pin_count = int(c["pin_count"]) if c.get("pin_count") is not None else int(c["signal_pin_count"])
-            if pin_count < 1:
-                raise ValueError(f"pin_count on {ref} must be >= 1")
-            if c.get("signal_pin_count") is not None:
-                req_pins = int(c["signal_pin_count"])
+            raw_pc = c.get("pin_count")
+            raw_spc = c.get("signal_pin_count")
+            if isinstance(raw_pc, bool) or isinstance(raw_spc, bool):
+                raise ValueError(f"pin_count/signal_pin_count on {ref} must be integers, not bool")
+            if raw_pc is not None:
+                pin_count = int(raw_pc)
+                if pin_count < 0:
+                    raise ValueError(f"pin_count on {ref} must be >= 0")
+            else:
+                pin_count = int(raw_spc)
+                if pin_count < 0:
+                    raise ValueError(f"signal_pin_count on {ref} must be >= 0")
+            if raw_spc is not None:
+                req_pins = int(raw_spc)
                 if req_pins < 0:
                     raise ValueError(f"signal_pin_count on {ref} must be >= 0")
+                if raw_pc is not None and pin_count == 0 and req_pins > 0:
+                    raise ValueError(f"pin_count=0 conflicts with signal_pin_count={req_pins} on {ref}")
             else:
-                req_pins = int(math.ceil(pin_count * 0.75))
+                req_pins = int(math.ceil(pin_count * 0.75)) if pin_count > 0 else 0
+            # Cleanly skip 0-pin mechanical parts (mounting holes, standoffs, shields)
+            if pin_count == 0 and req_pins == 0:
+                continue
             pin_pitch = _finite_float(c["pitch_mm"], name=f"{ref}.pitch_mm", lo=0.0, strict_lo=True) if c.get("pitch_mm") is not None else None
             ring_mm = _finite_float(c.get("escape_ring_mm", 2.0), name=f"{ref}.escape_ring_mm", lo=0.1)
         except Exception as exc:
@@ -1047,6 +1061,141 @@ def evaluate_escape_ring_capacity(
         "recommendations": recommendations,
     }
     return (EXIT_UNSAT if overflows else EXIT_SAT), report
+
+
+def _evaluate_heavy_copper_fine_pitch_warnings(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Detect heavy-copper outer rules (>= 0.18 mm track or clearance, e.g. 2oz 0.20/0.20 mm)
+    combined with fine-pitch (<= 0.55 mm) multi-pin QFN/LQFP/TSSOP packages.
+    """
+    rb = spec.get("routing_budget") if isinstance(spec.get("routing_budget"), dict) else {}
+    dr = spec.get("design_rules") if isinstance(spec.get("design_rules"), dict) else {}
+    board = spec.get("board") if isinstance(spec.get("board"), dict) else {}
+
+    def _opt_pos(*vals: Any) -> float | None:
+        for v in vals:
+            if v is not None and not isinstance(v, bool):
+                try:
+                    f = float(v)
+                    if math.isfinite(f) and f > 0.0:
+                        return f
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    trace_w = _opt_pos(
+        rb.get("track_width_mm"),
+        rb.get("min_track_width_mm"),
+        dr.get("min_track_width_mm"),
+        dr.get("track_width_mm"),
+        board.get("min_track_width_mm"),
+    )
+    clearance = _opt_pos(
+        rb.get("clearance_mm"),
+        rb.get("min_clearance_mm"),
+        dr.get("min_clearance_mm"),
+        dr.get("clearance_mm"),
+        board.get("min_clearance_mm"),
+    )
+    outer_oz = _opt_pos(
+        rb.get("outer_copper_oz"),
+        dr.get("outer_copper_oz"),
+        board.get("outer_copper_oz"),
+        spec.get("outer_copper_oz"),
+    )
+    if trace_w is None and clearance is None:
+        min_pitch_rule = _opt_pos(rb.get("min_pitch_mm"))
+        if min_pitch_rule is not None:
+            trace_w = min_pitch_rule / 2.0
+            clearance = min_pitch_rule / 2.0
+        elif outer_oz is not None and outer_oz >= 2.0 - 1e-9:
+            trace_w = 0.20
+            clearance = 0.20
+    if trace_w is None and clearance is not None:
+        trace_w = clearance
+    if clearance is None and trace_w is not None:
+        clearance = trace_w
+
+    is_heavy = (
+        (trace_w is not None and trace_w >= 0.18 - 1e-9)
+        or (clearance is not None and clearance >= 0.18 - 1e-9)
+        or (outer_oz is not None and outer_oz >= 2.0 - 1e-9)
+    )
+    if not is_heavy:
+        return []
+
+    eff_tw = trace_w if trace_w is not None else 0.20
+    eff_cl = clearance if clearance is not None else 0.20
+    via_dia = _opt_pos(
+        rb.get("via_diameter_mm"),
+        rb.get("min_via_diameter_mm"),
+        dr.get("min_via_diameter_mm"),
+        dr.get("via_diameter_mm"),
+        board.get("min_via_diameter_mm"),
+    ) or 0.50
+
+    pass_through_need = eff_tw + 2.0 * eff_cl
+    via_row_pitch = via_dia + eff_cl
+    warnings_out: list[dict[str, Any]] = []
+
+    for c in spec.get("components", []):
+        if not isinstance(c, dict):
+            continue
+        ref = str(c.get("ref") or "").strip()
+        if not ref:
+            continue
+        raw_pc = c.get("pin_count")
+        raw_spc = c.get("signal_pin_count")
+        if raw_pc is not None and not isinstance(raw_pc, bool):
+            try:
+                if int(raw_pc) == 0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        pitch_mm = _opt_pos(c.get("pitch_mm"))
+        if pitch_mm is None or pitch_mm > 0.55 + 1e-9:
+            continue
+
+        # Require multi-pin package when pin_count is explicitly supplied
+        pkg_hint = str(c.get("package") or c.get("footprint") or "").upper()
+        is_multipin_pkg = any(k in pkg_hint for k in ("QFN", "DFN", "LQFP", "TQFP", "QFP", "TSSOP", "SSOP", "MSOP", "VQFN", "WQFN", "BGA", "SON"))
+        pin_cnt_int: int | None = None
+        if raw_pc is not None and not isinstance(raw_pc, bool):
+            try:
+                pin_cnt_int = int(raw_pc)
+            except (TypeError, ValueError):
+                pin_cnt_int = None
+        elif raw_spc is not None and not isinstance(raw_spc, bool):
+            try:
+                pin_cnt_int = int(raw_spc)
+            except (TypeError, ValueError):
+                pin_cnt_int = None
+        if pin_cnt_int is not None and pin_cnt_int < 8 and not is_multipin_pkg:
+            continue
+
+        pad_w = _opt_pos(c.get("pad_width_mm"))
+        if pad_w is None:
+            pad_w = 0.5 * pitch_mm
+        pad_gap = pitch_mm - pad_w
+        if pad_gap < pass_through_need - 1e-9:
+            warnings_out.append({
+                "code": "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK",
+                "ref": ref,
+                "pitch_mm": round(pitch_mm, 3),
+                "pad_width_mm": round(pad_w, 3),
+                "pad_gap_mm": round(pad_gap, 3),
+                "min_track_width_mm": round(eff_tw, 3),
+                "min_clearance_mm": round(eff_cl, 3),
+                "pass_through_need_mm": round(pass_through_need, 3),
+                "via_row_pitch_mm": round(via_row_pitch, 3),
+                "detail": (
+                    f"{ref} (pitch {pitch_mm:.2f} mm, pad gap {pad_gap:.3f} mm) under heavy-copper outer rules "
+                    f"(track {eff_tw:.2f} mm, clearance {eff_cl:.2f} mm) requires {pass_through_need:.3f} mm "
+                    f"pass-through width (via row pitch {via_row_pitch:.3f} mm) > pad gap. "
+                    "Reserve unobstructed outward fanout corridors >= 2.5 mm on ALL 4 sides of fine-pitch packages "
+                    "for staggered dogbone vias, or step down to 1oz outer if current permits."
+                ),
+            })
+    return warnings_out
 
 
 # ---------------------------------------------------------------------------
@@ -1679,15 +1828,32 @@ def _solve_on_grid(
             res_esc["cutline_capacity"] = cut_report
         return EXIT_UNSAT, res_esc
 
+    heavy_cu_warnings = _evaluate_heavy_copper_fine_pitch_warnings(spec)
+    all_fixed_verify_only = len(comps) >= 5 and all(bool(c.get("fixed", False)) for c in comps)
+    notices: list[dict[str, Any]] = []
+    if all_fixed_verify_only:
+        notices.append({
+            "code": "SOLVER_VERIFY_ONLY_ALL_FIXED",
+            "severity": "info",
+            "fixed_count": len(comps),
+            "message": (
+                f"All {len(comps)} components have fixed: true; solver ran in verification-only mode "
+                "(no movable placement degrees of freedom)."
+            ),
+        })
+
     res: dict[str, Any] = {
         "status": "SAT",
         "exit_code": EXIT_SAT,
         "solver": "ortools_cpsat",
+        "solver_mode": "verify_only_all_fixed" if all_fixed_verify_only else "solve",
         "grid_mm": grid_mm,
         "wall_time_s": round(wall_s, 4),
         "density": density_info,
         "height_unchecked_refs": sorted(height_unchecked_refs),
         "escape_ring_capacity": esc_report,
+        "heavy_copper_escape_warnings": heavy_cu_warnings,
+        "notices": notices,
         "placements": placements,
         "poses": poses,
     }
@@ -2165,6 +2331,19 @@ def _emit_report(
                 "severity": "error",
                 "message": "Fine-pitch component escape-ring routing capacity exceeded.",
             })
+        for hw in report.get("heavy_copper_escape_warnings") or []:
+            findings.append({
+                "code": hw.get("code", "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK"),
+                "severity": "warning",
+                "ref": hw.get("ref"),
+                "message": hw.get("detail") or str(hw),
+            })
+        for note in report.get("notices") or []:
+            findings.append({
+                "code": note.get("code", "SOLVER_NOTICE"),
+                "severity": note.get("severity", "info"),
+                "message": note.get("message") or str(note),
+            })
         for ev in report.get("exact_fixed_violations") or []:
             findings.append({
                 "code": ev.get("code", "EXACT_FIXED_VIOLATION"),
@@ -2471,6 +2650,34 @@ def run_self_test(out: Path | None = None) -> int:
         "components": [{"ref": "A1", "width_mm": 6.0, "height_mm": 6.0}, {"ref": "A2", "width_mm": 6.0, "height_mm": 6.0}],
     }
     rc_mov_unsat, out_mov_unsat = solve_feasibility(movable_unsat_spec)
+    # v6.2.0: pin_count: 0 mechanical part, 5+ all-fixed notice, and 2oz + fine-pitch escape risk warning
+    v62_spec = {
+        "board": {"width_mm": 60.0, "height_mm": 40.0},
+        "components": [
+            {"ref": "H1", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 5.0, "y_mm": 5.0, "pin_count": 0},
+            {"ref": "H2", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 55.0, "y_mm": 5.0, "pin_count": 0},
+            {"ref": "H3", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 5.0, "y_mm": 35.0, "pin_count": 0},
+            {"ref": "H4", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 55.0, "y_mm": 35.0, "pin_count": 0},
+            {"ref": "U1", "width_mm": 7.0, "depth_mm": 7.0, "fixed": True, "x_mm": 30.0, "y_mm": 20.0, "pin_count": 48, "pitch_mm": 0.50, "package": "LQFP-48"},
+        ],
+        "routing_budget": {
+            "signal_layers": 4,
+            "track_width_mm": 0.20,
+            "clearance_mm": 0.20,
+            "via_diameter_mm": 0.50,
+            "net_crossings": [{"axis": "x", "position_mm": 20.0, "required_tracks": 4}],
+        },
+    }
+    rc_v62, out_v62 = solve_feasibility(v62_spec)
+    v62_ok = (
+        rc_v62 == EXIT_SAT
+        and any(n.get("code") == "SOLVER_VERIFY_ONLY_ALL_FIXED" for n in out_v62.get("notices", []))
+        and any(
+            w.get("code") == "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK" and w.get("ref") == "U1"
+            for w in out_v62.get("heavy_copper_escape_warnings", [])
+        )
+    )
+
     ok = (
         rc_fine == EXIT_SAT and fine["grid_mm_used"] == 0.02
         and [a["status"] for a in fine["grid_refinement_attempts"]] == ["UNSAT", "UNSAT", "SAT"]
@@ -2498,11 +2705,13 @@ def run_self_test(out: Path | None = None) -> int:
         and side_fail_ok
         and rollback_ok
         and hardening_ok
+        and v62_ok
     )
     _emit_report(
         {
             "self_test": "PASS" if ok else "FAIL",
             "sat_tight_rigid_rc": rc_sat,
+            "v62_pin0_allfixed_heavycu_ok": v62_ok,
             "grid_refinement_attempts": fine["grid_refinement_attempts"],
             "locked_grid_rc": rc_locked,
             "same_coord_rigid_overlap_rc": rc_bad_blk,
@@ -2532,7 +2741,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="OR-Tools CP-SAT feasibility, pose exporter, atomic PCB applier, cutline & escape-ring gate (v6.1.0)."
+        description="OR-Tools CP-SAT feasibility, pose exporter, atomic PCB applier, cutline & escape-ring gate (v6.2.0)."
     )
     parser.add_argument("--input", type=Path, help="Path to intent.json constraint file")
     parser.add_argument("--grid-mm", type=float, help="Discretization grid in mm (default: 0.1)")

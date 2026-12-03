@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Cross-Harness 17-Stage PCB Verification Gate v6.1.0 (fail-closed, anti-reward-hacking).
+# Unified Cross-Harness 17-Stage PCB Verification Gate v6.2.0 (fail-closed, anti-reward-hacking).
 #
 # Unified Semantic Exit Code Precedence:
 #   5 (UNSOUND_TAMPER) > 1 (TOOL_MISSING) > 4 (VALIDATION_INCOMPLETE) > 3 (DESIGN_VIOLATION) > 6 (EXTERNAL_CONFIRMATION) > 0 (PASS)
@@ -107,12 +107,13 @@ Options:
   --allow-vippo                 Allow declared VIPPO in placement_dfm_gate.py
   --allow-vippo-pads LIST       Comma-separated Ref.Pad whitelist for declared VIPPO
   --allowed-overhang-refs LIST  Comma-separated Refs allowed to overhang board edge
-  --jlc-order FILE              Run jlc_order_gate.py with order_spec.json (mandatory under --tier release)
+  --jlc-order FILE              Run jlc_order_gate.py with order_spec.json (mandatory under --tier release; alias: --jlc-spec)
+  --jlc-spec FILE               Alias for --jlc-order
   --fab-gerber FILE             Run fab_geometry_gate.py on Gerber ZIP/dir (mandatory under --tier release)
   --copper-oz FLOAT             Outer copper weight oz for fab_geometry_gate.py (default: 1.0)
   --mask-color COLOR            Solder mask color for fab_geometry_gate.py (default: green)
   --require-check-complete      Fail closed (exit 1) if check_complete.py is unavailable
-  --skip-check-complete         Skip check_complete.py for fast inner-loop verification
+  --skip-check-complete         Skip check_complete.py (allowed ONLY under --tier fast; fails closed exit 4 in milestone/release)
   --require-kicadiff            Fail closed (exit 1) if kicadiff is unavailable
   --skip-erc                    Skip schematic ERC even if .kicad_sch exists
   --out FILE                    Optional output path for JSON report (also printed to stdout)
@@ -157,7 +158,16 @@ if [[ $# -eq 1 && "$1" == --self-test ]]; then
     echo "Early --out self-test failed" >&2
     exit 4
   fi
-  echo '{"self_test":"PASS","mcad_fail_closed":true,"release_missing_emc_spec_fail_closed":true,"out_file_written":true}'
+  # Test --skip-check-complete disallowed under --tier milestone and --tier release (exit 4 SKIP_FLAG_DISALLOWED_IN_TIER)
+  for bad_tier in milestone release; do
+    skip_out="$(bash "${BASH_SOURCE[0]}" --project-dir "$test_dir" --pcb "$test_dir/dummy.kicad_pcb" --mode new-audit --tier "$bad_tier" --skip-check-complete)"
+    skip_rc=$?
+    if [[ "$skip_rc" -ne 4 || "$skip_out" != *'SKIP_FLAG_DISALLOWED_IN_TIER'* || "$skip_out" != *'"local_checks_passed":false'* ]]; then
+      echo "--skip-check-complete tier guard self-test failed for tier=$bad_tier (exit $skip_rc)" >&2
+      exit 4
+    fi
+  done
+  echo '{"self_test":"PASS","mcad_fail_closed":true,"release_missing_emc_spec_fail_closed":true,"skip_check_complete_tier_guard":true,"out_file_written":true}'
   exit 0
 fi
 
@@ -202,7 +212,7 @@ while [[ $# -gt 0 ]]; do
     --allow-vippo) ALLOW_VIPPO=1; shift ;;
     --allow-vippo-pads) require_arg "$@"; ALLOW_VIPPO_PADS="$2"; shift 2 ;;
     --allowed-overhang-refs) require_arg "$@"; ALLOWED_OVERHANG_REFS="$2"; shift 2 ;;
-    --jlc-order) require_arg "$@"; JLC_ORDER_SPEC="$2"; shift 2 ;;
+    --jlc-order|--jlc-spec) require_arg "$@"; JLC_ORDER_SPEC="$2"; shift 2 ;;
     --fab-gerber) require_arg "$@"; FAB_GERBER="$2"; shift 2 ;;
     --copper-oz) require_arg "$@"; COPPER_OZ="$2"; shift 2 ;;
     --mask-color) require_arg "$@"; MASK_COLOR="$2"; shift 2 ;;
@@ -259,6 +269,12 @@ if [[ "$TIER" == "release" ]]; then
     exit 5
   fi
 fi
+if [[ "$SKIP_CHECK_COMPLETE" -eq 1 && "$TIER" != "fast" ]]; then
+  emit_early_json '{"status":"VALIDATION_INCOMPLETE","exit_code":4,"reason":"SKIP_FLAG_DISALLOWED_IN_TIER","code":"SKIP_FLAG_DISALLOWED_IN_TIER","tier":"'"$TIER"'","local_checks_passed":false,"release_ready":false,"error":"--skip-check-complete is only allowed under --tier fast (disallowed under --tier '"$TIER"')."}'
+  [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify failed: --skip-check-complete disallowed under --tier $TIER" >&2; exit 2; }
+  exit 4
+fi
+
 if [[ ! -d "$PROJECT_DIR" ]]; then
   emit_early_json '{"status":"VALIDATION_INCOMPLETE","error":"--project-dir does not exist"}'
   [[ "$CLAUDE_HOOK" -eq 1 ]] && { echo "PCB verify failed: project dir not found" >&2; exit 2; }
@@ -597,7 +613,7 @@ else
 fi
 update_rc "$CC_RC"
 
-# Stage 4: Optional KRT check_weird.py copper hygiene (preserves upstream blocking native rc=1!)
+# Stage 4: Optional KRT check_weird.py copper hygiene (splits fatal copper defects vs non-fatal redundant loops/segments)
 CW_OUT="$TMP_DIR/check_weird.json"
 CW_RC=0
 if [[ "$RUN_CHECK_WEIRD" -eq 1 && -n "$PCB_FILE" && -f "$PCB_FILE" ]]; then
@@ -618,14 +634,38 @@ for m in re.finditer(r"^\s*([a-z0-9\-]+):\s*(\d+)\b", txt, re.MULTILINE):
 if not no_weird and not counts and raw_rc == 0:
     Path(sys.argv[4]).write_text(json.dumps({"status": "VALIDATION_INCOMPLETE", "native_rc": raw_rc, "error": err or "Unparseable check_weird output", "stdout_tail": txt[-300:]}), encoding="utf-8")
     sys.exit(4)
-fatal = sum(counts.get(k, 0) for k in ("stacked-copper", "dangling-end", "dangling-via", "soft-joint"))
-if fatal > 0 or raw_rc == 1:
+NON_FATAL_KEYS = {"redundant-cycle", "removable-segment", "collinear-segment", "zero-length-segment"}
+fatal_counts = {k: v for k, v in counts.items() if v > 0 and k not in NON_FATAL_KEYS}
+warning_counts = {k: v for k, v in counts.items() if v > 0 and k in NON_FATAL_KEYS}
+fatal = sum(fatal_counts.values())
+non_fatal = sum(warning_counts.values())
+cw_warnings = []
+if non_fatal > 0:
+    cw_warnings.append({
+        "code": "CHECK_WEIRD_NON_FATAL",
+        "severity": "warning",
+        "counts": warning_counts,
+        "detail": f"Non-fatal copper hygiene items ({non_fatal}): {warning_counts}",
+    })
+if fatal > 0 or (raw_rc == 1 and non_fatal == 0):
     status, rc = "DESIGN_VIOLATION", 3
+elif raw_rc == 1 and fatal == 0 and non_fatal > 0:
+    status, rc = "PASS", 0
 elif raw_rc != 0:
     status, rc = "VALIDATION_INCOMPLETE", 4
 else:
     status, rc = "PASS", 0
-Path(sys.argv[4]).write_text(json.dumps({"status": status, "native_rc": raw_rc, "no_weird": no_weird, "fatal_count": fatal, "counts": counts}), encoding="utf-8")
+Path(sys.argv[4]).write_text(json.dumps({
+    "status": status,
+    "native_rc": raw_rc,
+    "no_weird": no_weird,
+    "fatal_count": fatal,
+    "non_fatal_count": non_fatal,
+    "fatal_counts": fatal_counts,
+    "warning_counts": warning_counts,
+    "counts": counts,
+    "warnings": cw_warnings,
+}), encoding="utf-8")
 sys.exit(rc)
 PYEOF
     CW_RC=$?
@@ -892,7 +932,7 @@ AGG_RC=0
 "$PYTHON_BIN" - "$FINAL_RC" "$MODE" "$TIER" "$BOARD_ONLY" "$PROJECT_DIR" "$PCB_FILE" "$SCH_FILE" "$OUT_FILE" \
   "$DRC_OUT" "$ERC_OUT" "$CC_OUT" "$CW_OUT" "$PDFM_OUT" "$EMC_OUT" "$JLC_OUT" "$FABG_OUT" "$KD_OUT" \
   "$SIM_OUT" "$PDN_OUT" "$EYE_OUT" "$T3D_OUT" "$RP_OUT" "$DCIR_OUT" "$STENCIL_OUT" "$MCAD_OUT" <<'PYEOF'
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
 
 rank = {5: 5, 1: 4, 4: 3, 3: 2, 6: 1, 0: 0}
@@ -938,6 +978,9 @@ executed = []
 any_tool_missing = False
 any_confirmations = False
 derived_rc = 0
+spec_relaxations_total = 0
+relaxed_gates = []
+summary_warnings = []
 for name, path in zip(names, sys.argv[9:]):
     try:
         obj = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -949,6 +992,14 @@ for name, path in zip(names, sys.argv[9:]):
     st = str(obj.get("status", ""))
     if st != "SKIPPED":
         executed.append(name)
+        sr = obj.get("spec_relaxations")
+        if isinstance(sr, list) and len(sr) > 0:
+            spec_relaxations_total += len(sr)
+            relaxed_gates.append({"gate": name, "count": len(sr), "relaxations": sr})
+        if name == "check_weird":
+            for w in (obj.get("warnings") or []):
+                if isinstance(w, dict):
+                    summary_warnings.append(w)
     if st in ("TOOL_MISSING", "TOOL_MISSING_FAIL_CLOSED"):
         any_tool_missing = True
     cand = stage_status_rc.get(st, 4)
@@ -964,6 +1015,109 @@ for name, path in zip(names, sys.argv[9:]):
         cand = stg_ec
     if rank[cand] > rank[derived_rc]:
         derived_rc = cand
+
+# Audit sibling verify/*.json & out-dir/*.json for STALE_REPORT (recorded PCB SHA-256 != current .kicad_pcb SHA-256)
+project_root = Path(sys.argv[5]).resolve()
+pcb_path_str = sys.argv[6]
+current_pcb_sha = None
+if pcb_path_str and Path(pcb_path_str).is_file():
+    try:
+        current_pcb_sha = hashlib.sha256(Path(pcb_path_str).read_bytes()).hexdigest()
+    except OSError:
+        current_pcb_sha = None
+
+out_resolved = Path(out_file).resolve() if out_file else None
+scan_dirs = []
+proj_verify = project_root / "verify"
+if proj_verify.is_dir():
+    scan_dirs.append(proj_verify.resolve())
+if out_resolved is not None and out_resolved.parent.is_dir():
+    od = out_resolved.parent.resolve()
+    if od not in scan_dirs:
+        scan_dirs.append(od)
+
+stale_reports = []
+seen_report_files = set()
+if current_pcb_sha:
+    for sdir in scan_dirs:
+        for jp in sorted(sdir.glob("*.json")):
+            rp = jp.resolve()
+            if rp in seen_report_files or (out_resolved is not None and rp == out_resolved):
+                continue
+            seen_report_files.add(rp)
+            try:
+                robj = json.loads(rp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(robj, dict):
+                continue
+            rec_sha = (
+                robj.get("pcb_sha256")
+                or (robj.get("input_hashes") or {}).get("pcb_sha256")
+                or (robj.get("board_meta") or {}).get("source_sha256")
+            )
+            if isinstance(rec_sha, str) and rec_sha.strip() and rec_sha.strip().lower() != current_pcb_sha.lower():
+                try:
+                    rel_lbl = str(rp.relative_to(project_root))
+                except ValueError:
+                    rel_lbl = str(rp)
+                stale_reports.append({
+                    "file": rel_lbl,
+                    "recorded_pcb_sha256": rec_sha.strip(),
+                    "current_pcb_sha256": current_pcb_sha,
+                })
+
+if stale_reports:
+    summary_warnings.append({
+        "code": "STALE_REPORT",
+        "severity": "warning",
+        "count": len(stale_reports),
+        "detail": f"{len(stale_reports)} sibling report(s) reference an older .kicad_pcb SHA-256 and should be re-run.",
+        "files": [s["file"] for s in stale_reports],
+    })
+
+if spec_relaxations_total > 0:
+    summary_warnings.append({
+        "code": "SPEC_RELAXATIONS_DETECTED",
+        "severity": "warning",
+        "total": spec_relaxations_total,
+        "gates": [g["gate"] for g in relaxed_gates],
+        "detail": f"{spec_relaxations_total} spec threshold relaxation(s) recorded across gates: {[g['gate'] for g in relaxed_gates]}.",
+    })
+
+# Audit sibling verify/datasheet/*.json for CANNOT_VERIFY notices
+datasheet_cannot_verify_files = []
+ds_dirs = []
+for sdir in scan_dirs:
+    dd = sdir / "datasheet"
+    if dd.is_dir() and dd.resolve() not in ds_dirs:
+        ds_dirs.append(dd.resolve())
+seen_ds_files = set()
+for dd in ds_dirs:
+    for jp in sorted(dd.glob("*.json")):
+        rp = jp.resolve()
+        if rp in seen_ds_files:
+            continue
+        seen_ds_files.add(rp)
+        try:
+            dobj = json.loads(rp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(dobj, dict) and str(dobj.get("status", "")).upper() == "CANNOT_VERIFY":
+            try:
+                rel_lbl = str(rp.relative_to(project_root))
+            except ValueError:
+                rel_lbl = str(rp)
+            datasheet_cannot_verify_files.append(rel_lbl)
+
+if datasheet_cannot_verify_files:
+    summary_warnings.append({
+        "code": "DATASHEET_CANNOT_VERIFY",
+        "severity": "warning",
+        "count": len(datasheet_cannot_verify_files),
+        "files": datasheet_cannot_verify_files,
+        "detail": f"{len(datasheet_cannot_verify_files)} datasheet extraction report(s) have status CANNOT_VERIFY.",
+    })
 
 # Prevent uncaught rc=1 (without TOOL_MISSING JSON status) from masking as TOOL_MISSING
 final_rc = derived_rc
@@ -1023,6 +1177,12 @@ report = {
     "release_blockers": release_blockers,
     "executed_gates": executed,
     "missing_release_stages": missing_release_stages,
+    "pcb_sha256": current_pcb_sha,
+    "stale_reports": stale_reports,
+    "spec_relaxations_total": spec_relaxations_total,
+    "relaxed_gates": relaxed_gates,
+    "datasheet_cannot_verify_files": datasheet_cannot_verify_files,
+    "warnings": summary_warnings,
     "project_dir": sys.argv[5],
     "pcb": sys.argv[6] or None,
     "schematic": sys.argv[7] or None,

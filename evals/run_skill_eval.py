@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Automated PCB Agent Skills v6.1.1 Evaluation & Anti-Reward-Hacking Regression Suite.
+"""Automated PCB Agent Skills v6.2.0 Evaluation & Anti-Reward-Hacking Regression Suite.
 
 100% self-contained with generic synthetic fixtures (zero coupling to any specific project
 repository). Emits strict per-case verdicts (`PASS` / `FAIL` / `NOT_RUN` / `ERROR`) with
 per-case exception isolation and NEVER counts skipped/missing checks as `PASS`.
 
 Covers all OSS release blockers, real-copper physics gates, OCCT 3D MCAD, stencil CAM,
-and v6.1.1 agent-UX / negative fail-closed regressions (positive & negative tests).
+v6.1.1 negative fail-closed guards, and v6.2.0 anti-cheat / relaxation / physics / verify regressions.
 Exits 0 iff 100% of cases are `PASS` (0 FAIL, 0 NOT_RUN, 0 ERROR).
 """
 
@@ -45,6 +45,7 @@ FORBIDDEN_OVERFIT_PATTERN = re.compile(
     r"PocketScope|PowerAnalyzer|Vector48|QwiicHub|Gateway485|PackGuard|"
     r"ChargeCore|FieldBus|BioSense|MicroFOC|"
     r"SolarMPPT|EtherPoE|AudioDAC|DroneESC|PrecisionLCR|"
+    r"OptoTIA|IndusIO|BuckPD|StudioPre|StepServo|"
     r"TPS25763|STM32G431|TPS54302|AP63200|AP63203|NINA-B301|DRV8323|SX1262|"
     r"UCC12050|TPS55289|INA240|AD9288|W25Q16|RP2040|AP2112)\b",
     re.IGNORECASE,
@@ -338,6 +339,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     observed_tool_sha: dict[str, str] = {}
     cached_staged_route_self_test: dict[str, Any] = {}
+    cached_self_tests: dict[str, dict[str, Any]] = {}
     t_suite = time.monotonic()
 
     def run_isolated(cid: str, fn):
@@ -647,6 +649,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c09():
         rc, out, _, dt1 = _run([py, str(s_silk), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        cached_self_tests[s_silk.name] = j
         dt2 = 0.0
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -719,6 +722,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c11():
         rc, out, _, dt = _run([py, str(s_fab), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        cached_self_tests[s_fab.name] = j
         ok = (
             rc == 0
             and j.get("clean_4l_rc") == 0
@@ -894,13 +898,15 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             mock_ok = tmp / "mock_kicad_ok"
             _write_mock_kicad_cli(mock_ok, "ok")
 
-            # Fake KRT repo with controllable check_weird.py for testing native rc=0 and native rc=1 preservation!
+            # Fake KRT repo with controllable check_complete.py & check_weird.py for testing native rc=0 and native rc=1 preservation!
             krt_ok = tmp / "krt_ok"
             (krt_ok / "py_router").mkdir(parents=True)
+            (krt_ok / "check_complete.py").write_text("print('ALL NETS CONNECTED')\n", encoding="utf-8")
             (krt_ok / "py_router" / "check_weird.py").write_text("print('NO WEIRD THINGS FOUND')\n", encoding="utf-8")
 
             krt_bad = tmp / "krt_bad"
             (krt_bad / "py_router").mkdir(parents=True)
+            (krt_bad / "check_complete.py").write_text("print('ALL NETS CONNECTED')\n", encoding="utf-8")
             (krt_bad / "py_router" / "check_weird.py").write_text("import sys\nprint('other-blocking-defect: 1')\nsys.exit(1)\n", encoding="utf-8")
 
             sys.path.insert(0, str(s_fab.parent))
@@ -971,39 +977,39 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             env_ok = {"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_ok)}
             # 14a. Full --tier release with ALL mandatory stages (incl. --emc-spec) -> exit 0 & release_ready=True!
             rc_rel_pass, out_rel_pass, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
                 env=env_ok,
             )
             rpj = json.loads(out_rel_pass) if out_rel_pass.strip().startswith("{") else {}
 
             # 14b. --tier release OMITTING --fab-gerber -> MUST exit 4 & release_ready=False!
             rc_rel_miss, out_rel_miss, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok)],
                 env=env_ok,
             )
             rmj = json.loads(out_rel_miss) if out_rel_miss.strip().startswith("{") else {}
 
             # 14c. --tier milestone -> exit 0, local_checks_passed=True, release_ready=False!
             rc_mile, out_mile, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "milestone", "--skip-check-complete"],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "milestone"],
                 env=env_ok,
             )
             mj = json.loads(out_mile) if out_mile.strip().startswith("{") else {}
 
             # 14d. Unfilled zone Gerber -> exit 3; 4L VIPPO -> exit 6
             rc_unfilled, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(unfilled_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(unfilled_zip)],
                 env=env_ok,
             )
             rc_ext, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_vippo), "--fab-gerber", str(clean_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--emc-spec", str(emc_ok), "--jlc-order", str(order_vippo), "--fab-gerber", str(clean_zip)],
                 env=env_ok,
             )
 
             # 14e. check_weird native rc=1 without the 4 legacy summary keys -> MUST preserve as exit 3 (DESIGN_VIOLATION)!
             env_bad_cw = {"PCB_ORACLE_DIR": str(oracle_dir), "PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_bad)}
             rc_cw1, _, _, _ = _run(
-                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--skip-check-complete", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
+                [str(s_verify), "--project-dir", str(proj), "--mode", "modify", "--tier", "release", "--emc-spec", str(emc_ok), "--jlc-order", str(order_ok), "--fab-gerber", str(clean_zip)],
                 env=env_bad_cw,
             )
 
@@ -1159,6 +1165,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c19():
         rc, out, _, dt = _run([py, str(s_emc), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        cached_self_tests[s_emc.name] = j
         if j.get("tool_sha256"):
             observed_tool_sha[s_emc.name] = str(j["tool_sha256"])
         ok = rc == 0 and j.get("status") == "PASS" and j.get("tests_passed") == j.get("tests_total") and (j.get("tests_total") or 0) >= 23
@@ -1461,6 +1468,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c29():
         rc, out, _, dt = _run([py, str(s_emir), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        cached_self_tests[s_emir.name] = j
         if j.get("tool_sha256"):
             observed_tool_sha[s_emir.name] = str(j["tool_sha256"])
         chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
@@ -1481,6 +1489,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c30():
         rc, out, _, dt = _run([py, str(s_ret), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        cached_self_tests[s_ret.name] = j
         if j.get("tool_sha256"):
             observed_tool_sha[s_ret.name] = str(j["tool_sha256"])
         chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
@@ -1501,6 +1510,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c31():
         rc, out, _, dt = _run([py, str(s_dcir), "--self-test"])
         j = json.loads(out) if out.strip().startswith("{") else {}
+        cached_self_tests[s_dcir.name] = j
         if j.get("tool_sha256"):
             observed_tool_sha[s_dcir.name] = str(j["tool_sha256"])
         chks = {c.get("name"): c for c in (j.get("checks") or []) if isinstance(c, dict)}
@@ -1546,6 +1556,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
     def c33():
         rc, out, _, dt = _run([py, str(s_mcad), "--self-test"], timeout=120)
         j = json.loads(out) if out.strip().startswith("{") else {}
+        cached_self_tests[s_mcad.name] = j
         if j.get("tool_sha256"):
             observed_tool_sha[s_mcad.name] = str(j["tool_sha256"])
         refs = j.get("shared_proto_refs") or []
@@ -2185,11 +2196,476 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
             )
     run_isolated("38_v611_datasheet_emc_verify_release_and_jlc_quarantine_guards", c38)
 
+    # 39. v6.2.0 Silk anti-cheat (SILK_REFDES_STRIPPED, --assembly-drawing-only, SILK_HEIGHT_BELOW_MIN coords),
+    #     return_path_gate (launch_pad_exclusion_mm, SPEC_RELAXED, THRESHOLD_FIT_TO_MEASUREMENT),
+    #     emc_si_gate (DIFF_PAIR_TARGET_GAP_INFLATED vs .kicad_pro, SPEC_RELAXED, CRYSTAL_NET_HAS_VIAS)
+    def c39():
+        t0 = time.monotonic()
+        fab_j = cached_self_tests.get(s_fab.name) or {}
+        silk_j = cached_self_tests.get(s_silk.name) or {}
+        ret_j = cached_self_tests.get(s_ret.name) or {}
+        emc_j = cached_self_tests.get(s_emc.name) or {}
+
+        # Focused fast e2e for SILK_HEIGHT_BELOW_MIN coordinates (x_mm, y_mm, layer, location_hint)
+        import zipfile
+        with tempfile.TemporaryDirectory(prefix="eval_v62_c39_") as td:
+            tmp = Path(td)
+            tiny_zip = tmp / "tiny_silk_height.zip"
+            f_cu = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n"
+                "%ADD10R,1.0X1.0*%\nD10*\nX2000000Y2000000D03*\nM02*\n"
+            )
+            b_cu = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L2,Bot*%\n"
+                "%ADD10R,1.0X1.0*%\nD10*\nX2000000Y2000000D03*\nM02*\n"
+            )
+            f_mask = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Soldermask,Top*%\n"
+                "%ADD10R,1.1X1.1*%\nD10*\nX2000000Y2000000D03*\nM02*\n"
+            )
+            # Two connected 0.15 mm strokes at (6.0, 6.0) forming a 0.50 x 0.50 mm glyph cluster (< 0.80 mm min height)
+            f_silk = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Legend,Top*%\n"
+                "%ADD10C,0.15*%\nG01*\nD10*\n"
+                "X6000000Y6000000D02*\nX6350000Y6000000D01*\n"
+                "X6000000Y6000000D02*\nX6000000Y6350000D01*\nM02*\n"
+            )
+            profile = (
+                "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n"
+                "%ADD10C,0.10*%\nG01*\nD10*\n"
+                "X0Y0D02*\nX15000000Y0D01*\nX15000000Y15000000D01*\nX0Y15000000D01*\nX0Y0D01*\nM02*\n"
+            )
+            with zipfile.ZipFile(tiny_zip, "w") as zf:
+                zf.writestr("b-F_Cu.gbr", f_cu)
+                zf.writestr("b-B_Cu.gbr", b_cu)
+                zf.writestr("b-F_Mask.gbr", f_mask)
+                zf.writestr("b-F_Silkscreen.gbr", f_silk)
+                zf.writestr("b-Edge_Cuts.gbr", profile)
+            rc_th, out_th, _, _ = _run([py, str(s_fab), "--gerber", str(tiny_zip)])
+            th_j = json.loads(out_th) if out_th.strip().startswith("{") else {}
+
+        h_viol = next((v for v in (th_j.get("violations") or []) if v.get("code") == "SILK_HEIGHT_BELOW_MIN"), {})
+        silk_height_coords_ok = (
+            rc_th == 3
+            and "x_mm" in h_viol
+            and "y_mm" in h_viol
+            and h_viol.get("layer") == "F.SilkS"
+            and bool(h_viol.get("location_hint"))
+        )
+        fab_ok = (
+            fab_j.get("thin_stroke_has_coords") is True
+            and fab_j.get("silk_stripped_rc") == 3
+            and fab_j.get("silk_assembly_drawing_only_rc") == 0
+            and silk_height_coords_ok
+        )
+        silk_ok = (
+            silk_j.get("stripped_refdes_rc") == 3
+            and {"SILK_REFDES_STRIPPED", "SILK_PIN1_MARKER_MISSING"}.issubset(set(silk_j.get("stripped_refdes_codes") or []))
+            and silk_j.get("assembly_drawing_only_rc") == 0
+            and "SILK_ASSEMBLY_DRAWING_ONLY" in (silk_j.get("assembly_drawing_only_warnings") or [])
+        )
+        ret_chks = {c.get("name"): c for c in (ret_j.get("checks") or []) if isinstance(c, dict)}
+        ret_ok = (
+            ret_chks.get("tht_launch_pad_exclusion_v62", {}).get("pass") is True
+            and ret_chks.get("tht_launch_pad_exclusion_v62", {}).get("with_exclusion_rc") == 0
+            and ret_chks.get("tht_launch_pad_exclusion_v62", {}).get("without_exclusion_rc") == 3
+            and ret_chks.get("spec_relaxation_and_fit_to_measurement_audit_v62", {}).get("pass") is True
+            and {"SPEC_RELAXED", "THRESHOLD_FIT_TO_MEASUREMENT"}.issubset(
+                set(ret_chks.get("spec_relaxation_and_fit_to_measurement_audit_v62", {}).get("finding_codes") or [])
+            )
+        )
+        emc_tests = {t.get("name"): t for t in (emc_j.get("tests") or []) if isinstance(t, dict)}
+        emc_ok = (
+            emc_tests.get("diff_pair_target_gap_inflation_audit_v62", {}).get("passed") is True
+            and emc_tests.get("diff_pair_target_gap_inflation_audit_v62", {}).get("rc_warn") == 0
+            and emc_tests.get("diff_pair_target_gap_inflation_audit_v62", {}).get("rc_err") == 3
+            and emc_tests.get("spec_relaxation_fit_and_crystal_nets_v62", {}).get("passed") is True
+            and {"SPEC_RELAXED", "THRESHOLD_FIT_TO_MEASUREMENT", "CRYSTAL_NET_HAS_VIAS"}.issubset(
+                set(emc_tests.get("spec_relaxation_fit_and_crystal_nets_v62", {}).get("warn_codes") or [])
+            )
+        )
+        ok = fab_ok and silk_ok and ret_ok and emc_ok
+        return _case(
+            "39_v62_silk_anticheat_and_spec_relaxation_guards",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "fab_ok": fab_ok,
+                "silk_height_coords_ok": silk_height_coords_ok,
+                "silk_ok": silk_ok,
+                "return_path_ok": ret_ok,
+                "emc_si_ok": emc_ok,
+            },
+        )
+    run_isolated("39_v62_silk_anticheat_and_spec_relaxation_guards", c39)
+
+    # 40. v6.2.0 Physics & Datasheet upgrades: em_geometry_ir rotated pad, dc_ir single GND clamp + top_via_currents,
+    #     thermal_3d_fem & thermal_green2d THERMAL_H_OPTIMISTIC + mesh convergence, pdn rise_ns/VRM_DEFAULTS_USED/Z_MAX_AT_BAND_EDGE,
+    #     em_eye TX_DEFAULTS_USED & preset usb2_fs, extract_datasheet NFKC ℃/W, parts_lock OUTPUT_CAP_OUT_OF_RANGE
+    def c40():
+        t0 = time.monotonic()
+        emir_j = cached_self_tests.get(s_emir.name) or {}
+        dcir_j = cached_self_tests.get(s_dcir.name) or {}
+
+        emir_chks = {c.get("name"): c for c in (emir_j.get("checks") or []) if isinstance(c, dict)}
+        emir_ok = (
+            emir_chks.get("rotated_footprint_pad_absolute_angle", {}).get("pass") is True
+            and emir_chks.get("rotated_footprint_pad_absolute_angle", {}).get("p1_rot_deg") == 0.0
+            and emir_chks.get("rotated_footprint_pad_absolute_angle", {}).get("p2_rot_deg") == 90.0
+        )
+        dcir_chks = {c.get("name"): c for c in (dcir_j.get("checks") or []) if isinstance(c, dict)}
+        dcir_ok = (
+            dcir_chks.get("single_ref_shared_gnd_and_relaxations", {}).get("pass") is True
+            and float(dcir_chks.get("single_ref_shared_gnd_and_relaxations", {}).get("u2_gnd_rise_mv") or 0.0) > 1.5
+            and int(dcir_chks.get("single_ref_shared_gnd_and_relaxations", {}).get("relaxation_count") or 0) >= 2
+        )
+
+        with tempfile.TemporaryDirectory(prefix="eval_v62_c40_") as td:
+            tmp = Path(td)
+            # 40a. thermal_green2d THERMAL_H_OPTIMISTIC
+            tg_sp = tmp / "tg_opt.json"
+            tg_sp.write_text(
+                json.dumps({
+                    "board": {"width_mm": 50.0, "height_mm": 40.0, "thickness_mm": 1.6, "layers": 4, "t_ambient_c": 25.0, "max_board_temp_c": 85.0, "h_top_W_m2K": 15.0, "h_bot_W_m2K": 10.0},
+                    "sources": [{"ref": "U1", "x_mm": 25.0, "y_mm": 20.0, "power_w": 0.5, "radius_mm": 3.0}],
+                }),
+                encoding="utf-8",
+            )
+            rc_tg, out_tg, _, _ = _run([py, str(s_therm), "--input", str(tg_sp)])
+            j_tg = json.loads(out_tg) if out_tg.strip().startswith("{") else {}
+            tg_ok = rc_tg == 0 and any(r.get("code") == "THERMAL_H_OPTIMISTIC" for r in (j_tg.get("spec_relaxations") or []))
+
+            # 40b. thermal_3d_fem THERMAL_H_OPTIMISTIC + mesh_convergence (tight margin < 5 C triggers fast fine pass)
+            t3_sp = tmp / "t3_opt_mc.json"
+            t3_sp.write_text(
+                json.dumps({
+                    "board": {
+                        "width_mm": 30.0, "height_mm": 25.0, "thickness_mm": 1.6, "layers": 4,
+                        "t_ambient_c": 25.0, "max_board_temp_c": 49.0, "max_pkg_temp_c": 80.0,
+                        "h_top_W_m2K": 14.0, "h_bot_W_m2K": 10.0,
+                    },
+                    "sources": [{"ref": "U1", "x_mm": 15.0, "y_mm": 12.5, "width_mm": 5.0, "height_mm": 5.0, "power_w": 0.30}],
+                    "mesh": {"lc_mm": 7.0, "lc_src_mm": 2.5},
+                }),
+                encoding="utf-8",
+            )
+            rc_t3, out_t3, _, _ = _run([py, str(s_t3d), "--spec", str(t3_sp)], timeout=90)
+            j_t3 = json.loads(out_t3) if out_t3.strip().startswith("{") else {}
+            t3_mc = j_t3.get("mesh_convergence") or {}
+            t3_ok = (
+                rc_t3 in (0, 3)
+                and any(r.get("code") == "THERMAL_H_OPTIMISTIC" for r in (j_t3.get("spec_relaxations") or []))
+                and isinstance(t3_mc, dict)
+                and int(t3_mc.get("coarse_nodes") or 0) > 0
+                and int(t3_mc.get("fine_nodes") or 0) > int(t3_mc.get("coarse_nodes") or 0)
+            )
+
+            # 40c. pdn_sim_gate: rise_ns + VRM_DEFAULTS_USED + Z_MAX_AT_BAND_EDGE
+            pdn_sp = tmp / "pdn_v62.json"
+            pdn_sp.write_text(
+                json.dumps({
+                    "rail_name": "VDD_V62",
+                    "v_nom_v": 3.3,
+                    "f_min_hz": 1e3,
+                    "f_max_hz": 100e6,
+                    "points_per_decade": 50,
+                    "z_target_ohm": 2.0,
+                    "capacitors": [
+                        {"label": "C_10U", "qty": 2, "c_uf": 10.0, "esr_ohm": 0.01, "esl_nh": 1.0},
+                    ],
+                    "load_step": {
+                        "i_low_a": 0.1, "i_high_a": 1.0, "rise_ns": 500.0,
+                        "max_droop_v": 0.5, "sim_duration_us": 50.0, "step_delay_us": 5.0, "pulse_width_us": 20.0,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            rc_pdn, out_pdn, _, _ = _run([py, str(s_pdn), "--spec", str(pdn_sp)])
+            j_pdn = json.loads(out_pdn) if out_pdn.strip().startswith("{") else {}
+            pdn_warn_codes = {w.get("code") for w in (j_pdn.get("warnings") or []) if isinstance(w, dict)}
+            pdn_ok = (
+                rc_pdn == 0
+                and j_pdn.get("vrm_defaults_used") is True
+                and {"VRM_DEFAULTS_USED", "Z_MAX_AT_BAND_EDGE"}.issubset(pdn_warn_codes)
+            )
+
+            # 40d. em_eye_gate: TX_DEFAULTS_USED (omitted tx) + preset "usb2_fs" (fast LTI over tiny .s2p)
+            ts_path = tmp / "clean_fs.s2p"
+            ts_path.write_text(
+                "# MHZ S RI R 90\n"
+                "0.1   0 0   0.99 0   0.99 0   0 0\n"
+                "10.0  0 0   0.98 0   0.98 0   0 0\n"
+                "50.0  0 0   0.96 0   0.96 0   0 0\n"
+                "200.0 0 0   0.92 0   0.92 0   0 0\n",
+                encoding="utf-8",
+            )
+            eye_def_sp = tmp / "eye_tx_def.json"
+            eye_def_sp.write_text(
+                json.dumps({
+                    "link": {"name": "TX_DEF_TEST", "bit_rate_mbps": 12.0, "nbits": 600, "eye_bits": 200, "nspui": 16, "z_diff_ohm": 90.0},
+                    "mask": {"min_eye_height_mv": 100.0, "min_eye_width_ui": 0.5, "max_bit_errors": 0},
+                }),
+                encoding="utf-8",
+            )
+            rc_ed, out_ed, _, _ = _run([py, str(s_eye), "--spec", str(eye_def_sp), "--touchstone", str(ts_path), "--engine", "lti"])
+            j_ed = json.loads(out_ed) if out_ed.strip().startswith("{") else {}
+
+            eye_pre_sp = tmp / "eye_usb2fs.json"
+            eye_pre_sp.write_text(
+                json.dumps({
+                    "preset": "usb2_fs",
+                    "link": {"nbits": 600, "eye_bits": 200, "nspui": 16},
+                }),
+                encoding="utf-8",
+            )
+            rc_ep, out_ep, _, _ = _run([py, str(s_eye), "--spec", str(eye_pre_sp), "--touchstone", str(ts_path), "--engine", "lti"])
+            j_ep = json.loads(out_ep) if out_ep.strip().startswith("{") else {}
+            eye_ok = (
+                rc_ed == 0
+                and j_ed.get("tx_defaults_used") is True
+                and any("TX_DEFAULTS_USED" in str(w) for w in (j_ed.get("warnings") or []))
+                and rc_ep == 0
+                and j_ep.get("preset") == "usb2_fs"
+                and j_ep.get("tx_defaults_used") is False
+            )
+
+            # 40e. extract_datasheet_facts: NFKC U+2103 (℃/W)
+            ds_nfkc = tmp / "nfkc.txt"
+            ds_nfkc.write_text("Thermal Information\nR\u03b8JA = 48.5 \u2103/W\n", encoding="utf-8")
+            rc_ds, out_ds, _, _ = _run([py, str(s_ds), "--input", str(ds_nfkc), "--require", "thermal_resistance", "--strict"])
+            j_ds = json.loads(out_ds) if out_ds.strip().startswith("{") else {}
+            ds_ok = rc_ds == 0 and (j_ds.get("facts") or {}).get("thermal_resistance", {}).get("status") == "VERIFIED"
+
+            # 40f. parts_lock: OUTPUT_CAP_OUT_OF_RANGE exit 3
+            pl_bad = tmp / "cap_range_bad.lock.json"
+            pl_bad.write_text(
+                json.dumps({
+                    "assembly_tier": "economic",
+                    "parts": [{
+                        "ref": "U_VREF", "mpn": "GEN-VREF-2V5", "package": "SOT-23-5",
+                        "output_cap_uf_range": [0.1, 10.0], "net_total_cap_uf": 22.0,
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            rc_pl, out_pl, _, _ = _run([py, str(s_lock), "--lock", str(pl_bad), "--project-dir", str(tmp), "--no-catalog"])
+            j_pl = json.loads(out_pl) if out_pl.strip().startswith("{") else {}
+            pl_ok = rc_pl == 3 and any(v.get("code") == "OUTPUT_CAP_OUT_OF_RANGE" for v in (j_pl.get("violations") or []))
+
+        ok = emir_ok and dcir_ok and tg_ok and t3_ok and pdn_ok and eye_ok and ds_ok and pl_ok
+        return _case(
+            "40_v62_em_ir_rotated_pad_dc_single_gnd_thermal_pdn_eye_parts",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "em_ir_rotated_pad_ok": emir_ok,
+                "dc_ir_single_gnd_ok": dcir_ok,
+                "thermal_green2d_ok": tg_ok,
+                "thermal_3d_fem_ok": t3_ok,
+                "thermal_3d_mesh_convergence": t3_mc,
+                "pdn_ok": pdn_ok,
+                "pdn_warn_codes": sorted(pdn_warn_codes),
+                "em_eye_ok": eye_ok,
+                "datasheet_nfkc_ok": ds_ok,
+                "parts_lock_cap_range_ok": pl_ok,
+            },
+        )
+    run_isolated("40_v62_em_ir_rotated_pad_dc_single_gnd_thermal_pdn_eye_parts", c40)
+
+    # 41. v6.2.0 MCAD overmold/anchor/relaxations + unsat_check pin_count:0/all-fixed/2oz-escape + placement_dfm 2oz-escape
+    def c41():
+        t0 = time.monotonic()
+        mcad_j = cached_self_tests.get(s_mcad.name) or {}
+        mcad_ok = mcad_j.get("v62_envelope_overmold_relaxation_ok") is True
+
+        with tempfile.TemporaryDirectory(prefix="eval_v62_c41_") as td:
+            tmp = Path(td)
+            # 41a. unsat_check: pin_count: 0, 5+ all-fixed SOLVER_VERIFY_ONLY_ALL_FIXED, 2oz 0.20/0.20 + 0.50mm LQFP-48 escape risk
+            u_sp = tmp / "unsat_v62.json"
+            u_sp.write_text(
+                json.dumps({
+                    "board": {"width_mm": 60.0, "height_mm": 40.0},
+                    "components": [
+                        {"ref": "H1", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 5.0, "y_mm": 5.0, "pin_count": 0},
+                        {"ref": "H2", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 55.0, "y_mm": 5.0, "pin_count": 0},
+                        {"ref": "H3", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 5.0, "y_mm": 35.0, "pin_count": 0},
+                        {"ref": "H4", "width_mm": 3.5, "depth_mm": 3.5, "fixed": True, "x_mm": 55.0, "y_mm": 35.0, "pin_count": 0},
+                        {"ref": "U1", "width_mm": 7.0, "depth_mm": 7.0, "fixed": True, "x_mm": 30.0, "y_mm": 20.0, "pin_count": 48, "pitch_mm": 0.50, "package": "LQFP-48"},
+                    ],
+                    "routing_budget": {
+                        "signal_layers": 4, "track_width_mm": 0.20, "clearance_mm": 0.20, "via_diameter_mm": 0.50,
+                        "net_crossings": [{"axis": "x", "position_mm": 20.0, "required_tracks": 4}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            rc_u, out_u, _, _ = _run([py, str(s_unsat), "--input", str(u_sp)])
+            j_u = json.loads(out_u) if out_u.strip().startswith("{") else {}
+            unsat_ok = (
+                rc_u == 0
+                and j_u.get("solver_mode") == "verify_only_all_fixed"
+                and any(n.get("code") == "SOLVER_VERIFY_ONLY_ALL_FIXED" for n in (j_u.get("notices") or []))
+                and any(w.get("code") == "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK" and w.get("ref") == "U1" for w in (j_u.get("heavy_copper_escape_warnings") or []))
+            )
+
+            # 41b. placement_dfm_gate: 2oz outer (.kicad_pro 0.20/0.20 mm) + 0.50 mm pitch QFN-16 -> FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK
+            heavy_pcb = tmp / "heavy_qfn.kicad_pcb"
+            heavy_pro = tmp / "heavy_qfn.kicad_pro"
+            qfn_pads = "\n".join(
+                [f'    (pad "{i+1}" smd rect (at {-0.75 + i*0.5:.2f} 2.0) (size 0.25 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+                + [f'    (pad "{i+5}" smd rect (at 2.0 {0.75 - i*0.5:.2f}) (size 0.6 0.25) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+                + [f'    (pad "{i+9}" smd rect (at {0.75 - i*0.5:.2f} -2.0) (size 0.25 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+                + [f'    (pad "{i+13}" smd rect (at -2.0 {-0.75 + i*0.5:.2f}) (size 0.6 0.25) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+                + ['    (pad "17" smd rect (at 0 0) (size 2.2 2.2) (layers "F.Cu" "F.Paste" "F.Mask"))']
+            )
+            heavy_pcb.write_text(
+                '(kicad_pcb (version 20240108)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (footprint "Package_DFN_QFN:QFN-16-1EP_4x4mm_P0.5mm" (layer "F.Cu") (at 20 15)\n'
+                '    (property "Reference" "U_FINE")\n'
+                + qfn_pads + "\n  )\n)\n",
+                encoding="utf-8",
+            )
+            heavy_pro.write_text(
+                json.dumps({"board": {"design_settings": {"rules": {"min_track_width": 0.20, "min_clearance": 0.20, "min_via_diameter": 0.50}}}}),
+                encoding="utf-8",
+            )
+            rc_p, out_p, _, _ = _run([py, str(s_pdfm), "--pcb", str(heavy_pcb)])
+            j_p = json.loads(out_p) if out_p.strip().startswith("{") else {}
+            pdfm_ok = rc_p == 0 and any(
+                w.get("code") == "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK" and w.get("ref") == "U_FINE"
+                for w in (j_p.get("warnings") or [])
+            )
+
+        ok = mcad_ok and unsat_ok and pdfm_ok
+        return _case(
+            "41_v62_mcad_overmold_anchor_and_2oz_fine_pitch_escape",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "mcad_v62_ok": mcad_ok,
+                "unsat_v62_ok": unsat_ok,
+                "placement_dfm_v62_ok": pdfm_ok,
+            },
+        )
+    run_isolated("41_v62_mcad_overmold_anchor_and_2oz_fine_pitch_escape", c41)
+
+    # 42. v6.2.0 verify.sh (--skip-check-complete guard, check_weird non-fatal vs fatal split, STALE_REPORT,
+    #     spec_relaxations_total, datasheet_cannot_verify_files) + staged_route.py (--emc-spec unified diagnostics & GND zone expansion)
+    def c42():
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="eval_v62_c42_") as td:
+            tmp = Path(td)
+            proj = tmp / "v62_proj"
+            _write_minimal_project(proj)
+            mock_ok = tmp / "mock_kicad"
+            _write_mock_kicad_cli(mock_ok, "ok")
+
+            # Sibling stale report & CANNOT_VERIFY datasheet extraction report
+            vdir = proj / "verify"
+            dsdir = vdir / "datasheet"
+            dsdir.mkdir(parents=True)
+            (vdir / "old_dc_ir.json").write_text(
+                json.dumps({"status": "PASS", "pcb_sha256": "0" * 64}),
+                encoding="utf-8",
+            )
+            (dsdir / "u1_ds.json").write_text(
+                json.dumps({"status": "CANNOT_VERIFY", "part": "U1"}),
+                encoding="utf-8",
+            )
+
+            # Relaxed emc_spec.json (sw_max_length_mm=25.0 > 15.0 default -> SPEC_RELAXED)
+            emc_rel = tmp / "emc_relaxed.json"
+            emc_rel.write_text(json.dumps({"switching_nets": ["VDD"], "sw_max_length_mm": 25.0}), encoding="utf-8")
+
+            # Fake KRT repos: non-fatal check_weird vs fatal check_weird
+            krt_nf = tmp / "krt_nf"
+            (krt_nf / "py_router").mkdir(parents=True)
+            (krt_nf / "check_complete.py").write_text("print('ALL NETS CONNECTED')\n", encoding="utf-8")
+            (krt_nf / "py_router" / "check_weird.py").write_text(
+                "import sys\nprint('redundant-cycle: 2\\nremovable-segment: 1')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            krt_fat = tmp / "krt_fat"
+            (krt_fat / "py_router").mkdir(parents=True)
+            (krt_fat / "check_complete.py").write_text("print('ALL NETS CONNECTED')\n", encoding="utf-8")
+            (krt_fat / "py_router" / "check_weird.py").write_text(
+                "import sys\nprint('dangling-track: 1')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+
+            # 42a. --skip-check-complete under milestone & release -> MUST exit 4 (SKIP_FLAG_DISALLOWED_IN_TIER)
+            rc_sk_m, out_sk_m, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "milestone", "--skip-check-complete"],
+                env={"PCB_KICAD_CLI": str(mock_ok)},
+            )
+            rc_sk_r, out_sk_r, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "release", "--skip-check-complete"],
+                env={"PCB_KICAD_CLI": str(mock_ok)},
+            )
+
+            # 42b. Non-fatal check_weird + stale report + relaxed emc_spec + datasheet CANNOT_VERIFY -> exit 0 + all warnings/fields
+            rc_nf, out_nf, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "milestone", "--check-weird", "--run-emc", "--emc-spec", str(emc_rel)],
+                env={"PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_nf)},
+            )
+            j_nf = json.loads(out_nf) if out_nf.strip().startswith("{") else {}
+            nf_warn_codes = {w.get("code") for w in (j_nf.get("warnings") or []) if isinstance(w, dict)}
+
+            # 42c. Fatal check_weird -> exit 3 (DESIGN_VIOLATION)
+            rc_fat, _, _, _ = _run(
+                [str(s_verify), "--project-dir", str(proj), "--mode", "new-audit", "--tier", "milestone", "--check-weird"],
+                env={"PCB_KICAD_CLI": str(mock_ok), "KRT_REPO": str(krt_fat)},
+            )
+
+        # 42d. staged_route.py v6.2.0: --emc-spec unified diff-pair diagnostics + GND zone-anchor expansion
+        sr_tests = {t.get("name"): t for t in (cached_staged_route_self_test.get("tests") or []) if isinstance(t, dict)}
+        rc_srh, out_srh, _, _ = _run([py, str(s_route), "--help"])
+        sr_ok = (
+            rc_srh == 0
+            and "--emc-spec" in out_srh
+            and sr_tests.get("unified_emc_spec_diff_pair_diagnostics_v62", {}).get("passed") is True
+            and sr_tests.get("zone_anchor_expands_to_isolated_gnd_pad_v62", {}).get("passed") is True
+        )
+
+        ok = (
+            rc_sk_m == 4 and "SKIP_FLAG_DISALLOWED_IN_TIER" in out_sk_m
+            and rc_sk_r == 4 and "SKIP_FLAG_DISALLOWED_IN_TIER" in out_sk_r
+            and rc_nf == 0
+            and "CHECK_WEIRD_NON_FATAL" in nf_warn_codes
+            and "STALE_REPORT" in nf_warn_codes
+            and len(j_nf.get("stale_reports") or []) >= 1
+            and int(j_nf.get("spec_relaxations_total") or 0) >= 1
+            and "SPEC_RELAXATIONS_DETECTED" in nf_warn_codes
+            and any("u1_ds.json" in f for f in (j_nf.get("datasheet_cannot_verify_files") or []))
+            and "DATASHEET_CANNOT_VERIFY" in nf_warn_codes
+            and rc_fat == 3
+            and sr_ok
+        )
+        return _case(
+            "42_v62_verify_sh_skip_guard_check_weird_split_stale_and_staged_emc",
+            "PASS" if ok else "FAIL",
+            time.monotonic() - t0,
+            {
+                "skip_milestone_rc": rc_sk_m,
+                "skip_release_rc": rc_sk_r,
+                "check_weird_nonfatal_rc": rc_nf,
+                "check_weird_fatal_rc": rc_fat,
+                "summary_warn_codes": sorted(nf_warn_codes),
+                "spec_relaxations_total": j_nf.get("spec_relaxations_total"),
+                "stale_reports_count": len(j_nf.get("stale_reports") or []),
+                "datasheet_cannot_verify_files": j_nf.get("datasheet_cannot_verify_files"),
+                "staged_route_v62_ok": sr_ok,
+            },
+        )
+    run_isolated("42_v62_verify_sh_skip_guard_check_weird_split_stale_and_staged_emc", c42)
+
     counts = {v: sum(1 for c in cases if c["verdict"] == v) for v in ("PASS", "FAIL", "NOT_RUN", "ERROR")}
     total = len(cases)
     all_pass = counts["PASS"] == total
     summary = {
-        "suite": "pcb-agent-skills-v6.1.1-eval",
+        "suite": "pcb-agent-skills-v6.2.0-eval",
         "status": "PASS" if all_pass else "FAIL",
         "counts": counts,
         "total": total,
@@ -2202,7 +2678,7 @@ def run_evals(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v6.1.1 self-contained evaluation suite.")
+    parser = argparse.ArgumentParser(description="Run PCB Agent Skills v6.2.0 self-contained evaluation suite.")
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--output", type=Path, help="Optional JSON output report path")
     args = parser.parse_args()

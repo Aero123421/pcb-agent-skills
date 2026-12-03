@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -78,21 +79,21 @@ def _has_example_template_flag(obj: Any) -> bool:
 QUANTITATIVE_VALUE_RE = re.compile(
     r"(?:"
     r"[+-]?\d+(?:\.\d+)?\s*(?:"
-    r"kV|mV|uV|µV|V(?:rms|pk|dc|ac)?|"
-    r"mA|uA|µA|nA|A(?:rms|pk|dc)?|"
-    r"mW|uW|µW|W|"
+    r"kV|mV|uV|µV|μV|V(?:rms|pk|dc|ac)?|"
+    r"mA|uA|µA|μA|nA|A(?:rms|pk|dc)?|"
+    r"mW|uW|µW|μW|W|"
     r"°C/W|C/W|K/W|°C|K\b|"
     r"MΩ|kΩ|mΩ|Ω|MOhm|kOhm|mOhm|Ohm|"
     r"GHz|MHz|kHz|Hz|"
-    r"ms|us|µs|ns|ps|s\b|"
-    r"ns/V|V/us|V/µs|V/ns|V/ms|"
-    r"uF|µF|nF|pF|mF|F\b|"
-    r"uH|µH|nH|mH|H\b|"
-    r"mm|mil|um|µm|cm|"
+    r"ms|us|µs|μs|ns|ps|s\b|"
+    r"ns/V|V/us|V/µs|V/μs|V/ns|V/ms|"
+    r"uF|µF|μF|nF|pF|mF|F\b|"
+    r"uH|µH|μH|nH|mH|H\b|"
+    r"mm|mil|um|µm|μm|cm|"
     r"dBm|dBc|dB|ppm|%"
     r")\b"
     r"|\b\d+(?:\.\d+)?\s*[*×x]\s*V(?:DD|CC|IN|IO|BAT|BUS)\b"
-    r"|(?:<=|>=|±|<|>|=)\s*[+-]?\d+(?:\.\d+)?\s*(?:V|mV|A|mA|uA|µA|W|mW|°C|C|ns|us|µs|ms|MHz|kHz|Hz|%|mm|Ω|Ohm)"
+    r"|(?:<=|>=|±|<|>|=)\s*[+-]?\d+(?:\.\d+)?\s*(?:V|mV|A|mA|uA|µA|μA|W|mW|°C|C|ns|us|µs|μs|ms|MHz|kHz|Hz|%|mm|Ω|Ohm)"
     r")",
     re.IGNORECASE,
 )
@@ -335,7 +336,7 @@ DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
         "description": "Input transition slew limits, propagation delay, setup/hold, or switching frequency",
         "require_quantitative": True,
         "patterns": [
-            r"ns/V|V/us|V/µs|(?:Δt/Δv|dt/dv)",
+            r"ns/V|V/us|V/µs|V/μs|(?:Δt/Δv|dt/dv)",
             r"(?:rise|fall|propagation|turn[- ]on|turn[- ]off|dead|startup|reset)\s+(?:time|delay|rate)",
             r"switching\s+frequency|slew\s+rate|clock\s+frequency",
         ],
@@ -344,7 +345,7 @@ DEFAULT_FACT_PATTERNS: dict[str, dict[str, Any]] = {
         "description": "Power-on reset, enable/sequencing timing, UVLO, or startup transient constraints",
         "require_quantitative": True,
         "patterns": [
-            r"(?:startup|boot|power[- ]on|reset|enable|sequencing).{0,50}(?:delay|time|glitch|pulse|threshold|ms|us|µs|V)",
+            r"(?:startup|boot|power[- ]on|reset|enable|sequencing).{0,50}(?:delay|time|glitch|pulse|threshold|ms|us|µs|μs|V)",
             r"under[- ]voltage\s+lockout|\bUVLO\b|\bPOR\b",
             r"soft[- ]start",
         ],
@@ -404,7 +405,7 @@ def extract_text_from_source(path: Path, *, layout: bool = True) -> tuple[int, s
             return EXIT_INCOMPLETE, None, "pdftotext timed out after 120s"
         if proc.returncode != 0:
             return EXIT_INCOMPLETE, None, f"pdftotext failed: {(proc.stderr or '').strip()}"
-        text = proc.stdout
+        text = unicodedata.normalize("NFKC", proc.stdout)
         non_ws = len(re.sub(r"\s+", "", text))
         if non_ws < 100:
             return (
@@ -414,7 +415,7 @@ def extract_text_from_source(path: Path, *, layout: bool = True) -> tuple[int, s
             )
         return EXIT_VERIFIED, text, "pdf_pdftotext_layout" if layout else "pdf_pdftotext"
 
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = unicodedata.normalize("NFKC", path.read_text(encoding="utf-8", errors="replace"))
     non_ws = len(re.sub(r"\s+", "", text))
     if non_ws < 20:
         return EXIT_INCOMPLETE, "", "CANNOT VERIFY: text source is empty or unreadable"
@@ -969,7 +970,23 @@ def run_self_test() -> int:
         )
         rc_namefirst, out_namefirst = extract_facts(name_first_pins, required_keys=["pin_configuration"], strict=True)
 
-        # 5. Unmodified example spec poison guard check
+        # 5. Unicode U+2103 (℃/W) NFKC normalization + micro-sign (µs/µA) recovery
+        nfkc_txt = root / "nfkc_degc.txt"
+        nfkc_txt.write_text(
+            "Thermal Information\n"
+            "R\u03b8JA = 52.3 \u2103/W\n"
+            "Recommended Operating Conditions\n"
+            "Quiescent supply current = 12 \u00b5A\n"
+            "Power-on reset delay time = 25 \u00b5s\n",
+            encoding="utf-8",
+        )
+        rc_nfkc, out_nfkc = extract_facts(
+            nfkc_txt,
+            required_keys=["thermal_resistance", "operating_conditions", "power_sequencing_reset"],
+            strict=True,
+        )
+
+        # 6. Unmodified example spec poison guard check
         example_poisoned = _has_example_template_flag(json.loads(EXAMPLE_SPEC))
 
         p3_quotes = out_full["facts"]["power_sequencing_reset"]["matches"]
@@ -980,6 +997,8 @@ def run_self_test() -> int:
             and repeated["facts"]["pin_configuration"]["status"] == "PARTIAL"
             and rc_units == EXIT_VERIFIED
             and out_units["facts"]["thermal_resistance"]["match_count"] >= 2
+            and rc_nfkc == EXIT_VERIFIED
+            and out_nfkc["facts"]["thermal_resistance"]["status"] == "VERIFIED"
             and rc_noise == EXIT_INCOMPLETE
             and len(noise["missing_required_facts"]) == 2
             and rc_footer_join == EXIT_INCOMPLETE

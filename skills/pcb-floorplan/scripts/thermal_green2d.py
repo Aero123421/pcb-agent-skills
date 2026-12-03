@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closed-form 2D Neumann Green's function PCB board-surface thermal surrogate (v6.1.0).
+"""Closed-form 2D Neumann Green's function PCB board-surface thermal surrogate (v6.2.0).
 
 Anti-fail-open hardening in v3:
 - Rejects empty `sources=[]` with exit 4 (VALIDATION_INCOMPLETE) — prevents zero-source ambient fake PASS.
@@ -240,11 +240,37 @@ def evaluate_thermal(
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Non-finite k_eff or temperature limits."}
 
     warnings: list[str] = []
+    spec_relaxations: list[dict[str, Any]] = []
     cooling = board.get("cooling") or {}
     cooling_mode = str(cooling.get("mode", "natural")).lower()
     has_cooling_decl = cooling_mode in ("forced_air", "heatsink", "conduction_chassis") and bool(
         str(cooling.get("justification", "")).strip()
     )
+    forced_airflow = bool(
+        board.get("forced_airflow")
+        or (isinstance(cooling, dict) and cooling.get("forced_airflow"))
+        or spec.get("forced_airflow")
+    )
+    heatsink_attached = bool(
+        board.get("heatsink_attached")
+        or (isinstance(cooling, dict) and cooling.get("heatsink_attached"))
+        or spec.get("heatsink_attached")
+    )
+    if (h_top > 10.0 + 1e-9 or h_bot > 8.0 + 1e-9) and not (forced_airflow or heatsink_attached or has_cooling_decl):
+        opt_msg = (
+            f"Optimistic natural convection coefficients assumed (h_top={h_top:g} W/m^2K vs 10.0 baseline, "
+            f"h_bot={h_bot:g} W/m^2K vs 8.0 baseline) without forced_airflow: true, heatsink_attached: true, "
+            "or justified board.cooling declaration."
+        )
+        spec_relaxations.append(
+            {
+                "code": "THERMAL_H_OPTIMISTIC",
+                "h_top_W_m2K": round(h_top, 3),
+                "h_bot_W_m2K": round(h_bot, 3),
+                "baseline_W_m2K": {"h_top_W_m2K": 10.0, "h_bot_W_m2K": 8.0},
+                "message": opt_msg,
+            }
+        )
     if (h_top > NATURAL_CONVECTION_WARN_LIMIT or h_bot > NATURAL_CONVECTION_WARN_LIMIT) and not has_cooling_decl:
         msg = (
             f"Unbacked high convection coefficient (h_top={h_top}, h_bot={h_bot} > {NATURAL_CONVECTION_WARN_LIMIT} W/m^2K) "
@@ -252,7 +278,13 @@ def evaluate_thermal(
         )
         warnings.append(msg)
         if strict_cooling:
-            return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": msg, "warnings": warnings}
+            return EXIT_INCOMPLETE, {
+                "status": "VALIDATION_INCOMPLETE",
+                "exit_code": EXIT_INCOMPLETE,
+                "error": msg,
+                "warnings": warnings,
+                "spec_relaxations": spec_relaxations,
+            }
 
     m = math.sqrt(h_total / (k_eff * t_m))
     prefactor_base = 1.0 / (2.0 * math.pi * k_eff * t_m)
@@ -391,6 +423,7 @@ def evaluate_thermal(
         "model_scope": "2d_board_surface_estimate_not_tj",
         "k0_backend": k0_backend,
         "warnings": warnings,
+        "spec_relaxations": spec_relaxations,
         "board_model": {
             "width_mm": round(lx_mm, 2),
             "height_mm": round(ly_mm, 2),
@@ -427,8 +460,16 @@ def _emit_report(
         report["exit_code"] = EXIT_PASS
     if "spec_sha256" not in report:
         report["spec_sha256"] = spec_sha256
+    if "spec_relaxations" not in report:
+        report["spec_relaxations"] = []
     findings = [{"code": "UNBACKED_COOLING", "severity": "warning", "message": warning}
                 for warning in report.get("warnings", [])]
+    for relax in report.get("spec_relaxations", []):
+        findings.append({
+            "code": relax.get("code", "THERMAL_H_OPTIMISTIC"),
+            "severity": "warning",
+            "message": relax.get("message") or str(relax),
+        })
     for c in report.get("components", []):
         if c["exceeds_limit"]:
             findings.append({"code": "SOURCE_TEMP_EXCEEDED", "severity": "error", "ref": c["ref"],
@@ -488,6 +529,26 @@ def run_self_test(out: Path | None = None) -> int:
         and res_shift["board_model"]["origin_y_mm"] == 100.0
         and rc_shift_oob == EXIT_INCOMPLETE
     )
+    # v6.2.0: optimistic h_top > 10 / h_bot > 8 warning in spec_relaxations (suppressed by forced_airflow / heatsink_attached)
+    rc_opt, out_opt = evaluate_thermal(
+        {
+            "board": {**base_board, "h_top_W_m2K": 15.0, "h_bot_W_m2K": 8.0},
+            "sources": [{"ref": "U1", "x_mm": 30.0, "y_mm": 20.0, "power_w": 1.0}],
+        }
+    )
+    rc_opt_air, out_opt_air = evaluate_thermal(
+        {
+            "board": {**base_board, "h_top_W_m2K": 15.0, "h_bot_W_m2K": 8.0, "forced_airflow": True},
+            "sources": [{"ref": "U1", "x_mm": 30.0, "y_mm": 20.0, "power_w": 1.0}],
+        }
+    )
+    optimistic_h_ok = (
+        rc_opt == EXIT_PASS
+        and any(r.get("code") == "THERMAL_H_OPTIMISTIC" for r in out_opt.get("spec_relaxations", []))
+        and rc_opt_air == EXIT_PASS
+        and len(out_opt_air.get("spec_relaxations", [])) == 0
+        and len(res_ctr.get("spec_relaxations", [])) == 0
+    )
     example_guard_ok = rc_ex == EXIT_INCOMPLETE and out_ex.get("code") == "EXAMPLE_SPEC_UNMODIFIED"
     ok = (
         rc_empty == EXIT_INCOMPLETE
@@ -498,6 +559,7 @@ def run_self_test(out: Path | None = None) -> int:
         and res_crn["components"][0]["delta_t_c"] > res_ctr["components"][0]["delta_t_c"] * 1.15
         and origin_shift_ok
         and example_guard_ok
+        and optimistic_h_ok
     )
     _emit_report(
         {
@@ -510,6 +572,7 @@ def run_self_test(out: Path | None = None) -> int:
             ),
             "origin_shift_invariance_ok": origin_shift_ok,
             "example_spec_guard_ok": example_guard_ok,
+            "optimistic_h_relaxation_ok": optimistic_h_ok,
         },
         out,
         exit_code=EXIT_PASS if ok else EXIT_INCOMPLETE,
@@ -518,7 +581,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v6.1.0).")
+    parser = argparse.ArgumentParser(description="2D Neumann Green's function PCB board-surface thermal surrogate (v6.2.0).")
     parser.add_argument("--input", type=Path, help="Path to thermal_spec.json")
     parser.add_argument("--layers", type=int, choices=(2, 4, 6), default=None, help="Override default copper layer stackup (2|4|6)")
     parser.add_argument("--strict-cooling", action="store_true", help="Fail (exit 4) if h > 25 W/m^2K without cooling declaration")

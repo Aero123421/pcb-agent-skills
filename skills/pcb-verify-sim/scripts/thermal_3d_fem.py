@@ -19,6 +19,7 @@ Semantic exit codes:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -264,6 +266,9 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
         return None, "board.cooling must be a JSON object.", warnings
     c_mode = str(cooling.get("mode", "natural")).lower()
     has_decl = c_mode in ("forced_air", "heatsink", "conduction_chassis") and bool(str(cooling.get("justification", "")).strip())
+    forced_airflow = bool(spec.get("forced_airflow", b.get("forced_airflow", False)))
+    heatsink_attached = bool(spec.get("heatsink_attached", b.get("heatsink_attached", False)))
+    has_active_cooling = has_decl or forced_airflow or heatsink_attached
     if (h_top > NATURAL_CONVECTION_WARN_LIMIT or h_bot > NATURAL_CONVECTION_WARN_LIMIT) and not has_decl:
         msg = (
             f"Unbacked high convection coefficient (h_top={h_top}, h_bot={h_bot} > {NATURAL_CONVECTION_WARN_LIMIT} W/m^2K) "
@@ -295,7 +300,7 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
         if not isinstance(s, dict):
             return None, f"sources[{idx}] must be an object.", warnings
         ref = re.sub(r"[^A-Za-z0-9_.-]", "_", str(s.get("ref", f"SRC_{idx}")))[:32]
-        p_w = _finite_nonneg(s.get("power_w", -1.0))
+        p_w = _finite_nonneg(s.get("power_w", s.get("pkg_power_w", -1.0)))
         x_mm = _finite(s.get("x_mm"))
         y_mm = _finite(s.get("y_mm"))
         max_t = _finite_pos(s.get("max_temp_c", s.get("t_j_max_c", max_pkg_t)))
@@ -313,6 +318,10 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
         po = pkg_overrides.get(ref, {})
         pkg_h_mm = _finite_pos(s.get("pkg_height_mm", po.get("height_mm", 1.0)))
         pkg_k = _finite_pos(s.get("pkg_k_W_mK", po.get("k_W_mK", K_PKG_DEFAULT_W_MK)))
+        raw_tjc = s.get("pkg_theta_jc", po.get("pkg_theta_jc", po.get("theta_jc_c_per_w", po.get("theta_jc"))))
+        pkg_theta_jc = _finite_nonneg(raw_tjc) if raw_tjc is not None else 0.0
+        if raw_tjc is not None and pkg_theta_jc is None:
+            return None, f"Invalid pkg_theta_jc in source {ref}.", warnings
 
         if None in (p_w, x_mm, y_mm, max_t, w_mm, d_mm, pkg_h_mm, pkg_k):
             return None, f"Invalid or non-finite numeric parameter in source {ref}.", warnings
@@ -350,6 +359,7 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
                 "y1_mm": y1,
                 "pkg_h_mm": pkg_h_mm,
                 "pkg_k_W_mK": pkg_k,
+                "pkg_theta_jc": float(pkg_theta_jc or 0.0),
                 "power_w": p_w,
                 "max_temp_c": max_t,
             }
@@ -445,6 +455,7 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
     lc_src_mm = _finite_pos(mesh_cfg.get("lc_src_mm", mesh_cfg.get("lc_source_mm", max(default_lc * 0.45, 1.0))))
     if lc_mm is None or lc_src_mm is None:
         return None, "mesh.lc_mm and mesh.lc_src_mm must be finite positive.", warnings
+    conv_check_enabled = bool(spec.get("mesh_convergence_check", mesh_cfg.get("convergence_check", True)))
 
     return {
         "board": {
@@ -453,6 +464,9 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
             "thickness_mm": t_mm,
             "h_top_W_m2K": h_top,
             "h_bot_W_m2K": h_bot,
+            "has_active_cooling": has_active_cooling,
+            "forced_airflow": forced_airflow,
+            "heatsink_attached": heatsink_attached,
             "t_ambient_c": t_amb,
             "max_board_temp_c": max_board_t,
             "max_pkg_temp_c": max_pkg_t,
@@ -462,7 +476,7 @@ def validate_and_normalize(spec: Any, strict_cooling: bool = False) -> tuple[dic
         },
         "sources": sources,
         "thermal_vias": vias,
-        "mesh": {"lc_mm": lc_mm, "lc_src_mm": min(lc_src_mm, lc_mm)},
+        "mesh": {"lc_mm": lc_mm, "lc_src_mm": min(lc_src_mm, lc_mm), "convergence_check": conv_check_enabled},
         "total_power_w": total_p,
     }, None, warnings
 
@@ -989,6 +1003,53 @@ def _evaluate_solution_fields(
     # Per-source extraction & BOTH package and PCB-top gating
     src_results: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
+    spec_relaxations: list[dict[str, Any]] = []
+    out_warnings = list(warnings)
+
+    # Optimistic h sensitivity audit (natural convection defaults are h_top <= 10.0, h_bot <= 8.0 W/m^2K)
+    h_top = b["h_top_W_m2K"]
+    h_bot = b["h_bot_W_m2K"]
+    has_active = bool(b.get("has_active_cooling", False))
+    if (h_top > 10.0 + 1e-9 or h_bot > 8.0 + 1e-9) and not has_active:
+        h_top_cons = min(h_top, 9.5)
+        h_bot_cons = min(h_bot, 7.0)
+        area_m2 = (b["width_mm"] * 1e-3) * (b["height_mm"] * 1e-3)
+        delta_conv_c = (
+            cfg["total_power_w"] / (area_m2 * (h_top_cons + h_bot_cons))
+            - cfg["total_power_w"] / (area_m2 * (h_top + h_bot))
+        )
+        cons_board_est = round(t_top_max + delta_conv_c, 2)
+        cons_pkg_est = round(t_global_max + delta_conv_c, 2)
+        h_detail = (
+            f"Optimistic natural convection (h_top={h_top:g}, h_bot={h_bot:g} W/m^2K > 10.0/8.0) "
+            f"without forced_airflow/heatsink_attached; conservative-h ({h_top_cons:g}/{h_bot_cons:g} W/m^2K) "
+            f"adds +{delta_conv_c:.2f} °C (est board={cons_board_est:.2f} °C, pkg={cons_pkg_est:.2f} °C)."
+        )
+        relax_entry = {
+            "code": "THERMAL_H_OPTIMISTIC",
+            "h_top_W_m2K": h_top,
+            "h_bot_W_m2K": h_bot,
+            "conservative_h_top_W_m2K": h_top_cons,
+            "conservative_h_bot_W_m2K": h_bot_cons,
+            "sensitivity_delta_c": round(delta_conv_c, 2),
+            "conservative_board_max_c_est": cons_board_est,
+            "conservative_pkg_max_c_est": cons_pkg_est,
+            "detail": h_detail,
+        }
+        spec_relaxations.append(relax_entry)
+        findings.append(
+            {
+                "rule_id": "THERMAL_H_OPTIMISTIC",
+                "code": "THERMAL_H_OPTIMISTIC",
+                "severity": "warning",
+                "sensitivity_delta_c": round(delta_conv_c, 2),
+                "conservative_board_max_c_est": cons_board_est,
+                "conservative_pkg_max_c_est": cons_pkg_est,
+                "detail": h_detail,
+            }
+        )
+        out_warnings.append(h_detail)
+
     for s in cfg["sources"]:
         x0, x1 = s["x0_mm"] * 1e-3 - eps, s["x1_mm"] * 1e-3 + eps
         y0, y1 = s["y0_mm"] * 1e-3 - eps, s["y1_mm"] * 1e-3 + eps
@@ -1006,20 +1067,24 @@ def _evaluate_solution_fields(
         t_pkg = max(pkg_ts)
         t_ptop = max(pcb_top_ts)
         t_pbot = max(pcb_bot_ts)
-        t_peak_src = max(t_pkg, t_ptop)
+        theta_jc = float(s.get("pkg_theta_jc", 0.0) or 0.0)
+        t_j_est = t_pkg + s["power_w"] * theta_jc
+        t_peak_src = max(t_j_est, t_pkg, t_ptop)
         exceeded = t_peak_src > s["max_temp_c"]
-        src_results.append(
-            {
-                "ref": s["ref"],
-                "power_w": s["power_w"],
-                "t_pcb_top_c": round(t_ptop, 2),
-                "t_pcb_bot_c": round(t_pbot, 2),
-                "t_pkg_max_c": round(t_pkg, 2),
-                "dt_through_board_c": round(t_ptop - t_pbot, 2),
-                "max_temp_c": s["max_temp_c"],
-                "pass": not exceeded,
-            }
-        )
+        src_entry: dict[str, Any] = {
+            "ref": s["ref"],
+            "power_w": s["power_w"],
+            "t_pcb_top_c": round(t_ptop, 2),
+            "t_pcb_bot_c": round(t_pbot, 2),
+            "t_pkg_max_c": round(t_pkg, 2),
+            "dt_through_board_c": round(t_ptop - t_pbot, 2),
+            "max_temp_c": s["max_temp_c"],
+            "pass": not exceeded,
+        }
+        if theta_jc > 0.0:
+            src_entry["pkg_theta_jc"] = theta_jc
+            src_entry["t_j_est_c"] = round(t_j_est, 2)
+        src_results.append(src_entry)
         if exceeded:
             findings.append(
                 {
@@ -1055,12 +1120,13 @@ def _evaluate_solution_fields(
         ok_p, p_err = _maybe_plot_slices(plot_path, cfg, coords, temps)
         plot_info = {"path": str(plot_path), "generated": ok_p, "error": p_err}
 
-    exit_code = EXIT_VIOLATION if findings else EXIT_PASS
+    error_findings = [f for f in findings if f.get("severity", "error") == "error"]
+    exit_code = EXIT_VIOLATION if error_findings else EXIT_PASS
     report = {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "tool": "thermal_3d_fem.py",
         "solver": "Gmsh + ElmerSolver (3D Orthotropic Steady-State FEM)",
-        "status": "DESIGN_VIOLATION" if findings else "PASS",
+        "status": "DESIGN_VIOLATION" if error_findings else "PASS",
         "exit_code": exit_code,
         "mesh": {
             "nodes": len(coords),
@@ -1095,43 +1161,24 @@ def _evaluate_solution_fields(
         },
         "sources": src_results,
         "thermal_vias_count": len(cfg["thermal_vias"]),
-        "warnings": warnings,
+        "spec_relaxations": spec_relaxations,
+        "warnings": out_warnings,
         "findings": findings,
         "plot": plot_info if plot_path is not None else None,
     }
     return exit_code, report
 
 
-def run_thermal_3d(
-    spec: dict[str, Any],
+def _run_fem_pass(
+    cfg: dict[str, Any],
+    bins: dict[str, str],
+    warnings: list[str],
+    *,
     plot_path: Path | None = None,
     timeout_s: int = 300,
-    strict_cooling: bool = False,
     max_energy_err_pct: float = DEFAULT_MAX_ENERGY_ERR_PCT,
+    deadline: float | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    # Validate spec BEFORE checking tools so malformed specs always fail with exit 4
-    cfg, err, warnings = validate_and_normalize(spec, strict_cooling=strict_cooling)
-    if err or cfg is None:
-        rep: dict[str, Any] = {
-            "status": "VALIDATION_INCOMPLETE",
-            "exit_code": EXIT_INCOMPLETE,
-            "error": err,
-            "warnings": warnings,
-        }
-        if err and "EXAMPLE_SPEC_UNMODIFIED" in err:
-            rep["reason"] = "EXAMPLE_SPEC_UNMODIFIED"
-            rep["code"] = "EXAMPLE_SPEC_UNMODIFIED"
-        return EXIT_INCOMPLETE, rep
-
-    bins, missing = find_fem_tools()
-    if missing:
-        return EXIT_TOOL_MISSING, {
-            "status": "TOOL_MISSING",
-            "exit_code": EXIT_TOOL_MISSING,
-            "missing_tools": missing,
-            "error": f"Required 3D FEM tools not found on PATH: {', '.join(missing)}",
-        }
-
     with tempfile.TemporaryDirectory(prefix="thermal_3d_fem_") as td:
         wdir = Path(td)
         geo_path, sif_path = _build_gmsh_and_sif(cfg, wdir)
@@ -1143,6 +1190,16 @@ def run_thermal_3d(
             ("ElmerGrid", [bins["ElmerGrid"], "14", "2", str(msh_path), "-out", str(wdir / "elmer_mesh")]),
             ("ElmerSolver", [bins["ElmerSolver"], str(sif_path)]),
         ]:
+            step_to = float(timeout_s)
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.2:
+                    return EXIT_INCOMPLETE, {
+                        "status": "VALIDATION_INCOMPLETE",
+                        "exit_code": EXIT_INCOMPLETE,
+                        "error": f"{step_name} skipped: time budget exhausted.",
+                    }
+                step_to = min(step_to, rem)
             try:
                 p = subprocess.run(
                     cmd,
@@ -1150,13 +1207,13 @@ def run_thermal_3d(
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=timeout_s,
+                    timeout=step_to,
                 )
             except subprocess.TimeoutExpired:
                 return EXIT_INCOMPLETE, {
                     "status": "VALIDATION_INCOMPLETE",
                     "exit_code": EXIT_INCOMPLETE,
-                    "error": f"{step_name} timed out after {timeout_s}s.",
+                    "error": f"{step_name} timed out after {step_to:.1f}s.",
                 }
             if p.returncode != 0:
                 return EXIT_INCOMPLETE, {
@@ -1233,6 +1290,135 @@ def run_thermal_3d(
             plot_path=plot_path,
             max_energy_err_pct=max_energy_err_pct,
         )
+
+
+def run_thermal_3d(
+    spec: dict[str, Any],
+    plot_path: Path | None = None,
+    timeout_s: int = 300,
+    strict_cooling: bool = False,
+    max_energy_err_pct: float = DEFAULT_MAX_ENERGY_ERR_PCT,
+    mesh_convergence_check: bool | None = None,
+) -> tuple[int, dict[str, Any]]:
+    # Validate spec BEFORE checking tools so malformed specs always fail with exit 4
+    cfg, err, warnings = validate_and_normalize(spec, strict_cooling=strict_cooling)
+    if err or cfg is None:
+        rep: dict[str, Any] = {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_INCOMPLETE,
+            "error": err,
+            "warnings": warnings,
+        }
+        if err and "EXAMPLE_SPEC_UNMODIFIED" in err:
+            rep["reason"] = "EXAMPLE_SPEC_UNMODIFIED"
+            rep["code"] = "EXAMPLE_SPEC_UNMODIFIED"
+        return EXIT_INCOMPLETE, rep
+
+    bins, missing = find_fem_tools()
+    if missing:
+        return EXIT_TOOL_MISSING, {
+            "status": "TOOL_MISSING",
+            "exit_code": EXIT_TOOL_MISSING,
+            "missing_tools": missing,
+            "error": f"Required 3D FEM tools not found on PATH: {', '.join(missing)}",
+        }
+
+    rc, report = _run_fem_pass(
+        cfg=cfg,
+        bins=bins,
+        warnings=warnings,
+        plot_path=plot_path,
+        timeout_s=timeout_s,
+        max_energy_err_pct=max_energy_err_pct,
+    )
+
+    conv_enabled = cfg["mesh"]["convergence_check"] if mesh_convergence_check is None else mesh_convergence_check
+    if rc == EXIT_PASS and conv_enabled:
+        b = cfg["board"]
+        summ = report.get("summary", {})
+        t_board = float(summ.get("t_pcb_top_max_c", 0.0))
+        t_pkg = float(summ.get("t_pkg_global_max_c", 0.0))
+        board_margin = b["max_board_temp_c"] - t_board
+        pkg_margin = b["max_pkg_temp_c"] - t_pkg
+        src_margins = [
+            float(sr["max_temp_c"]) - max(float(sr["t_pkg_max_c"]), float(sr["t_pcb_top_c"]), float(sr.get("t_j_est_c", 0.0)))
+            for sr in report.get("sources", [])
+        ]
+        min_margin = min([board_margin, pkg_margin, *src_margins])
+        if min_margin < 5.0:
+            fine_cfg = copy.deepcopy(cfg)
+            fine_cfg["mesh"]["lc_mm"] = max(cfg["mesh"]["lc_mm"] * 0.65, 0.8)
+            fine_cfg["mesh"]["lc_src_mm"] = max(cfg["mesh"]["lc_src_mm"] * 0.65, 0.35)
+            fine_deadline = time.monotonic() + min(float(timeout_s), 15.0)
+            fine_rc, fine_rep = _run_fem_pass(
+                cfg=fine_cfg,
+                bins=bins,
+                warnings=[],
+                plot_path=None,
+                timeout_s=min(timeout_s, 15),
+                max_energy_err_pct=max_energy_err_pct,
+                deadline=fine_deadline,
+            )
+            coarse_nodes = int((report.get("mesh") or {}).get("nodes", 0))
+            if fine_rc in (EXIT_PASS, EXIT_VIOLATION) and isinstance(fine_rep.get("summary"), dict):
+                fine_nodes = int((fine_rep.get("mesh") or {}).get("nodes", 0))
+                fine_board = float(fine_rep["summary"]["t_pcb_top_max_c"])
+                fine_pkg = float(fine_rep["summary"]["t_pkg_global_max_c"])
+                delta_board = fine_board - t_board
+                delta_pkg = fine_pkg - t_pkg
+                report["mesh_convergence"] = {
+                    "coarse_nodes": coarse_nodes,
+                    "fine_nodes": fine_nodes,
+                    "delta_board_c": round(delta_board, 3),
+                    "delta_pkg_c": round(delta_pkg, 3),
+                    "fine_board_max_c": round(fine_board, 2),
+                    "fine_pkg_max_c": round(fine_pkg, 2),
+                    "coarse_min_margin_c": round(min_margin, 2),
+                }
+                max_delta = max(abs(delta_board), abs(delta_pkg))
+                if fine_rc == EXIT_VIOLATION:
+                    msg = (
+                        f"Fine-mesh verification ({fine_nodes} nodes vs {coarse_nodes}) exceeded thermal limits "
+                        f"(fine board={fine_board:.2f} °C, pkg={fine_pkg:.2f} °C; delta_board={delta_board:+.2f} °C, "
+                        f"delta_pkg={delta_pkg:+.2f} °C)."
+                    )
+                    report.setdefault("findings", []).append(
+                        {
+                            "rule_id": "THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY",
+                            "code": "THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY",
+                            "severity": "error",
+                            "detail": msg,
+                        }
+                    )
+                    report["status"] = "DESIGN_VIOLATION"
+                    report["exit_code"] = EXIT_VIOLATION
+                    rc = EXIT_VIOLATION
+                elif max_delta > min_margin:
+                    msg = (
+                        f"Thermal margin ({min_margin:.2f} °C) is smaller than mesh discretization change "
+                        f"(|delta_board|={abs(delta_board):.2f} °C, |delta_pkg|={abs(delta_pkg):.2f} °C across "
+                        f"{coarse_nodes}->{fine_nodes} nodes); refine mesh or add thermal margin."
+                    )
+                    report.setdefault("findings", []).append(
+                        {
+                            "rule_id": "THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY",
+                            "code": "THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY",
+                            "severity": "warning",
+                            "detail": msg,
+                        }
+                    )
+                    report.setdefault("warnings", []).append(msg)
+            else:
+                report["mesh_convergence"] = {
+                    "coarse_nodes": coarse_nodes,
+                    "fine_nodes": None,
+                    "skipped_reason": fine_rep.get("error") or "fine_mesh_incomplete",
+                }
+                report.setdefault("warnings", []).append(
+                    f"Mesh convergence fine-pass skipped/timed out within 15s cap: {fine_rep.get('error')}"
+                )
+
+    return rc, report
 
 
 def run_self_test(out: Path | None = None) -> int:
@@ -1370,6 +1556,11 @@ def main() -> int:
         ap.add_argument("--timeout", type=int, default=300, help="Per-step solver timeout in seconds (default: 300)")
         ap.add_argument("--strict-cooling", action="store_true", help="Fail with exit 4 on unbacked h > 25 W/m^2K")
         ap.add_argument(
+            "--no-mesh-convergence-check",
+            action="store_true",
+            help="Disable automatic finer-mesh verification pass when thermal margin < 5 C",
+        )
+        ap.add_argument(
             "--max-energy-error-pct",
             type=float,
             default=DEFAULT_MAX_ENERGY_ERR_PCT,
@@ -1410,6 +1601,7 @@ def main() -> int:
             timeout_s=args.timeout,
             strict_cooling=args.strict_cooling,
             max_energy_err_pct=max_eb,
+            mesh_convergence_check=(False if args.no_mesh_convergence_check else None),
         )
         report["spec_sha256"] = spec_sha256
         _emit_report(report, rc, args.out)

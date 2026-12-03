@@ -1339,7 +1339,10 @@ def extract_board_ir(
             pat = _find_child(pad, "at")
             px = float(pat[1]) if (pat and len(pat) >= 3) else 0.0
             py = float(pat[2]) if (pat and len(pat) >= 3) else 0.0
-            prot = float(pat[3]) if (pat and len(pat) >= 4) else frot
+            # In KiCad .kicad_pcb S-expressions, a pad's (at px py [angle]) stores
+            # the ABSOLUTE board-frame orientation and omits the 4th token when 0.0 deg;
+            # only (px, py) is footprint-local and rotated by frot.
+            prot = float(pat[3]) if (pat and len(pat) >= 4) else 0.0
             wx = fx + px * cos_r + py * sin_r
             wy = fy - px * sin_r + py * cos_r
 
@@ -2491,6 +2494,50 @@ def _run_self_test() -> dict[str, Any]:
             }
         )
         all_ok = all_ok and c7_ok
+
+        # Check 8: KiCad rotated footprint pad orientation (omitted 4th token in pad (at x y) is absolute 0.0 deg, NOT frot!)
+        rot_pcb = tmp / "rot_pad_abs.kicad_pcb"
+        rot_pcb.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "SIG")\n'
+            '  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))\n'
+            '  (footprint "TestRot" (layer "F.Cu") (at 10 10 90)\n'
+            '    (property "Reference" "U1")\n'
+            '    (pad "1" smd rect (at 1 0) (size 2.0 0.5) (layers "F.Cu") (net 1 "SIG"))\n'
+            '    (pad "2" smd rect (at -1 0 90) (size 2.0 0.5) (layers "F.Cu") (net 1 "SIG"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rot_ir = extract_board_ir(rot_pcb)
+        p1 = next(p for p in rot_ir.pads if p.pad_id == "U1.1")
+        p2 = next(p for p in rot_ir.pads if p.pad_id == "U1.2")
+        b1 = p1.polygon.bounds
+        b2 = p2.polygon.bounds
+        c8_ok = (
+            abs(p1.rot_deg - 0.0) < 1e-6
+            and abs(p1.center_mm[0] - 10.0) < 1e-6
+            and abs(p1.center_mm[1] - 9.0) < 1e-6
+            and abs((b1[2] - b1[0]) - 2.0) < 1e-4
+            and abs((b1[3] - b1[1]) - 0.5) < 1e-4
+            and abs(p2.rot_deg - 90.0) < 1e-6
+            and abs(p2.center_mm[0] - 10.0) < 1e-6
+            and abs(p2.center_mm[1] - 11.0) < 1e-6
+            and abs((b2[2] - b2[0]) - 0.5) < 1e-4
+            and abs((b2[3] - b2[1]) - 2.0) < 1e-4
+        )
+        checks.append(
+            {
+                "name": "rotated_footprint_pad_absolute_angle",
+                "pass": c8_ok,
+                "p1_rot_deg": p1.rot_deg,
+                "p1_wh_mm": [round(b1[2] - b1[0], 4), round(b1[3] - b1[1], 4)],
+                "p2_rot_deg": p2.rot_deg,
+                "p2_wh_mm": [round(b2[2] - b2[0], 4), round(b2[3] - b2[1], 4)],
+            }
+        )
+        all_ok = all_ok and c8_ok
 
     exit_code = EXIT_PASS if all_ok else EXIT_VALIDATION_INCOMPLETE
     return {

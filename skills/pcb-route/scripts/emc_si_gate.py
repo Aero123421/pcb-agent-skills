@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Universal geometric EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb files (v6.1.0).
+"""Universal geometric EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb files (v6.2.0).
 
 Directly parses `.kicad_pcb` copper geometry (pads, segments, arcs, vias, filled zones,
 and physical stackup layers — supporting both KiCad 8/9 2-arg and KiCad 10 1-arg net
@@ -43,9 +43,11 @@ Unified Semantic Exit Codes:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,7 +64,20 @@ EXIT_UNSOUND_TAMPER = 5
 
 EXAMPLE_SPEC = {
     "_example_template": True,
-    "diff_pairs": [{"p": "DP_P", "n": "DP_N", "max_skew_mm": 0.5, "min_coupling": 0.5}],
+    "notes": (
+        "Diff-pair coupling counts same-layer parallel segments (<=15 deg) with edge_gap <= max_gap = 1.5 * target_gap_mm. "
+        "Set target_gap_mm to the actual board .kicad_pro diff_pair_gap; inflating target_gap_mm triggers DIFF_PAIR_TARGET_GAP_INFLATED."
+    ),
+    "diff_pairs": [
+        {
+            "p": "DP_P",
+            "n": "DP_N",
+            "target_gap_mm": 0.20,
+            "max_skew_mm": 0.5,
+            "min_coupling": 0.6,
+            "notes": "max_gap = 1.5 * target_gap_mm",
+        }
+    ],
     "reference_nets": ["GND"],
 }
 TOOL_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -91,7 +106,10 @@ ALLOWED_SPEC_TOP_KEYS: set[str] = {
     "analog_nets",
     "aggressor_nets",
     "clock_nets",
+    "crystal_nets",
+    "crystal_max_length_mm",
     "clock_spacing_mult",
+    "min_spacing_factor",
     "min_clock_spacing_mm",
     "switching_nets",
     "diff_pairs",
@@ -106,9 +124,11 @@ ALLOWED_SPEC_TOP_KEYS: set[str] = {
     "er_eff",
     "max_return_detour_mm",
     "max_sw_len_mm",
+    "sw_max_length_mm",
     "max_stitch_mm",
     "min_diff_coupling",
     "max_broadside_mm2",
+    "kelvin_overlap_max_mm2",
     "description",
     "notes",
     "schema_version",
@@ -793,11 +813,15 @@ def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> li
             errors.append(f"Spec key 'min_diff_coupling' must be in [0.0, 1.0], got {v!r}")
     for nonneg_key in (
         "max_sw_len_mm",
+        "sw_max_length_mm",
         "max_stitch_mm",
         "max_broadside_mm2",
+        "kelvin_overlap_max_mm2",
         "max_return_detour_mm",
         "min_clock_spacing_mm",
         "clock_spacing_mult",
+        "min_spacing_factor",
+        "crystal_max_length_mm",
         "max_esd_pf",
     ):
         if nonneg_key in spec and spec[nonneg_key] is not None:
@@ -895,6 +919,7 @@ def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> li
         "analog_nets",
         "aggressor_nets",
         "clock_nets",
+        "crystal_nets",
         "high_speed_nets",
         "analog_rails",
         "digital_aggressor_refs",
@@ -916,7 +941,7 @@ def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> li
     for item in spec.get("esd_nets", []):
         if item.get("net"):
             declared_nets.append(("esd_nets", str(item["net"])))
-    for k in ("sensitive_nets", "analog_nets", "aggressor_nets", "clock_nets", "high_speed_nets", "analog_rails"):
+    for k in ("sensitive_nets", "analog_nets", "aggressor_nets", "clock_nets", "crystal_nets", "high_speed_nets", "analog_rails"):
         for nm in spec.get(k, []):
             declared_nets.append((k, str(nm)))
     for item in spec.get("switching_nets", []):
@@ -948,6 +973,107 @@ def validate_spec_schema_and_targets(bm: BoardModel, spec: dict[str, Any]) -> li
         errors.append(f"Declared component ref(s) do not exist in PCB: {sorted(set(missing_refs))}")
 
     return errors
+
+
+def _load_kicad_pro_rules(pcb_path: Path) -> dict[str, Any]:
+    """Read sibling <stem>.kicad_pro design settings (min_clearance, netclass & diff_pair_dimensions gaps)."""
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    info: dict[str, Any] = {
+        "pro_present": False,
+        "pro_path": str(pro_path),
+        "min_clearance_mm": None,
+        "class_diff_pair_gaps": {},
+        "diff_pair_dimensions_gaps": [],
+        "netclass_assignments": {},
+        "netclass_patterns": [],
+    }
+    if not pro_path.is_file():
+        return info
+    try:
+        data = json.loads(pro_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return info
+    if not isinstance(data, dict):
+        return info
+    info["pro_present"] = True
+
+    ds = (data.get("board") or {}).get("design_settings") or {}
+    rules = ds.get("rules") or {}
+    mc = rules.get("min_clearance")
+    if _is_finite_number(mc) and float(mc) > 0:
+        info["min_clearance_mm"] = float(mc)
+
+    dp_dims = ds.get("diff_pair_dimensions") or []
+    if isinstance(dp_dims, list):
+        for entry in dp_dims:
+            if isinstance(entry, dict):
+                g = entry.get("gap", entry.get("diff_pair_gap"))
+                if _is_finite_number(g) and float(g) > 0:
+                    info["diff_pair_dimensions_gaps"].append(float(g))
+
+    ns = data.get("net_settings") or {}
+    classes = ns.get("classes") or []
+    if isinstance(classes, list):
+        for cls in classes:
+            if not isinstance(cls, dict):
+                continue
+            cname = str(cls.get("name", "")).strip()
+            g = cls.get("diff_pair_gap")
+            if cname and _is_finite_number(g) and float(g) > 0:
+                info["class_diff_pair_gaps"][cname] = float(g)
+    assigns = ns.get("netclass_assignments")
+    if isinstance(assigns, dict):
+        for k, v in assigns.items():
+            if isinstance(v, list) and v:
+                info["netclass_assignments"][str(k)] = [str(x) for x in v]
+            elif isinstance(v, str):
+                info["netclass_assignments"][str(k)] = [v]
+    pats = ns.get("netclass_patterns")
+    if isinstance(pats, list):
+        for pat in pats:
+            if isinstance(pat, dict) and pat.get("pattern") and pat.get("netclass"):
+                info["netclass_patterns"].append((str(pat["pattern"]), str(pat["netclass"])))
+    return info
+
+
+def _resolve_pro_diff_pair_gap(pro_rules: dict[str, Any], p_net: str, n_net: str) -> float | None:
+    """Resolve the .kicad_pro diff_pair_gap_mm for (p_net, n_net) from netclass assignments/patterns or board rules."""
+    if not pro_rules.get("pro_present"):
+        return None
+    cls_gaps: dict[str, float] = pro_rules.get("class_diff_pair_gaps") or {}
+    assigns: dict[str, list[str]] = pro_rules.get("netclass_assignments") or {}
+    pats: list[tuple[str, str]] = pro_rules.get("netclass_patterns") or []
+
+    matched_gaps: list[float] = []
+    for net in (p_net, n_net):
+        candidates = {net, _norm_net(net), "/" + _norm_net(net)}
+        for cand in candidates:
+            for cname in assigns.get(cand, ()):
+                if cname in cls_gaps:
+                    matched_gaps.append(cls_gaps[cname])
+        for pat, cname in pats:
+            if cname not in cls_gaps:
+                continue
+            if any(fnmatch.fnmatchcase(cand, pat) for cand in candidates):
+                matched_gaps.append(cls_gaps[cname])
+            else:
+                try:
+                    if any(re.fullmatch(pat, cand) for cand in candidates):
+                        matched_gaps.append(cls_gaps[cname])
+                except re.error:
+                    pass
+    if matched_gaps:
+        return min(matched_gaps)
+
+    non_default = [g for cname, g in cls_gaps.items() if cname.lower() != "default" and g > 0]
+    dim_gaps = [g for g in (pro_rules.get("diff_pair_dimensions_gaps") or []) if g > 0]
+    if non_default:
+        return min(non_default)
+    if dim_gaps:
+        return min(dim_gaps)
+    if "Default" in cls_gaps:
+        return cls_gaps["Default"]
+    return None
 
 
 def _detect_reference_layers(bm: BoardModel, spec: dict[str, Any]) -> set[str]:
@@ -1178,7 +1304,9 @@ def check_broadside_and_kelvin_sw(
 
     sens_geoms = {n: _net_full_xy_copper(bm, n) for n in sensitive_nets}
     agg_geoms = {n: _net_full_xy_copper(bm, n) for n in aggressor_nets}
+    kelvin_lim = float(spec["kelvin_overlap_max_mm2"]) if spec.get("kelvin_overlap_max_mm2") is not None else max_broadside_mm2
     kelvin_pairs_checked = 0
+    worst_kelvin_overlap_mm2 = 0.0
     for sn, sg in sens_geoms.items():
         if sg.is_empty:
             continue
@@ -1188,7 +1316,8 @@ def check_broadside_and_kelvin_sw(
             kelvin_pairs_checked += 1
             inter = sg.intersection(ag)
             area = float(inter.area) if not inter.is_empty else 0.0
-            if area > max_broadside_mm2:
+            worst_kelvin_overlap_mm2 = max(worst_kelvin_overlap_mm2, area)
+            if area > kelvin_lim:
                 bx1, by1, bx2, by2 = inter.bounds
                 violations.append(
                     {
@@ -1196,11 +1325,11 @@ def check_broadside_and_kelvin_sw(
                         "sensitive_net": sn,
                         "aggressor_net": an,
                         "overlap_area_mm2": round(area, 6),
-                        "limit_mm2": max_broadside_mm2,
+                        "limit_mm2": kelvin_lim,
                         "bbox_mm": [round(bx1, 3), round(by1, 3), round(bx2, 3), round(by2, 3)],
                         "detail": (
                             f"Sensitive net '{sn}' overlaps aggressor net '{an}' in XY copper projection "
-                            f"(pads+traces+zones) by {area:.4f} mm^2 (> {max_broadside_mm2:.4f} mm^2)."
+                            f"(pads+traces+zones) by {area:.4f} mm^2 (> {kelvin_lim:.4f} mm^2)."
                         ),
                     }
                 )
@@ -1227,6 +1356,7 @@ def check_broadside_and_kelvin_sw(
             segs_by_layer[s.layer].append(s)
 
     broadside_hits = 0
+    worst_broadside_mm2 = 0.0
     for l_a, l_b in adj_pairs:
         sa_list = segs_by_layer.get(l_a, [])
         sb_list = segs_by_layer.get(l_b, [])
@@ -1249,6 +1379,7 @@ def check_broadside_and_kelvin_sw(
         for (na, nb), polys in sorted(pair_polys.items()):
             # Take geometric UNION of all parallel intersections so split traces NEVER double-count!
             union_area = float(unary_union(polys).area)
+            worst_broadside_mm2 = max(worst_broadside_mm2, union_area)
             if union_area > max_broadside_mm2:
                 broadside_hits += 1
                 violations.append(
@@ -1269,6 +1400,8 @@ def check_broadside_and_kelvin_sw(
         "reference_layers_detected": sorted(ref_layers),
         "unshielded_adjacent_layer_pairs": adj_pairs,
         "kelvin_sw_pairs_checked": kelvin_pairs_checked,
+        "worst_kelvin_overlap_mm2": round(worst_kelvin_overlap_mm2, 6),
+        "worst_broadside_mm2": round(worst_broadside_mm2, 6),
         "broadside_violations": broadside_hits,
     }
 
@@ -1359,8 +1492,10 @@ def check_diff_pairs(
     spec: dict[str, Any],
     *,
     min_diff_coupling: float,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    pro_rules: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     violations: list[dict[str, Any]] = []
+    warnings_out: list[dict[str, Any]] = []
     ref_layers = _detect_reference_layers(bm, spec)
     pairs = spec.get("diff_pairs", [])
     summaries: list[dict[str, Any]] = []
@@ -1385,6 +1520,13 @@ def check_diff_pairs(
         skew = abs(len_p - len_n)
         coupling = _calc_diff_coupling_ratio_symmetric(segs_p, segs_n, target_gap)
 
+        pro_gap = _resolve_pro_diff_pair_gap(pro_rules, p_net, n_net) if pro_rules else None
+        coupling_at_pro_gap = (
+            round(_calc_diff_coupling_ratio_symmetric(segs_p, segs_n, pro_gap), 4)
+            if (pro_gap is not None and pro_gap > 0)
+            else None
+        )
+
         summaries.append(
             {
                 "p": p_net,
@@ -1394,9 +1536,47 @@ def check_diff_pairs(
                 "length_p_mm": round(len_p, 3),
                 "length_n_mm": round(len_n, 3),
                 "skew_mm": round(skew, 3),
+                "target_gap_mm": target_gap,
+                "effective_max_gap_mm": round(target_gap * 1.5, 4) if target_gap is not None else None,
+                "pro_diff_pair_gap_mm": pro_gap,
                 "coupling_ratio": round(coupling, 4),
+                "coupling_at_pro_gap": coupling_at_pro_gap,
             }
         )
+
+        # Audit target_gap_mm inflation against absolute 0.50 mm cap & sibling .kicad_pro diff_pair_gap
+        if target_gap is not None:
+            inflated_abs = target_gap > 0.50 + 1e-9
+            inflated_rel = pro_gap is not None and pro_gap > 0 and target_gap > 1.5 * pro_gap + 1e-9
+            if inflated_abs or inflated_rel:
+                is_err = (target_gap > 0.75 + 1e-9) or (
+                    pro_gap is not None and pro_gap > 0 and target_gap > 2.0 * pro_gap + 1e-9
+                )
+                sev = "error" if is_err else "warning"
+                finding = {
+                    "code": "DIFF_PAIR_TARGET_GAP_INFLATED",
+                    "severity": sev,
+                    "p": p_net,
+                    "n": n_net,
+                    "target_gap_mm": target_gap,
+                    "effective_max_gap_mm": round(target_gap * 1.5, 4),
+                    "pro_diff_pair_gap_mm": pro_gap,
+                    "coupling_ratio": round(coupling, 4),
+                    "coupling_at_pro_gap": coupling_at_pro_gap,
+                    "detail": (
+                        f"Diff pair ({p_net}, {n_net}) target_gap_mm={target_gap:.3f} mm (max_gap=1.5*target_gap={target_gap * 1.5:.3f} mm) "
+                        + (
+                            f"exceeds board .kicad_pro diff_pair_gap={pro_gap:.3f} mm (coupling_at_pro_gap={coupling_at_pro_gap}). "
+                            if pro_gap is not None
+                            else "exceeds 0.50 mm cap. "
+                        )
+                        + "Set target_gap_mm to the true impedance-controlled diff-pair gap instead of inflating it to pass coupling."
+                    ),
+                }
+                if is_err:
+                    violations.append(finding)
+                else:
+                    warnings_out.append(finding)
 
         intruded = sorted((set(lyrs_p) | set(lyrs_n)) & ref_layers)
         if lyrs_p != lyrs_n or intruded:
@@ -1423,9 +1603,12 @@ def check_diff_pairs(
                     "n": n_net,
                     "coupling_ratio": round(coupling, 4),
                     "min_required": min_cpl,
+                    "target_gap_mm": target_gap,
+                    "effective_max_gap_mm": round(target_gap * 1.5, 4) if target_gap is not None else None,
+                    "coupling_at_pro_gap": coupling_at_pro_gap,
                     "detail": (
                         f"Diff pair ({p_net}, {n_net}) symmetric parallel coupling ratio {coupling:.3f} "
-                        f"< required minimum {min_cpl:.3f}."
+                        f"< required minimum {min_cpl:.3f} (max_gap = 1.5 * target_gap_mm)."
                     ),
                 }
             )
@@ -1447,7 +1630,11 @@ def check_diff_pairs(
                 }
             )
 
-    return violations, {"checked_diff_pairs": len(summaries), "pairs": summaries}
+    return violations, warnings_out, {
+        "checked_diff_pairs": len(summaries),
+        "coupling_formula": "edge_gap <= max_gap = 1.5 * target_gap_mm (same-layer, parallel within 15 deg)",
+        "pairs": summaries,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1903,7 +2090,7 @@ def check_same_layer_3w_spacing(bm: BoardModel, spec: dict[str, Any]) -> tuple[l
     if not sources or not victims:
         return violations, {"pairs_checked": 0, "violations": 0}
 
-    mult = float(spec.get("clock_spacing_mult", 3.0))
+    mult = float(spec.get("clock_spacing_mult", spec.get("min_spacing_factor", 3.0)))
     min_floor = float(spec.get("min_clock_spacing_mm", 0.0))
 
     src_segs = [s for s in bm.segments if any(_net_matches(s.net, sn) for sn in sources)]
@@ -1911,6 +2098,7 @@ def check_same_layer_3w_spacing(bm: BoardModel, spec: dict[str, Any]) -> tuple[l
 
     worst_by_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
     pairs_checked = 0
+    min_observed_factor: float | None = None
     for sa in src_segs:
         req_gap = max(mult * sa.width, min_floor)
         for sv in vic_segs:
@@ -1919,6 +2107,9 @@ def check_same_layer_3w_spacing(bm: BoardModel, spec: dict[str, Any]) -> tuple[l
             pairs_checked += 1
             c2c = sa.line.distance(sv.line)
             edge_gap = c2c - 0.5 * (sa.width + sv.width)
+            if sa.width > 1e-6:
+                fac = max(0.0, edge_gap) / sa.width
+                min_observed_factor = fac if min_observed_factor is None else min(min_observed_factor, fac)
             if edge_gap < req_gap - 1e-6:
                 key = (sa.layer, sa.net, sv.net)
                 cur = worst_by_pair.get(key)
@@ -1939,7 +2130,220 @@ def check_same_layer_3w_spacing(bm: BoardModel, spec: dict[str, Any]) -> tuple[l
                     }
 
     violations.extend(worst_by_pair[k] for k in sorted(worst_by_pair))
-    return violations, {"pairs_checked": pairs_checked, "violations": len(violations)}
+    return violations, {
+        "pairs_checked": pairs_checked,
+        "min_observed_spacing_factor": round(min_observed_factor, 4) if min_observed_factor is not None else None,
+        "violations": len(violations),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Check 8 (v6.2): Crystal / Oscillator Net Via & Length Audit
+# ---------------------------------------------------------------------------
+
+def check_crystal_nets(bm: BoardModel, spec: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    warnings_out: list[dict[str, Any]] = []
+    crystal_nets = [str(x).strip() for x in spec.get("crystal_nets", []) if str(x).strip()]
+    max_len = float(spec.get("crystal_max_length_mm", 12.0))
+    summaries: list[dict[str, Any]] = []
+
+    for net in crystal_nets:
+        segs = [s for s in bm.segments if _net_matches(s.net, net)]
+        vias = [v for v in bm.vias if _net_matches(v.net, net)]
+        total_len = sum(s.length for s in segs)
+        summaries.append(
+            {
+                "net": net,
+                "trace_length_mm": round(total_len, 3),
+                "via_count": len(vias),
+                "max_length_mm": max_len,
+            }
+        )
+        if vias:
+            warnings_out.append(
+                {
+                    "code": "CRYSTAL_NET_HAS_VIAS",
+                    "severity": "warning",
+                    "net": net,
+                    "via_count": len(vias),
+                    "via_coords_mm": [[round(v.x, 3), round(v.y, 3)] for v in vias[:10]],
+                    "detail": (
+                        f"Crystal/oscillator net '{net}' has {len(vias)} via(s); keep crystal traces short on a "
+                        "single outer layer over continuous GND with zero vias to minimize parasitic capacitance and loop inductance."
+                    ),
+                }
+            )
+        if total_len > max_len + 1e-6:
+            warnings_out.append(
+                {
+                    "code": "CRYSTAL_NET_TOO_LONG",
+                    "severity": "warning",
+                    "net": net,
+                    "trace_length_mm": round(total_len, 3),
+                    "max_length_mm": max_len,
+                    "detail": (
+                        f"Crystal/oscillator net '{net}' routed length {total_len:.2f} mm exceeds "
+                        f"crystal_max_length_mm={max_len:.2f} mm."
+                    ),
+                }
+            )
+    return warnings_out, {
+        "crystal_nets_checked": len(summaries),
+        "crystal_max_length_mm": max_len,
+        "nets": summaries,
+        "warnings": len(warnings_out),
+    }
+
+
+def _audit_spec_relaxations(
+    cfg: dict[str, Any],
+    s2: dict[str, Any],
+    s3: dict[str, Any],
+    s4: dict[str, Any],
+    s6: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Audit spec thresholds relaxed beyond engineering defaults & detect threshold-fit-to-measurement."""
+    relaxations: list[dict[str, Any]] = []
+    warnings_out: list[dict[str, Any]] = []
+
+    def _record_upper(key: str, spec_val: float, default_val: float, scope: str, measured: float | None) -> None:
+        if spec_val > default_val + 1e-9:
+            reason = f"{scope} sets {key}={spec_val} > engineering default {default_val}"
+            relaxations.append(
+                {
+                    "key": key,
+                    "scope": scope,
+                    "spec_value": spec_val,
+                    "default_value": default_val,
+                    "reason": reason,
+                }
+            )
+            warnings_out.append(
+                {
+                    "code": "SPEC_RELAXED",
+                    "severity": "warning",
+                    "key": key,
+                    "scope": scope,
+                    "spec_value": spec_val,
+                    "default_value": default_val,
+                    "detail": f"EMC/SI spec relaxed ({reason}).",
+                }
+            )
+            if (
+                measured is not None
+                and measured > default_val + 1e-9
+                and measured - 1e-9 <= spec_val <= measured * 1.15 + 1e-9
+            ):
+                warnings_out.append(
+                    {
+                        "code": "THRESHOLD_FIT_TO_MEASUREMENT",
+                        "severity": "warning",
+                        "key": key,
+                        "scope": scope,
+                        "spec_value": spec_val,
+                        "worst_measured": round(measured, 4),
+                        "default_value": default_val,
+                        "detail": (
+                            f"Relaxed threshold {key}={spec_val} ({scope}) sits within +15% of worst measured "
+                            f"{measured:.4f} (> default {default_val}); appears fit to layout defect."
+                        ),
+                    }
+                )
+
+    def _record_lower(key: str, spec_val: float, default_val: float, scope: str, measured: float | None) -> None:
+        if spec_val < default_val - 1e-9:
+            reason = f"{scope} sets {key}={spec_val} < engineering default {default_val}"
+            relaxations.append(
+                {
+                    "key": key,
+                    "scope": scope,
+                    "spec_value": spec_val,
+                    "default_value": default_val,
+                    "reason": reason,
+                }
+            )
+            warnings_out.append(
+                {
+                    "code": "SPEC_RELAXED",
+                    "severity": "warning",
+                    "key": key,
+                    "scope": scope,
+                    "spec_value": spec_val,
+                    "default_value": default_val,
+                    "detail": f"EMC/SI spec relaxed ({reason}).",
+                }
+            )
+            if (
+                measured is not None
+                and measured < default_val - 1e-9
+                and measured * 0.85 - 1e-9 <= spec_val <= measured + 1e-9
+            ):
+                warnings_out.append(
+                    {
+                        "code": "THRESHOLD_FIT_TO_MEASUREMENT",
+                        "severity": "warning",
+                        "key": key,
+                        "scope": scope,
+                        "spec_value": spec_val,
+                        "worst_measured": round(measured, 4),
+                        "default_value": default_val,
+                        "detail": (
+                            f"Relaxed lower-bound threshold {key}={spec_val} ({scope}) sits within 15% of worst measured "
+                            f"{measured:.4f} (< default {default_val}); appears fit to layout defect."
+                        ),
+                    }
+                )
+
+    pair_by_pn = {(p["p"], p["n"]): p for p in (s3.get("pairs") or [])}
+    min_cpl_global = min((p["coupling_ratio"] for p in (s3.get("pairs") or [])), default=None)
+    if cfg.get("min_diff_coupling") is not None:
+        _record_lower("min_diff_coupling", float(cfg["min_diff_coupling"]), 0.60, "global", min_cpl_global)
+    for dp in cfg.get("diff_pairs", []):
+        if not isinstance(dp, dict):
+            continue
+        p_net, n_net = str(dp.get("p", "")).strip(), str(dp.get("n", "")).strip()
+        row = pair_by_pn.get((p_net, n_net))
+        if dp.get("min_coupling") is not None:
+            _record_lower(
+                "min_coupling",
+                float(dp["min_coupling"]),
+                0.60,
+                f"diff_pair:{p_net}:{n_net}",
+                row["coupling_ratio"] if row else None,
+            )
+        if dp.get("max_skew_mm") is not None:
+            _record_upper(
+                "max_skew_mm",
+                float(dp["max_skew_mm"]),
+                2.0,
+                f"diff_pair:{p_net}:{n_net}",
+                row["skew_mm"] if row else None,
+            )
+
+    sw_by_net = {item["net"]: item["trace_length_mm"] for item in (s4.get("switching_nets") or [])}
+    worst_sw_len = max(sw_by_net.values(), default=None)
+    for sw_k in ("max_sw_len_mm", "sw_max_length_mm"):
+        if cfg.get(sw_k) is not None:
+            _record_upper(sw_k, float(cfg[sw_k]), 15.0, "global", worst_sw_len)
+    for sw_item in cfg.get("switching_nets", []):
+        if isinstance(sw_item, dict) and sw_item.get("max_len_mm") is not None:
+            net = str(sw_item.get("net", "")).strip()
+            _record_upper("sw_max_length_mm", float(sw_item["max_len_mm"]), 15.0, f"switching_net:{net}", sw_by_net.get(net))
+
+    worst_kelvin = s2.get("worst_kelvin_overlap_mm2")
+    worst_bs = s2.get("worst_broadside_mm2")
+    if cfg.get("kelvin_overlap_max_mm2") is not None:
+        _record_upper("kelvin_overlap_max_mm2", float(cfg["kelvin_overlap_max_mm2"]), 0.05, "global", worst_kelvin)
+    if cfg.get("max_broadside_mm2") is not None:
+        meas_bs = max(float(worst_kelvin or 0.0), float(worst_bs or 0.0))
+        _record_upper("max_broadside_mm2", float(cfg["max_broadside_mm2"]), 0.05, "global", meas_bs)
+
+    min_fac = s6.get("min_observed_spacing_factor")
+    for sp_k in ("clock_spacing_mult", "min_spacing_factor"):
+        if cfg.get(sp_k) is not None:
+            _record_lower(sp_k, float(cfg[sp_k]), 3.0, "global", min_fac)
+
+    return relaxations, warnings_out
 
 
 # ---------------------------------------------------------------------------
@@ -2271,22 +2675,34 @@ def evaluate_board(
             }
         cfg = spec
 
-    sw_lim = float(cfg.get("max_sw_len_mm", max_sw_len_mm))
+    sw_lim = float(cfg.get("max_sw_len_mm", cfg.get("sw_max_length_mm", max_sw_len_mm)))
     st_lim = float(cfg.get("max_stitch_mm", max_stitch_mm))
     dc_lim = float(cfg.get("min_diff_coupling", min_diff_coupling))
     bs_lim = float(cfg.get("max_broadside_mm2", max_broadside_mm2))
 
+    pro_rules = _load_kicad_pro_rules(pcb_path)
+
     v1, s1 = check_esd_pass_through(bm, cfg)
     v2, s2 = check_broadside_and_kelvin_sw(bm, cfg, max_broadside_mm2=bs_lim)
-    v3, s3 = check_diff_pairs(bm, cfg, min_diff_coupling=dc_lim)
+    v3, w3, s3 = check_diff_pairs(bm, cfg, min_diff_coupling=dc_lim, pro_rules=pro_rules)
     v4, s4 = check_sw_and_stitch_vias(bm, cfg, max_sw_len_mm=sw_lim, max_stitch_mm=st_lim)
     v5, s5 = check_analog_and_esd_cap(bm, cfg, parts_lock)
     v6, s6 = check_same_layer_3w_spacing(bm, cfg)
     v7, s7 = check_return_path_detour(bm, cfg, max_stitch_mm=st_lim)
+    w8, s8 = check_crystal_nets(bm, cfg)
+    spec_relaxations, w_relax = _audit_spec_relaxations(cfg, s2, s3, s4, s6)
 
     all_v = v1 + v2 + v3 + v4 + v5 + v6 + v7
+    all_w = w3 + w8 + w_relax
+    all_findings = [{**v, "severity": v.get("severity", "error")} for v in all_v] + all_w
     rc = EXIT_DESIGN_VIOLATION if all_v else EXIT_PASS
     status_str = "DESIGN_VIOLATION" if all_v else "PASS"
+    pro_summary = {
+        "pro_present": pro_rules["pro_present"],
+        "min_clearance_mm": pro_rules["min_clearance_mm"],
+        "class_diff_pair_gaps_mm": pro_rules["class_diff_pair_gaps"],
+        "diff_pair_dimensions_gaps_mm": pro_rules["diff_pair_dimensions_gaps"],
+    }
     return rc, {
         "status": status_str,
         "exit_code": rc,
@@ -2294,18 +2710,25 @@ def evaluate_board(
         "spec_sha256": computed_spec_sha,
         "input_hashes": input_hashes,
         "copper_layers": bm.copper_layers,
+        "pro_rules": pro_summary,
+        "spec_relaxations": spec_relaxations,
         "violation_count": len(all_v),
+        "warning_count": len(all_w),
         "violations": all_v,
-        "findings": all_v,
+        "warnings": all_w,
+        "findings": all_findings,
         "summary": {
             "status": status_str,
             "exit_code": rc,
             "violation_count": len(all_v),
-            "finding_count": len(all_v),
+            "warning_count": len(all_w),
+            "finding_count": len(all_findings),
+            "spec_relaxation_count": len(spec_relaxations),
             "checked_esd_nets": s1["checked_esd_nets"],
             "checked_diff_pairs": s3["checked_diff_pairs"],
             "switching_nets_checked": s4["switching_nets_checked"],
             "return_path_nets_checked": s7["nets_checked"],
+            "crystal_nets_checked": s8["crystal_nets_checked"],
         },
         "checks": {
             "esd_pass_through": s1,
@@ -2315,6 +2738,7 @@ def evaluate_board(
             "analog_and_esd_cap": s5,
             "same_layer_3w_spacing": s6,
             "return_path_detour": s7,
+            "crystal_nets": s8,
         },
     }
 
@@ -2822,6 +3246,69 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                 ),
             })
 
+            # Adversarial Test P (v6.2): Diff-pair target_gap_mm inflation vs sibling .kicad_pro + coupling_at_pro_gap
+            p_inf = td / "dp_inflated.kicad_pcb"
+            p_inf.write_text(_build_synthetic_pcb(), encoding="utf-8")
+            p_inf.with_suffix(".kicad_pro").write_text(
+                json.dumps(
+                    {
+                        "board": {"design_settings": {"rules": {"min_clearance": 0.15}}},
+                        "net_settings": {
+                            "classes": [{"name": "DIFF", "diff_pair_gap": 0.20}],
+                            "netclass_assignments": {"DP_P": ["DIFF"], "DP_N": ["DIFF"]},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 0.35 mm > 1.5*0.20 (0.30) but <= 2.0*0.20 (0.40) -> warning
+            rc_inf_w, rep_inf_w = evaluate_board(
+                p_inf, spec={"diff_pairs": [{"p": "DP_P", "n": "DP_N", "target_gap_mm": 0.35}]}
+            )
+            # 0.55 mm > 2.0*0.20 (0.40) -> error (exit 3)
+            rc_inf_e, rep_inf_e = evaluate_board(
+                p_inf, spec={"diff_pairs": [{"p": "DP_P", "n": "DP_N", "target_gap_mm": 0.55}]}
+            )
+            pair_inf = (rep_inf_e.get("checks") or {}).get("diff_pairs", {}).get("pairs", [{}])[0]
+            results.append({
+                "name": "diff_pair_target_gap_inflation_audit_v62",
+                "passed": (
+                    rc_inf_w == EXIT_PASS
+                    and any(w["code"] == "DIFF_PAIR_TARGET_GAP_INFLATED" for w in rep_inf_w.get("warnings", []))
+                    and rc_inf_e == EXIT_DESIGN_VIOLATION
+                    and any(v["code"] == "DIFF_PAIR_TARGET_GAP_INFLATED" for v in rep_inf_e.get("violations", []))
+                    and pair_inf.get("pro_diff_pair_gap_mm") == 0.2
+                    and pair_inf.get("coupling_at_pro_gap") is not None
+                ),
+                "rc_warn": rc_inf_w,
+                "rc_err": rc_inf_e,
+                "coupling_at_pro_gap": pair_inf.get("coupling_at_pro_gap"),
+            })
+
+            # Adversarial Test Q (v6.2): Spec relaxation & threshold-fit-to-measurement + crystal_nets audit
+            p_sw_fit = td / "sw_fit.kicad_pcb"
+            p_sw_fit.write_text(_build_synthetic_pcb(sw_too_long=True), encoding="utf-8")
+            # SW_NODE trace length is 18.0 mm (>15.0 default); relaxing max_sw_len_mm to 19.0 (within +15%) triggers both warnings!
+            rc_fit, rep_fit = evaluate_board(
+                p_sw_fit,
+                spec={
+                    "switching_nets": ["SW_NODE"],
+                    "sw_max_length_mm": 19.0,
+                    "crystal_nets": ["DP_P"],
+                    "crystal_max_length_mm": 8.0,
+                },
+            )
+            fit_warn_codes = {w["code"] for w in rep_fit.get("warnings", [])}
+            results.append({
+                "name": "spec_relaxation_fit_and_crystal_nets_v62",
+                "passed": (
+                    rc_fit == EXIT_PASS
+                    and len(rep_fit.get("spec_relaxations", [])) >= 1
+                    and {"SPEC_RELAXED", "THRESHOLD_FIT_TO_MEASUREMENT", "CRYSTAL_NET_HAS_VIAS", "CRYSTAL_NET_TOO_LONG"}.issubset(fit_warn_codes)
+                ),
+                "warn_codes": sorted(fit_warn_codes),
+            })
+
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -2851,7 +3338,7 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Mechanical EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb boards (v6.1.0)."
+        description="Mechanical EMC/EMI/SI verification gate for KiCad 9/10 .kicad_pcb boards (v6.2.0)."
     )
     p.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     p.add_argument("--spec", type=Path, help="Path to emc_spec.json (required unless --allow-empty-spec)")

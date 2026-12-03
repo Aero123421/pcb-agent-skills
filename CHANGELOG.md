@@ -2,6 +2,30 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [6.2.0] — 2026-12-03 (Anti-Cheat Hardening, Spec-Relaxation Audits & Multi-Physics Fidelity)
+
+### Added & Fixed (Cross-Skill Anti-Cheat, Physics Accuracy & Orchestration Hardening)
+- **Silkscreen Anti-Cheat v2 & Actionable Coordinates (`fab_geometry_gate.py`, `silk_placer.py`)**:
+  - Fails closed (`exit 3 SILK_REFDES_STRIPPED` + `SILK_PIN1_MARKER_MISSING`) when boards strip Reference Designators off SilkS layers (e.g., moving them to `F.Fab`), with explicit `--assembly-drawing-only` opt-in emitting a `SILK_ASSEMBLY_DRAWING_ONLY` warning.
+  - Emits exact `(x_mm, y_mm)`, `layer`, and `location_hint` coordinates on `SILK_STROKE_TOO_THIN` and `SILK_HEIGHT_BELOW_MIN` violations.
+- **Spec-Relaxation, Threshold-Fit & Crystal/Launch-Pad Audits (`return_path_gate.py`, `emc_si_gate.py`, `staged_route.py`)**:
+  - `return_path_gate.py`: Adds `launch_pad_exclusion_mm` (default `0.75 mm`) for THT launch antipad voids and records `SPEC_RELAXED` + `THRESHOLD_FIT_TO_MEASUREMENT` warnings when relaxed limits hug measured worst-case values.
+  - `emc_si_gate.py`: Cross-checks diff-pair `target_gap_mm` against sibling `.kicad_pro` `diff_pair_gap` (`DIFF_PAIR_TARGET_GAP_INFLATED`, warning at `>1.5×` and `exit 3` at `>2.0×`, plus `coupling_at_pro_gap`), audits `crystal_nets` (`CRYSTAL_NET_HAS_VIAS`, `CRYSTAL_NET_TOO_LONG`), and logs `SPEC_RELAXED` / `THRESHOLD_FIT_TO_MEASUREMENT`.
+  - `staged_route.py`: Adds `--emc-spec` to unify Stage-1 diff-pair `target_gap_mm`/`min_coupling` diagnostics with `emc_si_gate.py`, expands `Zone [GND]` DRC anchors to actual isolated GND pads (`is_isolated_gnd_pad`), and prints a compact blocker summary to stderr on failure.
+- **Real-Copper IR, DC-IR, Thermal FEM, PDN, Eye & Datasheet Fidelity (`em_geometry_ir.py`, `dc_ir_gate.py`, `thermal_3d_fem.py`, `thermal_green2d.py`, `pdn_sim_gate.py`, `em_eye_gate.py`, `extract_datasheet_facts.py`, `parts_lock.py`)**:
+  - `em_geometry_ir.py`: Fixes KiCad rotated-footprint pads omitting the 4th `(at x y)` angle token to default to board-absolute `0.0°` (not `frot`).
+  - `dc_ir_gate.py`: Enforces a single-reference Dirichlet GND clamp on shared return planes (warning `MULTIPLE_GND_DIRICHLET_CLAMPS` when multiple VRMs declare separate GND pads), reports `summary.top_via_currents`, and records `spec_relaxations`.
+  - `thermal_3d_fem.py` & `thermal_green2d.py`: Flag optimistic unbacked natural-convection assumptions (`THERMAL_H_OPTIMISTIC` in `spec_relaxations`); `thermal_3d_fem.py` automatically runs a finer-mesh convergence pass (`mesh_convergence`, `THERMAL_MARGIN_BELOW_MESH_UNCERTAINTY`) whenever thermal margin `< 5 °C` (opt-out via `--no-mesh-convergence-check`).
+  - `pdn_sim_gate.py`: Supports `rise_ns`/`fall_ns` (and `*_time_ns`) aliases, reports explicit `VRM_DEFAULTS_USED` when `source`/`vrm` is omitted, and warns `Z_MAX_AT_BAND_EDGE` when peak `|Z_PDN|` hits the sweep edge.
+  - `em_eye_gate.py`: Adds standard interface presets (`preset: "usb2_fs"|"usb2_hs"|"can_fd"|"rs485"`) and emits `TX_DEFAULTS_USED` when `tx` is omitted without a preset.
+  - `extract_datasheet_facts.py` & `parts_lock.py`: Adds Unicode NFKC normalization (recovering `℃/W` `U+2103` and micro-signs) and `output_cap_uf_range` vs `net_total_cap_uf` validation (`exit 3 OUTPUT_CAP_OUT_OF_RANGE`).
+- **3D MCAD Overmold/Anchoring & 2 oz Fine-Pitch Escape Warnings (`mcad_fit_gate.py`, `unsat_check.py`, `placement_dfm_gate.py`)**:
+  - `mcad_fit_gate.py`: Emits structured `envelope_details`, connector-anchor verification (`MCAD_ENVELOPE_UNANCHORED`), `preset: "usb_c_overmold"` + wall-recess warning (`MCAD_RECEPTACLE_RECESS`), and `spec_relaxations` (`SPEC_RELAXED`, `MCAD_ZERO_TOLERANCE_ASSUMED`).
+  - `unsat_check.py` & `placement_dfm_gate.py`: Allow `pin_count: 0` mechanical holes, emit `SOLVER_VERIFY_ONLY_ALL_FIXED` notice when all components are fixed, and warn `FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK` when `>= 0.20/0.20 mm` (2 oz) trace/clearance rules meet fine-pitch (`<= 0.50 mm`) ICs.
+- **Unified Harness Hardening (`verify.sh`) & 42-Case Eval Suite**:
+  - Closes `--skip-check-complete` under `--tier milestone` and `--tier release` (`exit 4 SKIP_FLAG_DISALLOWED_IN_TIER`), splits `check_weird.py` into non-fatal hygiene warnings (`CHECK_WEIRD_NON_FATAL` → `PASS`) vs fatal copper defects (`exit 3`), adds `--jlc-spec` alias, and audits sibling `verify/*.json` & `verify/datasheet/*.json` for `STALE_REPORT`, `spec_relaxations_total`, and `datasheet_cannot_verify_files`.
+  - Expanded `evals/run_skill_eval.py` to **42 self-contained regression cases** (Cases 39–42 covering all `v6.2.0` upgrades; fixed Case 14 to run real `check_complete.py` stubs without `--skip-check-complete`).
+
 ## [6.1.1] — 2026-12-03 (Fail-Closed Negative Hardening & Universal `--out` Contract)
 
 ### Fixed (P0 Audit Hardening Across All 4 Skills)

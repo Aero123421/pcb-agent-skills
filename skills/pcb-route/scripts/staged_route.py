@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v6.1.0).
+"""Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v6.2.0).
 
 Orchestrates deterministic multi-stage PCB routing with strict anti-tamper,
 structural integrity, VIPPO prevention, differential-pair preservation,
@@ -602,6 +602,52 @@ _DIFF_PAIR_WARNING_CODES: set[str] = {
 }
 
 
+def _load_emc_spec_diff_pair_config(
+    emc_spec: Path | dict[str, Any] | None,
+) -> tuple[dict[tuple[str, str], dict[str, Any]] | None, float, list[tuple[str, str]], str | None]:
+    """Load diff-pair target_gap_mm and min_coupling from emc_spec.json to unify with emc_si_gate.py."""
+    if emc_spec is None:
+        return None, 0.50, [], None
+    if isinstance(emc_spec, Path):
+        if not emc_spec.is_file():
+            return None, 0.50, [], f"--emc-spec file not found: {emc_spec}"
+        try:
+            spec_obj = json.loads(emc_spec.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return None, 0.50, [], f"Failed to parse --emc-spec JSON ({emc_spec}): {exc}"
+    elif isinstance(emc_spec, dict):
+        spec_obj = emc_spec
+    else:
+        return None, 0.50, [], f"Invalid emc_spec type: {type(emc_spec).__name__}"
+
+    if not isinstance(spec_obj, dict):
+        return None, 0.50, [], "--emc-spec root must be a JSON object"
+    if spec_obj.get("_example_template") is True:
+        return None, 0.50, [], "EXAMPLE_SPEC_UNMODIFIED: customize --emc-spec and remove '_example_template'"
+
+    default_min_cpl = float(spec_obj.get("min_diff_coupling", 0.50))
+    cfg_map: dict[tuple[str, str], dict[str, Any]] = {}
+    spec_pairs: list[tuple[str, str]] = []
+    raw_pairs = spec_obj.get("diff_pairs") or []
+    if not isinstance(raw_pairs, list):
+        return None, 0.50, [], "--emc-spec 'diff_pairs' must be a list"
+    for dp in raw_pairs:
+        if not isinstance(dp, dict):
+            continue
+        p_net = str(dp.get("p", "")).strip()
+        n_net = str(dp.get("n", "")).strip()
+        if not (p_net and n_net):
+            continue
+        spec_pairs.append((p_net, n_net))
+        tg = float(dp["target_gap_mm"]) if dp.get("target_gap_mm") is not None else None
+        mc = float(dp.get("min_coupling", default_min_cpl))
+        entry = {"target_gap_mm": tg, "min_coupling": mc}
+        pn_norm = (p_net.lstrip("/"), n_net.lstrip("/"))
+        cfg_map[pn_norm] = entry
+        cfg_map[(pn_norm[1], pn_norm[0])] = entry
+    return cfg_map, default_min_cpl, spec_pairs, None
+
+
 def _diff_pair_diagnostics(
     board: Any,
     locked_before: dict[str, int],
@@ -609,6 +655,8 @@ def _diff_pair_diagnostics(
     *,
     deferred: bool = False,
     stage: str = "stage1",
+    pair_configs: dict[tuple[str, str], dict[str, Any]] | None = None,
+    default_min_coupling: float = 0.50,
 ) -> list[dict[str, Any]]:
     from emc_si_gate import _calc_diff_coupling_ratio_symmetric, _net_matches
 
@@ -619,7 +667,10 @@ def _diff_pair_diagnostics(
     for p_net, n_net in pairs:
         p = [s for s in board.segments if _net_matches(s.net, p_net)]
         n = [s for s in board.segments if _net_matches(s.net, n_net)]
-        ratio = _calc_diff_coupling_ratio_symmetric(p, n, None)
+        cfg = pair_configs.get((p_net.strip().lstrip("/"), n_net.strip().lstrip("/"))) if pair_configs is not None else None
+        target_gap = cfg.get("target_gap_mm") if cfg is not None else None
+        min_cpl = float(cfg["min_coupling"]) if (cfg is not None and cfg.get("min_coupling") is not None) else default_min_coupling
+        ratio = _calc_diff_coupling_ratio_symmetric(p, n, target_gap)
         locked_pre = _sum_counts(locked_before, p_net) + _sum_counts(locked_before, n_net)
         locked_post = _sum_counts(board.locked_track_counts, p_net) + _sum_counts(board.locked_track_counts, n_net)
         locked = max(locked_pre, locked_post)
@@ -628,7 +679,7 @@ def _diff_pair_diagnostics(
         len_p = sum(s.length for s in p) + via_z_p
         len_n = sum(s.length for s in n) + via_z_n
         status = "OK"
-        if ratio + 1e-9 < 0.50:
+        if ratio + 1e-9 < min_cpl:
             if locked_pre > 0:
                 status = "DIFF_PAIR_PRELOCKED_LOW_COUPLING"
             elif deferred:
@@ -637,7 +688,7 @@ def _diff_pair_diagnostics(
                 status = "DIFF_PAIR_LOCKED_POST_STAGE1_LOW_COUPLING"
             else:
                 status = "DIFF_PAIR_LOW_COUPLING_POST_STAGE1" if stage == "stage1" else "DIFF_PAIR_LOW_COUPLING"
-        rows.append({
+        row: dict[str, Any] = {
             "pair": f"{p_net}:{n_net}", "p_net": p_net, "n_net": n_net,
             "p_segments": _sum_counts(board.track_counts, p_net),
             "n_segments": _sum_counts(board.track_counts, n_net),
@@ -647,8 +698,111 @@ def _diff_pair_diagnostics(
             "coupled_ratio": ratio,
             "skew_mm": round(abs(len_p - len_n), 4),
             "status": status,
-        })
+        }
+        if pair_configs is not None:
+            row["target_gap_mm"] = target_gap
+            row["effective_max_gap_mm"] = round(target_gap * 1.5, 4) if target_gap is not None else None
+            row["min_coupling"] = min_cpl
+        rows.append(row)
     return rows
+
+
+def _resolve_isolated_zone_net_pads(board: Any, net: str) -> list[Any]:
+    """Resolve actual isolated pads on a zone net (e.g., GND) disconnected from its main copper island."""
+    from emc_si_gate import _net_matches
+
+    net_pads = [p for p in board.pads if _net_matches(p.net, net)]
+    if not net_pads:
+        return []
+    net_segs = [s for s in board.segments if _net_matches(s.net, net)]
+    net_vias = [v for v in board.vias if _net_matches(v.net, net)]
+    net_zones = [z for z in board.zones if _net_matches(z.net, net) and z.is_filled and not z.filled_geom.is_empty]
+
+    # Nodes: (kind, obj, layers_set, geom, area)
+    nodes: list[tuple[str, Any, set[str], Any, float]] = []
+    for z in net_zones:
+        nodes.append(("zone", z, {z.layer}, z.filled_geom, float(z.filled_geom.area)))
+    for p in net_pads:
+        nodes.append(("pad", p, set(p.layers), p.geom, float(getattr(p.geom, "area", 0.0))))
+    for s in net_segs:
+        nodes.append(("seg", s, {s.layer}, s.geom, float(getattr(s.geom, "area", 0.0))))
+    for v in net_vias:
+        nodes.append(("via", v, set(v.layers), v.geom, float(getattr(v.geom, "area", 0.0))))
+
+    n_nodes = len(nodes)
+    parent = list(range(n_nodes))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    by_layer: dict[str, list[int]] = defaultdict(list)
+    bounds_cache: list[tuple[float, float, float, float]] = []
+    for idx, (_k, _obj, lyrs, geom, _area) in enumerate(nodes):
+        bounds_cache.append(geom.bounds)
+        for lyr in lyrs:
+            by_layer[lyr].append(idx)
+
+    for _lyr, idxs in by_layer.items():
+        m = len(idxs)
+        for i in range(m):
+            ni = idxs[i]
+            bi = bounds_cache[ni]
+            gi_buf = None
+            for j in range(i + 1, m):
+                nj = idxs[j]
+                if find(ni) == find(nj):
+                    continue
+                bj = bounds_cache[nj]
+                if bi[2] + 0.005 < bj[0] or bj[2] + 0.005 < bi[0] or bi[3] + 0.005 < bj[1] or bj[3] + 0.005 < bi[1]:
+                    continue
+                if gi_buf is None:
+                    gi_buf = nodes[ni][3].buffer(0.002)
+                if gi_buf.intersects(nodes[nj][3]):
+                    union(ni, nj)
+
+    comp_stats: dict[int, list[Any]] = {}
+    for idx, (kind, _obj, _lyrs, _geom, area) in enumerate(nodes):
+        r = find(idx)
+        st = comp_stats.setdefault(r, [0, 0.0, 0])  # [has_zone, total_area, item_count]
+        if kind == "zone":
+            st[0] = 1
+        st[1] += area
+        st[2] += 1
+
+    if len(comp_stats) <= 1:
+        return []
+    main_root = max(comp_stats, key=lambda r: (comp_stats[r][0], comp_stats[r][1], comp_stats[r][2]))
+    isolated: list[Any] = []
+    for idx, (kind, obj, _lyrs, _geom, _area) in enumerate(nodes):
+        if kind == "pad" and find(idx) != main_root:
+            isolated.append(obj)
+    return isolated
+
+
+def _format_unrouted_blockers_stderr(blockers: list[dict[str, Any]], limit: int = 10) -> str:
+    shown = blockers[:limit]
+    lines = [f"[staged_route] Top unrouted_blockers ({len(shown)}/{len(blockers)}):"]
+    for i, b in enumerate(shown, 1):
+        net = b.get("net") or "?"
+        ref = b.get("ref")
+        pin = b.get("pin")
+        loc = f"{ref}.{pin}" if ref and pin else (ref or b.get("endpoint_kind") or "item")
+        x = b.get("x_mm")
+        y = b.get("y_mm")
+        coord = f"({x:.2f}, {y:.2f}) mm" if isinstance(x, (int, float)) and isinstance(y, (int, float)) else "(?, ?)"
+        gnd_tag = " [isolated_gnd]" if b.get("is_isolated_gnd_pad") else ""
+        near = b.get("nearest_foreign_nets") or []
+        near_str = f" near={near}" if near else ""
+        lines.append(f"  {i}. {net} {loc} @ {coord}{gnd_tag}{near_str}")
+    return "\n".join(lines)
 
 
 def _unrouted_blockers(pcb_path: Path, drc: dict[str, Any]) -> list[dict[str, Any]]:
@@ -664,6 +818,8 @@ def _unrouted_blockers(pcb_path: Path, drc: dict[str, Any]) -> list[dict[str, An
     by_terminal = defaultdict(list)
     for pad in board.pads:
         by_terminal[pad.net, pad.ref, pad.pad_num].append(pad)
+    zone_nets = {z.net for z in board.zones if z.net}
+    isolated_zone_cache: dict[str, list[Any]] = {}
     witnesses = {}
     counts = Counter()
     for item in opens:
@@ -691,6 +847,21 @@ def _unrouted_blockers(pcb_path: Path, drc: dict[str, Any]) -> list[dict[str, An
                 key = (via.net, "", "", via.x, via.y)
                 witness = (via.geom, set(via.layers), None, "via")
             elif xy:
+                # Expand generic zone anchors (e.g. Zone [GND] @ (0.32, 0.32)) into actual isolated pads on that net!
+                is_zone_anchor = (
+                    ("zone" in desc.lower())
+                    or (net in zone_nets and "track" not in desc.lower() and "via" not in desc.lower())
+                )
+                if is_zone_anchor:
+                    if net not in isolated_zone_cache:
+                        isolated_zone_cache[net] = _resolve_isolated_zone_net_pads(board, net)
+                    iso_pads = isolated_zone_cache[net]
+                    if iso_pads:
+                        for ipad in iso_pads:
+                            ikey = (ipad.net, ipad.ref, ipad.pad_num, ipad.x, ipad.y)
+                            witnesses[ikey] = (ipad.geom, set(ipad.layers), ipad, "pad")
+                            counts[ikey] += 1
+                        continue
                 # KiCad can report both sides of a break as vias or tracks.
                 layers = {layer for layer in board.copper_layers if layer in desc}
                 if not layers:
@@ -1655,6 +1826,7 @@ def run_staged_route(
     keep_vias_off_pads: bool = True,
     allow_vippo: bool = False,
     router_args: list[str] | None = None,
+    emc_spec: Path | dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     rc, report = _run_staged_route_impl(
         pcb_path,
@@ -1666,6 +1838,7 @@ def run_staged_route(
         keep_vias_off_pads=keep_vias_off_pads,
         allow_vippo=allow_vippo,
         router_args=router_args,
+        emc_spec=emc_spec,
     )
     report["exit_code"] = rc
     report["summary"] = _build_summary(report, rc)
@@ -1683,6 +1856,7 @@ def _run_staged_route_impl(
     keep_vias_off_pads: bool = True,
     allow_vippo: bool = False,
     router_args: list[str] | None = None,
+    emc_spec: Path | dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     t_start = time.monotonic()
     pcb_path = pcb_path.resolve()
@@ -1692,6 +1866,16 @@ def _run_staged_route_impl(
             "exit_code": EXIT_VALIDATION_INCOMPLETE,
             "error": f"PCB file not found: {pcb_path}",
         }
+
+    pair_configs, emc_default_min_cpl, emc_spec_pairs, emc_err = _load_emc_spec_diff_pair_config(emc_spec)
+    if emc_err:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": emc_err,
+        }
+    if not diff_pairs and emc_spec_pairs:
+        diff_pairs = list(emc_spec_pairs)
 
     # Validate net names against option injection & identical P/N diff pairs
     for n in critical_nets:
@@ -1953,6 +2137,8 @@ def _run_staged_route_impl(
                         diff_pairs,
                         deferred=s1_diff_deferred,
                         stage="stage1",
+                        pair_configs=pair_configs,
+                        default_min_coupling=emc_default_min_cpl,
                     )
                     s1["diff_pair_diagnostics"] = rows
                     report["diff_pair_diagnostics"] = rows
@@ -2178,6 +2364,8 @@ def _run_staged_route_impl(
                     diff_pairs,
                     deferred=False,
                     stage="final",
+                    pair_configs=pair_configs,
+                    default_min_coupling=emc_default_min_cpl,
                 )
                 report["stages"]["stage4_audit"]["diff_pair_diagnostics"] = final_dp_rows
                 report["diff_pair_diagnostics"] = final_dp_rows
@@ -3191,6 +3379,84 @@ sys.exit(0)
                 ),
                 "rc": rc14,
             })
+
+            # Test 15 (v6.2): Unified --emc-spec diff-pair diagnostics (same target_gap_mm & min_coupling as emc_si_gate.py)
+            dp_gap_pcb = td / "dp_emc_spec.kicad_pcb"
+            dp_gap_pcb.write_text(
+                _mini_pcb().rstrip()[:-1]
+                + '(segment (start 0 4) (end 10 4) (width 0.2) (layer "F.Cu") (net "DP_P"))'
+                + '(segment (start 0 4.55) (end 10 4.55) (width 0.2) (layer "F.Cu") (net "DP_N")))',
+                encoding="utf-8",
+            )
+            # Edge gap = 0.55 - 0.20 = 0.35 mm: passes default (max_gap=0.50 -> coupling 1.0),
+            # fails with emc_spec target_gap_mm=0.15 (max_gap=0.225 -> coupling 0.0 < 0.60)!
+            dp_emc_path = td / "emc_dp.json"
+            dp_emc_path.write_text(
+                json.dumps({"diff_pairs": [{"p": "DP_P", "n": "DP_N", "target_gap_mm": 0.15, "min_coupling": 0.60}]}),
+                encoding="utf-8",
+            )
+            pcfg, def_mc, sp_pairs, p_err = _load_emc_spec_diff_pair_config(dp_emc_path)
+            dp_bm = parse_board(dp_gap_pcb)
+            diag_default = _diff_pair_diagnostics(dp_bm, {}, sp_pairs)[0]
+            diag_unified = _diff_pair_diagnostics(
+                dp_bm, {}, sp_pairs, pair_configs=pcfg, default_min_coupling=def_mc
+            )[0]
+            tests.append({
+                "name": "unified_emc_spec_diff_pair_diagnostics_v62",
+                "passed": (
+                    p_err is None
+                    and diag_default["status"] == "OK"
+                    and diag_default["coupled_ratio"] > 0.99
+                    and diag_unified["status"] == "DIFF_PAIR_LOW_COUPLING_POST_STAGE1"
+                    and diag_unified["coupled_ratio"] == 0.0
+                    and diag_unified.get("target_gap_mm") == 0.15
+                    and diag_unified.get("min_coupling") == 0.60
+                ),
+            })
+
+            # Test 16 (v6.2): Zone [GND] anchor @ (0.32, 0.32) expands to actual isolated pad C5.2 + stderr formatter
+            gnd_iso_pcb = td / "gnd_zone_iso.kicad_pcb"
+            gnd_iso_pcb.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+                '  (net 0 "") (net 1 "GND") (net 2 "SIG_A")\n'
+                '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+                '    (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n'
+                '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20)))\n'
+                '  )\n'
+                '  (footprint "C:0402" (layer "F.Cu") (at 18.5 12.0)\n'
+                '    (property "Reference" "C5")\n'
+                '    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "SIG_A"))\n'
+                '    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "GND"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            zone_drc = {
+                "_raw_drc": {
+                    "unconnected_items": [
+                        {
+                            "items": [
+                                {"description": "Zone [GND] on In1.Cu", "pos": {"x": 0.32, "y": 0.32}},
+                            ]
+                        }
+                    ]
+                }
+            }
+            zone_blockers = _unrouted_blockers(gnd_iso_pcb, zone_drc)
+            stderr_summary = _format_unrouted_blockers_stderr(zone_blockers, limit=10)
+            tests.append({
+                "name": "zone_anchor_expands_to_isolated_gnd_pad_v62",
+                "passed": (
+                    len(zone_blockers) == 1
+                    and zone_blockers[0]["ref"] == "C5"
+                    and zone_blockers[0]["pin"] == "2"
+                    and zone_blockers[0]["is_isolated_gnd_pad"] is True
+                    and "C5.2" in stderr_summary
+                    and "[isolated_gnd]" in stderr_summary
+                ),
+                "blockers": zone_blockers,
+            })
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -3223,11 +3489,17 @@ sys.exit(0)
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v6.1.0)."
+        description="Atomic staged KiCad PCB autorouting orchestrator & zone refill-and-save gate (v6.2.0)."
     )
     p.add_argument("--pcb", type=Path, help="Path to target .kicad_pcb file")
     p.add_argument("--critical-nets", default="", help="Comma-separated critical net names for Stage 1")
     p.add_argument("--diff-pairs", default="", help="Comma-separated pos:neg differential pairs (e.g. USB_P:USB_N)")
+    p.add_argument(
+        "--emc-spec",
+        type=Path,
+        default=None,
+        help="Optional emc_spec.json to unify diff-pair target_gap_mm and min_coupling with emc_si_gate.py",
+    )
     p.add_argument(
         "--router",
         choices=["tracemaker", "freerouting", "auto"],
@@ -3281,6 +3553,7 @@ def main(argv: list[str] | None = None) -> int:
                 keep_vias_off_pads=(not args.allow_vippo),
                 allow_vippo=args.allow_vippo,
                 router_args=args.router_arg,
+                emc_spec=args.emc_spec,
             )
     except ImportError as exc:
         rc = EXIT_TOOL_MISSING
@@ -3314,6 +3587,14 @@ def main(argv: list[str] | None = None) -> int:
             report["findings"].append({"code": "REPORT_WRITE_FAILED", "detail": report["error"]})
             out_txt = json.dumps(report, indent=2)
     print(out_txt)
+    if rc != EXIT_PASS and not (args is not None and getattr(args, "self_test", False)):
+        blockers = (
+            report.get("unrouted_blockers")
+            or (report.get("congestion_report") or {}).get("unrouted_blockers")
+            or []
+        )
+        if blockers:
+            print(_format_unrouted_blockers_stderr(blockers, limit=10), file=sys.stderr, flush=True)
     return rc
 
 

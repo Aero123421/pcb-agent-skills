@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards (v6.1.0).
+"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards (v6.2.0).
 
 Directly parses `.kicad_pcb` S-expressions (zero GUI dependency) and checks:
   1. Single-sided vs double-sided assembly enforcement (`--sides single|double` / `--max-assembly-sides 1|2`).
@@ -466,6 +466,182 @@ def _load_parts_lock_mlcc_map(parts_lock_path: Path | None) -> dict[str, bool]:
     return out
 
 
+def _extract_copper_design_rules(
+    pcb_path: Path,
+    pcb_root: list[Any],
+    *,
+    min_track_override: float | None = None,
+    min_clearance_override: float | None = None,
+    min_via_dia_override: float | None = None,
+) -> dict[str, Any]:
+    """Read outer copper thickness from .kicad_pcb stackup and min track/clearance/via rules from sibling .kicad_pro."""
+    min_track: float | None = None
+    min_clr: float | None = None
+    min_via_dia: float | None = None
+    outer_cu_mm: float | None = None
+    source_parts: list[str] = []
+
+    # 1. Inspect sibling .kicad_pro design rules & Default netclass
+    pro_path = pcb_path.with_suffix(".kicad_pro")
+    if pro_path.is_file():
+        try:
+            pro_data = json.loads(pro_path.read_text(encoding="utf-8"))
+            if isinstance(pro_data, dict):
+                rules = (
+                    (pro_data.get("board") or {})
+                    .get("design_settings", {})
+                    .get("rules", {})
+                )
+                if isinstance(rules, dict):
+                    for key, target in (
+                        ("min_track_width", "track"),
+                        ("min_clearance", "clr"),
+                        ("min_via_diameter", "via"),
+                    ):
+                        val = rules.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0.0:
+                            if target == "track":
+                                min_track = float(val)
+                            elif target == "clr":
+                                min_clr = float(val)
+                            elif target == "via":
+                                min_via_dia = float(val)
+                # Fallback to Default netclass if rules omitted any value
+                classes = (pro_data.get("net_settings") or {}).get("classes") or []
+                if isinstance(classes, list):
+                    for cls in classes:
+                        if isinstance(cls, dict) and str(cls.get("name", "")).lower() == "default":
+                            if min_track is None and isinstance(cls.get("track_width"), (int, float)) and float(cls["track_width"]) > 0.0:
+                                min_track = float(cls["track_width"])
+                            if min_clr is None and isinstance(cls.get("clearance"), (int, float)) and float(cls["clearance"]) > 0.0:
+                                min_clr = float(cls["clearance"])
+                            if min_via_dia is None and isinstance(cls.get("via_diameter"), (int, float)) and float(cls["via_diameter"]) > 0.0:
+                                min_via_dia = float(cls["via_diameter"])
+                            break
+                if any(v is not None for v in (min_track, min_clr, min_via_dia)):
+                    source_parts.append("kicad_pro")
+        except Exception:
+            pass
+
+    # 2. Inspect .kicad_pcb (setup (stackup ...)) for outer copper thickness (e.g., 0.07 mm = 2oz)
+    setup_node = _find_child(pcb_root, "setup")
+    if setup_node:
+        stackup_node = _find_child(setup_node, "stackup")
+        if stackup_node:
+            outer_thks: list[float] = []
+            for lnode in _find_children(stackup_node, "layer"):
+                if len(lnode) >= 2 and str(lnode[1]) in ("F.Cu", "B.Cu"):
+                    tnode = _find_child(lnode, "thickness")
+                    if tnode and len(tnode) >= 2:
+                        try:
+                            tval = float(tnode[1])
+                            if math.isfinite(tval) and tval > 0.0:
+                                outer_thks.append(tval)
+                        except (ValueError, TypeError):
+                            pass
+            if outer_thks:
+                outer_cu_mm = max(outer_thks)
+                source_parts.append("pcb_stackup")
+
+    if min_track_override is not None and min_track_override > 0.0:
+        min_track = min_track_override
+        source_parts.append("cli_override")
+    if min_clearance_override is not None and min_clearance_override > 0.0:
+        min_clr = min_clearance_override
+        source_parts.append("cli_override")
+    if min_via_dia_override is not None and min_via_dia_override > 0.0:
+        min_via_dia = min_via_dia_override
+        source_parts.append("cli_override")
+
+    heavy_stackup = outer_cu_mm is not None and outer_cu_mm >= 0.065 - 1e-9
+    if heavy_stackup:
+        if min_track is None:
+            min_track = 0.20
+        if min_clr is None:
+            min_clr = 0.20
+    if min_track is None and min_clr is not None:
+        min_track = min_clr
+    if min_clr is None and min_track is not None:
+        min_clr = min_track
+
+    is_heavy = (
+        (min_track is not None and min_track >= 0.18 - 1e-9)
+        or (min_clr is not None and min_clr >= 0.18 - 1e-9)
+        or heavy_stackup
+    )
+    return {
+        "min_track_width_mm": round(min_track, 4) if min_track is not None else None,
+        "min_clearance_mm": round(min_clr, 4) if min_clr is not None else None,
+        "min_via_diameter_mm": round(min_via_dia, 4) if min_via_dia is not None else 0.50,
+        "outer_copper_thickness_mm": round(outer_cu_mm, 4) if outer_cu_mm is not None else None,
+        "heavy_copper_outer": is_heavy,
+        "sources": sorted(set(source_parts)),
+    }
+
+
+def _estimate_footprint_fine_pitch(fp: FootprintInfo) -> tuple[float, float, int] | None:
+    """Estimate (pitch_mm, pad_width_along_pitch_mm, signal_pad_count) for multi-pin fine-pitch SMD packages."""
+    smd_pads = [p for p in fp.pads if p.pad_type == "smd" and p.w > 0.0 and p.h > 0.0]
+    if len(smd_pads) < 8:
+        return None
+    areas = sorted(p.area for p in smd_pads)
+    med_area = areas[len(areas) // 2]
+    # Filter out large central thermal/exposed pads
+    sig_pads = [
+        p for p in smd_pads
+        if p.area <= max(med_area * 2.5, 1e-6)
+        and p.number.upper() not in ("EP", "EPAD", "PAD", "SHIELD")
+    ]
+    if len(sig_pads) < 8:
+        return None
+    fp_up = fp.name.upper()
+    is_multipin_pkg = (
+        fp.pkg_class in ("QFN", "QFP", "SOP", "BGA")
+        or any(k in fp_up for k in ("QFN", "DFN", "LQFP", "TQFP", "QFP", "TSSOP", "SSOP", "MSOP", "VQFN", "WQFN", "SON"))
+        or len(sig_pads) >= 12
+    )
+    if not is_multipin_pkg:
+        return None
+
+    nn_dists: list[float] = []
+    nn_widths: list[float] = []
+    for i, pi in enumerate(sig_pads):
+        best_d = float("inf")
+        best_dx = 0.0
+        best_dy = 0.0
+        for j, pj in enumerate(sig_pads):
+            if i == j:
+                continue
+            dx = pj.wx - pi.wx
+            dy = pj.wy - pi.wy
+            d = math.hypot(dx, dy)
+            if 1e-3 < d < best_d:
+                best_d = d
+                best_dx = dx
+                best_dy = dy
+        if not math.isfinite(best_d):
+            continue
+        nn_dists.append(best_d)
+        # Project pad dimensions onto the pitch vector direction
+        ux = abs(best_dx) / best_d
+        uy = abs(best_dy) / best_d
+        rad = math.radians(-pi.angle)
+        ca, sa = math.cos(rad), math.sin(rad)
+        # Local pad X axis in world coords is (ca, sa); local Y axis is (-sa, ca)
+        proj_w = pi.w * abs(ca * ux + sa * uy) + pi.h * abs(-sa * ux + ca * uy)
+        nn_widths.append(proj_w)
+
+    if len(nn_dists) < 4:
+        return None
+    nn_dists.sort()
+    nn_widths.sort()
+    pitch_mm = nn_dists[len(nn_dists) // 2]
+    pad_w_mm = nn_widths[len(nn_widths) // 2]
+    if pitch_mm < 0.15 or pitch_mm > 0.55 + 1e-4:
+        return None
+    return pitch_mm, pad_w_mm, len(sig_pads)
+
+
 def analyze_pcb_placement(
     pcb_path: Path,
     max_assembly_sides: int = 1,
@@ -475,6 +651,9 @@ def analyze_pcb_placement(
     drill_tolerance_mm: float = 0.05,
     parts_lock_path: Path | None = None,
     allow_empty: bool = False,
+    min_track_width_mm: float | None = None,
+    min_clearance_mm: float | None = None,
+    min_via_diameter_mm: float | None = None,
 ) -> tuple[int, dict[str, Any]]:
     # Initialize lists FIRST before any loop can append to them!
     violations: list[dict[str, Any]] = []
@@ -512,6 +691,13 @@ def analyze_pcb_placement(
     bx0, by0, bx1, by1 = outline
     copper_layers = _count_copper_layers(pcb_root)
     min_annular_ring = 0.18 if copper_layers <= 2 else 0.13
+    design_rules_detected = _extract_copper_design_rules(
+        pcb_path,
+        pcb_root,
+        min_track_override=min_track_width_mm,
+        min_clearance_override=min_clearance_mm,
+        min_via_dia_override=min_via_diameter_mm,
+    )
 
     # Parse standalone vias
     vias: list[dict[str, Any]] = []
@@ -1072,6 +1258,44 @@ def analyze_pcb_placement(
             }
         )
 
+    # 9. Heavy-copper outer (>= 0.18 mm track or clearance, e.g. 2oz 0.20/0.20 mm) + fine-pitch (<= 0.55 mm) escape warning
+    if design_rules_detected["heavy_copper_outer"]:
+        eff_tw = design_rules_detected["min_track_width_mm"] or 0.20
+        eff_cl = design_rules_detected["min_clearance_mm"] or 0.20
+        eff_vd = design_rules_detected["min_via_diameter_mm"] or 0.50
+        pass_through_need = eff_tw + 2.0 * eff_cl
+        via_row_pitch = eff_vd + eff_cl
+        for fp in assembled:
+            fp_pitch_info = _estimate_footprint_fine_pitch(fp)
+            if fp_pitch_info is None:
+                continue
+            pitch_mm, pad_w_mm, sig_cnt = fp_pitch_info
+            pad_gap_mm = pitch_mm - pad_w_mm
+            if pad_gap_mm < pass_through_need - 1e-6:
+                warnings.append(
+                    {
+                        "code": "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK",
+                        "ref": fp.ref,
+                        "package": fp.name,
+                        "pkg_class": fp.pkg_class,
+                        "signal_pad_count": sig_cnt,
+                        "pitch_mm": round(pitch_mm, 3),
+                        "pad_width_mm": round(pad_w_mm, 3),
+                        "pad_gap_mm": round(pad_gap_mm, 3),
+                        "min_track_width_mm": round(eff_tw, 3),
+                        "min_clearance_mm": round(eff_cl, 3),
+                        "pass_through_need_mm": round(pass_through_need, 3),
+                        "via_row_pitch_mm": round(via_row_pitch, 3),
+                        "detail": (
+                            f"{fp.ref} ({fp.pkg_class}, {sig_cnt} pins, pitch {pitch_mm:.2f} mm, pad gap {pad_gap_mm:.3f} mm) "
+                            f"under heavy-copper outer rules (track {eff_tw:.2f} mm, clearance {eff_cl:.2f} mm) requires "
+                            f"{pass_through_need:.3f} mm pass-through width (via row pitch {via_row_pitch:.3f} mm) > pad gap. "
+                            "Reserve unobstructed outward fanout corridors >= 2.5 mm on ALL 4 sides of fine-pitch packages "
+                            "for staggered dogbone vias, or step down to 1oz outer if current permits."
+                        ),
+                    }
+                )
+
     rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if violations else "PASS",
@@ -1079,6 +1303,7 @@ def analyze_pcb_placement(
         "copper_layers": copper_layers,
         "board_mm": [round(bx1 - bx0, 2), round(by1 - by0, 2)],
         "populated_counts": {"front": len(front_asm), "back": len(back_asm), "total": len(assembled)},
+        "design_rules_detected": design_rules_detected,
         "vippo_center_hits_count": len(vippo_center_hits),
         "vippo_edge_encroachment_count": len(vippo_edge_hits),
         "vippo_hits_count": len(vippo_center_hits) + len(vippo_edge_hits),
@@ -1208,13 +1433,54 @@ def run_self_test(out: Path | None = None) -> int:
         empty_pcb = root / "empty.kicad_pcb"
         empty_pcb.write_text(_make_pcb(""), encoding="utf-8")
 
+        # 4. v6.2.0: 2oz outer (.kicad_pro 0.20/0.20 mm) + 0.50 mm pitch QFN-16 -> FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK warning
+        heavy_pcb = root / "heavy_qfn.kicad_pcb"
+        heavy_pro = root / "heavy_qfn.kicad_pro"
+        qfn_pads = "\n".join(
+            [f'    (pad "{i+1}" smd rect (at {-0.75 + i*0.5:.2f} 2.0) (size 0.25 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+            + [f'    (pad "{i+5}" smd rect (at 2.0 {0.75 - i*0.5:.2f}) (size 0.6 0.25) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+            + [f'    (pad "{i+9}" smd rect (at {0.75 - i*0.5:.2f} -2.0) (size 0.25 0.6) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+            + [f'    (pad "{i+13}" smd rect (at -2.0 {-0.75 + i*0.5:.2f}) (size 0.6 0.25) (layers "F.Cu" "F.Paste" "F.Mask"))' for i in range(4)]
+            + ['    (pad "17" smd rect (at 0 0) (size 2.2 2.2) (layers "F.Cu" "F.Paste" "F.Mask"))']
+        )
+        heavy_pcb.write_text(
+            _make_pcb(
+                '  (footprint "Package_DFN_QFN:QFN-16-1EP_4x4mm_P0.5mm" (layer "F.Cu") (at 20 15)\n'
+                '    (property "Reference" "U_FINE")\n'
+                + qfn_pads + "\n  )\n"
+            ),
+            encoding="utf-8",
+        )
+        heavy_pro.write_text(
+            json.dumps({
+                "board": {
+                    "design_settings": {
+                        "rules": {
+                            "min_track_width": 0.20,
+                            "min_clearance": 0.20,
+                            "min_via_diameter": 0.50,
+                        }
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+
         rc_clean, out_clean = analyze_pcb_placement(clean_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_graze, out_graze = analyze_pcb_placement(graze_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_bad, out_bad = analyze_pcb_placement(bad_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_empty, out_empty = analyze_pcb_placement(empty_pcb, max_assembly_sides=1, allow_vippo=False)
+        rc_heavy, out_heavy = analyze_pcb_placement(heavy_pcb, max_assembly_sides=1, allow_vippo=False)
 
         clean_warns = {w["code"] for w in out_clean["warnings"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
+        heavy_cu_ok = (
+            rc_heavy == EXIT_PASS
+            and any(
+                w["code"] == "FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK" and w.get("ref") == "U_FINE"
+                for w in out_heavy["warnings"]
+            )
+        )
         ok = (
             rc_clean == EXIT_PASS
             and out_clean["vippo_hits_count"] == 0
@@ -1224,6 +1490,7 @@ def run_self_test(out: Path | None = None) -> int:
             and rc_bad == EXIT_DESIGN_VIOLATION
             and rc_empty == EXIT_VALIDATION_INCOMPLETE
             and out_empty.get("reason") == "EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS"
+            and heavy_cu_ok
             and {
                 "DOUBLE_SIDED_PLACEMENT_FORBIDDEN",
                 "PACKAGE_PAIR_SPACING_VIOLATION",
@@ -1242,6 +1509,7 @@ def run_self_test(out: Path | None = None) -> int:
                 "edge_graze_count": out_graze["vippo_edge_encroachment_count"],
                 "bad_rc": rc_bad,
                 "empty_board_rc": rc_empty,
+                "heavy_copper_fine_pitch_ok": heavy_cu_ok,
                 "bad_codes": sorted(bad_codes),
             },
             out,
@@ -1251,7 +1519,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v6.1.0)."
+        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v6.2.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument(

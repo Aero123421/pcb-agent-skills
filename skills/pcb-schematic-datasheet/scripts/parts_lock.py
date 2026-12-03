@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -563,7 +564,14 @@ def validate_parts_lock(
                     incomplete.append({"ref": ref, "code": "FOOTPRINT_PARSE_ERROR", "detail": ferr})
 
         # Fail closed if a non-DNP part has NO verifiable geometry/catalog/derating data at all
-        if not dnp and sym_pins is None and fp_pads is None and not lcsc and entry.get("rated_voltage_v") is None:
+        if (
+            not dnp
+            and sym_pins is None
+            and fp_pads is None
+            and not lcsc
+            and entry.get("rated_voltage_v") is None
+            and entry.get("output_cap_uf_range") is None
+        ):
             incomplete.append(
                 {
                     "ref": ref,
@@ -760,6 +768,78 @@ def validate_parts_lock(
                         "detail": f"Capacitor {ref} has precision role '{role}' with dielectric '{diel}'; C0G/NP0 strongly recommended.",
                     }
                 )
+
+        # 5. Output stability capacitance range check (e.g. LDOs / voltage references)
+        raw_cap_range = entry.get("output_cap_uf_range")
+        raw_net_cap = entry.get("net_total_cap_uf")
+        if not dnp and raw_cap_range is not None:
+            if (
+                not isinstance(raw_cap_range, (list, tuple))
+                or len(raw_cap_range) != 2
+                or any(isinstance(v, bool) for v in raw_cap_range)
+            ):
+                incomplete.append(
+                    {
+                        "ref": ref,
+                        "code": "INVALID_NUMERIC_FIELD",
+                        "detail": f"Part '{ref}' output_cap_uf_range must be a 2-element [min_uf, max_uf] array, got {raw_cap_range!r}.",
+                    }
+                )
+            else:
+                try:
+                    c_min = float(raw_cap_range[0])
+                    c_max = float(raw_cap_range[1])
+                    range_valid = math.isfinite(c_min) and math.isfinite(c_max) and c_min >= 0.0 and c_max > 0.0 and c_min <= c_max
+                except (TypeError, ValueError, OverflowError):
+                    range_valid = False
+                    c_min, c_max = 0.0, 0.0
+                if not range_valid:
+                    incomplete.append(
+                        {
+                            "ref": ref,
+                            "code": "INVALID_NUMERIC_FIELD",
+                            "detail": f"Part '{ref}' has invalid output_cap_uf_range={raw_cap_range!r} (require 0 <= min_uf <= max_uf, max_uf > 0).",
+                        }
+                    )
+                elif raw_net_cap is None:
+                    warnings.append(
+                        {
+                            "ref": ref,
+                            "code": "OUTPUT_CAP_NET_TOTAL_UNSPECIFIED",
+                            "output_cap_uf_range": [c_min, c_max],
+                            "detail": f"Part '{ref}' declares output_cap_uf_range=[{c_min:g}, {c_max:g}] uF without net_total_cap_uf.",
+                        }
+                    )
+                else:
+                    try:
+                        if isinstance(raw_net_cap, bool):
+                            raise ValueError("bool not allowed")
+                        net_cap = float(raw_net_cap)
+                        cap_valid = math.isfinite(net_cap) and net_cap >= 0.0
+                    except (TypeError, ValueError, OverflowError):
+                        cap_valid = False
+                        net_cap = 0.0
+                    if not cap_valid:
+                        incomplete.append(
+                            {
+                                "ref": ref,
+                                "code": "INVALID_NUMERIC_FIELD",
+                                "detail": f"Part '{ref}' has invalid net_total_cap_uf={raw_net_cap!r}.",
+                            }
+                        )
+                    elif net_cap < c_min - 1e-9 or net_cap > c_max + 1e-9:
+                        violations.append(
+                            {
+                                "ref": ref,
+                                "code": "OUTPUT_CAP_OUT_OF_RANGE",
+                                "output_cap_uf_range": [c_min, c_max],
+                                "net_total_cap_uf": net_cap,
+                                "detail": (
+                                    f"Part {ref} output net total capacitance {net_cap:g} uF is outside "
+                                    f"stable range [{c_min:g}, {c_max:g}] uF."
+                                ),
+                            }
+                        )
 
         part_reports.append(
             {
@@ -977,6 +1057,34 @@ def run_self_test(out: Path | None = None) -> int:
         # Case 7: Unmodified --example-spec template -> MUST exit 4 (EXAMPLE_SPEC_UNMODIFIED)!
         rc_example, out_example = validate_parts_lock(json.loads(EXAMPLE_SPEC), project_dir=root, use_catalog=False)
 
+        # Case 8: Output capacitance range check (in-range PASS vs out-of-range OUTPUT_CAP_OUT_OF_RANGE exit 3)
+        cap_range_ok_lock = {
+            "assembly_tier": "economic",
+            "parts": [
+                {
+                    "ref": "U_REF_OK",
+                    "mpn": "GENERIC-VREF-2V5",
+                    "package": "SOT-23-5",
+                    "output_cap_uf_range": [0.1, 10.0],
+                    "net_total_cap_uf": 2.2,
+                }
+            ],
+        }
+        cap_range_bad_lock = {
+            "assembly_tier": "economic",
+            "parts": [
+                {
+                    "ref": "U_REF_BAD",
+                    "mpn": "GENERIC-VREF-2V5",
+                    "package": "SOT-23-5",
+                    "output_cap_uf_range": [0.1, 10.0],
+                    "net_total_cap_uf": 22.0,
+                }
+            ],
+        }
+        rc_caprng_ok, _ = validate_parts_lock(cap_range_ok_lock, project_dir=root, use_catalog=False)
+        rc_caprng_bad, out_caprng_bad = validate_parts_lock(cap_range_bad_lock, project_dir=root, use_catalog=False)
+
         cap_codes = {v["code"] for v in out_cap["violations"]}
         ok = (
             rc_clean == EXIT_PASS
@@ -990,6 +1098,9 @@ def run_self_test(out: Path | None = None) -> int:
             and rc_unverif == EXIT_VALIDATION_INCOMPLETE
             and rc_example == EXIT_VALIDATION_INCOMPLETE
             and out_example.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
+            and rc_caprng_ok == EXIT_PASS
+            and rc_caprng_bad == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "OUTPUT_CAP_OUT_OF_RANGE" for v in out_caprng_bad["violations"])
         )
         _emit_report(
             {

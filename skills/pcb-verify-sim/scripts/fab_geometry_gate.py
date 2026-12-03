@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-Gerber manufacturing geometry, zone-fill, paste-stencil & stackup gate powered by gerbonara + shapely + rtree (v6.0.0).
+"""Real-Gerber manufacturing geometry, zone-fill, paste-stencil & stackup gate powered by gerbonara + shapely + rtree (v6.2.0).
 
 Audits the ACTUAL exported Gerber ZIP or folder:
   1. `.gbrjob` LayerNumber & L1..LN vs Gerber X2 `%TF.FileFunction` stackup consistency + duplicate-layer guard.
@@ -93,6 +93,10 @@ EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
 
 MAX_ZIP_ENTRY_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap per archive member
+
+_SILK_LAYERS: set[str] = {"F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"}
+_NON_ASSEMBLED_REF_RE = re.compile(r"^(?:H|MH|FID|TP|LOGO|MECH)(?:\d*$|[_-].*$)", re.IGNORECASE)
+_POLARIZED_OR_IC_REF_RE = re.compile(r"^(?:IC|LED|PS|U|J|D|Q|T|Y)(?:\d|$|_)", re.IGNORECASE)
 
 try:
     from gerbonara import ExcellonFile, GerberFile
@@ -457,6 +461,238 @@ def _extract_pcb_zone_layers(pcb_path: Path) -> tuple[set[str] | None, str | Non
     return zone_layers, None
 
 
+def _parse_pcb_sexpr_simple(text: str) -> list[Any]:
+    tokens: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in " \t\r\n":
+            i += 1
+        elif c == ";":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c in "()":
+            tokens.append(c)
+            i += 1
+        elif c == '"':
+            j = i + 1
+            buf: list[str] = []
+            while j < n:
+                ch = text[j]
+                if ch == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                elif ch == '"':
+                    j += 1
+                    break
+                else:
+                    buf.append(ch)
+                    j += 1
+            tokens.append('"' + "".join(buf) + '"')
+            i = j
+        else:
+            j = i
+            while j < n and text[j] not in " \t\r\n()":
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+    root: list[Any] = []
+    stack: list[list[Any]] = [root]
+    for tok in tokens:
+        if tok == "(":
+            node: list[Any] = []
+            stack[-1].append(node)
+            stack.append(node)
+        elif tok == ")":
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            stack[-1].append(tok)
+    return root
+
+
+def _unq_tok(val: Any) -> str:
+    s = str(val)
+    return s[1:-1] if len(s) >= 2 and s[0] == '"' and s[-1] == '"' else s
+
+
+def _s_child(node: list[Any], tag: str) -> list[Any] | None:
+    for ch in node[1:]:
+        if isinstance(ch, list) and ch and _unq_tok(ch[0]) == tag:
+            return ch
+    return None
+
+
+def _s_children(node: list[Any], tag: str) -> list[list[Any]]:
+    return [ch for ch in node[1:] if isinstance(ch, list) and ch and _unq_tok(ch[0]) == tag]
+
+
+def _s_is_hidden(node: list[Any]) -> bool:
+    if any(isinstance(x, str) and _unq_tok(x) == "hide" for x in node[1:]):
+        return True
+    hc = _s_child(node, "hide")
+    if hc and len(hc) >= 2 and _unq_tok(hc[1]).lower() == "yes":
+        return True
+    eff = _s_child(node, "effects")
+    if eff:
+        if any(isinstance(x, str) and _unq_tok(x) == "hide" for x in eff[1:]):
+            return True
+        eh = _s_child(eff, "hide")
+        if eh and len(eh) >= 2 and _unq_tok(eh[1]).lower() == "yes":
+            return True
+    return False
+
+
+def _audit_pcb_silk_coverage(
+    pcb_path: Path,
+    assembly_drawing_only: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    txt = pcb_path.read_text(encoding="utf-8", errors="replace")
+    tree = _parse_pcb_sexpr_simple(txt)
+    pcb_node = next((n for n in tree if isinstance(n, list) and n and _unq_tok(n[0]) == "kicad_pcb"), None)
+    if pcb_node is None:
+        return (
+            {
+                "assembled_footprint_count": 0,
+                "visible_refdes_count": 0,
+                "refdes_coverage_ratio": 0.0,
+                "polarized_or_ic_count": 0,
+                "polarized_with_silk_count": 0,
+                "assembly_drawing_only": bool(assembly_drawing_only),
+            },
+            [],
+            [],
+        )
+
+    assembled_footprint_count = 0
+    visible_refdes_count = 0
+    polarized_or_ic_count = 0
+    polarized_with_silk_count = 0
+
+    for fp in _s_children(pcb_node, "footprint") + _s_children(pcb_node, "module"):
+        fp_ref = ""
+        for prop in _s_children(fp, "property"):
+            if len(prop) >= 3 and _unq_tok(prop[1]) == "Reference":
+                fp_ref = _unq_tok(prop[2]).strip()
+                break
+        if not fp_ref:
+            for ft in _s_children(fp, "fp_text"):
+                if len(ft) >= 3 and _unq_tok(ft[1]) == "reference":
+                    fp_ref = _unq_tok(ft[2]).strip()
+                    break
+
+        elec_pad_count = 0
+        for p in _s_children(fp, "pad"):
+            ptype = _unq_tok(p[2]).lower() if len(p) >= 3 else ""
+            if ptype == "np_thru_hole":
+                continue
+            lay_c = _s_child(p, "layers")
+            layers = {_unq_tok(x) for x in lay_c[1:]} if lay_c else set()
+            if not layers or any(l.endswith(".Cu") or l == "*.Cu" or l.upper() == "F&B.CU" for l in layers):
+                elec_pad_count += 1
+
+        if elec_pad_count == 0 or (fp_ref and _NON_ASSEMBLED_REF_RE.match(fp_ref)):
+            continue
+
+        assembled_footprint_count += 1
+
+        has_visible_ref = False
+        for tag_kind, match_key in (("property", "Reference"), ("fp_text", "reference")):
+            for tnode in _s_children(fp, tag_kind):
+                if len(tnode) < 3 or _unq_tok(tnode[1]) != match_key:
+                    continue
+                if _s_is_hidden(tnode) or not _unq_tok(tnode[2]).strip():
+                    continue
+                lay = _s_child(tnode, "layer")
+                lstr = _unq_tok(lay[1]) if lay and len(lay) >= 2 else ""
+                if lstr in _SILK_LAYERS:
+                    has_visible_ref = True
+                    break
+            if has_visible_ref:
+                break
+        if has_visible_ref:
+            visible_refdes_count += 1
+
+        is_pol_or_ic = (bool(fp_ref) and bool(_POLARIZED_OR_IC_REF_RE.match(fp_ref))) or elec_pad_count >= 4
+        if is_pol_or_ic:
+            polarized_or_ic_count += 1
+            has_silk_gfx = False
+            for gtag in ("fp_line", "fp_arc", "fp_circle", "fp_poly", "fp_rect"):
+                for gnode in _s_children(fp, gtag):
+                    gl = _s_child(gnode, "layer")
+                    gl_s = _unq_tok(gl[1]) if gl and len(gl) >= 2 else ""
+                    if gl_s in _SILK_LAYERS:
+                        has_silk_gfx = True
+                        break
+                if has_silk_gfx:
+                    break
+            if has_silk_gfx:
+                polarized_with_silk_count += 1
+
+    refdes_coverage_ratio = round(visible_refdes_count / max(1, assembled_footprint_count), 4)
+    coverage = {
+        "assembled_footprint_count": assembled_footprint_count,
+        "visible_refdes_count": visible_refdes_count,
+        "refdes_coverage_ratio": refdes_coverage_ratio,
+        "polarized_or_ic_count": polarized_or_ic_count,
+        "polarized_with_silk_count": polarized_with_silk_count,
+        "assembly_drawing_only": bool(assembly_drawing_only),
+    }
+
+    cov_violations: list[dict[str, Any]] = []
+    cov_warnings: list[dict[str, Any]] = []
+    if assembled_footprint_count >= 5 and refdes_coverage_ratio < 0.50:
+        if not assembly_drawing_only:
+            cov_violations.append(
+                {
+                    "code": "SILK_REFDES_STRIPPED",
+                    "assembled_footprint_count": assembled_footprint_count,
+                    "visible_refdes_count": visible_refdes_count,
+                    "refdes_coverage_ratio": refdes_coverage_ratio,
+                    "detail": (
+                        f"Only {visible_refdes_count}/{assembled_footprint_count} ({refdes_coverage_ratio:.1%}) "
+                        "assembled footprints have visible Reference designators on F.SilkS/B.SilkS (< 50%). "
+                        "Restore component Reference designators on F.SilkS/B.SilkS and resize text/stroke to meet "
+                        "min height/stroke instead of moving silk to F.Fab, or explicitly pass "
+                        "--assembly-drawing-only if intentional."
+                    ),
+                }
+            )
+        else:
+            cov_warnings.append(
+                {
+                    "code": "SILK_ASSEMBLY_DRAWING_ONLY",
+                    "assembled_footprint_count": assembled_footprint_count,
+                    "visible_refdes_count": visible_refdes_count,
+                    "refdes_coverage_ratio": refdes_coverage_ratio,
+                    "detail": (
+                        f"Assembly-drawing-only mode enabled: {visible_refdes_count}/{assembled_footprint_count} "
+                        f"({refdes_coverage_ratio:.1%}) assembled footprints have visible Reference designators on SilkS."
+                    ),
+                }
+            )
+
+    if polarized_or_ic_count >= 2 and polarized_with_silk_count == 0 and not assembly_drawing_only:
+        pin1_entry = {
+            "code": "SILK_PIN1_MARKER_MISSING",
+            "polarized_or_ic_count": polarized_or_ic_count,
+            "polarized_with_silk_count": 0,
+            "refdes_coverage_ratio": refdes_coverage_ratio,
+            "detail": (
+                f"0/{polarized_or_ic_count} IC/connector/diode/polarized footprints have silkscreen outlines or "
+                "Pin-1 polarity graphics on F.SilkS/B.SilkS. Restore Pin-1/polarity markings on SilkS instead of "
+                "stripping silkscreen graphics."
+            ),
+        }
+        if refdes_coverage_ratio < 0.50:
+            cov_violations.append(pin1_entry)
+        else:
+            cov_warnings.append(pin1_entry)
+
+    return coverage, cov_violations, cov_warnings
+
+
 def _kicad_layer_to_lnum(layer_name: str, total_layers: int) -> str:
     if layer_name == "F.Cu":
         return "L1"
@@ -577,6 +813,7 @@ def audit_gerbers(
     min_area_ratio: float | None = None,
     min_aspect_ratio: float | None = None,
     min_web_mm: float | None = None,
+    assembly_drawing_only: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     if not DEPS_OK:
         return EXIT_TOOL_MISSING, {
@@ -588,18 +825,24 @@ def audit_gerbers(
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"Invalid copper_oz={copper_oz}"}
 
     pcb_zone_layers: set[str] | None = None
+    silk_coverage: dict[str, Any] | None = None
+    cov_violations: list[dict[str, Any]] = []
+    cov_warnings: list[dict[str, Any]] = []
     if pcb_path is not None:
         pcb_zone_layers, pcb_err = _extract_pcb_zone_layers(pcb_path)
         if pcb_err:
             return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": pcb_err}
+        silk_coverage, cov_violations, cov_warnings = _audit_pcb_silk_coverage(
+            pcb_path, assembly_drawing_only=assembly_drawing_only
+        )
 
     raw_files, drill_files, gbrjob, err = _load_gerber_inputs(gerber_path)
     if err:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": err}
 
     req_dam = min_mask_dam_mm(copper_oz, mask_color)
-    violations: list[dict[str, Any]] = []
-    warnings_out: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = list(cov_violations)
+    warnings_out: list[dict[str, Any]] = list(cov_warnings)
     unconverted_primitives: list[dict[str, Any]] = []
 
     copper_layers: dict[str, tuple[str, GerberFile]] = {}
@@ -827,6 +1070,7 @@ def audit_gerbers(
                 )
 
         if side in silk_files:
+            silk_layer_name = "F.SilkS" if side == "Top" else "B.SilkS"
             thin_strokes: list[dict[str, Any]] = []
             for obj in silk_files[side].objects:
                 if not getattr(obj, "polarity_dark", True):
@@ -834,7 +1078,27 @@ def audit_gerbers(
                 if isinstance(obj, (Line, Arc)):
                     w_mm = _aperture_width_mm(getattr(obj, "aperture", None), _unit_scale_mm(obj))
                     if 0.0 < w_mm < min_silk_stroke_mm - 1e-4:
-                        thin_strokes.append({"width_mm": round(w_mm, 4), "required_min_mm": min_silk_stroke_mm})
+                        try:
+                            cobj = obj.converted("mm")
+                            x1, y1 = float(cobj.x1), float(cobj.y1)
+                            x2, y2 = float(cobj.x2), float(cobj.y2)
+                        except Exception:
+                            sc = _unit_scale_mm(obj)
+                            x1, y1 = float(getattr(obj, "x1", 0.0)) * sc, float(getattr(obj, "y1", 0.0)) * sc
+                            x2, y2 = float(getattr(obj, "x2", 0.0)) * sc, float(getattr(obj, "y2", 0.0)) * sc
+                        mx = round(0.5 * (x1 + x2), 3)
+                        my = round(0.5 * (y1 + y2), 3)
+                        sbox = [round(min(x1, x2), 3), round(min(y1, y2), 3), round(max(x1, x2), 3), round(max(y1, y2), 3)]
+                        thin_strokes.append(
+                            {
+                                "layer": silk_layer_name,
+                                "x_mm": mx,
+                                "y_mm": my,
+                                "bbox_mm": sbox,
+                                "width_mm": round(w_mm, 4),
+                                "required_min_mm": min_silk_stroke_mm,
+                            }
+                        )
 
             silk_geoms, had_clear = _composite_polarity_geoms(silk_files[side].objects, unconverted=unconverted_primitives)
             silk_on_mask_hits = 0
@@ -846,7 +1110,7 @@ def audit_gerbers(
                             silk_on_mask_hits += 1
                             break
 
-            tiny_clusters = 0
+            tiny_cluster_samples: list[dict[str, Any]] = []
             if silk_geoms:
                 s_idx = rtree_index.Index()
                 for i, sg in enumerate(silk_geoms):
@@ -883,7 +1147,19 @@ def audit_gerbers(
                     y1 = max(b[3] for b in bbs)
                     minor, major = min(x1 - x0, y1 - y0), max(x1 - x0, y1 - y0)
                     if 0.35 <= minor < min_silk_height_mm - 0.05 and major < 4.0 * minor:
-                        tiny_clusters += 1
+                        cx = round(0.5 * (x0 + x1), 3)
+                        cy = round(0.5 * (y0 + y1), 3)
+                        tiny_cluster_samples.append(
+                            {
+                                "layer": silk_layer_name,
+                                "x_mm": cx,
+                                "y_mm": cy,
+                                "bbox_mm": [round(x0, 3), round(y0, 3), round(x1, 3), round(y1, 3)],
+                                "height_mm": round(minor, 3),
+                                "required_min_mm": min_silk_height_mm,
+                            }
+                        )
+            tiny_clusters = len(tiny_cluster_samples)
 
             silk_stats[side] = {
                 "primitives": len(silk_geoms),
@@ -897,29 +1173,59 @@ def audit_gerbers(
                     {
                         "code": "SILK_ON_MASK_OPENING",
                         "side": side,
+                        "layer": silk_layer_name,
                         "hit_count": silk_on_mask_hits,
                         "detail": f"{side} silkscreen has {silk_on_mask_hits} primitive(s) overlapping soldermask openings.",
                     }
                 )
             if thin_strokes:
+                worst_st = min(thin_strokes, key=lambda x: x["width_mm"])
                 violations.append(
                     {
                         "code": "SILK_STROKE_TOO_THIN",
                         "side": side,
+                        "layer": silk_layer_name,
+                        "x_mm": worst_st["x_mm"],
+                        "y_mm": worst_st["y_mm"],
+                        "bbox_mm": worst_st["bbox_mm"],
+                        "location_hint": (
+                            f"{silk_layer_name} @ ({worst_st['x_mm']:.2f}, {worst_st['y_mm']:.2f}) mm "
+                            f"(width {worst_st['width_mm']:.3f} mm < {min_silk_stroke_mm:.2f} mm): "
+                            "enlarge silkscreen text/graphic stroke instead of stripping silkscreen"
+                        ),
                         "count": len(thin_strokes),
-                        "min_observed_mm": min(x["width_mm"] for x in thin_strokes),
+                        "min_observed_mm": worst_st["width_mm"],
                         "required_min_mm": min_silk_stroke_mm,
-                        "detail": f"{side} silkscreen has {len(thin_strokes)} stroke(s) thinner than {min_silk_stroke_mm:.2f} mm.",
+                        "samples": thin_strokes[:15],
+                        "detail": (
+                            f"{side} silkscreen ({silk_layer_name}) has {len(thin_strokes)} stroke(s) thinner than "
+                            f"{min_silk_stroke_mm:.2f} mm (worst at ({worst_st['x_mm']:.2f}, {worst_st['y_mm']:.2f}) mm)."
+                        ),
                     }
                 )
             if tiny_clusters > 0:
+                worst_cl = min(tiny_cluster_samples, key=lambda x: x["height_mm"])
                 violations.append(
                     {
                         "code": "SILK_HEIGHT_BELOW_MIN",
                         "side": side,
+                        "layer": silk_layer_name,
+                        "x_mm": worst_cl["x_mm"],
+                        "y_mm": worst_cl["y_mm"],
+                        "bbox_mm": worst_cl["bbox_mm"],
+                        "location_hint": (
+                            f"{silk_layer_name} @ ({worst_cl['x_mm']:.2f}, {worst_cl['y_mm']:.2f}) mm "
+                            f"(height {worst_cl['height_mm']:.3f} mm < {min_silk_height_mm:.2f} mm): "
+                            "enlarge text height to >= 1.00 mm instead of moving RefDes to F.Fab"
+                        ),
                         "count": tiny_clusters,
+                        "min_observed_mm": worst_cl["height_mm"],
                         "required_min_mm": min_silk_height_mm,
-                        "detail": f"{side} silkscreen has {tiny_clusters} glyph cluster(s) smaller than {min_silk_height_mm:.2f} mm.",
+                        "samples": tiny_cluster_samples[:15],
+                        "detail": (
+                            f"{side} silkscreen ({silk_layer_name}) has {tiny_clusters} glyph cluster(s) smaller than "
+                            f"{min_silk_height_mm:.2f} mm (worst at ({worst_cl['x_mm']:.2f}, {worst_cl['y_mm']:.2f}) mm)."
+                        ),
                     }
                 )
 
@@ -1170,6 +1476,10 @@ def audit_gerbers(
         rc = EXIT_PASS
         status = "PASS"
 
+    all_findings = (
+        [{**v, "severity": v.get("severity", "error")} for v in violations]
+        + [{**w, "severity": w.get("severity", "warning")} for w in warnings_out]
+    )
     out: dict[str, Any] = {
         "status": status,
         "exit_code": rc,
@@ -1188,11 +1498,13 @@ def audit_gerbers(
         "zone_layer_stats": zone_layer_stats,
         "mask_stats": mask_stats,
         "silk_stats": silk_stats,
+        "silk_coverage": silk_coverage,
         "stencil_audit": stencil_audit,
         "violation_count": len(violations),
         "warning_count": len(warnings_out),
         "violations": violations,
         "warnings": warnings_out,
+        "findings": all_findings,
     }
     return rc, out
 
@@ -1418,6 +1730,47 @@ def run_self_test(out: Path | None = None) -> int:
         unfilled_codes = {v["code"] for v in out_unfilled["violations"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
         thin_codes = {v["code"] for v in out_slot_thin["violations"]}
+        bad_thin_v = next((v for v in out_bad["violations"] if v["code"] == "SILK_STROKE_TOO_THIN"), {})
+        thin_has_coords = (
+            "x_mm" in bad_thin_v
+            and "y_mm" in bad_thin_v
+            and bad_thin_v.get("layer") == "F.SilkS"
+            and bool(bad_thin_v.get("location_hint"))
+        )
+
+        # 11. v6.2 Anti-Cheat Silkscreen v2 when --pcb is supplied (6 footprints, only 1 RefDes on F.SilkS)
+        stripped_pcb = root / "stripped_silk.kicad_pcb"
+        stripped_fps = [
+            '  (footprint "Pkg:QFN16" (layer "F.Cu") (at 8 10)\n'
+            '    (property "Reference" "U1" (at 0 -4 0) (layer "F.SilkS"))\n'
+            '    (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n',
+            '  (footprint "Pkg:SOIC8" (layer "F.Cu") (at 16 10)\n'
+            '    (property "Reference" "U2" (at 0 -4 0) (layer "F.Fab"))\n'
+            '    (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n',
+        ]
+        for idx_r in range(1, 5):
+            stripped_fps.append(
+                f'  (footprint "R:0603" (layer "F.Cu") (at {6 + idx_r * 5} 20)\n'
+                f'    (property "Reference" "R{idx_r}" (at 0 -2 0) (layer "F.Fab"))\n'
+                f'    (pad "1" smd rect (at -0.8 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+                f'  )\n'
+            )
+        stripped_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))\n'
+            + "".join(stripped_fps)
+            + ')\n',
+            encoding="utf-8",
+        )
+        rc_silk_strip, out_silk_strip = audit_gerbers(clean_zip, copper_oz=1.0, mask_color="green", pcb_path=stripped_pcb)
+        rc_silk_ado, out_silk_ado = audit_gerbers(
+            clean_zip, copper_oz=1.0, mask_color="green", pcb_path=stripped_pcb, assembly_drawing_only=True
+        )
+        silk_strip_codes = {v["code"] for v in out_silk_strip["violations"]}
+        silk_ado_warns = {w["code"] for w in out_silk_ado["warnings"]}
+
         # Check every chord, including a full turn requiring more than 128 segments.
         arc_errors = []
         for radius, end_angle, clockwise in ((70.0, math.pi / 2, False), (310.0, 0.0, True)):
@@ -1435,6 +1788,7 @@ def run_self_test(out: Path | None = None) -> int:
             and rc_clear == EXIT_PASS
             and rc_bad == EXIT_DESIGN_VIOLATION
             and {"SOLDER_MASK_DAM_TOO_NARROW", "SILK_ON_MASK_OPENING", "SILK_STROKE_TOO_THIN"}.issubset(bad_codes)
+            and thin_has_coords
             and rc_slot_ok == EXIT_PASS
             and out_slot_ok["drills_audited"] == 2
             and rc_slot_thin == EXIT_DESIGN_VIOLATION
@@ -1454,6 +1808,10 @@ def run_self_test(out: Path | None = None) -> int:
             and out_bad_macro.get("code") == "UNCONVERTED_GERBER_PRIMITIVES"
             and rc_stencil_int == EXIT_DESIGN_VIOLATION
             and "STENCIL_AREA_RATIO_LOW" in stencil_int_codes
+            and rc_silk_strip == EXIT_DESIGN_VIOLATION
+            and {"SILK_REFDES_STRIPPED", "SILK_PIN1_MARKER_MISSING"}.issubset(silk_strip_codes)
+            and rc_silk_ado == EXIT_PASS
+            and "SILK_ASSEMBLY_DRAWING_ONLY" in silk_ado_warns
         )
         _emit_report(
             {
@@ -1465,6 +1823,9 @@ def run_self_test(out: Path | None = None) -> int:
                 "unfilled_codes": sorted(unfilled_codes),
                 "clear_polarity_silk_rc": rc_clear,
                 "bad_rc": rc_bad,
+                "thin_stroke_has_coords": thin_has_coords,
+                "silk_stripped_rc": rc_silk_strip,
+                "silk_assembly_drawing_only_rc": rc_silk_ado,
                 "slot_and_small_drill_ok_rc": rc_slot_ok,
                 "slot_and_small_drill_thin_rc": rc_slot_thin,
                 "edge_only_no_copper_rc": rc_edge_only,
@@ -1486,10 +1847,15 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Real-Gerber manufacturing geometry, exact primitive, zone-fill, paste-stencil & stackup gate (v6.1.0)."
+        description="Real-Gerber manufacturing geometry, exact primitive, zone-fill, paste-stencil & stackup gate (v6.2.0)."
     )
     parser.add_argument("--gerber", type=Path, help="Path to Gerber .zip archive or extracted directory")
-    parser.add_argument("--pcb", type=Path, help="Optional .kicad_pcb to cross-check declared zone layers against shipped Gerbers")
+    parser.add_argument("--pcb", type=Path, help="Optional .kicad_pcb to cross-check declared zone layers and silkscreen coverage against shipped Gerbers")
+    parser.add_argument(
+        "--assembly-drawing-only",
+        action="store_true",
+        help="Explicitly allow boards without SilkS reference designators (emits SILK_ASSEMBLY_DRAWING_ONLY warning instead of failing SILK_REFDES_STRIPPED)",
+    )
     parser.add_argument("--copper-oz", type=float, default=1.0, help="Outer copper weight in oz (default: 1.0)")
     parser.add_argument("--mask-color", default="green", help="Solder mask color (default: green)")
     parser.add_argument("--check-stencil", action="store_true", help="Enable paste stencil CAM audit (delegates to stencil_gate.py)")
@@ -1528,6 +1894,7 @@ def _main_inner() -> int:
         min_area_ratio=args.min_area_ratio,
         min_aspect_ratio=args.min_aspect_ratio,
         min_web_mm=args.min_web_mm,
+        assembly_drawing_only=args.assembly_drawing_only,
     )
     if stencil_spec_sha256 is not None:
         res["spec_sha256"] = stencil_spec_sha256

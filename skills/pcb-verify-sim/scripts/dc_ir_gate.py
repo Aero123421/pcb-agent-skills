@@ -1178,10 +1178,44 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
     hotspot_patch_mm = float(spec.get("hotspot_patch_mm", DEFAULT_HOTSPOT_PATCH_MM))
 
     findings: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    spec_relaxations: list[dict[str, Any]] = []
     codes: list[int] = [EXIT_PASS]
     rail_reports: list[dict[str, Any]] = []
     max_kcl_err = 0.0
     max_pwr_err = 0.0
+
+    for rail in rails:
+        if float(rail["max_via_current_a"]) > 1.2 + 1e-9:
+            spec_relaxations.append(
+                {
+                    "code": "RELAXED_MAX_VIA_CURRENT",
+                    "rail": rail["name"],
+                    "field": "max_via_current_a",
+                    "value": float(rail["max_via_current_a"]),
+                    "default_threshold": 1.2,
+                    "detail": (
+                        f"Rail '{rail['name']}' relaxed max_via_current_a="
+                        f"{float(rail['max_via_current_a']):g} A (> 1.2 A standard threshold)."
+                    ),
+                }
+            )
+        for ld in rail["loads"]:
+            if float(ld["max_drop_mv"]) > 100.0 + 1e-9:
+                spec_relaxations.append(
+                    {
+                        "code": "RELAXED_MAX_DROP_MV",
+                        "rail": rail["name"],
+                        "load_ref": ld["ref"],
+                        "field": "max_drop_mv",
+                        "value": float(ld["max_drop_mv"]),
+                        "default_threshold": 100.0,
+                        "detail": (
+                            f"Rail '{rail['name']}' load '{ld['ref']}' relaxed max_drop_mv="
+                            f"{float(ld['max_drop_mv']):g} mV (> 100.0 mV standard threshold)."
+                        ),
+                    }
+                )
 
     simultaneous = spec.get("operating_mode", "simultaneous") == "simultaneous"
     ground_groups = defaultdict(list)
@@ -1189,13 +1223,44 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         group = rail["gnd_net"] if simultaneous else i
         ground_groups[group].append(rail)
     grounds = {}
+    ground_clamp_meta: dict[Any, dict[str, Any]] = {}
     for group, members in ground_groups.items():
         terms = [{"key": ld["key"], "ref": ld["ref"], "pad_ids": ld["gnd_pads"],
                   "inject_current_a": ld["current_a"]} for rail in members for ld in rail["loads"]]
-        sources = list(dict.fromkeys(pid for rail in members for pid in rail["vrm_gnd"]))
+        # Single-reference shared GND clamp: clamp ONLY the primary (first) rail's vrm_gnd
+        # per unique gnd_net so distant VRM GND pins do NOT artificially short the return plane!
+        primary_rail = members[0]
+        primary_sources = list(dict.fromkeys(primary_rail["vrm_gnd"]))
+        extra_clamps: list[dict[str, Any]] = []
+        if simultaneous and len(members) > 1:
+            primary_set = set(primary_sources)
+            for other in members[1:]:
+                other_pads = list(dict.fromkeys(other["vrm_gnd"]))
+                if set(other_pads) != primary_set:
+                    extra_clamps.append({"rail": other["name"], "vrm_gnd": other_pads})
+            if extra_clamps:
+                warn_obj = {
+                    "code": "MULTIPLE_GND_DIRICHLET_CLAMPS",
+                    "severity": "warning",
+                    "gnd_net": primary_rail["gnd_net"],
+                    "clamped_primary_rail": primary_rail["name"],
+                    "clamped_vrm_gnd": primary_sources,
+                    "ignored_additional_vrm_gnd": extra_clamps,
+                    "detail": (
+                        f"Multiple rails share gnd_net '{primary_rail['gnd_net']}' with distinct vrm_gnd pads in "
+                        f"simultaneous mode; clamping ONLY primary rail '{primary_rail['name']}' ({primary_sources}) "
+                        f"to 0 V to avoid artificially shorting GND return paths."
+                    ),
+                }
+                warnings.append(warn_obj)
+                findings.append(warn_obj)
+        ground_clamp_meta[group] = {
+            "primary_rail": primary_rail["name"],
+            "clamped_vrm_gnd": primary_sources,
+        }
         grids = [rail["grid_mm"] for rail in members if rail["grid_mm"] is not None]
         grounds[group] = _solve_single_net_dc(
-            ir, members[0]["gnd_net"], sources, 0.0, terms,
+            ir, members[0]["gnd_net"], primary_sources, 0.0, terms,
             rho_ohm_m=copper_resistivity_ohm_m(members[0]["ambient_temp_c"], rho_20, alpha_k),
             via_plating_mm=via_plating, explicit_grid_mm=min(grids, default=None),
             hotspot_patch_mm=hotspot_patch_mm,
@@ -1423,12 +1488,33 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
                 "gnd_loss_w": round(gnd_loss, 6),
                 "gnd_network_loss_w": round(res_gnd["total_i2r_loss_w"], 6),
                 "gnd_solve_rails": [r["name"] for r in ground_groups[group]],
+                "gnd_primary_rail": ground_clamp_meta[group]["primary_rail"],
+                "gnd_clamped_vrm_gnd": ground_clamp_meta[group]["clamped_vrm_gnd"],
                 "kcl_error_rel": float(f"{kcl_err:.3e}"),
                 "power_balance_error_rel": float(f"{pwr_err:.3e}"),
                 "vdd_active_nodes": res_vdd["active_nodes"],
                 "gnd_active_nodes": res_gnd["active_nodes"],
             }
         )
+
+    # Aggregate top 5 highest-current vias across all rails for quick reinforcement targeting
+    via_peak_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for rr in rail_reports:
+        lim_a = float(rr["via_current_limit_a"])
+        for vc in rr.get("top_vias", []):
+            vkey = (str(vc["via_id"]), str(vc["net"]))
+            cand_entry = {
+                "via_id": vc["via_id"],
+                "net": vc["net"],
+                "x_mm": vc["x_mm"],
+                "y_mm": vc["y_mm"],
+                "current_a": vc["current_a"],
+                "limit_a": lim_a,
+            }
+            prev = via_peak_map.get(vkey)
+            if prev is None or cand_entry["current_a"] > prev["current_a"]:
+                via_peak_map[vkey] = cand_entry
+    top_via_currents = sorted(via_peak_map.values(), key=lambda x: x["current_a"], reverse=True)[:5]
 
     exit_code = combine_exit_codes(codes)
     return {
@@ -1448,6 +1534,12 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
             "rails": [r["name"] for r in rail_reports],
             "total_loads": sum(len(r["loads"]) for r in rail_reports),
         },
+        "summary": {
+            "finding_count": len(findings),
+            "rail_count": len(rail_reports),
+            "top_via_currents": top_via_currents,
+            "spec_relaxations_count": len(spec_relaxations),
+        },
         "validity_band_hz": [0.0, 0.0],
         "convergence": {
             "max_kcl_error_rel": float(f"{max_kcl_err:.3e}"),
@@ -1458,6 +1550,8 @@ def run_dc_ir_audit(ir: BoardIR, spec: dict[str, Any]) -> dict[str, Any]:
         },
         "rails": rail_reports,
         "operating_mode": spec.get("operating_mode", "simultaneous"),
+        "spec_relaxations": spec_relaxations,
+        "warnings": warnings,
         "findings": findings,
         "artifacts": {},
         "wall_s": round(time.perf_counter() - t0, 4),
@@ -1914,6 +2008,98 @@ def _run_self_test() -> dict[str, Any]:
         ok7 = res_ex["exit_code"] == EXIT_VALIDATION_INCOMPLETE and res_ex.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
         checks.append({"name": "example_spec_poison_guard", "pass": ok7, "exit_code": res_ex["exit_code"], "reason": res_ex.get("reason")})
         all_ok = all_ok and ok7
+
+        # Test 8: Single-reference shared GND clamp + MULTIPLE_GND_DIRICHLET_CLAMPS + top_via_currents + spec_relaxations
+        pcb8 = tmp / "shared_gnd.kicad_pcb"
+        pcb8.write_text(
+            """(kicad_pcb
+  (version 20241229)
+  (generator "selftest")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (setup
+    (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1" (type "core") (thickness 1.53))
+      (layer "B.Cu" (type "copper") (thickness 0.035))
+    )
+  )
+  (net 0 "") (net 1 "VDD1") (net 2 "VDD2") (net 3 "GND")
+  (gr_rect (start -2 -2) (end 24 12) (layer "Edge.Cuts"))
+  (zone (net 1) (net_name "VDD1") (layer "F.Cu")
+    (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 20 0) (xy 20 3) (xy 0 3)))
+  )
+  (zone (net 2) (net_name "VDD2") (layer "F.Cu")
+    (filled_polygon (layer "F.Cu") (pts (xy 0 5) (xy 20 5) (xy 20 8) (xy 0 8)))
+  )
+  (zone (net 3) (net_name "GND") (layer "B.Cu")
+    (filled_polygon (layer "B.Cu") (pts (xy 0 0) (xy 20 0) (xy 20 8) (xy 0 8)))
+  )
+  (footprint "VRM1" (layer "F.Cu") (at 0 1.5)
+    (property "Reference" "J1")
+    (pad "1" smd rect (at 0.05 0) (size 0.2 3.0) (layers "F.Cu") (net 1 "VDD1"))
+    (pad "2" smd rect (at 0.05 0) (size 0.2 3.0) (layers "B.Cu") (net 3 "GND"))
+  )
+  (footprint "VRM2" (layer "F.Cu") (at 20 6.5)
+    (property "Reference" "J2")
+    (pad "1" smd rect (at -0.05 0) (size 0.2 3.0) (layers "F.Cu") (net 2 "VDD2"))
+    (pad "2" smd rect (at -0.05 0) (size 0.2 3.0) (layers "B.Cu") (net 3 "GND"))
+  )
+  (footprint "LOAD1" (layer "F.Cu") (at 19 1.5)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 0.4 2.0) (layers "F.Cu") (net 1 "VDD1"))
+    (pad "2" smd rect (at 0 0) (size 0.4 2.0) (layers "B.Cu") (net 3 "GND"))
+  )
+  (footprint "LOAD2" (layer "F.Cu") (at 19 6.5)
+    (property "Reference" "U2")
+    (pad "1" smd rect (at 0 0) (size 0.4 2.0) (layers "F.Cu") (net 2 "VDD2"))
+    (pad "2" smd rect (at 0 0) (size 0.4 2.0) (layers "B.Cu") (net 3 "GND"))
+  )
+)
+""",
+            encoding="utf-8",
+        )
+        spec8 = {
+            "operating_mode": "simultaneous",
+            "max_via_current_a": 1.5,
+            "grid_mm": 0.5,
+            "rails": [
+                {
+                    "name": "RAIL1",
+                    "v_nom": 3.3,
+                    "vrm_pos": "J1.1",
+                    "vrm_gnd": "J1.2",
+                    "loads": [{"ref": "U1", "vdd_pad": "U1.1", "gnd_pad": "U1.2", "current_a": 1.0, "max_drop_mv": 150.0}],
+                },
+                {
+                    "name": "RAIL2",
+                    "v_nom": 5.0,
+                    "vrm_pos": "J2.1",
+                    "vrm_gnd": "J2.2",
+                    "loads": [{"ref": "U2", "vdd_pad": "U2.1", "gnd_pad": "U2.2", "current_a": 1.0, "max_drop_mv": 50.0}],
+                },
+            ],
+        }
+        r8 = run_dc_ir_audit(extract_board_ir(pcb8), spec8)
+        gnd_rise_u2 = r8["rails"][1]["loads"][0]["gnd_rise_mv"]
+        ok8 = (
+            r8["exit_code"] == EXIT_PASS
+            and any(w["code"] == "MULTIPLE_GND_DIRICHLET_CLAMPS" for w in r8.get("warnings", []))
+            and r8["rails"][1]["gnd_clamped_vrm_gnd"] == ["J1.2"]
+            and gnd_rise_u2 > 1.5  # J2.2 was NOT clamped to 0V, so U2 sees real return rise to J1.2
+            and len(r8.get("spec_relaxations", [])) >= 2
+            and isinstance(r2.get("summary", {}).get("top_via_currents"), list)
+            and len(r2["summary"]["top_via_currents"]) == 1
+        )
+        checks.append(
+            {
+                "name": "single_ref_shared_gnd_and_relaxations",
+                "pass": ok8,
+                "u2_gnd_rise_mv": gnd_rise_u2,
+                "relaxation_count": len(r8.get("spec_relaxations", [])),
+            }
+        )
+        all_ok = all_ok and ok8
 
     exit_code = EXIT_PASS if all_ok else EXIT_VALIDATION_INCOMPLETE
     return {
