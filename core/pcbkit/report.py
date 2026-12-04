@@ -33,8 +33,12 @@ EXIT_PASS = 0
 EXIT_TOOL_MISSING = 1
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
+EXIT_SCRIPT_ERROR = EXIT_VALIDATION_INCOMPLETE
 EXIT_UNSOUND_TAMPER = 5
 EXIT_EXTERNAL_CONFIRMATION = 6
+
+STATUS_SCRIPT_ERROR = "SCRIPT_ERROR"
+STATUS_NATIVE_CRASH_SIGNAL = "NATIVE_CRASH_SIGNAL"
 
 EXIT_PRECEDENCE: dict[int, int] = {
     EXIT_UNSOUND_TAMPER: 5,
@@ -54,6 +58,13 @@ EXIT_STATUS_NAMES: dict[int, str] = {
     EXIT_EXTERNAL_CONFIRMATION: "EXTERNAL_CONFIRMATION",
 }
 
+EXTRA_VALID_STATUSES: frozenset[str] = frozenset(
+    {
+        STATUS_SCRIPT_ERROR,
+        STATUS_NATIVE_CRASH_SIGNAL,
+    }
+)
+
 VALID_SCOPES = ("none", "part", "block", "board", "release")
 _SCOPE_RANK = {s: idx for idx, s in enumerate(VALID_SCOPES)}
 HASH_KEYS = ("ir", "pcb", "sch", "pro", "dru", "lock", "tool", "spec")
@@ -66,14 +77,33 @@ def load_defaults() -> dict[str, Any]:
         return json.load(fh)
 
 
+def signal_from_exit_code(rc: int) -> int | None:
+    """Return POSIX signal number for abnormal termination (`rc < 0` or `rc > 128`), else None."""
+    code = int(rc)
+    if code < 0:
+        return abs(code)
+    if code > 128:
+        return code - 128
+    return None
+
+
+def status_for_exit_code(rc: int) -> str:
+    """Classify an exit code cleanly, mapping `rc > 128` (or negative signals) to `NATIVE_CRASH_SIGNAL`."""
+    code = normalize_exit_code(int(rc))
+    if code > 128:
+        return STATUS_NATIVE_CRASH_SIGNAL
+    return EXIT_STATUS_NAMES.get(code, "VALIDATION_INCOMPLETE")
+
+
 def combine_exit_codes(codes: list[int]) -> int:
-    """Aggregate exit codes under strict precedence 5 > 1 > 4 > 3 > 6 > 0."""
+    """Aggregate exit codes under strict precedence 5 > 1 > 4 > 3 > 6 > 0 (preserving `rc > 128` crash signals)."""
     best = EXIT_PASS
     best_rank = EXIT_PRECEDENCE[EXIT_PASS]
-    for code in codes:
+    for raw_code in codes:
+        code = normalize_exit_code(int(raw_code)) if int(raw_code) < 0 else int(raw_code)
         rank = EXIT_PRECEDENCE.get(code, EXIT_PRECEDENCE[EXIT_VALIDATION_INCOMPLETE])
         if rank > best_rank:
-            best = code if code in EXIT_PRECEDENCE else EXIT_VALIDATION_INCOMPLETE
+            best = code if (code in EXIT_PRECEDENCE or code > 128) else EXIT_VALIDATION_INCOMPLETE
             best_rank = rank
     return best
 
@@ -292,7 +322,9 @@ def infer_blocking_scope(exit_code: int, findings: list[dict[str, Any]]) -> str:
             if _SCOPE_RANK.get(sc, 0) > _SCOPE_RANK.get(best, 0):
                 best = sc
     if best == "none":
-        return "board" if exit_code in (EXIT_DESIGN_VIOLATION, EXIT_VALIDATION_INCOMPLETE) else "release"
+        if exit_code > 128 or exit_code in (EXIT_DESIGN_VIOLATION, EXIT_VALIDATION_INCOMPLETE):
+            return "board"
+        return "release"
     return best
 
 
@@ -329,21 +361,24 @@ def build_report(
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a complete `pcb.report.v7` report dictionary."""
+    raw_ec = int(exit_code)
+    eff_ec = normalize_exit_code(raw_ec) if raw_ec < 0 else raw_ec
+    crash_sig = signal_from_exit_code(eff_ec)
     norm_findings = [_normalize_finding(f) for f in (findings or [])]
-    norm_status = status or EXIT_STATUS_NAMES.get(exit_code, "VALIDATION_INCOMPLETE")
+    norm_status = status or status_for_exit_code(eff_ec)
 
     if blocking_scope is not None:
         scope = blocking_scope if blocking_scope in VALID_SCOPES else "board"
     else:
-        scope = infer_blocking_scope(exit_code, norm_findings)
+        scope = infer_blocking_scope(eff_ec, norm_findings)
 
-    # Recoverable design violations (3) and incomplete validations (4) at part/block/board
+    # Recoverable design violations (3) and incomplete validations / script errors (4) at part/block/board
     # scope allow iterative remediation; tool-missing (1), tamper (5), external-confirmation (6),
-    # and release-scope blockers stop automated continuation.
+    # native crashes (>128), and release-scope blockers stop automated continuation.
     can_continue = (
-        exit_code == EXIT_PASS
+        eff_ec == EXIT_PASS
         or (
-            exit_code in (EXIT_DESIGN_VIOLATION, EXIT_VALIDATION_INCOMPLETE)
+            eff_ec in (EXIT_DESIGN_VIOLATION, EXIT_VALIDATION_INCOMPLETE)
             and scope in ("part", "block", "board")
         )
     )
@@ -363,8 +398,10 @@ def build_report(
         "error_count": error_count,
         "warning_count": warn_count,
         "info_count": info_count,
-        "failure_fingerprint": compute_failure_fingerprint(verb, exit_code, norm_findings),
+        "failure_fingerprint": compute_failure_fingerprint(verb, eff_ec, norm_findings),
     }
+    if crash_sig is not None:
+        norm_summary["signal"] = crash_sig
     if summary:
         norm_summary.update(summary)
 
@@ -372,7 +409,7 @@ def build_report(
         "schema": SCHEMA_VERSION,
         "verb": str(verb),
         "status": norm_status,
-        "exit_code": int(exit_code),
+        "exit_code": eff_ec,
         "blocking_scope": scope,
         "continue": bool(can_continue),
         "hashes": norm_hashes,
@@ -409,10 +446,11 @@ def format_sentinel(report: dict[str, Any], out_path: str | Path | None = None) 
     verb = re.sub(r"\s+", "-", raw_verb) or "unknown"
     exit_code = normalize_exit_code(int(report.get("exit_code", EXIT_VALIDATION_INCOMPLETE)))
     raw_status = str(report.get("status", ""))
+    valid_statuses = set(EXIT_STATUS_NAMES.values()) | EXTRA_VALID_STATUSES
     status = (
         raw_status
-        if raw_status in EXIT_STATUS_NAMES.values()
-        else EXIT_STATUS_NAMES.get(exit_code, "PASS" if exit_code == 0 else "VALIDATION_INCOMPLETE")
+        if raw_status in valid_statuses
+        else status_for_exit_code(exit_code)
     )
     scope = str(report.get("blocking_scope", "board"))
     if scope not in VALID_SCOPES:
@@ -584,6 +622,19 @@ def self_test() -> dict[str, Any]:
         assert normalize_exit_code(-9) == 137
         assert normalize_exit_code(EXIT_DESIGN_VIOLATION) == EXIT_DESIGN_VIOLATION
         assert normalize_exit_code(EXIT_PASS) == EXIT_PASS
+
+        # Verify v7.2.0 native crash signal (>128) & SCRIPT_ERROR (exit=4 recoverable)
+        rep_sig = build_report(verb="py", exit_code=139)
+        assert rep_sig["status"] == STATUS_NATIVE_CRASH_SIGNAL
+        assert rep_sig["summary"]["signal"] == 11
+        assert "status=NATIVE_CRASH_SIGNAL exit=139" in format_sentinel(rep_sig)
+        assert signal_from_exit_code(137) == 9
+        assert status_for_exit_code(137) == STATUS_NATIVE_CRASH_SIGNAL
+        rep_sc = build_report(verb="py", exit_code=EXIT_SCRIPT_ERROR, status=STATUS_SCRIPT_ERROR)
+        assert rep_sc["status"] == STATUS_SCRIPT_ERROR
+        assert rep_sc["exit_code"] == 4
+        assert rep_sc["continue"] is True
+        assert "status=SCRIPT_ERROR exit=4" in format_sentinel(rep_sc)
 
         # Verify defaults.v7.json loads cleanly
         defaults = load_defaults()

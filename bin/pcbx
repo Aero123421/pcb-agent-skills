@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""pcbx — Unified zero-friction CLI entrypoint for pcb-agent-skills v7.0.0.
+"""pcbx — Unified zero-friction CLI entrypoint for pcb-agent-skills v7.2.0.
 
 Pure-stdlib cross-harness launcher providing:
+  - `pcbx help <verb> --card` (or `pcbx <verb> --card`) concise <=25-line cheat cards
   - `pcbx doctor [--project DIR] [--json]`
   - `pcbx ir build --project-dir DIR [--out FILE] [--force]`
   - `pcbx lib variants <MPN>` / `show-symbol <LIB:NAME>` / `diff-symbol` / `sync-cache`
   - `pcbx explain <CODE>`
-  - `pcbx archive <paths...> [--project-dir DIR] [--reason TEXT]`
+  - `pcbx archive <paths...> [--project-dir DIR] [--reason TEXT] [--force-cad]`
   - `pcbx py [--env core|mcad|kicad|pybert] [--project-dir DIR] <script.py> [args...]`
   - `pcbx edit --pcb FILE --ops FILE [--out FILE] [--dry-run]`
+  - `pcbx board sync [--project-dir DIR] [--pcb FILE] [--sch FILE] [--dry-run]`
   - `pcbx run|gate <tool_name> [args...]`
   - Verb aliases:
       `pcbx intent init|check [args...]`
-      `pcbx verify [--project-dir DIR] [--tier fast|milestone|release] [--no-cache] [args...]`
+      `pcbx verify [--project-dir DIR] [--tier fast|milestone|release] [--require-visual-signoff] [--no-cache] [args...]`
       `pcbx next [--project-dir DIR] [--json]`
       `pcbx status [--project-dir DIR] [--write] [--json]`
       `pcbx audit --workspace DIR [--isolation uid|container|none] [--out FILE]`
@@ -21,8 +23,8 @@ Pure-stdlib cross-harness launcher providing:
       `pcbx lock check`
       `pcbx check dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir|sch-visual|copper`
       `pcbx place solve [args...]`
-      `pcbx route run|clean|stitch|fanout|via-bank|power-pour [args...]`
-      `pcbx silk place [args...]`
+      `pcbx route run|clean|stitch|fanout|via-bank|power-pour|diffpair [args...]`
+      `pcbx silk place|legend [args...]`
       `pcbx inspect [--project-dir DIR] [--out-dir DIR] [args...]`
 """
 
@@ -137,7 +139,7 @@ if str(CORE_DIR.parent) not in sys.path:
     sys.path.insert(0, str(CORE_DIR.parent))
 
 import pcbkit  # noqa: E402
-from pcbkit import design_ir, intent as intent_mod, kicad_cache, ledger, report, verify_runner  # noqa: E402
+from pcbkit import design_ir, intent as intent_mod, kicad_cache, ledger, report, sexpr, transaction, verify_runner  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -292,10 +294,43 @@ def _build_child_env() -> dict[str, str]:
 
 
 _LAST_PROJECT_DIR: Path | None = None
+_SESSION_RESET_DONE: set[Path] = set()
+
+
+def _maybe_reset_session_epoch(project_dir: Path | None) -> float | None:
+    """Honor PCB_RUN_START_EPOCH and reset `.pcbx/run_start_epoch` when PCB_NEW_SESSION=1."""
+    raw_start = os.environ.get("PCB_RUN_START_EPOCH", "").strip()
+    env_epoch: float | None = None
+    if raw_start:
+        try:
+            env_epoch = float(raw_start)
+        except ValueError:
+            env_epoch = None
+    new_session = os.environ.get("PCB_NEW_SESSION", "").strip().lower() in ("1", "true", "yes")
+    if new_session and project_dir is not None and project_dir.is_dir():
+        rp = project_dir.resolve()
+        if rp not in _SESSION_RESET_DONE:
+            _SESSION_RESET_DONE.add(rp)
+            reset_val = env_epoch if env_epoch is not None else time.time()
+            epoch_file = rp / ".pcbx" / "run_start_epoch"
+            try:
+                epoch_file.parent.mkdir(parents=True, exist_ok=True)
+                epoch_file.write_text(f"{reset_val:.3f}\n", encoding="utf-8")
+            except OSError:
+                pass
+            return reset_val
+    return env_epoch
 
 
 def _format_budget_suffix(project_dir: Path | None = None) -> str:
     """Return ` budget=<elapsed>s/<total>s` when PCB_RUN_BUDGET_S is set, else empty string."""
+    pdir = project_dir or _LAST_PROJECT_DIR
+    if pdir is None:
+        cwd = Path.cwd().resolve()
+        if (cwd / ".pcbx").is_dir() or any(cwd.glob("*.kicad_pcb")) or any(cwd.glob("*.kicad_sch")):
+            pdir = cwd
+    env_epoch = _maybe_reset_session_epoch(pdir)
+
     raw_budget = os.environ.get("PCB_RUN_BUDGET_S", "").strip()
     if not raw_budget:
         return ""
@@ -307,19 +342,7 @@ def _format_budget_suffix(project_dir: Path | None = None) -> str:
         return ""
 
     now = time.time()
-    start_epoch: float | None = None
-    raw_start = os.environ.get("PCB_RUN_START_EPOCH", "").strip()
-    if raw_start:
-        try:
-            start_epoch = float(raw_start)
-        except ValueError:
-            start_epoch = None
-
-    pdir = project_dir or _LAST_PROJECT_DIR
-    if pdir is None:
-        cwd = Path.cwd().resolve()
-        if (cwd / ".pcbx").is_dir() or any(cwd.glob("*.kicad_pcb")) or any(cwd.glob("*.kicad_sch")):
-            pdir = cwd
+    start_epoch: float | None = env_epoch
 
     if start_epoch is None and pdir is not None and pdir.is_dir():
         epoch_file = pdir / ".pcbx" / "run_start_epoch"
@@ -382,9 +405,7 @@ def _sentinel(
     """Emit unified single-line PCBX_RESULT sentinel (stderr when stdout is JSON)."""
     norm_rc = report.normalize_exit_code(int(rc))
     norm_verb = re.sub(r"\s+", "-", str(verb).strip()) or "unknown"
-    status = status_override or report.EXIT_STATUS_NAMES.get(
-        norm_rc, "PASS" if norm_rc == 0 else "VALIDATION_INCOMPLETE"
-    )
+    status = status_override or report.status_for_exit_code(norm_rc)
     if scope is None:
         scope = "none" if norm_rc == 0 else ("release" if norm_rc == report.EXIT_UNSOUND_TAMPER else "board")
     rep_str = str(report_path) if report_path else "-"
@@ -396,6 +417,42 @@ def _sentinel(
         flush=True,
     )
     return norm_rc
+
+
+def _check_live_route_lock(project_dir: Path | None) -> dict[str, Any] | None:
+    """Return active lock info if `<project_dir>/.pcb-route.lock` holds a live PID (`os.kill(pid, 0)`)."""
+    if project_dir is None or not project_dir.is_dir():
+        return None
+    lock_path = project_dir.resolve() / ".pcb-route.lock"
+    if not lock_path.is_file():
+        return None
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    pid: int | None = None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("pid") is not None:
+            pid = int(parsed["pid"])
+    except Exception:
+        m = re.search(r"\b(\d+)\b", raw)
+        if m:
+            try:
+                pid = int(m.group(1))
+            except ValueError:
+                pid = None
+    if pid is None or pid <= 0 or pid == os.getpid():
+        return None
+    try:
+        os.kill(pid, 0)
+        return {"lock_path": str(lock_path), "pid": pid, "raw": raw[:200]}
+    except PermissionError:
+        return {"lock_path": str(lock_path), "pid": pid, "raw": raw[:200]}
+    except OSError:
+        return None
 
 
 def _emit_report(
@@ -554,8 +611,277 @@ GATE_ALIASES: dict[str, tuple[str, str]] = {
     "sch_visual": ("sch_visual_gate.py", "core"),
     "copper": ("route_algorithms.py", "core"),
     "power-pour": ("route_algorithms.py", "core"),
+    "diffpair": ("route_algorithms.py", "core"),
     "inspect": ("visual_inspect_pack.py", "core"),
 }
+
+_SCRIPTS_ACCEPTING_PROJECT_DIR: frozenset[str] = frozenset(
+    {
+        "parts_lock.py",
+        "sch_visual_gate.py",
+        "visual_inspect_pack.py",
+        "verify.sh",
+    }
+)
+
+_PCB_AUTO_INJECT_SCRIPTS: frozenset[str] = frozenset(
+    {
+        "staged_route.py",
+        "route_algorithms.py",
+        "silk_placer.py",
+    }
+)
+
+_PURE_SEXPR_EDIT_OPS: frozenset[str] = frozenset(
+    {
+        "set_refdes",
+        "upsert_gr_text",
+        "set_zone_props",
+        "set_3d_model",
+        "merge_copper_from_pcb",
+        "sync_from_sch",
+    }
+)
+
+# Concise <=25-line cheat cards for `pcbx help <verb> --card` / `pcbx <verb> --card`
+VERB_CHEAT_CARDS: dict[str, str] = {
+    "doctor": "\n".join(
+        [
+            "pcbx doctor — Toolchain runtime, KiCad compat & project provenance check",
+            "Syntax:  pcbx doctor [--project DIR] [--json]",
+            "Flags:",
+            "  --project DIR  Also inspect PCB discovery, Design IR, parts.lock, and ledger chain",
+            "  --json         Emit machine-readable pcbx.doctor.v7 JSON",
+            "Exits:   0 PASS | 1 TOOL_MISSING",
+            "Example: pcbx doctor --project . --json",
+        ]
+    ),
+    "ir": "\n".join(
+        [
+            "pcbx ir — Build unified Design IR (verify/design.ir.json)",
+            "Syntax:  pcbx ir build --project-dir DIR [--pcb FILE] [--out FILE] [--force] [--json]",
+            "Flags:",
+            "  --project-dir DIR  KiCad project root (required)",
+            "  --pcb FILE         Explicit .kicad_pcb (overrides auto-discovery)",
+            "  --force            Bypass hash cache and rebuild IR",
+            "Exits:   0 PASS | 4 VALIDATION_INCOMPLETE",
+            "Example: pcbx ir build --project-dir . --force",
+        ]
+    ),
+    "intent": "\n".join(
+        [
+            "pcbx intent — Initialize or validate 7-section design.intent.json",
+            "Syntax:  pcbx intent init [--project-dir DIR] [--ir FILE] [--out FILE] [--force]",
+            "         pcbx intent check [--project-dir DIR] [--intent FILE] [--strict]",
+            "Flags:",
+            "  --strict  Fail on remaining _todo placeholders or unwaived relaxations",
+            "  --force   Overwrite existing design.intent.json on init",
+            "Exits:   0 PASS | 3 DESIGN_VIOLATION | 4 VALIDATION_INCOMPLETE | 5 UNSOUND_TAMPER",
+            "Example: pcbx intent check --project-dir . --strict",
+        ]
+    ),
+    "fetch-datasheet": "\n".join(
+        [
+            "pcbx fetch-datasheet — Bounded vendor datasheet PDF downloader",
+            "Syntax:  pcbx fetch-datasheet --mpn MPN --out FILE [--url URL] [args...]",
+            "Flags:",
+            "  --mpn MPN    Manufacturer part number to fetch",
+            "  --url URL    Direct vendor PDF URL (optional)",
+            "  --out FILE   Destination PDF path inside workspace",
+            "Exits:   0 PASS | 1 TOOL_MISSING | 4 VALIDATION_INCOMPLETE",
+            "Example: pcbx fetch-datasheet --mpn LM2596 --out datasheets/LM2596.pdf",
+        ]
+    ),
+    "datasheet": "\n".join(
+        [
+            "pcbx datasheet — Extract bounded facts/pinouts & attest against PDF",
+            "Syntax:  pcbx datasheet facts --pdf FILE --out FILE [args...]",
+            "         pcbx datasheet attest --facts FILE --pdf FILE [args...]",
+            "Flags:",
+            "  --pdf FILE    Local vendor datasheet PDF",
+            "  --facts FILE  Extracted datasheet facts JSON to verify/attest",
+            "Exits:   0 PASS | 3 DESIGN_VIOLATION | 4 VALIDATION_INCOMPLETE | 5 UNSOUND_TAMPER",
+            "Example: pcbx datasheet facts --pdf datasheets/part.pdf --out verify/part.facts.json",
+        ]
+    ),
+    "lock": "\n".join(
+        [
+            "pcbx lock — Validate parts.lock.json pinouts, packages & datasheet attestations",
+            "Syntax:  pcbx lock check --lock FILE [--project-dir DIR] [--pcb FILE] [--sch FILE]",
+            "Flags:",
+            "  --lock FILE        Path to parts.lock.json",
+            "  --project-dir DIR  Project directory for symbol/footprint lookup",
+            "Exits:   0 PASS | 3 DESIGN_VIOLATION | 4 VALIDATION_INCOMPLETE | 5 UNSOUND_TAMPER",
+            "Example: pcbx lock check --lock parts.lock.json --project-dir .",
+        ]
+    ),
+    "place": "\n".join(
+        [
+            "pcbx place — 3-stage CP-SAT/CEGAR/LNS floorplan solver & placement verifier",
+            "Syntax:  pcbx place solve --input SPEC.json [--from-pcb BOARD.kicad_pcb] [--mode solve|verify] [--apply-pcb BOARD.kicad_pcb]",
+            "Flags:",
+            "  --mode solve|verify  Solve placement or verify existing PCB placement",
+            "  --from-pcb FILE      Read current footprint poses/keepouts from PCB",
+            "  --apply-pcb FILE     Write solved poses atomically via BoardTransaction",
+            "Exits:   0 PASS | 3 DESIGN_VIOLATION | 4 VALIDATION_INCOMPLETE",
+            "Example: pcbx place solve --input specs/placement.json --from-pcb board.kicad_pcb --mode verify",
+        ]
+    ),
+    "route": "\n".join(
+        [
+            "pcbx route — Atomic BoardTransaction router, cleaner, stitcher, pours & diffpairs",
+            "Syntax:  pcbx route <run|clean|stitch|fanout|via-bank|power-pour|diffpair> --pcb BOARD [args...]",
+            "Subcommands:",
+            "  run         Full staged routing (--layers auto|F.Cu,B.Cu --diff-pairs P:N --critical-nets ...)",
+            "  clean       Graph-theoretic redundant copper cleanup (--clean-only)",
+            "  stitch      GND/plane island auto-stitching (--stitch-nets GND,PGND)",
+            "  fanout      Staggered dogbone fanout (--fanout-refs auto|U1,U2)",
+            "  via-bank    High-current parallel vias (--net NET --target-a AMPS --near X,Y)",
+            "  power-pour  IPC-2152 power-net copper pour synthesis (--power-net NET:AMPS)",
+            "  diffpair    Coupled differential-pair routing (route_algorithms.py --action diffpair)",
+            "Note:    Global --project-dir DIR is normalized cleanly for all route subcommands.",
+            "Exits:   0 PASS | 3 DESIGN_VIOLATION | 4 VALIDATION_INCOMPLETE | 5 UNSOUND_TAMPER",
+            "Example: pcbx route run --pcb board.kicad_pcb --layers auto --require-zero-opens",
+        ]
+    ),
+    "silk": "\n".join(
+        [
+            "pcbx silk — CP-SAT global silkscreen RefDes & functional legend placer",
+            "Syntax:  pcbx silk place --pcb BOARD.kicad_pcb [--dry-run] [--report-out FILE]",
+            "         pcbx silk legend --pcb BOARD.kicad_pcb [--dry-run] [args...]",
+            "Subcommands:",
+            "  place   Reposition RefDes on 0.1 mm grid (association-bounded, auto --apply unless --dry-run)",
+            "  legend  Place/update functional board legends (--place-legend)",
+            "Exits:   0 PASS | 3 DESIGN_VIOLATION | 4 VALIDATION_INCOMPLETE",
+            "Example: pcbx silk place --pcb board.kicad_pcb --report-out verify/silk.json",
+        ]
+    ),
+    "edit": "\n".join(
+        [
+            "pcbx edit — Atomic declarative PCB edits (8 SWIG ops + 6 pure S-expr ops)",
+            "Syntax:  pcbx edit --pcb BOARD.kicad_pcb --ops OPS.json [--out FILE] [--project-dir DIR] [--dry-run]",
+            "Pure S-expr ops (zero SWIG crashes):",
+            "  set_refdes | upsert_gr_text | set_zone_props | set_3d_model | merge_copper_from_pcb | sync_from_sch",
+            "SWIG ops (via kicad10-python):",
+            "  add_via | add_track | remove_tracks | lock | move_fp | rotate_fp | set_font | set_stroke",
+            "Safety:  Refuses mutating edits while a live .pcb-route.lock PID is active.",
+            "Exits:   0 PASS | 1 TOOL_MISSING | 4 VALIDATION_INCOMPLETE",
+            "Example: pcbx edit --pcb board.kicad_pcb --ops ops.json --dry-run",
+        ]
+    ),
+    "board": "\n".join(
+        [
+            "pcbx board — Board-level atomic synchronization & maintenance",
+            "Syntax:  pcbx board sync [--project-dir DIR] [--pcb FILE] [--sch FILE] [--out FILE] [--dry-run]",
+            "Subcommands:",
+            "  sync   Bootstrap/update .kicad_pcb nets & missing footprints from .kicad_sch inside BoardTransaction",
+            "Safety:  Preserves .kicad_pro/.kicad_dru/.kicad_sch hashes, validates S-expr reload, logs to ledger.",
+            "Exits:   0 PASS | 4 VALIDATION_INCOMPLETE | 5 UNSOUND_TAMPER",
+            "Example: pcbx board sync --project-dir . --pcb board.kicad_pcb --sch board.kicad_sch",
+        ]
+    ),
+    "check": "\n".join(
+        [
+            "pcbx check — Run individual domain physics, geometry, or manufacturing gate",
+            "Syntax:  pcbx check <gate> [gate-args...]",
+            "Gates:",
+            "  drc | fab | dc-ir | pdn | return | emc | mcad | thermal [--fidelity fast|fem]",
+            "  thermal-3d | spice | eye | stencil | dfm | silk | jlc | unsat | ir | sch-visual | copper",
+            "Exits:   0 PASS | 1 TOOL_MISSING | 3 DESIGN_VIOLATION | 4 INCOMPLETE | 5 TAMPER | 6 CONFIRM",
+            "Example: pcbx check dc-ir --pcb board.kicad_pcb --spec specs/dc-ir.json",
+        ]
+    ),
+    "verify": "\n".join(
+        [
+            "pcbx verify — 12-stage parallel cached verification DAG + STATUS.md",
+            "Syntax:  pcbx verify [--project-dir DIR] [--tier fast|milestone|release] [--no-cache] [--brief]",
+            "Flags:",
+            "  --tier TIER               fast | milestone (default) | release (strict, forbids relaxations)",
+            "  --require-visual-signoff  Require verify/VISUAL_SIGNOFF.md citing current pcb_sha256[:8]",
+            "  --thermal-fidelity MODE   fast (2D Green's) | fem (3D Elmer FEM)",
+            "  --no-cache / --brief      Bypass stage cache / concise stdout summary",
+            "Exits:   0 PASS | 1 TOOL_MISSING | 3 DESIGN_VIOLATION | 4 INCOMPLETE | 5 TAMPER | 6 CONFIRM",
+            "Example: pcbx verify --project-dir . --tier release --require-visual-signoff",
+        ]
+    ),
+    "inspect": "\n".join(
+        [
+            "pcbx inspect — Generate Senior-EE Visual Signoff Pack (PNGs + manifest)",
+            "Syntax:  pcbx inspect --project-dir DIR [--out-dir DIR] [args...]",
+            "Outputs: verify/visual_pack/visual_pack_manifest.json + schematic, per-layer copper,",
+            "         magenta ratsnest overlay, 3D top/bottom renders, connector & silk zoom crops.",
+            "Next:    Inspect every PNG and record signoff + pcb_sha256[:8] in verify/VISUAL_SIGNOFF.md.",
+            "Exits:   0 PASS | 1 TOOL_MISSING | 3 DESIGN_VIOLATION | 4 VALIDATION_INCOMPLETE",
+            "Example: pcbx inspect --project-dir .",
+        ]
+    ),
+    "next": "\n".join(
+        [
+            "pcbx next — Show top 3 ranked next CLI commands & session budget",
+            "Syntax:  pcbx next [--project-dir DIR] [--json]",
+            "Env:     PCB_RUN_BUDGET_S, PCB_RUN_START_EPOCH, PCB_NEW_SESSION=1 (resets session timer)",
+            "Exits:   0 PASS",
+            "Example: pcbx next --project-dir . --json",
+        ]
+    ),
+    "status": "\n".join(
+        [
+            "pcbx status — Render or atomically write concise STATUS.md dashboard",
+            "Syntax:  pcbx status [--project-dir DIR] [--write] [--out FILE] [--json]",
+            "Flags:",
+            "  --write  Atomically update STATUS.md in project root",
+            "  --json   Emit machine-readable pcbx.status.v7 JSON",
+            "Exits:   0 (reports board overall status in PCBX_RESULT sentinel)",
+            "Example: pcbx status --project-dir . --write",
+        ]
+    ),
+    "archive": "\n".join(
+        [
+            "pcbx archive — Safe rm-free archiver into tools/archive/<UTC_TS>/",
+            "Syntax:  pcbx archive <paths...> [--project-dir DIR] [--reason TEXT] [--force-cad]",
+            "Guards:",
+            "  - Live *.lock files (.pcb-route.lock, .pcbx-tx.lock) are NEVER archivable (exit 4).",
+            "  - STATUS.md, final_report.md, *.kicad_*, parts.lock.json, design.intent.json require --force-cad.",
+            "  - Paths outside project or inside .pcbx/ or tools/archive/ exit 5 (UNSOUND_TAMPER).",
+            "Exits:   0 PASS | 4 ARCHIVE_PROTECTED_PATH / PARTIAL_MISSING | 5 UNSOUND_TAMPER",
+            "Example: pcbx archive verify/stale_drc.json --project-dir . --reason superseded",
+        ]
+    ),
+    "explain": "\n".join(
+        [
+            "pcbx explain — Look up meaning, formula & repair hint for any finding code",
+            "Syntax:  pcbx explain <CODE> [--json]",
+            "Flags:",
+            "  --json   Emit JSON lookup payload (includes close-match suggestions if unknown)",
+            "Exits:   0 PASS | 4 UNKNOWN_CODE",
+            "Example: pcbx explain DRU_SENTINEL_DID_NOT_FIRE_KICAD_23339",
+        ]
+    ),
+}
+
+
+def _print_help_card(verb: str | None = None) -> int:
+    if not verb:
+        lines = [
+            f"pcbx v{pcbkit.__version__} — Verb Cheat Card Index (`pcbx help <verb> --card`)",
+            "  Setup/IR:    doctor | ir | intent | explain",
+            "  Parts/Sch:   fetch-datasheet | datasheet | lock | board",
+            "  Layout:      place | route | silk | edit",
+            "  Verify/Ops:  check | verify | inspect | next | status | archive",
+            "  Tip: Run `pcbx <verb> --card` for <=25-line syntax, flags & examples.",
+        ]
+        print("\n".join(lines))
+        return 0
+    key = verb.strip().lower()
+    card = VERB_CHEAT_CARDS.get(key)
+    if card is None:
+        close = difflib.get_close_matches(key, sorted(VERB_CHEAT_CARDS.keys()), n=4, cutoff=0.4)
+        print(f"No cheat card for verb '{verb}'. Available: {', '.join(sorted(VERB_CHEAT_CARDS.keys()))}", file=sys.stderr)
+        if close:
+            print(f"Did you mean: {', '.join(close)}", file=sys.stderr)
+        return report.EXIT_VALIDATION_INCOMPLETE
+    print(card)
+    return 0
 
 _SCRIPT_ENV_HINTS: dict[str, str] = {
     "mcad_fit_gate.py": "mcad",
@@ -841,17 +1167,52 @@ def cmd_explain(args: argparse.Namespace) -> int:
 
 def cmd_archive(args: argparse.Namespace) -> int:
     pdir = Path(args.project_dir).resolve() if args.project_dir else Path.cwd().resolve()
+    _maybe_reset_session_epoch(pdir)
+    live_lock = _check_live_route_lock(pdir)
+    if live_lock is not None:
+        rep = report.build_report(
+            verb="archive",
+            exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+            findings=[
+                report.make_finding(
+                    "ROUTE_ALREADY_RUNNING",
+                    scope="board",
+                    witness=live_lock,
+                    message=f"Refusing `pcbx archive` while live router PID {live_lock['pid']} holds `.pcb-route.lock`.",
+                    repair="Wait for the active `pcbx route` run to finish before archiving workspace files.",
+                )
+            ],
+        )
+        return _emit_report(rep, brief=False, project_dir=pdir)
     try:
-        res = ledger.archive_paths(pdir, args.paths, reason=args.reason)
+        res = ledger.archive_paths(pdir, args.paths, reason=args.reason, force_cad=bool(getattr(args, "force_cad", False)))
+    except ledger.ArchiveProtectedPathError as exc:
+        payload = {
+            "status": "ARCHIVE_PROTECTED_PATH",
+            "code": "ARCHIVE_PROTECTED_PATH",
+            "exit_code": 4,
+            "error": str(exc),
+            "findings": [
+                report.make_finding(
+                    "ARCHIVE_PROTECTED_PATH",
+                    scope="board",
+                    witness={"path": exc.path, "category": exc.category},
+                    message=str(exc),
+                    repair="Archive only superseded files; pass `--force-cad` for CAD/contract files (never live `*.lock` files).",
+                )
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return _sentinel("archive", 4, scope="board", json_stdout=True, project_dir=pdir)
     except ValueError as exc:
         print(json.dumps({"status": "UNSOUND_TAMPER", "exit_code": 5, "error": str(exc)}, indent=2))
-        return _sentinel("archive", 5, scope="release", json_stdout=True)
+        return _sentinel("archive", 5, scope="release", json_stdout=True, project_dir=pdir)
     except Exception as exc:
         print(json.dumps({"status": "VALIDATION_INCOMPLETE", "exit_code": 4, "error": str(exc)}, indent=2))
-        return _sentinel("archive", 4, scope="board", json_stdout=True)
+        return _sentinel("archive", 4, scope="board", json_stdout=True, project_dir=pdir)
     print(json.dumps(res, indent=2))
     rc = 0 if res["status"] == "OK" else 4
-    return _sentinel("archive", rc, scope="none", json_stdout=True)
+    return _sentinel("archive", rc, scope="none", json_stdout=True, project_dir=pdir)
 
 
 def cmd_py(args: argparse.Namespace) -> int:
@@ -878,6 +1239,7 @@ def cmd_py(args: argparse.Namespace) -> int:
         script_args = script_args[1:]
 
     pdir = _infer_project_dir_from_args(script_args, explicit=args.project_dir) or Path.cwd().resolve()
+    _maybe_reset_session_epoch(pdir)
     explicit_pcb = _extract_explicit_pcb_from_args(script_args)
     pcb_p = _discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb)
     pre_pcb = report.sha256_file(pcb_p) if pcb_p else None
@@ -892,7 +1254,20 @@ def cmd_py(args: argparse.Namespace) -> int:
 
     env = _build_child_env()
     proc = subprocess.run([py_bin, str(script_path), *script_args], env=env, check=False)
-    rc = report.normalize_exit_code(int(proc.returncode))
+    raw_rc = int(proc.returncode)
+    norm_rc = report.normalize_exit_code(raw_rc)
+    status_override: str | None = None
+    extra_meta: dict[str, Any] = {"raw_exit_code": raw_rc}
+    if norm_rc == 1:
+        # Python script runtime exception -> recoverable SCRIPT_ERROR (exit 4), NOT TOOL_MISSING (1)!
+        rc = report.EXIT_SCRIPT_ERROR
+        status_override = report.STATUS_SCRIPT_ERROR
+    elif norm_rc > 128:
+        rc = norm_rc
+        status_override = report.STATUS_NATIVE_CRASH_SIGNAL
+        extra_meta["signal"] = rc - 128
+    else:
+        rc = norm_rc
     json_out = "--json" in script_args
 
     try:
@@ -908,17 +1283,59 @@ def cmd_py(args: argparse.Namespace) -> int:
                 post={"pcb": post_pcb},
                 exit_code=rc,
                 failure_fingerprint=(f"py:{script_path.name}:rc{rc}" if rc != 0 else None),
+                extra=extra_meta,
             )
         except Exception as exc:
             print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
     finally:
-        _sentinel("py", rc, json_stdout=json_out, project_dir=pdir)
+        _sentinel("py", rc, json_stdout=json_out, status_override=status_override, project_dir=pdir)
     return rc
 
 
+def _ops_file_is_pure_sexpr(ops_path: Path) -> bool:
+    if not ops_path.is_file():
+        return False
+    try:
+        raw = json.loads(ops_path.read_text(encoding="utf-8"))
+        ops_list = raw["ops"] if isinstance(raw, dict) and "ops" in raw else raw
+        if not isinstance(ops_list, list) or not ops_list:
+            return False
+        return all(isinstance(o, dict) and str(o.get("op", "")).strip() in _PURE_SEXPR_EDIT_OPS for o in ops_list)
+    except Exception:
+        return False
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
-    kicad_py, err = _select_python_for_env("kicad")
-    if err or not kicad_py:
+    pcb_path = Path(args.pcb).resolve()
+    ops_path = Path(args.ops).resolve()
+    pdir = Path(args.project_dir).resolve() if args.project_dir else pcb_path.parent
+    _maybe_reset_session_epoch(pdir)
+
+    if not args.dry_run:
+        live_lock = _check_live_route_lock(pdir)
+        if live_lock is not None:
+            rep = report.build_report(
+                verb="edit",
+                exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                findings=[
+                    report.make_finding(
+                        "ROUTE_ALREADY_RUNNING",
+                        scope="board",
+                        witness=live_lock,
+                        message=f"Refusing mutating `pcbx edit` while live router PID {live_lock['pid']} holds `.pcb-route.lock`.",
+                        repair="Wait for the active `pcbx route` run to finish or pass `--dry-run`.",
+                    )
+                ],
+            )
+            return _emit_report(rep, brief=False, project_dir=pdir)
+
+    pure_sexpr = _ops_file_is_pure_sexpr(ops_path)
+    if pure_sexpr:
+        py_exec = _resolve_core_python()
+        err = None
+    else:
+        py_exec, err = _select_python_for_env("kicad")
+    if err or not py_exec:
         rep = report.build_report(
             verb="edit",
             exit_code=report.EXIT_TOOL_MISSING,
@@ -942,24 +1359,29 @@ def cmd_edit(args: argparse.Namespace) -> int:
         )
         return _emit_report(rep)
 
-    pcb_path = Path(args.pcb).resolve()
-    ops_path = Path(args.ops).resolve()
-    pdir = Path(args.project_dir).resolve() if args.project_dir else pcb_path.parent
     pre_pcb = report.sha256_file(pcb_path)
-
-    cmd = [kicad_py, str(worker_script), "--pcb", str(pcb_path), "--ops", str(ops_path)]
+    cmd = [py_exec, str(worker_script), "--pcb", str(pcb_path), "--ops", str(ops_path)]
     if args.out:
         cmd.extend(["--out", str(Path(args.out).resolve())])
     if args.dry_run:
         cmd.append("--dry-run")
 
     env = _build_child_env()
-    proc = subprocess.run(cmd, env=env, check=False)
+    proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
+    out_bytes = proc.stdout or b""
+    err_bytes = proc.stderr or b""
+    _write_stream_bytes(sys.stdout, out_bytes)
+    _write_stream_bytes(sys.stderr, err_bytes)
     rc = report.normalize_exit_code(int(proc.returncode))
 
     try:
         target_pcb = Path(args.out).resolve() if args.out else pcb_path
         post_pcb = report.sha256_file(target_pcb)
+        fp = (
+            ledger.compute_content_fingerprint("edit", rc, stdout_text=out_bytes.decode("utf-8", errors="replace"))
+            if rc != 0
+            else None
+        )
         try:
             ledger.append_entry(
                 pdir,
@@ -969,13 +1391,178 @@ def cmd_edit(args: argparse.Namespace) -> int:
                 pre={"pcb": pre_pcb, "ops_sha256": report.sha256_file(ops_path)},
                 post={"pcb": post_pcb},
                 exit_code=rc,
-                failure_fingerprint=(f"edit:rc{rc}" if rc != 0 else None),
+                failure_fingerprint=fp,
             )
         except Exception as exc:
             print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
     finally:
         _sentinel("edit", rc, json_stdout=True, project_dir=pdir)
     return rc
+
+
+def cmd_board_sync(raw_args: list[str]) -> int:
+    """`pcbx board sync`: sync `.kicad_pcb` nets & missing footprints from `.kicad_sch` inside BoardTransaction."""
+    ap = argparse.ArgumentParser(prog="pcbx board sync", description="Sync PCB nets & footprints from schematic inside BoardTransaction")
+    ap.add_argument("--project-dir", default=None, help="KiCad project directory")
+    ap.add_argument("--pcb", default=None, help="Target .kicad_pcb file")
+    ap.add_argument("--sch", default=None, help="Source .kicad_sch file")
+    ap.add_argument("--out", default=None, help="Optional output .kicad_pcb path (default: atomic in-place)")
+    ap.add_argument("--dry-run", action="store_true", help="Compute sync without mutating disk")
+    try:
+        ns = ap.parse_args(raw_args)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else report.EXIT_VALIDATION_INCOMPLETE
+        if code == 0:
+            return 0
+        return _sentinel("board-sync", code, scope="board", json_stdout=True)
+
+    pdir = _infer_project_dir_from_args(raw_args, explicit=ns.project_dir) or Path.cwd().resolve()
+    _maybe_reset_session_epoch(pdir)
+    pcb_path = Path(ns.pcb).resolve() if ns.pcb else _discover_pcb_in_dir(pdir)
+    if pcb_path is None or not pcb_path.is_file():
+        rep = report.build_report(
+            verb="board-sync",
+            exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+            findings=[
+                report.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    scope="board",
+                    message=f"Target .kicad_pcb not found in {pdir}. Pass --pcb <board.kicad_pcb>.",
+                )
+            ],
+        )
+        return _emit_report(rep, brief=False, project_dir=pdir)
+
+    if ns.sch:
+        sch_path = Path(ns.sch).resolve()
+    elif pcb_path.with_suffix(".kicad_sch").is_file():
+        sch_path = pcb_path.with_suffix(".kicad_sch").resolve()
+    else:
+        sch_cands = sorted(p for p in pdir.glob("*.kicad_sch") if p.is_file() and not report.is_ignored_kicad_filename(p.name))
+        sch_path = sch_cands[0].resolve() if sch_cands else None
+    if sch_path is None or not sch_path.is_file():
+        rep = report.build_report(
+            verb="board-sync",
+            exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+            findings=[
+                report.make_finding(
+                    "VALIDATION_INCOMPLETE",
+                    scope="board",
+                    message=f"Source .kicad_sch not found in {pdir}. Pass --sch <board.kicad_sch>.",
+                )
+            ],
+        )
+        return _emit_report(rep, brief=False, project_dir=pdir)
+
+    if not ns.dry_run:
+        live_lock = _check_live_route_lock(pdir)
+        if live_lock is not None:
+            rep = report.build_report(
+                verb="board-sync",
+                exit_code=report.EXIT_VALIDATION_INCOMPLETE,
+                findings=[
+                    report.make_finding(
+                        "ROUTE_ALREADY_RUNNING",
+                        scope="board",
+                        witness=live_lock,
+                        message=f"Refusing `pcbx board sync` while live router PID {live_lock['pid']} holds `.pcb-route.lock`.",
+                    )
+                ],
+            )
+            return _emit_report(rep, brief=False, project_dir=pdir)
+
+    worker_script = _discover_adapter_script("kicad_edit_safe.py")
+    if worker_script is None:
+        rep = report.build_report(
+            verb="board-sync",
+            exit_code=report.EXIT_TOOL_MISSING,
+            findings=[report.make_finding("TOOL_MISSING", scope="board", message="adapters/kicad_edit_safe.py not found.")],
+        )
+        return _emit_report(rep, brief=False, project_dir=pdir)
+
+    py_exec = _resolve_core_python()
+    pre_pcb = report.sha256_file(pcb_path)
+    env = _build_child_env()
+
+    def _reload_sexpr_ok(cand_path: Path) -> tuple[bool, str]:
+        try:
+            tree = sexpr.parse_sexpr(cand_path.read_text(encoding="utf-8", errors="replace"), strict=True)
+            if not sexpr.is_node(tree, "kicad_pcb"):
+                return False, "Synced PCB root node is not kicad_pcb"
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    if ns.dry_run or ns.out:
+        cmd = [py_exec, str(worker_script), "--pcb", str(pcb_path), "--sync-sch", str(sch_path)]
+        if ns.out:
+            cmd.extend(["--out", str(Path(ns.out).resolve())])
+        if ns.dry_run:
+            cmd.append("--dry-run")
+        proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
+        out_bytes = proc.stdout or b""
+        err_bytes = proc.stderr or b""
+        _write_stream_bytes(sys.stdout, out_bytes)
+        _write_stream_bytes(sys.stderr, err_bytes)
+        rc = report.normalize_exit_code(int(proc.returncode))
+        post_pcb = report.sha256_file(Path(ns.out).resolve() if ns.out else pcb_path)
+    else:
+        with transaction.BoardTransaction(pdir, pcb_path, mirror_prefix="pcbx_sync_") as tx:
+            assert tx.mirror_pcb_path is not None and tx.mirror_dir is not None
+            try:
+                sch_rel = sch_path.relative_to(pdir)
+                mirror_sch = (tx.mirror_dir / sch_rel) if (tx.mirror_dir / sch_rel).is_file() else sch_path
+            except ValueError:
+                mirror_sch = sch_path
+            cmd = [py_exec, str(worker_script), "--pcb", str(tx.mirror_pcb_path), "--sync-sch", str(mirror_sch)]
+            proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
+            out_bytes = proc.stdout or b""
+            err_bytes = proc.stderr or b""
+            rc = report.normalize_exit_code(int(proc.returncode))
+            if rc == 0:
+                promo = tx.promote(
+                    tx.mirror_pcb_path,
+                    require_pro_dru_unchanged=True,
+                    require_sch_unchanged=True,
+                    reload_check_fn=_reload_sexpr_ok,
+                )
+                rc = int(promo.get("exit_code", 4))
+                payload: dict[str, Any] = {}
+                try:
+                    raw_txt = out_bytes.decode("utf-8", errors="replace").strip()
+                    if raw_txt.startswith("{"):
+                        payload = json.loads(raw_txt)
+                except Exception:
+                    payload = {}
+                payload["pcb"] = str(pcb_path)
+                payload["output"] = str(pcb_path) if promo.get("promoted") else None
+                payload["transaction"] = promo
+                payload["exit_code"] = rc
+                payload["status"] = "PASS" if rc == 0 else str(promo.get("status", "VALIDATION_INCOMPLETE"))
+                out_bytes = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            _write_stream_bytes(sys.stdout, out_bytes)
+            _write_stream_bytes(sys.stderr, err_bytes)
+        post_pcb = report.sha256_file(pcb_path)
+
+    try:
+        fp = (
+            ledger.compute_content_fingerprint("board-sync", rc, stdout_text=out_bytes.decode("utf-8", errors="replace"))
+            if rc != 0
+            else None
+        )
+        ledger.append_entry(
+            pdir,
+            verb="board-sync",
+            script_path=worker_script,
+            args=["--pcb", str(pcb_path), "--sch", str(sch_path)] + (["--dry-run"] if ns.dry_run else []),
+            pre={"pcb": pre_pcb},
+            post={"pcb": post_pcb},
+            exit_code=rc,
+            failure_fingerprint=fp,
+        )
+    except Exception as exc:
+        print(f"WARNING: pcbx ledger append_entry failed (child exit preserved): {exc}", file=sys.stderr)
+    return _sentinel("board-sync", rc, json_stdout=True, project_dir=pdir)
 
 
 _VIA_BANK_FLAG_MAP: dict[str, str] = {
@@ -1061,6 +1648,39 @@ def _extract_spec_path_from_args(args_list: list[str]) -> Path | None:
     return None
 
 
+def _normalize_project_dir_args(
+    args_list: list[str],
+    *,
+    strip_for_child: bool,
+) -> tuple[Path | None, list[str]]:
+    """Extract `--project-dir` / `--project` and optionally strip it for scripts that don't accept it."""
+    extracted: Path | None = None
+    cleaned: list[str] = []
+    n = len(args_list)
+    i = 0
+    while i < n:
+        tok = args_list[i]
+        if tok == "--project-dir" and i + 1 < n:
+            val = args_list[i + 1].strip()
+            if val:
+                extracted = Path(val).resolve()
+            if not strip_for_child:
+                cleaned.extend([tok, args_list[i + 1]])
+            i += 2
+            continue
+        if tok.startswith("--project-dir="):
+            val = tok.split("=", 1)[1].strip()
+            if val:
+                extracted = Path(val).resolve()
+            if not strip_for_child:
+                cleaned.append(tok)
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return extracted, cleaned
+
+
 def _dispatch_tool(
     verb_label: str,
     tool_name: str,
@@ -1085,9 +1705,45 @@ def _dispatch_tool(
         )
         return _emit_report(rep)
 
+    # Global --project-dir normalization: strip --project-dir for scripts that don't accept it!
+    accepts_pdir = script_path.name in _SCRIPTS_ACCEPTING_PROJECT_DIR
+    extracted_pdir, child_args = _normalize_project_dir_args(
+        passthrough_args,
+        strip_for_child=(not accepts_pdir and not _has_help_flag(passthrough_args)),
+    )
+    child_cwd: str | None = None
+    if extracted_pdir is not None and extracted_pdir.is_dir() and not accepts_pdir:
+        # Resolve any existing relative file paths against original cwd before switching cwd to project_dir
+        orig_cwd = Path.cwd().resolve()
+        resolved_args: list[str] = []
+        for tok in child_args:
+            if not tok.startswith("-") and (os.sep in tok or tok.endswith((".kicad_pcb", ".kicad_sch", ".json", ".step", ".stp", ".zip"))):
+                p_rel = Path(tok)
+                if not p_rel.is_absolute():
+                    in_orig = orig_cwd / p_rel
+                    in_proj = extracted_pdir / p_rel
+                    if in_orig.exists() and not in_proj.exists():
+                        resolved_args.append(str(in_orig.resolve()))
+                        continue
+            resolved_args.append(tok)
+        child_args = resolved_args
+        # Auto-inject --pcb if user passed --project-dir without --pcb to PCB-targeting tools
+        if (
+            script_path.name in _PCB_AUTO_INJECT_SCRIPTS
+            and not _has_help_flag(child_args)
+            and "--self-test" not in child_args
+            and "--example-spec" not in child_args
+            and "--pcb" not in child_args
+            and not any(t.startswith("--pcb=") for t in child_args)
+        ):
+            auto_pcb = _discover_pcb_in_dir(extracted_pdir)
+            if auto_pcb is not None:
+                child_args = ["--pcb", str(auto_pcb), *child_args]
+        child_cwd = str(extracted_pdir)
+
     env = _build_child_env()
     if pref_env == "shell":
-        cmd = ["bash", str(script_path), *passthrough_args]
+        cmd = ["bash", str(script_path), *child_args]
     else:
         py_bin, err = _select_python_for_env(pref_env)
         if err or not py_bin:
@@ -1097,18 +1753,19 @@ def _dispatch_tool(
                 findings=[report.make_finding("TOOL_MISSING", scope="board", message=err or f"Runtime '{pref_env}' missing")],
             )
             return _emit_report(rep)
-        cmd = [py_bin, str(script_path), *passthrough_args]
+        cmd = [py_bin, str(script_path), *child_args]
 
-    pdir = _infer_project_dir_from_args(passthrough_args)
+    pdir = extracted_pdir if (extracted_pdir is not None and extracted_pdir.is_dir()) else _infer_project_dir_from_args(child_args)
     global _LAST_PROJECT_DIR
     if pdir is not None and pdir.is_dir():
         _LAST_PROJECT_DIR = pdir
-    explicit_pcb = _extract_explicit_pcb_from_args(passthrough_args)
+        _maybe_reset_session_epoch(pdir)
+    explicit_pcb = _extract_explicit_pcb_from_args(child_args)
     pre_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb)) if pdir else None
-    spec_path = _extract_spec_path_from_args(passthrough_args)
+    spec_path = _extract_spec_path_from_args(child_args)
     spec_hash, spec_thresholds = ledger.extract_spec_thresholds(spec_path) if spec_path else (None, {})
 
-    proc = subprocess.run(cmd, env=env, capture_output=True, check=False)
+    proc = subprocess.run(cmd, env=env, cwd=child_cwd, capture_output=True, check=False)
     budget_suffix = _format_budget_suffix(pdir)
     out_bytes = _inject_budget_into_sentinel_bytes(proc.stdout or b"", budget_suffix)
     err_bytes = _inject_budget_into_sentinel_bytes(proc.stderr or b"", budget_suffix)
@@ -1121,13 +1778,21 @@ def _dispatch_tool(
     try:
         if pdir is not None and pdir.is_dir() and not _has_help_flag(passthrough_args):
             post_pcb = report.sha256_file(_discover_pcb_in_dir(pdir, explicit_pcb=explicit_pcb))
-            fp = f"{norm_verb}:rc{rc}" if rc != 0 else None
+            fp = (
+                ledger.compute_content_fingerprint(
+                    norm_verb,
+                    rc,
+                    stdout_text=out_bytes.decode("utf-8", errors="replace"),
+                )
+                if rc != 0
+                else None
+            )
             try:
                 rec = ledger.record_attempt(
                     pdir,
                     verb=norm_verb,
                     script_sha256=report.sha256_file(script_path),
-                    args=passthrough_args,
+                    args=child_args,
                     pre={"pcb": pre_pcb},
                     post={"pcb": post_pcb},
                     exit_code=rc,
@@ -1315,6 +1980,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     global _LAST_PROJECT_DIR
     if pdir.is_dir():
         _LAST_PROJECT_DIR = pdir
+        _maybe_reset_session_epoch(pdir)
     try:
         rep = verify_runner.run_verify(
             pdir,
@@ -1340,6 +2006,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             max_workers=int(args.workers),
             out_path=args.out,
             write_status=not bool(args.no_status_md),
+            require_visual_signoff=bool(getattr(args, "require_visual_signoff", False)),
         )
     except Exception as exc:
         rep = report.build_report(
@@ -1358,6 +2025,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             rec = ledger.record_attempt(
                 pdir,
                 verb="verify",
+                script_sha256=verify_runner.get_verify_runner_sha256(),
                 args=[f"--tier={args.tier}"],
                 pre={"pcb": pcb_sha},
                 post={"pcb": pcb_sha},
@@ -1533,10 +2201,15 @@ def _remap_flag(args_list: list[str], src: str, dst: str) -> list[str]:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="pcbx",
-        description="Unified zero-friction CLI for pcb-agent-skills v7.0.0",
+        description=f"Unified zero-friction CLI for pcb-agent-skills v{pcbkit.__version__}",
     )
     ap.add_argument("--version", action="version", version=f"pcbx {pcbkit.__version__}")
     sub = ap.add_subparsers(dest="cmd")
+
+    # help
+    p_hlp = sub.add_parser("help", help="Show concise <=25-line cheat card (`pcbx help <verb> --card`)")
+    p_hlp.add_argument("verb", nargs="?", default=None)
+    p_hlp.add_argument("--card", action="store_true", help="Print compact <=25-line syntax/flags/example card")
 
     # doctor
     p_doc = sub.add_parser("doctor", help="Inspect toolchain runtimes, KiCad compat, and library cache")
@@ -1587,6 +2260,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_arc.add_argument("paths", nargs="+")
     p_arc.add_argument("--project-dir", default=None)
     p_arc.add_argument("--reason", default="superseded")
+    p_arc.add_argument("--force-cad", action="store_true", help="Allow archiving CAD/contract/deliverable files (never live *.lock)")
 
     # py
     p_py = sub.add_parser("py", help="Run a Python script with content-addressed provenance backup & ledger logging")
@@ -1610,13 +2284,17 @@ def build_parser() -> argparse.ArgumentParser:
     # route (Phase 7B passthrough)
     p_rt = sub.add_parser(
         "route",
-        help="Staged router & copper hygiene (`pcbx route run|clean|stitch|fanout|via-bank|power-pour [args...]`)",
+        help="Staged router & copper hygiene (`pcbx route run|clean|stitch|fanout|via-bank|power-pour|diffpair [args...]`)",
     )
     p_rt.add_argument("route_args", nargs=argparse.REMAINDER)
 
     # silk (Phase 7B passthrough)
-    p_sk = sub.add_parser("silk", help="CP-SAT global silkscreen placer (`pcbx silk place [args...]`)")
+    p_sk = sub.add_parser("silk", help="CP-SAT global silkscreen placer (`pcbx silk place|legend [args...]`)")
     p_sk.add_argument("silk_args", nargs=argparse.REMAINDER)
+
+    # board (v7.2.0 board sync passthrough)
+    p_bd = sub.add_parser("board", help="Board synchronization (`pcbx board sync [args...]`)")
+    p_bd.add_argument("board_args", nargs=argparse.REMAINDER)
 
     # intent (Phase 7C)
     p_int = sub.add_parser("intent", help="Initialize or validate unified 7-section design.intent.json")
@@ -1660,6 +2338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--workers", type=int, default=5)
     p_vf.add_argument("--out", default=None)
     p_vf.add_argument("--no-status-md", action="store_true")
+    p_vf.add_argument("--require-visual-signoff", action="store_true", help="Require verify/VISUAL_SIGNOFF.md referencing current pcb_sha256")
     p_vf.add_argument("--brief", action="store_true")
     p_vf.add_argument("--json", action="store_true")
     p_vf.add_argument("--claude-hook", action="store_true", help="Exit 2 on failure for Claude Code Stop/PostToolUse hooks")
@@ -1715,6 +2394,30 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     head = raw[0]
+
+    # v7.2.0: Concise <=25-line cheat cards (`pcbx help <verb> --card` and `pcbx <verb> --card`)
+    if head == "help":
+        target_verb = next((tok for tok in raw[1:] if not tok.startswith("-")), None)
+        return _print_help_card(target_verb)
+    if head in VERB_CHEAT_CARDS and "--card" in raw[1:]:
+        return _print_help_card(head)
+
+    if head == "board":
+        if len(raw) < 2 or raw[1] in ("-h", "--help"):
+            is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
+            stream = sys.stdout if is_help else sys.stderr
+            print(
+                "Usage: pcbx board sync [--project-dir DIR] [--pcb FILE] [--sch FILE] [--out FILE] [--dry-run]\n"
+                "  sync  Bootstrap/update .kicad_pcb nets & missing footprints from .kicad_sch inside BoardTransaction",
+                file=stream,
+            )
+            if is_help:
+                return 0
+            return _sentinel("board", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        if raw[1] != "sync":
+            print(f"Unknown board subcommand '{raw[1]}'. Usage: pcbx board sync [args...]", file=sys.stderr)
+            return _sentinel("board", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        return cmd_board_sync(raw[2:])
 
     # Passthrough dispatchers (preserve all flags for target scripts cleanly; intercept -h/--help with exit 0!)
     if head in ("run", "gate"):
@@ -1829,13 +2532,14 @@ def main(argv: list[str] | None = None) -> int:
             is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
             stream = sys.stdout if is_help else sys.stderr
             print(
-                "Usage: pcbx route <run|clean|stitch|fanout|via-bank|power-pour> [args...]\n"
+                "Usage: pcbx route <run|clean|stitch|fanout|via-bank|power-pour|diffpair> [args...]\n"
                 "  run         Full staged routing pipeline (staged_route.py)\n"
                 "  clean       Deterministic copper cleanup (staged_route.py --clean-only)\n"
                 "  stitch      GND stitch-via synthesis (staged_route.py --stitch-only)\n"
                 "  fanout      BGA/QFN escape fanout (staged_route.py --fanout-only)\n"
                 "  via-bank    High-current via-bank insertion (--net, --target-a, --near, --between, --max-a)\n"
-                "  power-pour  Power-net copper pour synthesis (route_algorithms.py --action power-pour)",
+                "  power-pour  Power-net copper pour synthesis (route_algorithms.py --action power-pour)\n"
+                "  diffpair    Coupled differential-pair routing (route_algorithms.py --action diffpair)",
                 file=stream,
             )
             if is_help:
@@ -1858,6 +2562,10 @@ def main(argv: list[str] | None = None) -> int:
             has_action = "--action" in rest or any(t.startswith("--action=") for t in rest)
             mapped = list(rest) if (_has_help_flag(rest) or "--self-test" in rest or has_action) else ["--action", "power-pour", *rest]
             return _dispatch_tool("route-power-pour", "power-pour", mapped)
+        if sub_verb == "diffpair":
+            has_action = "--action" in rest or any(t.startswith("--action=") for t in rest)
+            mapped = list(rest) if (_has_help_flag(rest) or "--self-test" in rest or has_action) else ["--action", "diffpair", *rest]
+            return _dispatch_tool("route-diffpair", "diffpair", mapped)
         if sub_verb == "via-bank":
             mapped = _map_via_bank_args(rest)
             if _has_help_flag(rest) or "--self-test" in rest:
@@ -1887,7 +2595,7 @@ def main(argv: list[str] | None = None) -> int:
             mapped = _prepend_flag_once("--via-bank-only", mapped)
             return _dispatch_tool("route-via-bank", "route", mapped)
         print(
-            f"Unknown route subcommand '{sub_verb}'. Usage: pcbx route <run|clean|stitch|fanout|via-bank|power-pour> [args...]",
+            f"Unknown route subcommand '{sub_verb}'. Usage: pcbx route <run|clean|stitch|fanout|via-bank|power-pour|diffpair> [args...]",
             file=sys.stderr,
         )
         return _sentinel("route", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
@@ -1896,19 +2604,31 @@ def main(argv: list[str] | None = None) -> int:
         if len(raw) < 2 or raw[1] in ("-h", "--help"):
             is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
             stream = sys.stdout if is_help else sys.stderr
-            print("Usage: pcbx silk place [args...]", file=stream)
+            print(
+                "Usage: pcbx silk <place|legend> [args...]\n"
+                "  place   Reposition RefDes on 0.1 mm grid (silk_placer.py --apply)\n"
+                "  legend  Place/update functional board legends (silk_placer.py --place-legend)",
+                file=stream,
+            )
             if is_help:
                 return 0
             return _sentinel("silk", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
-        if raw[1] != "place":
-            print(f"Unknown silk subcommand '{raw[1]}'. Usage: pcbx silk place [args...]", file=sys.stderr)
-            return _sentinel("silk", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
+        sub_silk = raw[1]
         rest = raw[2:]
-        if _has_help_flag(rest) or "--self-test" in rest or "--dry-run" in rest:
-            mapped = list(rest)
-        else:
-            mapped = _prepend_flag_once("--apply", rest)
-        return _dispatch_tool("silk-place", "silk", mapped)
+        if sub_silk == "place":
+            if _has_help_flag(rest) or "--self-test" in rest or "--dry-run" in rest:
+                mapped = list(rest)
+            else:
+                mapped = _prepend_flag_once("--apply", rest)
+            return _dispatch_tool("silk-place", "silk", mapped)
+        if sub_silk == "legend":
+            if _has_help_flag(rest) or "--self-test" in rest:
+                mapped = list(rest)
+            else:
+                mapped = _prepend_flag_once("--place-legend", rest)
+            return _dispatch_tool("silk-legend", "silk", mapped)
+        print(f"Unknown silk subcommand '{sub_silk}'. Usage: pcbx silk <place|legend> [args...]", file=sys.stderr)
+        return _sentinel("silk", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
 
     ap = build_parser()
     try:

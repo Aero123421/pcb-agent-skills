@@ -1,6 +1,6 @@
 {
   "schema": "pcb.defaults.v7",
-  "version": "7.1.0",
+  "version": "7.2.0",
   "exit_codes": {
     "0": "PASS",
     "1": "TOOL_MISSING",
@@ -2907,6 +2907,83 @@
       "meaning": "An oversized A0 or A1 schematic sheet is mostly empty whitespace (< 25% occupied), making text tiny when exported or printed.",
       "formula": "paper in {A0, A1} AND occupied_bbox_area / sheet_area < 0.25",
       "repair_hint": "Resize the schematic to a right-sized sheet (A3 or A2) or organize blocks across clean hierarchical sheets."
+    },
+    "DRU_SENTINEL_DID_NOT_FIRE_KICAD_23339": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Custom `.kicad_dru` sentinel rule failed to fire under KiCad DRC (often triggered by KiCad #23339 custom-rule parsing or syntax defects), leaving custom clearance, creepage, or edge rules silently unenforced.",
+      "formula": "sentinel_rule_injected == True AND sentinel_violation_count == 0",
+      "repair_hint": "Inspect `.kicad_dru` syntax (balanced parentheses, valid layer names, constraint keywords) and re-verify with `pcbx check drc --pcb <board.kicad_pcb>`."
+    },
+    "UNSAFE_SPICE_DIRECTIVE": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "SPICE netlist or simulation specification contains a forbidden control, shell, or arbitrary filesystem directive that could execute external commands or escape workspace isolation.",
+      "formula": "spice_netlist matches forbidden_control_or_shell_directive",
+      "repair_hint": "Remove shell, OS, or arbitrary file I/O directives from the SPICE netlist/spec and keep all simulation statements purely declarative."
+    },
+    "SILK_OPPOSITE_MOUNT_SIDE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A footprint's silkscreen reference designator or legend is placed on the opposite board face from its copper mount layer (e.g., `B.SilkS` for an `F.Cu` part or `F.SilkS` for a `B.Cu` part).",
+      "formula": "silk_face(refdes) != mount_face(parent_footprint)",
+      "repair_hint": "Move the Reference property to the matching silkscreen face (`F.SilkS` for `F.Cu`, `B.SilkS` for `B.Cu`) via `pcbx edit` (`set_refdes`) or `pcbx silk place`."
+    },
+    "MODEL_BASELINE_UNAVAILABLE": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "No authoritative baseline 3D footprint model metadata was available to verify whether footprint 3D model offsets or rotations were altered from library defaults.",
+      "formula": "baseline_3d_model_metadata == None",
+      "repair_hint": "Ensure `fp-lib-table` and vendor/library STEP models are present and visually confirm 3D component alignment in `pcbx inspect` renders."
+    },
+    "TOOLCHAIN_MODIFIED": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Core toolchain integrity audit detected that one or more installed `pcbkit` files disagree with the read-only `.install_manifest.sha256` manifest.",
+      "formula": "sha256(installed_core_file) != manifest_sha256(installed_core_file)",
+      "repair_hint": "Restore an unmodified toolchain installation using `scripts/install.sh` and re-run verification."
+    },
+    "PCB_HASH_DISCONTINUITY": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "The current `.kicad_pcb` SHA-256 differs from the latest `post.pcb` recorded in `.pcbx/ledger.jsonl`, indicating an unledgered out-of-band board modification.",
+      "formula": "current_pcb_sha256 != latest_ledger_entry.post.pcb",
+      "repair_hint": "Perform all PCB mutations via `pcbx edit`, `pcbx py`, `pcbx route`, or `pcbx board sync` so `.pcbx/ledger.jsonl` records every revision."
+    },
+    "SCRIPT_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "An invoked Python helper or user script terminated with a runtime exception (child exit code 1 mapped to recoverable exit 4 rather than missing-tool exit 1).",
+      "formula": "child_python_rc == 1 -> semantic_exit == 4 (SCRIPT_ERROR)",
+      "repair_hint": "Inspect the Python traceback and stderr output, fix the script bug or CLI arguments, and re-run via `pcbx py`."
+    },
+    "NATIVE_CRASH_SIGNAL": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A native subprocess (such as KiCad SWIG `pcbnew`, `ngspice`, or `ElmerSolver`) terminated abnormally via an OS signal (`rc > 128`, `signal = rc - 128`, e.g. 137 SIGKILL or 139 SIGSEGV).",
+      "formula": "exit_code > 128 AND signal == exit_code - 128",
+      "repair_hint": "Prefer pure-Python S-expression ops in `pcbx edit` or isolated `BoardTransaction` workers to avoid KiCad SWIG crashes, and check memory limits on SIGKILL (137)."
+    },
+    "VISUAL_SIGNOFF_MISSING": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Visual inspection signoff artifact (`verify/VISUAL_SIGNOFF.md`) is missing, empty, or does not reference the current `.kicad_pcb` SHA-256 prefix (>= 8 hex chars).",
+      "formula": "(visual_pack_present OR require_visual_signoff) AND (VISUAL_SIGNOFF.md missing OR pcb_sha256[:8] not in VISUAL_SIGNOFF.md)",
+      "repair_hint": "Run `pcbx inspect --project-dir .`, visually review every rendered PNG against `VISUAL_SIGNOFF.md`, and write `verify/VISUAL_SIGNOFF.md` citing the current `pcb_sha256` prefix."
+    },
+    "ARCHIVE_PROTECTED_PATH": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Refused to archive a protected live lockfile (`*.lock`), session deliverable (`STATUS.md`, `final_report.md`), or primary CAD/contract file (`*.kicad_pcb`, `*.kicad_sch`, `*.kicad_pro`, `*.kicad_dru`, `parts.lock.json`, `design.intent.json`).",
+      "formula": "target_path in protected_archive_denylist AND (is_lockfile OR not force_cad)",
+      "repair_hint": "Archive only obsolete drafts or stale reports; pass `--force-cad` only when intentionally archiving superseded CAD/contract files (live `*.lock` files can never be archived)."
+    },
+    "SPICE_UNTRUSTED_BINARY": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Configured SPICE simulator binary is untrusted, points outside sanctioned executable locations, or failed authenticity verification.",
+      "formula": "spice_binary_trusted == False",
+      "repair_hint": "Use the system-installed `ngspice` binary from a standard trusted PATH location and clear any untrusted binary override."
     }
   }
 }

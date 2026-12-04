@@ -40,6 +40,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,10 @@ AMBIGUITY_WEIGHT = 3.0
 AMBIGUITY_OTHER_FACTOR = 0.75
 ROTATION_PENALTY = 0.15
 PARTIAL_EXCEPTION_MAX_RATIO = 0.10
+DEFAULT_MIN_REFDES_COVERAGE_RATIO = 0.95
+REVERSE_SILK_WAIVER_MAX_RATIO = 0.05
+BOARD_LEGEND_NUDGE_RADIUS_MM = 1.5
+DEFAULT_LEGEND_FONT_SIZE_MM = 1.2
 COST_SCALE = 1000
 
 SILK_LAYERS: set[str] = {"F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"}
@@ -286,6 +291,8 @@ def _font_metrics(node: SNode) -> tuple[float, float, float]:
         if sz and len(sz.items) >= 3:
             # KiCad S-expression syntax is (size <height> <width>)
             fh, fw = float(sz.items[1]), float(sz.items[2])
+        elif sz and len(sz.items) == 2:
+            fh = fw = float(sz.items[1])
         tc = _child(font, "thickness")
         if tc and len(tc.items) >= 2:
             th = float(tc.items[1])
@@ -395,6 +402,7 @@ class SilkItem:
     fp_idx: int = -1
     is_polarized_or_ic: bool = False
     is_non_assembled: bool = False
+    fp_side: str = ""
 
 
 @dataclass
@@ -1153,6 +1161,7 @@ def _extract_board_scene(
                             fp_idx=fp_idx,
                             is_polarized_or_ic=is_pol_or_ic,
                             is_non_assembled=is_non_assembled,
+                            fp_side=fside,
                         )
                     )
 
@@ -1237,18 +1246,115 @@ def _extract_board_scene(
     )
 
 
+def _parse_allow_reverse_silk_refs(
+    raw: str | set[str] | list[str] | tuple[str, ...] | None,
+) -> set[str]:
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        return {tok.strip().upper() for tok in raw.split(",") if tok.strip()}
+    return {str(tok).strip().upper() for tok in raw if str(tok).strip()}
+
+
+def _reverse_silk_waiver_cap(assembled_footprint_count: int) -> int:
+    if assembled_footprint_count <= 0:
+        return 0
+    return max(1, int(REVERSE_SILK_WAIVER_MAX_RATIO * assembled_footprint_count))
+
+
+def _evaluate_opposite_mount_side(
+    opposite_records: list[tuple[str, str, str, str, str]],
+    assembled_footprint_count: int,
+    allow_reverse_silk_refs: str | set[str] | list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], int]:
+    """Evaluate opposite-side RefDes records `(fp_ref, fp_side, silk_side, silk_layer, text)`.
+
+    Returns `(violations, relaxations, waived_refs, waiver_cap)`.
+    Only refs explicitly listed in `allow_reverse_silk_refs` AND within
+    `cap = max(1, int(0.05 * assembled_footprint_count))` are waived.
+    """
+    allow_set = _parse_allow_reverse_silk_refs(allow_reverse_silk_refs)
+    waiver_cap = _reverse_silk_waiver_cap(assembled_footprint_count)
+    ordered = sorted(opposite_records, key=lambda r: (r[0], r[4], r[3]))
+
+    violations: list[dict[str, Any]] = []
+    relaxations: list[dict[str, Any]] = []
+    waived_refs: list[str] = []
+    seen_waived: set[str] = set()
+
+    for fp_ref, fp_side, silk_side, silk_layer, ref_text in ordered:
+        ref_key = fp_ref.strip().upper()
+        mount_side_lbl = "top" if fp_side == "F" else "bottom"
+        mount_layer = "F.Cu" if fp_side == "F" else "B.Cu"
+        expected_silk_layer = "F.SilkS" if fp_side == "F" else "B.SilkS"
+
+        if ref_key in allow_set and (ref_key in seen_waived or len(waived_refs) < waiver_cap):
+            if ref_key not in seen_waived:
+                seen_waived.add(ref_key)
+                waived_refs.append(fp_ref)
+                relaxations.append(
+                    {
+                        "code": "SILK_OPPOSITE_MOUNT_SIDE_WAIVED",
+                        "ref": fp_ref,
+                        "text": ref_text,
+                        "mount_side": mount_side_lbl,
+                        "mount_layer": mount_layer,
+                        "silk_side": silk_side,
+                        "silk_layer": silk_layer,
+                        "waiver_cap": waiver_cap,
+                        "detail": (
+                            f"Opposite-side RefDes '{ref_text}' on {fp_ref} ({mount_layer} -> {silk_layer}) "
+                            f"waived via --allow-reverse-silk-refs (within cap {waiver_cap})."
+                        ),
+                    }
+                )
+            continue
+
+        cap_note = (
+            f" (listed in --allow-reverse-silk-refs but exceeds cap {waiver_cap} <= 5% of {assembled_footprint_count})"
+            if ref_key in allow_set
+            else ""
+        )
+        violations.append(
+            {
+                "code": "SILK_OPPOSITE_MOUNT_SIDE",
+                "severity": "error",
+                "ref": fp_ref,
+                "text": ref_text,
+                "mount_side": mount_side_lbl,
+                "mount_layer": mount_layer,
+                "side": silk_side,
+                "silk_layer": silk_layer,
+                "expected_silk_layer": expected_silk_layer,
+                "waiver_cap": waiver_cap,
+                "detail": (
+                    f"Assembled {mount_side_lbl}-mounted footprint {fp_ref} ({mount_layer}) has visible RefDes "
+                    f"'{ref_text}' on opposite silkscreen layer {silk_layer} instead of {expected_silk_layer}{cap_note}."
+                ),
+            }
+        )
+
+    return violations, relaxations, waived_refs, waiver_cap
+
+
 def _compute_silk_coverage(
     pcb_node: SNode,
     assembly_drawing_only: bool = False,
+    *,
+    allow_reverse_silk_refs: str | set[str] | list[str] | tuple[str, ...] | None = None,
+    min_coverage_ratio: float = DEFAULT_MIN_REFDES_COVERAGE_RATIO,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     assembled_footprint_count = 0
-    visible_refdes_count = 0
+    same_side_visible_refdes_count = 0
     polarized_or_ic_count = 0
     polarized_with_silk_count = 0
+    opposite_records: list[tuple[str, str, str, str, str]] = []
 
     for c in pcb_node.items[1:]:
         if not isinstance(c, SNode) or c.tag not in ("footprint", "module"):
             continue
+        flay_c = _child(c, "layer")
+        fside = "B" if (flay_c and len(flay_c.items) >= 2 and str(flay_c.items[1]).startswith("B.")) else "F"
         fp_ref = ""
         for prop in _children(c, "property"):
             if len(prop.items) >= 3 and str(prop.items[1]) == "Reference":
@@ -1275,22 +1381,27 @@ def _compute_silk_coverage(
 
         assembled_footprint_count += 1
 
-        has_visible_ref = False
+        has_same_side_ref = False
+        opp_found: tuple[str, str, str] | None = None
         for tag_kind, match_key in (("property", "Reference"), ("fp_text", "reference")):
             for tnode in _children(c, tag_kind):
                 if len(tnode.items) < 3 or str(tnode.items[1]) != match_key:
                     continue
-                if _is_hidden(tnode) or not str(tnode.items[2]).strip():
+                val = str(tnode.items[2]).strip()
+                if _is_hidden(tnode) or not val:
                     continue
                 lay = _child(tnode, "layer")
                 lstr = str(lay.items[1]) if lay and len(lay.items) >= 2 else ""
                 if lstr in SILK_LAYERS:
-                    has_visible_ref = True
-                    break
-            if has_visible_ref:
-                break
-        if has_visible_ref:
-            visible_refdes_count += 1
+                    lside = "B" if lstr.startswith("B.") else "F"
+                    if lside == fside:
+                        has_same_side_ref = True
+                    elif opp_found is None:
+                        opp_found = (lside, lstr, val)
+        if has_same_side_ref:
+            same_side_visible_refdes_count += 1
+        elif opp_found is not None:
+            opposite_records.append((fp_ref or f"FP{assembled_footprint_count}", fside, opp_found[0], opp_found[1], opp_found[2]))
 
         is_pol_or_ic = (bool(fp_ref) and bool(POLARIZED_OR_IC_REF_RE.match(fp_ref))) or elec_pad_count >= 4
         if is_pol_or_ic:
@@ -1308,19 +1419,41 @@ def _compute_silk_coverage(
             if has_silk_gfx:
                 polarized_with_silk_count += 1
 
-    refdes_coverage_ratio = round(visible_refdes_count / max(1, assembled_footprint_count), 4)
+    opp_violations, relaxations, waived_reverse_refs, waiver_cap = _evaluate_opposite_mount_side(
+        opposite_records,
+        assembled_footprint_count,
+        allow_reverse_silk_refs=allow_reverse_silk_refs,
+    )
+    unwaived_opp_refs = sorted({v["ref"] for v in opp_violations})
+
+    # Unwaived opposite-side RefDes are NOT counted as properly placed on their mount side
+    visible_refdes_count = same_side_visible_refdes_count
+    effective_covered_count = same_side_visible_refdes_count + len(waived_reverse_refs)
+    same_side_coverage_ratio = round(same_side_visible_refdes_count / max(1, assembled_footprint_count), 4)
+    refdes_coverage_ratio = round(effective_covered_count / max(1, assembled_footprint_count), 4)
     coverage = {
         "assembled_footprint_count": assembled_footprint_count,
         "visible_refdes_count": visible_refdes_count,
+        "same_side_visible_refdes_count": same_side_visible_refdes_count,
+        "opposite_side_refdes_count": len(opp_violations),
+        "opposite_side_refdes_refs": unwaived_opp_refs,
+        "waived_reverse_silk_refs": waived_reverse_refs,
+        "reverse_silk_waiver_cap": waiver_cap,
+        "min_refdes_coverage_ratio": round(min_coverage_ratio, 4),
+        "same_side_coverage_ratio": same_side_coverage_ratio,
         "refdes_coverage_ratio": refdes_coverage_ratio,
         "polarized_or_ic_count": polarized_or_ic_count,
         "polarized_with_silk_count": polarized_with_silk_count,
         "assembly_drawing_only": bool(assembly_drawing_only),
+        "relaxations": relaxations,
     }
 
     cov_violations: list[dict[str, Any]] = []
     cov_warnings: list[dict[str, Any]] = []
-    if assembled_footprint_count >= 5 and refdes_coverage_ratio < 0.50:
+    if not assembly_drawing_only:
+        cov_violations.extend(opp_violations)
+
+    if assembled_footprint_count >= 5 and refdes_coverage_ratio < min_coverage_ratio - 1e-9:
         if not assembly_drawing_only:
             cov_violations.append(
                 {
@@ -1328,12 +1461,13 @@ def _compute_silk_coverage(
                     "assembled_footprint_count": assembled_footprint_count,
                     "visible_refdes_count": visible_refdes_count,
                     "refdes_coverage_ratio": refdes_coverage_ratio,
+                    "min_refdes_coverage_ratio": round(min_coverage_ratio, 4),
                     "detail": (
                         f"Only {visible_refdes_count}/{assembled_footprint_count} ({refdes_coverage_ratio:.1%}) "
-                        "assembled footprints have visible Reference designators on F.SilkS/B.SilkS (< 50%). "
-                        "Restore component Reference designators on F.SilkS/B.SilkS and resize text/stroke to meet "
-                        "min height/stroke instead of moving silk to F.Fab, or explicitly pass "
-                        "--assembly-drawing-only if intentional."
+                        f"assembled footprints have visible same-side Reference designators on F.SilkS/B.SilkS "
+                        f"(< {min_coverage_ratio:.0%}). Restore component Reference designators on the same side "
+                        "as their copper mount layer and resize text/stroke to meet min height/stroke instead of "
+                        "moving silk to F.Fab or opposite SilkS, or explicitly pass --assembly-drawing-only if intentional."
                     ),
                 }
             )
@@ -1346,7 +1480,7 @@ def _compute_silk_coverage(
                     "refdes_coverage_ratio": refdes_coverage_ratio,
                     "detail": (
                         f"Assembly-drawing-only mode enabled: {visible_refdes_count}/{assembled_footprint_count} "
-                        f"({refdes_coverage_ratio:.1%}) assembled footprints have visible Reference designators on SilkS."
+                        f"({refdes_coverage_ratio:.1%}) assembled footprints have visible same-side Reference designators on SilkS."
                     ),
                 }
             )
@@ -1492,11 +1626,12 @@ def audit_silk_association(
     max_passive_tether_mm: float = DEFAULT_MAX_PASSIVE_TETHER_MM,
     max_ic_tether_mm: float = DEFAULT_MAX_IC_TETHER_MM,
     body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
+    allow_reverse_silk_refs: str | set[str] | list[str] | tuple[str, ...] | None = None,
     _pcb_node: SNode | None = None,
     _scene: BoardScene | None = None,
 ) -> dict[str, Any]:
-    """Audit Silkscreen Association v2: tether radius, galvanic domain lock, 3D overhang occlusion,
-    colinear connector RefDes order, and board-level functional legend collision / proximity."""
+    """Audit Silkscreen Association v3: opposite-mount-side RefDes check, tether radius, galvanic domain lock,
+    3D overhang occlusion, colinear connector RefDes order, and board-level functional legend collision / proximity."""
     if _scene is None:
         if _pcb_node is None:
             if not pcb_path.is_file():
@@ -1519,12 +1654,16 @@ def audit_silk_association(
     scene = _scene
     violations: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    relaxations: list[dict[str, Any]] = []
 
     fp_by_idx: dict[int, FootprintInfo] = {}
     all_connectors: list[FootprintInfo] = []
+    assembled_count = 0
     for side_fps in scene.footprints.values():
         for fp in side_fps:
             fp_by_idx[fp.fp_idx] = fp
+            if not fp.is_non_assembled:
+                assembled_count += 1
             if fp.is_connector and not fp.is_non_assembled:
                 all_connectors.append(fp)
 
@@ -1532,6 +1671,30 @@ def audit_silk_association(
         it for it in scene.silk_items if it.is_ref and not it.is_non_assembled and it.kind != "gr_text"
     ]
     gr_items: list[SilkItem] = [it for it in scene.silk_items if it.kind == "gr_text"]
+
+    # 0. Opposite-mount-side RefDes check (F.Cu -> B.SilkS / B.Cu -> F.SilkS loophole)
+    same_side_fp_indices = {
+        it.fp_idx
+        for it in ref_items
+        if (fp_by_idx.get(it.fp_idx) is not None and fp_by_idx[it.fp_idx].side == it.side)
+    }
+    opp_assoc_records: list[tuple[str, str, str, str, str]] = []
+    seen_opp_fp_idx: set[int] = set()
+    for it in ref_items:
+        fp = fp_by_idx.get(it.fp_idx)
+        mount_side = fp.side if fp is not None else (it.fp_side or it.side)
+        if mount_side != it.side and it.fp_idx not in same_side_fp_indices and it.fp_idx not in seen_opp_fp_idx:
+            seen_opp_fp_idx.add(it.fp_idx)
+            lay_n = _child(it.node, "layer")
+            lstr = str(lay_n.items[1]) if (lay_n and len(lay_n.items) >= 2) else ("B.SilkS" if it.side == "B" else "F.SilkS")
+            opp_assoc_records.append((it.fp_ref or it.text, mount_side, it.side, lstr, it.text))
+    opp_viols, opp_relax, _, _ = _evaluate_opposite_mount_side(
+        opp_assoc_records,
+        assembled_count,
+        allow_reverse_silk_refs=allow_reverse_silk_refs,
+    )
+    violations.extend(opp_viols)
+    relaxations.extend(opp_relax)
 
     # 1. Tether radius cap & distance distribution summary
     dist_records: list[tuple[float, float, SilkItem]] = []
@@ -1791,6 +1954,7 @@ def audit_silk_association(
         "warning_count": len(warnings),
         "violations": violations,
         "warnings": warnings,
+        "relaxations": relaxations,
         "findings": findings,
     }
 
@@ -1802,6 +1966,8 @@ def audit_silkscreen(
     max_passive_tether_mm: float = DEFAULT_MAX_PASSIVE_TETHER_MM,
     max_ic_tether_mm: float = DEFAULT_MAX_IC_TETHER_MM,
     body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
+    allow_reverse_silk_refs: str | set[str] | list[str] | tuple[str, ...] | None = None,
+    min_coverage_ratio: float = DEFAULT_MIN_REFDES_COVERAGE_RATIO,
 ) -> tuple[int, dict[str, Any]]:
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
@@ -1818,7 +1984,10 @@ def audit_silkscreen(
     items = scene.silk_items
 
     silk_coverage, cov_violations, cov_warnings = _compute_silk_coverage(
-        pcb_node, assembly_drawing_only=assembly_drawing_only
+        pcb_node,
+        assembly_drawing_only=assembly_drawing_only,
+        allow_reverse_silk_refs=allow_reverse_silk_refs,
+        min_coverage_ratio=min_coverage_ratio,
     )
 
     fp_count = sum(1 for c in pcb_node.items[1:] if isinstance(c, SNode) and c.tag in ("footprint", "module"))
@@ -1991,11 +2160,21 @@ def audit_silkscreen(
         max_passive_tether_mm=max_passive_tether_mm,
         max_ic_tether_mm=max_ic_tether_mm,
         body_overhang_margin_mm=body_overhang_margin_mm,
+        allow_reverse_silk_refs=allow_reverse_silk_refs,
         _pcb_node=pcb_node,
         _scene=scene,
     )
-    violations.extend(assoc_res.get("violations", []))
+    seen_opp_refs = {
+        v.get("ref") for v in violations if v.get("code") == "SILK_OPPOSITE_MOUNT_SIDE"
+    }
+    for av in assoc_res.get("violations", []):
+        if av.get("code") == "SILK_OPPOSITE_MOUNT_SIDE":
+            if assembly_drawing_only or av.get("ref") in seen_opp_refs:
+                continue
+            seen_opp_refs.add(av.get("ref"))
+        violations.append(av)
     warnings.extend(assoc_res.get("warnings", []))
+    relaxations = list(silk_coverage.get("relaxations", []))
 
     rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
     return rc, {
@@ -2005,6 +2184,7 @@ def audit_silkscreen(
         "silk_coverage": silk_coverage,
         "refdes_distance_summary": assoc_res.get("refdes_distance_summary"),
         "silk_association": assoc_res,
+        "relaxations": relaxations,
         "violation_count": len(violations),
         "warning_count": len(warnings),
         "violations": violations,
@@ -2455,6 +2635,8 @@ def place_silkscreen(
     max_passive_tether_mm: float = DEFAULT_MAX_PASSIVE_TETHER_MM,
     max_ic_tether_mm: float = DEFAULT_MAX_IC_TETHER_MM,
     body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
+    allow_reverse_silk_refs: str | set[str] | list[str] | tuple[str, ...] | None = None,
+    nudge_board_legends: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
@@ -2467,9 +2649,12 @@ def place_silkscreen(
     if pcb_node is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
 
+    norm_min_h = max(min_height_mm, MIN_FONT_HEIGHT_MM)
+    norm_min_th = max(min_stroke_mm, MIN_FONT_STROKE_MM)
+
     scene = _extract_board_scene(
         pcb_node,
-        min_gfx_stroke_mm=(min_stroke_mm if fix_graphic_stroke else 0.0),
+        min_gfx_stroke_mm=(norm_min_th if fix_graphic_stroke else 0.0),
         body_overhang_margin_mm=body_overhang_margin_mm,
     )
     if scene.outline is None:
@@ -2484,10 +2669,10 @@ def place_silkscreen(
 
     font_face_info = _check_font_face(font_face)
 
-    # Effective per-item font metrics (reflecting --normalize-font when requested)
+    # Effective per-item font metrics (reflecting --normalize-font when requested, including gr_text)
     def _eff_metrics(it: SilkItem) -> tuple[float, float, float]:
         if normalize_font:
-            return max(it.fw, min_height_mm), max(it.fh, min_height_mm), max(it.stroke, min_stroke_mm)
+            return max(it.fw, norm_min_h), max(it.fh, norm_min_h), max(it.stroke, norm_min_th)
         return max(it.fw, MIN_FONT_HEIGHT_MM), max(it.fh, MIN_FONT_HEIGHT_MM), max(it.stroke, MIN_FONT_STROKE_MM)
 
     def _nudge_grid_offsets(max_rad: float, step: float, *, include_fine_rays: bool = False) -> list[tuple[float, float, float]]:
@@ -2518,22 +2703,27 @@ def place_silkscreen(
         return offs
 
     legend_nudge_offsets = _nudge_grid_offsets(max_rad=6.5, step=0.5, include_fine_rays=True)
+    board_legend_nudge_offsets = _nudge_grid_offsets(max_rad=BOARD_LEGEND_NUDGE_RADIUS_MM, step=0.15, include_fine_rays=False)
 
-    # Treat ALL board-level (gr_text ...) on F.SilkS/B.SilkS as hard obstacles during placement
+    # Treat board-level (gr_text ...) on F.SilkS/B.SilkS as hard obstacles by default;
+    # when --nudge-board-legends is passed, allow colliding gr_text legends to nudge <= 1.5 mm.
     fixed_items: list[SilkItem] = []
     movable: list[SilkItem] = []
     all_gr_texts: set[str] = set()
     for it in items:
         if it.kind == "gr_text":
             all_gr_texts.add(it.text)
-            fixed_items.append(it)
+            if nudge_board_legends and it.at_node is not None:
+                movable.append(it)
+            else:
+                fixed_items.append(it)
         elif it.at_node is None:
             fixed_items.append(it)
         else:
             movable.append(it)
     movable.sort(
         key=lambda x: (
-            1 if x.is_non_assembled else 0,
+            1 if (x.is_non_assembled or x.kind == "gr_text") else 0,
             x.priority,
             x.side,
             x.fp_ref,
@@ -2542,7 +2732,7 @@ def place_silkscreen(
         )
     )
 
-    fixed_gr_texts: set[str] = all_gr_texts
+    fixed_gr_texts: set[str] = {it.text for it in fixed_items if it.kind == "gr_text"}
     fixed_text_boxes: dict[str, list[tuple[str, tuple[float, float, float, float]]]] = {"F": [], "B": []}
     for fit in fixed_items:
         ffw, ffh, fth = _eff_metrics(fit)
@@ -2671,6 +2861,40 @@ def place_silkscreen(
         seen: set[tuple[float, float, float]] = set()
         fps_side = scene.footprints[it.side]
 
+        # Board-level gr_text legend nudging (--nudge-board-legends): search within <= 1.5 mm radius
+        if it.kind == "gr_text":
+            pref_ang = norm_orig_ang if norm_orig_ang in (0.0, 90.0) else 0.0
+            if norm_orig_ang in (0.0, 90.0) and is_orig_valid:
+                key0 = (round(it.wx, 2), round(it.wy, 2), norm_orig_ang)
+                seen.add(key0)
+                cands.append(Candidate(it.wx, it.wy, norm_orig_ang, orig_box, 0.001, ring=0.0, is_original=True))
+            cand_angs = (pref_ang, 90.0 if pref_ang == 0.0 else 0.0)
+            nudge_cands: list[Candidate] = []
+            for rad, dx, dy in board_legend_nudge_offsets:
+                sx, sy = _snap(it.wx + dx), _snap(it.wy + dy)
+                shift = math.hypot(sx - it.wx, sy - it.wy)
+                if shift > BOARD_LEGEND_NUDGE_RADIUS_MM + 1e-6:
+                    continue
+                for ang in cand_angs:
+                    key = (sx, sy, ang)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    cbox = _text_bbox(sx, sy, it.text, fw, fh, th, ang)
+                    cgbox = _text_bbox_silk_gfx(sx, sy, it.text, fw, fh, th, ang)
+                    if not _is_valid_static(it, cbox, cgbox):
+                        continue
+                    ang_pen = ROTATION_PENALTY if ang != pref_ang else 0.0
+                    nudge_cands.append(
+                        Candidate(sx, sy, ang, cbox, 0.5 + shift + ang_pen, ring=round(shift, 2), is_original=False)
+                    )
+                if len(nudge_cands) >= 48:
+                    break
+            nudge_cands.sort(key=lambda c: (c.cost, c.ring, c.ang, c.cx, c.cy))
+            cands.extend(nudge_cands[:32])
+            all_candidates.append(cands)
+            continue
+
         # Include current position as a candidate if it is already readable (0°/90°) and statically valid
         if norm_orig_ang in (0.0, 90.0) and is_orig_valid:
             cost0, ambig0 = _carbon_ambiguity_cost(it.wx, it.wy, norm_orig_ang, it, fps_side)
@@ -2774,6 +2998,7 @@ def place_silkscreen(
     committed_refs: list[str] = []
     unresolved_indices: list[int] = []
     non_assembled_retired_refs: list[str] = []
+    nudged_board_legends: list[dict[str, Any]] = []
     retired_nodes: set[int] = set()
     committed_boxes_by_side: dict[str, list[tuple[str, tuple[float, float, float, float]]]] = {"F": [], "B": []}
 
@@ -2783,6 +3008,7 @@ def place_silkscreen(
         if pick is None:
             if it.kind == "gr_text":
                 # Pre-existing gr_text that couldn't be nudged cleanly stays untouched as an advisory
+                fixed_gr_texts.add(it.text)
                 continue
             if it.is_non_assembled:
                 # Non-assembled mechanical footprints (H1..H4, MH*, FID*) are never mandatory SilkS RefDes:
@@ -2801,22 +3027,35 @@ def place_silkscreen(
         if not pick.is_original and it.at_node is not None:
             if it.kind == "gr_text":
                 new_at = f"(at {pick.cx:.2f} {pick.cy:.2f} {int(pick.ang)})"
+                nudged_board_legends.append(
+                    {
+                        "text": it.text,
+                        "side": it.side,
+                        "from_xy_mm": [round(it.wx, 2), round(it.wy, 2)],
+                        "to_xy_mm": [round(pick.cx, 2), round(pick.cy, 2)],
+                        "angle_deg": int(pick.ang),
+                        "shift_mm": round(math.hypot(pick.cx - it.wx, pick.cy - it.wy), 3),
+                    }
+                )
             else:
                 lx, ly = _inv_rot_pt(pick.cx - it.fp_x, pick.cy - it.fp_y, it.fp_angle)
                 new_at = f"(at {lx:.2f} {ly:.2f} {int(pick.ang)})"
             replacements.append((it.at_node.start, it.at_node.end, new_at))
             moved += 1
 
-    # Auto font normalization (skip nodes retired to Fab)
+    # Auto font normalization for BOTH footprint RefDes/text AND board-level (gr_text ...) (skip nodes retired to Fab)
     fonts_normalized_count = 0
+    gr_text_fonts_normalized_count = 0
     if normalize_font:
         for it in items:
             if id(it.node) in retired_nodes:
                 continue
-            frep = _build_font_replacement(text, it, min_height_mm, min_stroke_mm, font_face)
+            frep = _build_font_replacement(text, it, norm_min_h, norm_min_th, font_face)
             if frep is not None:
                 replacements.append(frep)
                 fonts_normalized_count += 1
+                if it.kind == "gr_text":
+                    gr_text_fonts_normalized_count += 1
 
     # Library graphic stroke widening (preserving Pin-1 markers)
     graphic_strokes_widened = 0
@@ -2933,6 +3172,7 @@ def place_silkscreen(
             max_passive_tether_mm=max_passive_tether_mm,
             max_ic_tether_mm=max_ic_tether_mm,
             body_overhang_margin_mm=body_overhang_margin_mm,
+            allow_reverse_silk_refs=allow_reverse_silk_refs,
         )
 
         # Classify remaining violations into:
@@ -2948,6 +3188,7 @@ def place_silkscreen(
                 "SILK_REFDES_STRIPPED",
                 "SILK_MISSING_ALL_LABELS",
                 "SILK_PIN1_MARKER_MISSING",
+                "SILK_OPPOSITE_MOUNT_SIDE",
                 "SILK_FUNCTIONAL_LEGEND_MISPLACED",
                 "SILK_NEIGHBOR_ORDER_SWAPPED",
             ):
@@ -3018,13 +3259,21 @@ def place_silkscreen(
                     max_passive_tether_mm=max_passive_tether_mm,
                     max_ic_tether_mm=max_ic_tether_mm,
                     body_overhang_margin_mm=body_overhang_margin_mm,
+                    allow_reverse_silk_refs=allow_reverse_silk_refs,
+                    min_coverage_ratio=max(0.0, 1.0 - PARTIAL_EXCEPTION_MAX_RATIO - 1e-6),
                 )
                 # Verify retirement introduced zero RefDes/coverage violations
                 ret_non_gr_violations = [
                     v
                     for v in ret_audit_res.get("violations", [])
                     if not (
-                        v.get("code") not in ("SILK_BELOW_FAB_MIN", "SILK_REFDES_STRIPPED", "SILK_MISSING_ALL_LABELS", "SILK_PIN1_MARKER_MISSING")
+                        v.get("code") not in (
+                            "SILK_BELOW_FAB_MIN",
+                            "SILK_REFDES_STRIPPED",
+                            "SILK_MISSING_ALL_LABELS",
+                            "SILK_PIN1_MARKER_MISSING",
+                            "SILK_OPPOSITE_MOUNT_SIDE",
+                        )
                         and (
                             (v.get("code") != "SILK_TEXT_OVERLAP" and v.get("ref") == "BOARD" and v.get("text") in fixed_gr_texts)
                             or (
@@ -3060,6 +3309,7 @@ def place_silkscreen(
                 or fonts_normalized_count > 0
                 or graphic_strokes_widened > 0
                 or len(non_assembled_retired_sorted) > 0
+                or len(nudged_board_legends) > 0
             )
         ):
             # Partial feasible commit: verified zero new static collisions on committed_refs
@@ -3153,6 +3403,9 @@ def place_silkscreen(
         "before_sha256": before_sha256,
         "after_sha256": after_sha256,
         "fonts_normalized_count": fonts_normalized_count,
+        "gr_text_fonts_normalized_count": gr_text_fonts_normalized_count,
+        "nudged_board_legends_count": len(nudged_board_legends),
+        "nudged_board_legends": nudged_board_legends,
         "graphic_strokes_widened": graphic_strokes_widened,
         "pin1_markers_preserved": pin1_markers_preserved,
         "font_face": font_face_info,
@@ -3160,11 +3413,417 @@ def place_silkscreen(
         "silk_coverage": audit_res.get("silk_coverage"),
         "refdes_distance_summary": audit_res.get("refdes_distance_summary"),
         "silk_association": audit_res.get("silk_association"),
+        "relaxations": audit_res.get("relaxations", []),
         "post_place_audit": audit_res,
     }
     if solver_fallback:
         result["solver_fallback"] = solver_fallback
     return rc_final, result
+
+
+def _load_board_transaction_cls():
+    """Lazily load shared `BoardTransaction` from `core/pcbkit/transaction.py`."""
+    try:
+        from pcbkit.transaction import BoardTransaction  # type: ignore
+
+        return BoardTransaction
+    except ImportError:
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+        candidates = [
+            Path(os.environ["PCBX_CORE_DIR"]).expanduser() if os.environ.get("PCBX_CORE_DIR") else None,
+            Path(__file__).resolve().parents[3] / "core",
+            xdg_home / "pcb-agent-skills" / "core",
+        ]
+        for core_dir in candidates:
+            if core_dir and (core_dir / "pcbkit" / "transaction.py").is_file():
+                s_core = str(core_dir.resolve())
+                if s_core not in sys.path:
+                    sys.path.insert(0, s_core)
+                break
+        try:
+            from pcbkit.transaction import BoardTransaction  # type: ignore
+
+            return BoardTransaction
+        except ImportError:
+            return None
+
+
+def _escape_sexpr_str(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _classify_relative_side(
+    cx: float,
+    cy: float,
+    fp_bbox: tuple[float, float, float, float],
+) -> str:
+    fbx0, fby0, fbx1, fby1 = fp_bbox
+    fcx = 0.5 * (fbx0 + fbx1)
+    fcy = 0.5 * (fby0 + fby1)
+    if cy < fby0 - 1e-4:
+        if cx < fbx0 - 1e-4 and (fbx0 - cx) > (fby0 - cy):
+            return "left"
+        if cx > fbx1 + 1e-4 and (cx - fbx1) > (fby0 - cy):
+            return "right"
+        return "top"
+    if cy > fby1 + 1e-4:
+        if cx < fbx0 - 1e-4 and (fbx0 - cx) > (cy - fby1):
+            return "left"
+        if cx > fbx1 + 1e-4 and (cx - fbx1) > (cy - fby1):
+            return "right"
+        return "bottom"
+    if cx < fbx0 - 1e-4:
+        return "left"
+    if cx > fbx1 + 1e-4:
+        return "right"
+    dx = cx - fcx
+    dy = cy - fcy
+    if abs(dx) >= abs(dy):
+        return "right" if dx >= 0 else "left"
+    return "bottom" if dy >= 0 else "top"
+
+
+def place_board_legend(
+    pcb_path: Path,
+    anchor: str,
+    legend_text: str,
+    *,
+    side: str = "outboard",
+    font_size_mm: float = DEFAULT_LEGEND_FONT_SIZE_MM,
+    min_stroke_mm: float = DEFAULT_NORM_STROKE_MM,
+    out_path: Path | None = None,
+    dry_run: bool = False,
+    body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
+) -> tuple[int, dict[str, Any]]:
+    """Deterministically find the closest collision-free position near `anchor` footprint using the
+    exact same pad/via/courtyard/body/overhang/RefDes obstacle map, and insert/update `(gr_text ...)`
+    atomically inside `BoardTransaction`."""
+    if not pcb_path.is_file():
+        return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
+    anchor_clean = (anchor or "").strip()
+    text_clean = (legend_text or "").strip()
+    if not anchor_clean:
+        return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "--anchor is required with --place-legend"}
+    if not text_clean:
+        return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "--text is required with --place-legend"}
+
+    side_req = (side or "outboard").strip().lower()
+    if side_req not in ("outboard", "top", "bottom", "left", "right", "auto"):
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "error": f"Unsupported --side '{side}'; expected outboard|top|bottom|left|right|auto.",
+        }
+
+    eff_font = max(float(font_size_mm), MIN_FONT_HEIGHT_MM)
+    eff_stroke = max(float(min_stroke_mm), MIN_FONT_STROKE_MM, round(eff_font * 0.15, 2))
+    target_out = out_path or pcb_path
+    in_place = target_out.resolve() == pcb_path.resolve()
+
+    before_bytes = pcb_path.read_bytes()
+    before_sha256 = hashlib.sha256(before_bytes).hexdigest()
+    raw_text = before_bytes.decode("utf-8", errors="replace")
+    roots = parse_sexpr_spans(raw_text)
+    pcb_node = next((r for r in roots if r.tag == "kicad_pcb"), None)
+    if pcb_node is None:
+        return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
+
+    scene = _extract_board_scene(pcb_node, body_overhang_margin_mm=body_overhang_margin_mm)
+    if scene.outline is None:
+        return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
+    bx0, by0, bx1, by1 = scene.outline
+
+    all_fps = [fp for fl in scene.footprints.values() for fp in fl]
+    anchor_fp = next((fp for fp in all_fps if fp.ref == anchor_clean), None)
+    if anchor_fp is None:
+        anchor_fp = next((fp for fp in all_fps if fp.ref.upper() == anchor_clean.upper()), None)
+    if anchor_fp is None:
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "status": "VALIDATION_INCOMPLETE",
+            "code": "SILK_ANCHOR_NOT_FOUND",
+            "error": f"Anchor footprint '{anchor_clean}' not found in {pcb_path}.",
+        }
+
+    silk_side = anchor_fp.side
+    silk_layer = "F.SilkS" if silk_side == "F" else "B.SilkS"
+    anchor_box = anchor_fp.body_box if anchor_fp.body_box is not None else anchor_fp.bbox
+    overhang_map = scene.overhang_obstacles or {"F": [], "B": []}
+
+    # Locate an existing matching gr_text on the same silk layer near the anchor (if updating in-place)
+    matching_gr = [
+        it
+        for it in scene.silk_items
+        if it.kind == "gr_text" and it.side == silk_side and it.text.strip() == text_clean
+    ]
+    existing_gr: SilkItem | None = None
+    if len(matching_gr) == 1:
+        existing_gr = matching_gr[0]
+    elif len(matching_gr) > 1:
+        matching_gr.sort(key=lambda it: (_point_to_rect_dist(it.wx, it.wy, anchor_box), it.node.start))
+        if _point_to_rect_dist(matching_gr[0].wx, matching_gr[0].wy, anchor_box) <= 15.0:
+            existing_gr = matching_gr[0]
+
+    # Collect all existing visible silkscreen boxes on the same side EXCEPT the gr_text being updated
+    existing_silk_boxes: list[tuple[float, float, float, float]] = []
+    for it in scene.silk_items:
+        if it.side != silk_side:
+            continue
+        if existing_gr is not None and it.node is existing_gr.node:
+            continue
+        existing_silk_boxes.append(_text_bbox(it.wx, it.wy, it.text, it.fw, it.fh, it.stroke, it.world_angle))
+
+    # Determine preferred direction for 'outboard'
+    d_edges = {
+        "top": anchor_box[1] - by0,
+        "bottom": by1 - anchor_box[3],
+        "left": anchor_box[0] - bx0,
+        "right": bx1 - anchor_box[2],
+    }
+    outboard_dir = min(d_edges.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    pref_dir = outboard_dir if side_req == "outboard" else (None if side_req == "auto" else side_req)
+    opposite_dir_map = {"top": "bottom", "bottom": "top", "left": "right", "right": "left"}
+
+    def _side_penalty(rel_side: str) -> float:
+        if pref_dir is None:
+            return 0.0
+        if rel_side == pref_dir:
+            return 0.0
+        if rel_side == opposite_dir_map.get(pref_dir):
+            return 3.0
+        return 1.2
+
+    def _is_legend_valid(
+        box: tuple[float, float, float, float],
+        gfx_box: tuple[float, float, float, float],
+    ) -> bool:
+        if (
+            box[0] < bx0 + EDGE_INSET_MM
+            or box[2] > bx1 - EDGE_INSET_MM
+            or box[1] < by0 + EDGE_INSET_MM
+            or box[3] > by1 - EDGE_INSET_MM
+        ):
+            return False
+        for kb in scene.mask_keepouts[silk_side]:
+            if _rect_overlaps(box, kb.bbox):
+                return False
+        for hb in scene.hole_keepouts[silk_side]:
+            if _rect_overlaps(box, hb.bbox):
+                return False
+        for gobs in scene.silk_gfx_keepouts[silk_side]:
+            if _rect_overlaps(gfx_box, gobs.bbox):
+                return False
+        for obs in scene.body_obstacles[silk_side]:
+            if _rect_overlaps(box, obs.bbox):
+                return False
+        for oobs in overhang_map.get(silk_side, []):
+            if _rect_overlaps(box, oobs.bbox):
+                return False
+        for zobs in scene.zone_keepouts[silk_side]:
+            if _rect_overlaps(box, zobs.bbox):
+                return False
+        for sbox in existing_silk_boxes:
+            if _rect_overlaps(box, sbox, pad=TEXT_GAP_MM):
+                return False
+        return True
+
+    # Generate deterministic collision-free candidates around anchor footprint
+    search_box = (
+        anchor_box[0] - (body_overhang_margin_mm if anchor_fp.is_tall_overhang else 0.0),
+        anchor_box[1] - (body_overhang_margin_mm if anchor_fp.is_tall_overhang else 0.0),
+        anchor_box[2] + (body_overhang_margin_mm if anchor_fp.is_tall_overhang else 0.0),
+        anchor_box[3] + (body_overhang_margin_mm if anchor_fp.is_tall_overhang else 0.0),
+    )
+    rings = (0.25, 0.50, 0.85, 1.25, 1.75, 2.35, 3.00, 3.80, 4.70, 5.80, 7.00)
+    seen_keys: set[tuple[float, float, float]] = set()
+    best_pick: tuple[float, float, float, float, float, str] | None = None
+
+    for ring in rings:
+        for ang in (0.0, 90.0):
+            tb0 = _text_bbox(0.0, 0.0, text_clean, eff_font, eff_font, eff_stroke, ang)
+            tw = 0.5 * (tb0[2] - tb0[0])
+            th_box = 0.5 * (tb0[3] - tb0[1])
+            pts = list(_compass_points(search_box, tw, th_box, ring))
+            # Extra fine perimeter samples along long sides
+            fcx = 0.5 * (search_box[0] + search_box[2])
+            fcy = 0.5 * (search_box[1] + search_box[3])
+            for frac in (-0.45, -0.15, 0.15, 0.45):
+                pts.append((fcx + frac * (search_box[2] - search_box[0]), search_box[1] - th_box - ring))
+                pts.append((fcx + frac * (search_box[2] - search_box[0]), search_box[3] + th_box + ring))
+                pts.append((search_box[0] - tw - ring, fcy + frac * (search_box[3] - search_box[1])))
+                pts.append((search_box[2] + tw + ring, fcy + frac * (search_box[3] - search_box[1])))
+
+            for cx, cy in pts:
+                sx, sy = _snap(cx), _snap(cy)
+                key = (sx, sy, ang)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                dist = _point_to_rect_dist(sx, sy, anchor_fp.bbox)
+                if dist > CONNECTOR_LEGEND_MAX_DIST_MM + 1e-4:
+                    continue
+                cbox = _text_bbox(sx, sy, text_clean, eff_font, eff_font, eff_stroke, ang)
+                cgbox = _text_bbox_silk_gfx(sx, sy, text_clean, eff_font, eff_font, eff_stroke, ang)
+                if not _is_legend_valid(cbox, cgbox):
+                    continue
+                rel_side = _classify_relative_side(sx, sy, anchor_box)
+                score = dist + _side_penalty(rel_side) + (ROTATION_PENALTY if ang == 90.0 else 0.0)
+                cand_tuple = (score, dist, ang, sx, sy, rel_side)
+                if best_pick is None or cand_tuple < best_pick:
+                    best_pick = cand_tuple
+
+    if best_pick is None:
+        return EXIT_DESIGN_VIOLATION, {
+            "status": "DESIGN_VIOLATION",
+            "code": "SILK_LEGEND_UNPLACEABLE",
+            "pcb": str(pcb_path),
+            "anchor": anchor_fp.ref,
+            "text": text_clean,
+            "layer": silk_layer,
+            "side_requested": side_req,
+            "committed": False,
+            "before_sha256": before_sha256,
+            "after_sha256": before_sha256,
+            "violations": [
+                {
+                    "code": "SILK_LEGEND_UNPLACEABLE",
+                    "severity": "error",
+                    "ref": anchor_fp.ref,
+                    "text": text_clean,
+                    "side": silk_side,
+                    "detail": (
+                        f"No collision-free position found for legend '{text_clean}' near {anchor_fp.ref} "
+                        f"on {silk_layer} within {CONNECTOR_LEGEND_MAX_DIST_MM:.1f} mm."
+                    ),
+                }
+            ],
+            "warnings": [],
+        }
+
+    _, dist_mm, best_ang, best_x, best_y, placed_side = best_pick
+
+    # Preserve UUID when updating an existing gr_text; otherwise derive deterministic UUIDv5
+    existing_uuid = ""
+    if existing_gr is not None:
+        u_node = _child(existing_gr.node, "uuid") or _child(existing_gr.node, "tstamp")
+        if u_node and len(u_node.items) >= 2:
+            existing_uuid = str(u_node.items[1]).strip()
+    legend_uuid = existing_uuid or str(
+        uuid.uuid5(uuid.NAMESPACE_URL, f"pcbx:silk_legend:{anchor_fp.ref}:{text_clean}:{silk_layer}")
+    )
+    escaped_text = _escape_sexpr_str(text_clean)
+    gr_block = (
+        f'  (gr_text "{escaped_text}"\n'
+        f'    (at {best_x:.2f} {best_y:.2f} {int(best_ang)})\n'
+        f'    (layer "{silk_layer}")\n'
+        f'    (uuid "{legend_uuid}")\n'
+        f'    (effects\n'
+        f'      (font\n'
+        f'        (size {_fmt_mm(eff_font)} {_fmt_mm(eff_font)})\n'
+        f'        (thickness {_fmt_mm(eff_stroke)})\n'
+        f'      )\n'
+        f'    )\n'
+        f'  )'
+    )
+
+    if existing_gr is not None:
+        new_text = _apply_replacements(raw_text, [(existing_gr.node.start, existing_gr.node.end, gr_block.lstrip())])
+        action_name = "updated"
+    else:
+        insert_pos = pcb_node.end - 1
+        prefix = "" if (insert_pos > 0 and raw_text[insert_pos - 1] == "\n") else "\n"
+        new_text = raw_text[:insert_pos] + prefix + gr_block + "\n" + raw_text[insert_pos:]
+        action_name = "inserted"
+
+    committed = False
+    tx_mode = "dry_run" if dry_run else "atomic_replace"
+    if not dry_run:
+        if in_place:
+            BoardTransaction = _load_board_transaction_cls()
+            if BoardTransaction is not None:
+                tx_mode = "BoardTransaction"
+                with BoardTransaction(pcb_path.parent, pcb_path, mirror_prefix="silk_legend_tx_") as tx:
+                    assert tx.mirror_pcb_path is not None
+                    tx.mirror_pcb_path.write_text(new_text, encoding="utf-8")
+                    prom = tx.promote(
+                        tx.mirror_pcb_path,
+                        require_pro_dru_unchanged=True,
+                        require_sch_unchanged=True,
+                    )
+                    if not prom.get("promoted"):
+                        p_rc = int(prom.get("exit_code") or EXIT_VALIDATION_INCOMPLETE)
+                        return p_rc, {
+                            "status": str(prom.get("status") or "VALIDATION_INCOMPLETE"),
+                            "code": str(prom.get("code") or "BOARD_TX_PROMOTION_FAILED"),
+                            "pcb": str(pcb_path),
+                            "output_pcb": str(target_out),
+                            "anchor": anchor_fp.ref,
+                            "text": text_clean,
+                            "committed": False,
+                            "transaction_mode": tx_mode,
+                            "error": str(prom.get("error") or "BoardTransaction promotion failed"),
+                            "before_sha256": before_sha256,
+                            "after_sha256": before_sha256,
+                            "violations": [],
+                            "warnings": [],
+                        }
+                    committed = True
+            else:
+                target_out.parent.mkdir(parents=True, exist_ok=True)
+                orig_mode = target_out.stat().st_mode if target_out.exists() else None
+                fd, tmp_name = tempfile.mkstemp(prefix=".silk_leg_", suffix=".kicad_pcb", dir=str(target_out.parent))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(new_text)
+                    if orig_mode is not None:
+                        os.chmod(tmp_name, orig_mode)
+                    os.replace(tmp_name, target_out)
+                    committed = True
+                finally:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+        else:
+            target_out.parent.mkdir(parents=True, exist_ok=True)
+            orig_mode = target_out.stat().st_mode if target_out.exists() else None
+            fd, tmp_name = tempfile.mkstemp(prefix=".silk_leg_", suffix=".kicad_pcb", dir=str(target_out.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(new_text)
+                if orig_mode is not None:
+                    os.chmod(tmp_name, orig_mode)
+                os.replace(tmp_name, target_out)
+                committed = True
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+
+    after_sha256 = (
+        hashlib.sha256(target_out.read_bytes()).hexdigest()
+        if (committed and target_out.is_file())
+        else before_sha256
+    )
+
+    return EXIT_PASS, {
+        "status": "PASS",
+        "action": "dry_run" if dry_run else action_name,
+        "pcb": str(pcb_path),
+        "output_pcb": str(target_out),
+        "anchor": anchor_fp.ref,
+        "text": text_clean,
+        "layer": silk_layer,
+        "side_requested": side_req,
+        "side_placed": placed_side,
+        "position_mm": [round(best_x, 2), round(best_y, 2)],
+        "angle_deg": int(best_ang),
+        "font_size_mm": round(eff_font, 3),
+        "stroke_mm": round(eff_stroke, 3),
+        "distance_to_anchor_mm": round(dist_mm, 3),
+        "committed": committed,
+        "transaction_mode": tx_mode,
+        "before_sha256": before_sha256,
+        "after_sha256": after_sha256,
+        "violations": [],
+        "warnings": [],
+    }
 
 
 def _emit_report(report: dict[str, Any], out: Path | None) -> None:
@@ -3655,6 +4314,125 @@ def run_self_test(out: Path | None = None) -> int:
             and assoc_dist.get("max_mm", 0.0) > 35.0
         )
 
+        # --- v7.2 Test (j): SILK_OPPOSITE_MOUNT_SIDE (F.Cu -> B.SilkS loophole) + capped waiver ---
+        opp_pcb = root / "opp_side.kicad_pcb"
+        opp_fps = [
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "R1" (at 0 -1.8 0) (layer "B.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n',
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 10)\n'
+            '    (property "Reference" "R2" (at 0 -1.8 0) (layer "B.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n',
+        ]
+        for idx_o in range(3, 7):
+            opp_fps.append(
+                f'  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at {10 + (idx_o - 3) * 8} 20)\n'
+                f'    (property "Reference" "R{idx_o}" (at 0 -1.8 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                f'    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                f'    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                f'  )\n'
+            )
+        opp_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            + "".join(opp_fps)
+            + ')\n',
+            encoding="utf-8",
+        )
+        rc_opp, out_opp = audit_silkscreen(opp_pcb)
+        opp_viols = [v for v in out_opp.get("violations", []) if v.get("code") == "SILK_OPPOSITE_MOUNT_SIDE"]
+        # Over-cap waiver (2 refs requested when cap = max(1, int(0.05*6)) = 1): 2nd ref MUST still fail!
+        rc_opp_over, out_opp_over = audit_silkscreen(opp_pcb, allow_reverse_silk_refs="R1,R2")
+        opp_over_viols = [v for v in out_opp_over.get("violations", []) if v.get("code") == "SILK_OPPOSITE_MOUNT_SIDE"]
+
+        # Single opposite-side ref waived within cap=1 -> PASS with relaxations[] populated!
+        opp_one_pcb = root / "opp_one.kicad_pcb"
+        opp_one_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "R1" (at 0 -1.8 0) (layer "B.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            + "".join(opp_fps[2:])
+            + ')\n',
+            encoding="utf-8",
+        )
+        rc_opp_waived, out_opp_waived = audit_silkscreen(opp_one_pcb, allow_reverse_silk_refs="R1")
+        v72_opp_side_ok = (
+            rc_opp == EXIT_DESIGN_VIOLATION
+            and len(opp_viols) == 2
+            and out_opp.get("silk_coverage", {}).get("visible_refdes_count") == 4
+            and rc_opp_over == EXIT_DESIGN_VIOLATION
+            and len(opp_over_viols) == 1
+            and rc_opp_waived == EXIT_PASS
+            and len(out_opp_waived.get("relaxations", [])) == 1
+            and out_opp_waived["relaxations"][0].get("ref") == "R1"
+        )
+
+        # --- v7.2 Test (k): --normalize-font on board-level (gr_text ...) + --nudge-board-legends ---
+        gr_norm_pcb = root / "gr_norm.kicad_pcb"
+        gr_norm_out = root / "gr_norm_fixed.kicad_pcb"
+        gr_norm_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (via (at 20.0 10.0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 10 20)\n'
+            '    (property "Reference" "R1" (at 0 -1.8 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (gr_text "24V IN" (at 20.0 10.0 0) (layer "F.SilkS") (effects (font (size 0.7 0.7) (thickness 0.10))))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_gr_norm, out_gr_norm = place_silkscreen(
+            gr_norm_pcb,
+            gr_norm_out,
+            normalize_font=True,
+            nudge_board_legends=True,
+        )
+        v72_gr_norm_nudge_ok = (
+            rc_gr_norm == EXIT_PASS
+            and out_gr_norm.get("gr_text_fonts_normalized_count") == 1
+            and out_gr_norm.get("nudged_board_legends_count") == 1
+            and out_gr_norm.get("post_place_audit", {}).get("violation_count") == 0
+        )
+
+        # --- v7.2 Test (l): --place-legend anchored to J1 (insert + idempotent update via BoardTransaction) ---
+        leg_pcb = root / "legend_anchor.kicad_pcb"
+        leg_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (footprint "Connector_Generic:Conn_01x02_Horizontal" (layer "F.Cu") (at 15 10)\n'
+            '    (property "Reference" "J1" (at 0 5.5 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (fp_rect (start -3 -3) (end 3 3) (layer "F.Fab"))\n'
+            '    (pad "1" thru_hole circle (at -1 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu" "*.Mask"))\n'
+            '    (pad "2" thru_hole circle (at 1 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu" "*.Mask"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        rc_leg1, out_leg1 = place_board_legend(leg_pcb, "J1", "24V IN", side="outboard", font_size_mm=1.2)
+        rc_leg2, out_leg2 = place_board_legend(leg_pcb, "J1", "24V IN", side="outboard", font_size_mm=1.2)
+        rc_leg_aud, out_leg_aud = audit_silkscreen(leg_pcb)
+        leg_txt = leg_pcb.read_text(encoding="utf-8")
+        v72_place_legend_ok = (
+            rc_leg1 == EXIT_PASS
+            and out_leg1.get("action") == "inserted"
+            and out_leg1.get("committed") is True
+            and rc_leg2 == EXIT_PASS
+            and out_leg2.get("action") == "updated"
+            and leg_txt.count('(gr_text "24V IN"') == 1
+            and rc_leg_aud == EXIT_PASS
+            and out_leg_aud.get("violation_count") == 0
+        )
+
         before_codes = {v["code"] for v in out_before["violations"]}
         ok = (
             rc_before == EXIT_DESIGN_VIOLATION
@@ -3679,6 +4457,9 @@ def run_self_test(out: Path | None = None) -> int:
             and gfx_ok
             and non_poison_ok
             and v71_assoc_ok
+            and v72_opp_side_ok
+            and v72_gr_norm_nudge_ok
+            and v72_place_legend_ok
         )
         _emit_report(
             {
@@ -3749,6 +4530,29 @@ def run_self_test(out: Path | None = None) -> int:
                         "codes": sorted(assoc_codes),
                         "refdes_distance_summary": assoc_dist,
                     },
+                    "v72_opposite_mount_side_and_waiver": {
+                        "pass": v72_opp_side_ok,
+                        "opp_rc": rc_opp,
+                        "opp_violation_count": len(opp_viols),
+                        "over_cap_rc": rc_opp_over,
+                        "over_cap_remaining": len(opp_over_viols),
+                        "waived_rc": rc_opp_waived,
+                        "relaxations": out_opp_waived.get("relaxations", []),
+                    },
+                    "v72_gr_text_normalize_and_nudge": {
+                        "pass": v72_gr_norm_nudge_ok,
+                        "rc": rc_gr_norm,
+                        "gr_text_fonts_normalized_count": out_gr_norm.get("gr_text_fonts_normalized_count"),
+                        "nudged_board_legends_count": out_gr_norm.get("nudged_board_legends_count"),
+                    },
+                    "v72_place_board_legend": {
+                        "pass": v72_place_legend_ok,
+                        "insert_rc": rc_leg1,
+                        "update_rc": rc_leg2,
+                        "audit_rc": rc_leg_aud,
+                        "position_mm": out_leg1.get("position_mm"),
+                        "transaction_mode": out_leg1.get("transaction_mode"),
+                    },
                 },
             },
             out,
@@ -3758,7 +4562,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Zero Silkscreen-on-Pad/Body/Keepout auditor & CP-SAT global placer (v7.1.0)."
+        description="Zero Silkscreen-on-Pad/Body/Keepout auditor & CP-SAT global placer (v7.2.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--apply", action="store_true", help="Reposition colliding silkscreen labels onto 0.1 mm grid")
@@ -3766,7 +4570,47 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--audit-only",
         action="store_true",
-        help="Run full silkscreen & Silkscreen Association v2 audit without modifying the PCB (overrides --apply)",
+        help="Run full silkscreen & Silkscreen Association v3 audit without modifying the PCB (overrides --apply)",
+    )
+    parser.add_argument(
+        "--allow-reverse-silk-refs",
+        type=str,
+        default="",
+        help="Comma-separated RefDes list explicitly allowed on opposite SilkS side (strictly capped at <= max(1, 5%% of assembled footprints))",
+    )
+    parser.add_argument(
+        "--nudge-board-legends",
+        action="store_true",
+        help="When board-level (gr_text ...) functional legends collide with pads/vias/RefDes, nudge within <= 1.5 mm radius to nearest clear spot",
+    )
+    parser.add_argument(
+        "--place-legend",
+        action="store_true",
+        help="Insert or update a collision-free board-level (gr_text ...) legend anchored near --anchor inside BoardTransaction",
+    )
+    parser.add_argument(
+        "--anchor",
+        type=str,
+        default=None,
+        help="Anchor footprint RefDes (e.g. J1) for --place-legend",
+    )
+    parser.add_argument(
+        "--text",
+        type=str,
+        default=None,
+        help="Legend text string (e.g. '24V IN') for --place-legend",
+    )
+    parser.add_argument(
+        "--side",
+        choices=["outboard", "top", "bottom", "left", "right", "auto"],
+        default="outboard",
+        help="Preferred placement side relative to --anchor for --place-legend (default: outboard)",
+    )
+    parser.add_argument(
+        "--font-size-mm",
+        type=float,
+        default=DEFAULT_LEGEND_FONT_SIZE_MM,
+        help=f"Legend character height/width in mm for --place-legend (default: {DEFAULT_LEGEND_FONT_SIZE_MM})",
     )
     parser.add_argument(
         "--max-passive-tether-mm",
@@ -3856,7 +4700,19 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
     if not args.pcb:
         raise ValueError("--pcb is required")
 
-    if args.apply and not args.dry_run and not args.audit_only:
+    if args.place_legend:
+        rc, res = place_board_legend(
+            args.pcb,
+            args.anchor or "",
+            args.text or "",
+            side=args.side,
+            font_size_mm=args.font_size_mm,
+            min_stroke_mm=args.min_stroke_mm,
+            out_path=args.out,
+            dry_run=bool(args.dry_run or args.audit_only),
+            body_overhang_margin_mm=args.body_overhang_margin_mm,
+        )
+    elif args.apply and not args.dry_run and not args.audit_only:
         rc, res = place_silkscreen(
             args.pcb,
             args.out or args.pcb,
@@ -3873,6 +4729,8 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
             max_passive_tether_mm=args.max_passive_tether_mm,
             max_ic_tether_mm=args.max_ic_tether_mm,
             body_overhang_margin_mm=args.body_overhang_margin_mm,
+            allow_reverse_silk_refs=args.allow_reverse_silk_refs,
+            nudge_board_legends=args.nudge_board_legends,
         )
     else:
         rc, res = audit_silkscreen(
@@ -3881,6 +4739,7 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
             max_passive_tether_mm=args.max_passive_tether_mm,
             max_ic_tether_mm=args.max_ic_tether_mm,
             body_overhang_margin_mm=args.body_overhang_margin_mm,
+            allow_reverse_silk_refs=args.allow_reverse_silk_refs,
         )
     _emit_report(res, report_path)
     return rc
@@ -3888,7 +4747,7 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
 
 def main() -> int:
     args = _parse_args()
-    do_apply = bool(args.apply and not args.dry_run and not args.audit_only)
+    do_apply = bool((args.apply or args.place_legend) and not args.dry_run and not args.audit_only)
     report_path = args.report_out or (None if do_apply else args.out)
     try:
         if report_path is not None and any(

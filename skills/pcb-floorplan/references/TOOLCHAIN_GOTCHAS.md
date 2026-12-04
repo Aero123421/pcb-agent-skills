@@ -11,7 +11,7 @@
 - Use `--no-extra-pad-thickness` for normal pad thickness.
 - Leave `--fuse-shapes` off to retain RefDes occurrences in assemblies.
 - KiCad STEP `--min-distance` controls point merging during export. Check physical clearance against solids.
-- Check `Bnd_Box.IsVoid()`, then use `CornerMin()` and `CornerMax()`. OCP 8.0.1 `Get()` can raise an unregistered `Bnd_Box::Limits` TypeError.
+- **OCCT `Bnd_Box` Python 3.12 binding**: Check `Bnd_Box.IsVoid()`, then use `box.CornerMin().Coord()` / `box.CornerMax().Coord()` instead of `box.Get()` (which raises `TypeError: Unregistered type : Bnd_Box::Limits`).
 - Use `STEPCAFControl_Reader` with name mode enabled and traverse `Sequence_TDF_Label` from the free shapes.
 - Resolve instance labels before prototype names when several components share a shape.
 - Accumulate `TopLoc_Location` through nested assemblies before measuring clearances.
@@ -28,8 +28,10 @@
 - `KCE_SHARE_DIR`: points `kce` to KiCad shared libraries/templates when `/usr/share/kicad` is absent or relocated; check `kce info doctor` to verify discovery.
 - `KCE_PYTHON`: overrides the Python interpreter used by `kce` for `pcbnew` SWIG bindings (for example, pointing to the system or container Python that owns `pcbnew.so`). On Docker-only KiCad hosts, run `pcbnew` scripts inside the KiCad container or via the configured wrapper rather than assuming host `python3` can `import pcbnew`.
 
-## KiCad 10 SWIG `pcbnew` API gotchas
+## KiCad 10 SWIG `pcbnew` API & Footprint DRC gotchas
 
+- **KiCad 10 SWIG `SIGSEGV` hazard**: **Never call `BOARD.Remove()` or load two `BOARD` instances in one Python process** (triggers C++ `SIGSEGV` crashes). Use `pcbx edit` / `pcbx board sync` instead.
+- **Fine-pitch USB-C NPTH hole-to-pad clearance**: Never shift contact pads on a connector footprint to clear NPTH locator hole-to-pad DRC; instead add a narrowly scoped `.kicad_dru` rule citing the connector mechanical drawing **before routing**.
 - KiCad 10 `pcbnew` provides `FP_3DMODEL` and `LT_POWER`. The old `EDA_3D_MODEL` and `LT_PLANE` names are absent.
 - **`GetTracks()` SWIG iterable**: `board.GetTracks()` returns a SWIG container (`TRACKS` / `SwigPyObject` wrapper) whose slicing and length semantics differ from plain Python lists; materialize with `list(board.GetTracks())` before indexing, filtering, or deleting items during iteration, and distinguish `PCB_VIA` from `PCB_TRACK` via `isinstance` or `GetClass()`.
 - **`BOARD_STACKUP` absent in SWIG**: KiCad 10 SWIG does not expose `BOARD_STACKUP` directly. Read/write board thickness on `board.GetDesignSettings()` via `SetBoardThickness(pcbnew.FromMM(1.6))` / `GetBoardThickness()` (and edit layer copper thicknesses in `.kicad_pcb` S-expression `(setup (stackup ...))` if needed).

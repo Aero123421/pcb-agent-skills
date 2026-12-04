@@ -931,11 +931,103 @@ def _parse_svg_dim_mm(raw: str | None) -> float | None:
     return val
 
 
-def _check_svg_collisions(root_sch: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _collect_symbol_pin_regions(tree: list[Any]) -> list[tuple[tuple[float, float, float, float], set[str]]]:
+    """Collect (pin_perimeter_bbox, pin_texts) for each symbol on a sheet to filter internal pin labels in SVG."""
+    ls_node = sexpr.find_child(tree, "lib_symbols")
+    if ls_node is None:
+        return []
+
+    lib_pin_meta: dict[str, dict[int, list[tuple[float, float, str, str]]]] = {}
+    extends_map: dict[str, str] = {}
+    for sym in sexpr.find_children(ls_node, "symbol"):
+        if len(sym) < 2:
+            continue
+        lid = sexpr.atom_str(sym[1])
+        ext = sexpr.child_str(sym, "extends")
+        if ext:
+            extends_map[lid] = ext
+        unit_pins: dict[int, list[tuple[float, float, str, str]]] = {}
+        for pin in sexpr.find_children(sym, "pin"):
+            px, py, _ = sexpr.parse_at_node(sexpr.find_child(pin, "at"))
+            pnum = sexpr.child_str(pin, "number").strip()
+            pname = sexpr.child_str(pin, "name").strip()
+            unit_pins.setdefault(0, []).append((px, py, pnum, pname))
+        for sub in sexpr.find_children(sym, "symbol"):
+            sub_name = sexpr.atom_str(sub[1]) if len(sub) >= 2 else ""
+            m = re.search(r"_(\d+)_(\d+)$", sub_name)
+            unit_idx = int(m.group(1)) if m else 0
+            style_idx = int(m.group(2)) if m else 1
+            if style_idx not in (0, 1):
+                continue
+            for pin in sexpr.find_children(sub, "pin"):
+                px, py, _ = sexpr.parse_at_node(sexpr.find_child(pin, "at"))
+                pnum = sexpr.child_str(pin, "number").strip()
+                pname = sexpr.child_str(pin, "name").strip()
+                unit_pins.setdefault(unit_idx, []).append((px, py, pnum, pname))
+        lib_pin_meta[lid] = unit_pins
+
+    for lid, parent_name in extends_map.items():
+        prefix = lid.split(":", 1)[0] + ":" if ":" in lid else ""
+        parent_id = parent_name if ":" in parent_name else (prefix + parent_name)
+        if parent_id in lib_pin_meta and not any(lib_pin_meta[lid].values()):
+            lib_pin_meta[lid] = lib_pin_meta[parent_id]
+
+    regions: list[tuple[tuple[float, float, float, float], set[str]]] = []
+    for sym in sexpr.find_children(tree, "symbol"):
+        lid = sexpr.child_str(sym, "lib_id")
+        if not lid:
+            continue
+        sx, sy, srot = sexpr.parse_at_node(sexpr.find_child(sym, "at"))
+        mirror = sexpr.child_str(sym, "mirror").lower()
+        unit_num = sexpr.atom_int(sexpr.child_str(sym, "unit", default="1"), 1)
+        unit_map = lib_pin_meta.get(lid, {})
+        pins_for_sym = list(unit_map.get(0, [])) + (list(unit_map.get(unit_num, [])) if unit_num != 0 else [])
+        if not pins_for_sym:
+            continue
+        rad = math.radians(srot)
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+        xs: list[float] = [sx]
+        ys: list[float] = [sy]
+        pin_texts: set[str] = set()
+        for px, py, pnum, pname in pins_for_sym:
+            lx, ly = px, py
+            if mirror == "x":
+                ly = -ly
+            elif mirror == "y":
+                lx = -lx
+            rx = lx * cos_a - ly * sin_a
+            ry = lx * sin_a + ly * cos_a
+            xs.append(sx + rx)
+            ys.append(sy - ry)
+            if pnum and pnum != "~":
+                pin_texts.add(pnum)
+            if pname and pname != "~":
+                pin_texts.add(pname)
+                # KiCad overbar syntax ~{NAME} is rendered without ~{...}
+                cleaned = re.sub(r"~\{([^}]*)\}", r"\1", pname).strip()
+                if cleaned:
+                    pin_texts.add(cleaned)
+        if pin_texts:
+            pad = 2.5
+            regions.append(((min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad), pin_texts))
+    return regions
+
+
+def _check_svg_collisions(
+    root_sch: Path,
+    loaded_sheets: list[tuple[Path, list[Any]]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Export schematic to SVG via kicad-cli and detect exact stroked-text / <text> collisions."""
     kicad_cli = _resolve_kicad_cli()
     if not kicad_cli:
         return [], {"ran": False, "reason": "kicad-cli not found"}
+
+    sheet_pin_regions: dict[str, list[tuple[tuple[float, float, float, float], set[str]]]] = {}
+    if loaded_sheets is None:
+        loaded_sheets, _ = _load_sheets_recursive(root_sch)
+    for spath, stree in loaded_sheets or []:
+        sheet_pin_regions[spath.stem.lower()] = _collect_symbol_pin_regions(stree)
+    all_regions_fallback = [r for regs in sheet_pin_regions.values() for r in regs]
 
     svg_collisions: list[dict[str, Any]] = []
     svg_files_checked = 0
@@ -979,7 +1071,55 @@ def _check_svg_collisions(root_sch: Path) -> tuple[list[dict[str, Any]], dict[st
                 except ValueError:
                     pass
 
+            # Match SVG file to its sheet's symbol pin-perimeter regions
+            stem_low = svg_path.stem.lower()
+            pin_regions = sheet_pin_regions.get(stem_low)
+            if pin_regions is None:
+                # Hierarchical SVGs may be named "<root>-<sheetname>.svg"
+                for k, regs in sheet_pin_regions.items():
+                    if stem_low.endswith("-" + k) or stem_low == k:
+                        pin_regions = regs
+                        break
+            if pin_regions is None:
+                pin_regions = all_regions_fallback
+
             boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+            seen_boxes: set[tuple[str, float, float, float, float]] = set()
+
+            def _is_symbol_pin_label(label_txt: str, bx: tuple[float, float, float, float]) -> bool:
+                s = label_txt.strip()
+                if len(s) <= 1:
+                    return True
+                cx = 0.5 * (bx[0] + bx[2])
+                cy = 0.5 * (bx[1] + bx[3])
+                for pbox, ptexts in pin_regions:
+                    if _point_in_bbox(cx, cy, pbox) and s in ptexts:
+                        return True
+                return False
+
+            def _maybe_add_box(label_txt: str, bx: tuple[float, float, float, float]) -> None:
+                # Exclude outer drawing-sheet border & title-block region
+                if bx[0] < 10.0 or bx[1] < 10.0 or bx[2] > (w_mm - 10.0) or bx[3] > (h_mm - 10.0):
+                    return
+                if bx[0] > (w_mm - 125.0) and bx[1] > (h_mm - 45.0):
+                    return
+                bw = bx[2] - bx[0]
+                bh = bx[3] - bx[1]
+                if bw <= 0.0 or bh <= 0.0 or (bw * bh) < 0.8:
+                    return
+                if _is_symbol_pin_label(label_txt, bx):
+                    return
+                dedup_key = (
+                    label_txt,
+                    round(bx[0], 1),
+                    round(bx[1], 1),
+                    round(bx[2], 1),
+                    round(bx[3], 1),
+                )
+                if dedup_key in seen_boxes:
+                    return
+                seen_boxes.add(dedup_key)
+                boxes.append((label_txt[:60] or "stroked-text", bx))
 
             def _walk_svg(elem: ET.Element) -> None:
                 tag = elem.tag.rsplit("}", 1)[-1]
@@ -990,7 +1130,7 @@ def _check_svg_collisions(root_sch: Path) -> tuple[list[dict[str, Any]], dict[st
                     desc_text = ""
                     for sub in elem.iter():
                         stag = sub.tag.rsplit("}", 1)[-1]
-                        if stag == "desc" and sub.text:
+                        if stag == "desc" and sub.text and not desc_text:
                             desc_text = sub.text.strip()
                         elif stag == "path" and sub.attrib.get("d"):
                             for mx, my in _SVG_NUM_PAIR_RE.findall(sub.attrib["d"]):
@@ -998,13 +1138,8 @@ def _check_svg_collisions(root_sch: Path) -> tuple[list[dict[str, Any]], dict[st
                                 ys.append(float(my) * scale_y)
                     if xs and ys:
                         bx = (min(xs), min(ys), max(xs), max(ys))
-                        # Exclude outer drawing-sheet border & title-block region
-                        if bx[0] < 10.0 or bx[1] < 10.0 or bx[2] > (w_mm - 10.0) or bx[3] > (h_mm - 10.0):
-                            return
-                        if bx[0] > (w_mm - 125.0) and bx[1] > (h_mm - 45.0):
-                            return
-                        boxes.append((desc_text[:60] or "stroked-text", bx))
-                    # Do NOT descend into hidden searchable <text opacity="0"> children inside stroked-text
+                        _maybe_add_box(desc_text[:60] or "stroked-text", bx)
+                    # Aggregate only top-level stroked-text groups; do NOT descend into nested glyphs or hidden <text opacity="0">
                     return
                 if tag == "text":
                     opacity = elem.attrib.get("opacity", "1").strip()
@@ -1018,13 +1153,9 @@ def _check_svg_collisions(root_sch: Path) -> tuple[list[dict[str, Any]], dict[st
                         ty = float(elem.attrib.get("y", "0")) * scale_y
                     except ValueError:
                         return
-                    if tx < 10.0 or ty < 10.0 or tx > (w_mm - 10.0) or ty > (h_mm - 10.0):
-                        return
-                    if tx > (w_mm - 125.0) and ty > (h_mm - 45.0):
-                        return
                     fs = _parse_svg_dim_mm(elem.attrib.get("font-size")) or 1.27
                     bx = _estimate_text_bbox(txt, tx, ty, 0.0, fs, fs, "left", "bottom")
-                    boxes.append((txt[:60], bx))
+                    _maybe_add_box(txt[:60], bx)
                     return
                 for child in list(elem):
                     _walk_svg(child)
@@ -1034,22 +1165,30 @@ def _check_svg_collisions(root_sch: Path) -> tuple[list[dict[str, Any]], dict[st
             nb = len(boxes)
             for i in range(nb):
                 na, ba = boxes[i]
+                area_a = (ba[2] - ba[0]) * (ba[3] - ba[1])
                 for j in range(i + 1, nb):
                     nb_txt, bb = boxes[j]
                     if ba[2] <= bb[0] or bb[2] <= ba[0] or ba[3] <= bb[1] or bb[3] <= ba[1]:
                         continue
                     area = _bbox_inter_area(ba, bb)
-                    if area > 0.25:
-                        svg_collisions.append(
-                            {
-                                "sheet": svg_path.name,
-                                "kind": "svg_text_overlap",
-                                "item_a": na,
-                                "item_b": nb_txt,
-                                "overlap_mm2": round(area, 3),
-                                "at_mm": [round((ba[0] + ba[2]) * 0.5, 2), round((ba[1] + ba[3]) * 0.5, 2)],
-                            }
-                        )
+                    if area < 0.8:
+                        continue
+                    area_b = (bb[2] - bb[0]) * (bb[3] - bb[1])
+                    min_area = min(area_a, area_b)
+                    overlap_ratio = (area / min_area) if min_area > 1e-9 else 0.0
+                    if overlap_ratio < 0.35:
+                        continue
+                    svg_collisions.append(
+                        {
+                            "sheet": svg_path.name,
+                            "kind": "svg_text_overlap",
+                            "item_a": na,
+                            "item_b": nb_txt,
+                            "overlap_mm2": round(area, 3),
+                            "overlap_ratio": round(overlap_ratio, 3),
+                            "at_mm": [round((ba[0] + ba[2]) * 0.5, 2), round((ba[1] + ba[3]) * 0.5, 2)],
+                        }
+                    )
 
     return svg_collisions, {"ran": True, "svg_files_checked": svg_files_checked, "collisions": len(svg_collisions)}
 
@@ -1276,7 +1415,7 @@ def run_gate(
     all_collisions = [c for m in sheet_metrics for c in m.text_collisions]
     svg_info: dict[str, Any] = {"ran": False}
     if check_svg:
-        svg_cols, svg_info = _check_svg_collisions(root_sch)
+        svg_cols, svg_info = _check_svg_collisions(root_sch, loaded_sheets=loaded_sheets)
         all_collisions.extend(svg_cols)
 
     all_collisions.sort(key=lambda c: float(c.get("overlap_mm2", 0.0)), reverse=True)

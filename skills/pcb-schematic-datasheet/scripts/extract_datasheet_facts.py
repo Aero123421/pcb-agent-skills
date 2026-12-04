@@ -3615,8 +3615,11 @@ def _main_inner() -> int:
     )
     parser.add_argument(
         "--render-unresolved-pages",
+        nargs="?",
+        const=Path("verify/datasheet_pages"),
+        default=None,
         type=Path,
-        help="L6: render up to 4 candidate PDF pages as PNGs into this directory when required facts remain unresolved",
+        help="L6: render up to 4 candidate PDF pages as PNGs into this directory (default: verify/datasheet_pages) when required facts remain unresolved",
     )
     parser.add_argument(
         "--tool-mode",

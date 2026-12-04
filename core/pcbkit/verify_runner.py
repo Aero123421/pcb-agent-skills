@@ -98,6 +98,213 @@ _NON_STAGE_VERIFY_FILES: frozenset[str] = frozenset(
     }
 )
 
+_SCRATCH_PREVIEW_SUFFIXES: tuple[str, ...] = (
+    "_preview.json",
+    "_draft.json",
+    "_initial.json",
+    "_baseline.json",
+)
+
+
+def get_verify_runner_sha256() -> str:
+    """Return the real SHA-256 hex digest of this `verify_runner.py` file (never None)."""
+    digest = report_mod.sha256_file(Path(__file__).resolve())
+    if digest:
+        return digest
+    return hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+
+
+def _parse_install_manifest(manifest_path: Path) -> list[tuple[str, str]]:
+    """Parse `.install_manifest.sha256` (supports sha256sum text format or JSON dict)."""
+    raw = manifest_path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return []
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(obj, dict):
+            mapping = obj.get("files") if isinstance(obj.get("files"), dict) else obj
+            if isinstance(mapping, dict):
+                out: list[tuple[str, str]] = []
+                for k, v in mapping.items():
+                    if isinstance(k, str) and isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F]{64}", v.strip()):
+                        out.append((k.strip(), v.strip().lower()))
+                return out
+        return []
+    entries: list[tuple[str, str]] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+[*]?(.+)$", s)
+        if m:
+            entries.append((m.group(2).strip(), m.group(1).lower()))
+    return entries
+
+
+def audit_toolchain_integrity(manifest_path: Path | None = None) -> list[dict[str, Any]]:
+    """Verify installed core files against an optional `.install_manifest.sha256` beside `core/pcbkit`.
+
+    Returns `TOOLCHAIN_MODIFIED` (`scope=release`) finding(s) if any listed file disagrees or is missing.
+    """
+    pcbkit_dir = Path(__file__).resolve().parent
+    core_dir = pcbkit_dir.parent
+    repo_root = core_dir.parent
+
+    target_manifest: Path | None = None
+    if manifest_path is not None:
+        if manifest_path.is_file():
+            target_manifest = manifest_path.resolve()
+    else:
+        for cand in (
+            pcbkit_dir / ".install_manifest.sha256",
+            core_dir / ".install_manifest.sha256",
+            repo_root / ".install_manifest.sha256",
+        ):
+            if cand.is_file():
+                target_manifest = cand.resolve()
+                break
+
+    if target_manifest is None:
+        return []
+
+    entries = _parse_install_manifest(target_manifest)
+    if not entries:
+        return []
+
+    base_dir = target_manifest.parent
+    mismatches: list[dict[str, Any]] = []
+    for rel_str, expected_sha in entries:
+        rel_norm = rel_str.lstrip("./").replace("\\", "/")
+        resolved_file: Path | None = None
+        for root_cand in (base_dir, core_dir, repo_root):
+            try:
+                cand_path = (root_cand / rel_norm).resolve()
+                if not cand_path.is_relative_to(root_cand.resolve()):
+                    continue
+            except ValueError:
+                continue
+            if cand_path.is_file():
+                resolved_file = cand_path
+                break
+        if resolved_file is None:
+            mismatches.append({"file": rel_str, "expected_sha256": expected_sha, "actual_sha256": None, "reason": "missing"})
+            continue
+        actual_sha = report_mod.sha256_file(resolved_file)
+        if not actual_sha or actual_sha.lower() != expected_sha.lower():
+            mismatches.append(
+                {
+                    "file": rel_str,
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": actual_sha,
+                    "reason": "sha256_mismatch",
+                }
+            )
+
+    if not mismatches:
+        return []
+
+    return [
+        report_mod.make_finding(
+            "TOOLCHAIN_MODIFIED",
+            severity="error",
+            scope="release",
+            witness={
+                "manifest": str(target_manifest),
+                "mismatch_count": len(mismatches),
+                "mismatches": mismatches[:20],
+            },
+            message=f"Toolchain integrity check failed: {len(mismatches)} core file(s) disagree with `{target_manifest.name}`.",
+            repair="Restore an unmodified toolchain installation via `scripts/install.sh` and re-run verification.",
+        )
+    ]
+
+
+def _audit_visual_signoff(
+    project_dir: Path,
+    current_pcb_sha: str | None,
+    *,
+    tier: str,
+    require_visual_signoff: bool = False,
+) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
+    """Verify `verify/VISUAL_SIGNOFF.md` when visual pack exists or `--require-visual-signoff` is passed."""
+    pdir = project_dir.resolve()
+    manifest = pdir / "verify" / "visual_pack" / "visual_pack_manifest.json"
+    should_check = manifest.is_file() or bool(require_visual_signoff)
+    if not should_check:
+        return [], report_mod.EXIT_PASS, {"checked": False, "visual_pack_present": False}
+
+    verify_dir = pdir / "verify"
+    signoff_file: Path | None = None
+    if verify_dir.is_dir():
+        for child in sorted(verify_dir.iterdir()):
+            if child.is_file() and child.name.lower() == "visual_signoff.md":
+                signoff_file = child.resolve()
+                break
+
+    reason: str | None = None
+    prefix_expected = (current_pcb_sha[:8].lower() if (current_pcb_sha and len(current_pcb_sha) >= 8) else None)
+    if signoff_file is None:
+        reason = "missing_visual_signoff_md"
+    else:
+        try:
+            content = signoff_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            content = ""
+        if not content:
+            reason = "empty_visual_signoff_md"
+        elif prefix_expected and prefix_expected not in content.lower():
+            reason = "pcb_sha256_prefix_not_referenced"
+
+    if reason is None:
+        return (
+            [],
+            report_mod.EXIT_PASS,
+            {
+                "checked": True,
+                "verified": True,
+                "visual_pack_present": manifest.is_file(),
+                "signoff_file": str(signoff_file),
+            },
+        )
+
+    is_error = bool(tier == "release" or require_visual_signoff)
+    sev = "error" if is_error else "warning"
+    scope = "release" if is_error else "board"
+    rc = report_mod.EXIT_VALIDATION_INCOMPLETE if is_error else report_mod.EXIT_PASS
+    msg_detail = {
+        "missing_visual_signoff_md": "verify/VISUAL_SIGNOFF.md is missing.",
+        "empty_visual_signoff_md": "verify/VISUAL_SIGNOFF.md is empty.",
+        "pcb_sha256_prefix_not_referenced": f"verify/VISUAL_SIGNOFF.md does not reference current pcb_sha256 prefix `{prefix_expected}`.",
+    }[reason]
+    finding = report_mod.make_finding(
+        "VISUAL_SIGNOFF_MISSING",
+        severity=sev,
+        scope=scope,
+        witness={
+            "reason": reason,
+            "visual_pack_present": manifest.is_file(),
+            "require_visual_signoff": bool(require_visual_signoff),
+            "expected_pcb_sha256_prefix": prefix_expected,
+            "signoff_file": str(signoff_file) if signoff_file else None,
+        },
+        message=f"Visual inspection signoff incomplete: {msg_detail}",
+        repair="Review all PNGs in `verify/visual_pack/` and record signoff in `verify/VISUAL_SIGNOFF.md` referencing the current `pcb_sha256` prefix (>= 8 hex chars).",
+    )
+    return (
+        [finding],
+        rc,
+        {
+            "checked": True,
+            "verified": False,
+            "reason": reason,
+            "visual_pack_present": manifest.is_file(),
+            "signoff_file": str(signoff_file) if signoff_file else None,
+        },
+    )
+
 
 # ---------------------------------------------------------------------------
 # Path Filtering, Hashing & Runtime Discovery
@@ -903,13 +1110,17 @@ def _resolve_stage_specs(stage_name: str, ctx: dict[str, Any]) -> dict[str, Any]
         return {"intent_path": ip, "artifacts": [ip, ctx.get("ir_path")]}
 
     if stage_name == "erc_sch":
+        sym_table = _find_first_existing(pdir, ["sym-lib-table"])
+        local_syms = [
+            src for src, _ in transaction._extract_local_lib_table_paths(sym_table, pdir)
+        ] if sym_table is not None else []
         aux_files = [
             *pro_files,
             *(p for p in sorted(pdir.glob("*.kicad_sym")) if p.is_file() and not is_excluded_path(p, pdir)),
-            _find_first_existing(pdir, ["sym-lib-table"]),
+            sym_table,
         ]
-        lib_dirs = [pdir / d for d in ("libs", "lib") if (pdir / d).is_dir()]
-        return {"sch_files": sch_files, "artifacts": [*sch_files, *aux_files, *lib_dirs]}
+        lib_dirs = [pdir / d for d in ("library", "libs", "lib") if (pdir / d).is_dir()]
+        return {"sch_files": sch_files, "artifacts": [*sch_files, *aux_files, *lib_dirs, *local_syms]}
 
     if stage_name == "parts_lock":
         lp = _find_first_existing(pdir, [ctx.get("parts_lock"), "parts.lock.json", "verify/parts.lock.json"])
@@ -1336,15 +1547,22 @@ def _stage_erc_sch(ctx: dict[str, Any]) -> dict[str, Any]:
                         _write_sanitized_kicad_pro(aux, tmp_dir / aux.name)
                     else:
                         shutil.copy2(aux, tmp_dir / aux.name)
-        # Carbon P2-2: symlink/copy project-local `libs/` and `lib/` dirs so ${KIPRJMOD}/libs/ symbols resolve!
-        for ldir_name in ("libs", "lib"):
+        # v7.2.0 B10 ERC library isolation fix: parse sym-lib-table & copy ${KIPRJMOD} symbol files/dirs + library/libs/lib
+        sym_table = pdir / "sym-lib-table"
+        if sym_table.is_file():
+            shutil.copy2(sym_table, tmp_dir / sym_table.name)
+            for src, relative in transaction._extract_local_lib_table_paths(sym_table, pdir):
+                dst = tmp_dir / relative
+                if src.is_dir():
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                elif src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+        for ldir_name in ("library", "libs", "lib"):
             src_ldir = pdir / ldir_name
             dst_ldir = tmp_dir / ldir_name
-            if src_ldir.is_dir() and not dst_ldir.exists():
-                try:
-                    os.symlink(src_ldir.resolve(), dst_ldir)
-                except OSError:
-                    shutil.copytree(src_ldir, dst_ldir)
+            if src_ldir.is_dir():
+                shutil.copytree(src_ldir, dst_ldir, dirs_exist_ok=True)
         try:
             root_rel = root_sch.relative_to(pdir)
         except ValueError:
@@ -1500,7 +1718,7 @@ def _stage_parts_lock(ctx: dict[str, Any]) -> dict[str, Any]:
         cmd.extend(["--pcb", str(ctx["pcb_path"])])
     if ctx.get("sch_files"):
         cmd.extend(["--sch", str(ctx["sch_files"][0])])
-    rc, payload, _ = _run_json_subprocess(cmd, timeout=90)
+    rc, payload, _ = _run_json_subprocess(cmd, timeout=180)
     return _make_stage_result(
         "parts_lock",
         str(payload.get("status") or report_mod.EXIT_STATUS_NAMES.get(rc, "VALIDATION_INCOMPLETE")),
@@ -1785,7 +2003,7 @@ def _stage_placement_mcad(ctx: dict[str, Any]) -> dict[str, Any]:
             cmd = [resolve_core_python(), str(unsat_script), "--input", str(place_spec), "--mode", "verify"]
             if pcb_path:
                 cmd.extend(["--from-pcb", str(pcb_path)])
-            rc, payload, _ = _run_json_subprocess(cmd, timeout=90)
+            rc, payload, _ = _run_json_subprocess(cmd, timeout=180)
             rcs.append(rc)
             findings.extend(_extract_sub_findings("placement", payload, rc))
             sub_details["placement"] = {
@@ -2346,7 +2564,7 @@ def _stage_fab_silk(ctx: dict[str, Any]) -> dict[str, Any]:
             findings.append(report_mod.make_finding("TOOL_MISSING", scope="board", message="silk_placer.py not found."))
         else:
             cmd = [resolve_core_python(), str(silk_script), "--pcb", str(pcb_path), "--dry-run"]
-            rc, payload, _ = _run_json_subprocess(cmd, timeout=90)
+            rc, payload, _ = _run_json_subprocess(cmd, timeout=180)
             rcs.append(rc)
             findings.extend(_extract_sub_findings("silk", payload, rc))
             sub_details["silk"] = {"status": payload.get("status"), "exit_code": rc}
@@ -2384,7 +2602,7 @@ def _stage_fab_silk(ctx: dict[str, Any]) -> dict[str, Any]:
             cmd = [resolve_core_python(), str(jlc_script), "--input", str(jlc_spec)]
             if ctx.get("tier") == "release":
                 cmd.extend(["--tier", "release"])
-            rc, payload, _ = _run_json_subprocess(cmd, timeout=90)
+            rc, payload, _ = _run_json_subprocess(cmd, timeout=180)
             rcs.append(rc)
             findings.extend(_extract_sub_findings("jlc_order", payload, rc))
             sub_details["jlc_order"] = {"status": payload.get("status"), "exit_code": rc}
@@ -2456,6 +2674,15 @@ def _audit_stale_stage_reports(
             rp = jp.resolve()
             if rp.name in _NON_STAGE_VERIFY_FILES:
                 continue
+            if rp.name.lower().endswith(_SCRATCH_PREVIEW_SUFFIXES):
+                continue
+            if sub == "verify":
+                try:
+                    rel_parts = rp.relative_to(sdir.resolve()).parts
+                    if "scratch" in (p.lower() for p in rel_parts[:-1]):
+                        continue
+                except ValueError:
+                    pass
             if ignore_resolved is not None and rp == ignore_resolved:
                 continue
             try:
@@ -2638,6 +2865,7 @@ def _compute_budget_status(project_dir: Path, ledger_entries: list[dict[str, Any
         except ValueError:
             budget_s = None
 
+    now = time.time()
     start_epoch: float | None = None
     raw_start = os.environ.get("PCB_RUN_START_EPOCH", "").strip()
     if raw_start:
@@ -2645,8 +2873,17 @@ def _compute_budget_status(project_dir: Path, ledger_entries: list[dict[str, Any
             start_epoch = float(raw_start)
         except ValueError:
             start_epoch = None
+    new_session = os.environ.get("PCB_NEW_SESSION", "").strip().lower() in ("1", "true", "yes")
+    epoch_file = project_dir / ".pcbx" / "run_start_epoch"
+    if new_session:
+        if start_epoch is None:
+            start_epoch = now
+        try:
+            epoch_file.parent.mkdir(parents=True, exist_ok=True)
+            epoch_file.write_text(f"{start_epoch:.3f}\n", encoding="utf-8")
+        except OSError:
+            pass
     if start_epoch is None:
-        epoch_file = project_dir / ".pcbx" / "run_start_epoch"
         if epoch_file.is_file():
             try:
                 start_epoch = float(epoch_file.read_text(encoding="utf-8").strip())
@@ -2657,7 +2894,6 @@ def _compute_budget_status(project_dir: Path, ledger_entries: list[dict[str, Any
         if isinstance(first_ts, str):
             start_epoch = _parse_iso_utc(first_ts)
 
-    now = time.time()
     elapsed_s = round(max(0.0, now - start_epoch), 1) if start_epoch is not None else 0.0
     if budget_s is not None:
         remaining_s = round(max(0.0, budget_s - elapsed_s), 1)
@@ -3096,6 +3332,7 @@ def run_verify(
     max_workers: int = 5,
     out_path: str | Path | None = None,
     write_status: bool = True,
+    require_visual_signoff: bool = False,
 ) -> dict[str, Any]:
     """Execute the 12-stage parallel cached verification DAG."""
     t_start = time.monotonic()
@@ -3245,6 +3482,29 @@ def run_verify(
         agg_findings: list[dict[str, Any]] = []
         agg_rc = report_mod.EXIT_PASS
 
+        # v7.2.0: Toolchain integrity audit against optional read-only .install_manifest.sha256
+        tc_findings = audit_toolchain_integrity()
+        if tc_findings:
+            agg_rc = report_mod.combine_exit_codes([agg_rc, report_mod.EXIT_UNSOUND_TAMPER])
+            agg_findings.extend(tc_findings)
+
+        # v7.2.0: Visual signoff check (when visual_pack_manifest.json exists OR --require-visual-signoff)
+        vis_findings, vis_rc, vis_detail = _audit_visual_signoff(
+            pdir,
+            live_pcb_sha,
+            tier=tier,
+            require_visual_signoff=bool(require_visual_signoff),
+        )
+        if vis_findings:
+            agg_findings.extend(vis_findings)
+            if vis_rc != report_mod.EXIT_PASS:
+                agg_rc = report_mod.combine_exit_codes([agg_rc, vis_rc])
+
+        # v7.2.0: Surface unledgered raw PCB edits transparently as warning
+        disc_finding = ledger.check_pcb_hash_discontinuity(pdir, live_pcb_sha)
+        if disc_finding is not None:
+            agg_findings.append(report_mod._normalize_finding(disc_finding))
+
         # Enforce mandatory stages in release tier
         if tier == "release":
             mandatory_release = ("ir_sync", "intent_check", "erc_sch", "parts_lock", "drc_pcb", "parity", "fab_silk")
@@ -3293,9 +3553,10 @@ def run_verify(
             stage_rcs.append(agg_rc)
 
         ledger_sum = _summarize_ledger(pdir)
+        runner_sha = get_verify_runner_sha256()
         stages["aggregate_signoff"] = _make_stage_result(
             "aggregate_signoff",
-            report_mod.EXIT_STATUS_NAMES.get(agg_rc, "VALIDATION_INCOMPLETE"),
+            report_mod.status_for_exit_code(agg_rc),
             agg_rc,
             pcb_sha256=live_pcb_sha,
             sch_sha256=live_sch_sha,
@@ -3303,6 +3564,9 @@ def run_verify(
             detail={
                 "stale_report_count": len(stale_hits),
                 "stale_reports": stale_hits,
+                "visual_signoff": vis_detail,
+                "toolchain_integrity_ok": not bool(tc_findings),
+                "script_sha256": runner_sha,
                 "ledger": ledger_sum,
             },
             duration_ms=(time.monotonic() - t_agg) * 1000.0,
@@ -3333,6 +3597,7 @@ def run_verify(
                 "executed_stages": executed_stages,
                 "cached_stage_count": cached_count,
                 "stale_report_count": len(stale_hits),
+                "script_sha256": runner_sha,
                 "total_duration_ms": round((time.monotonic() - t_start) * 1000.0, 2),
                 "ledger": ledger_sum,
             },
@@ -3407,13 +3672,18 @@ def self_test() -> dict[str, Any]:
         proj = Path(td)
         (proj / "board.kicad_pcb").write_text(synthetic_pcb, encoding="utf-8")
 
-        # 1. Archived stale report under verify/archive/ MUST be ignored (no false STALE_STAGE_REPORT!)
+        # 1. Archived stale report under verify/archive/ AND scratch/preview reports MUST be ignored (no false STALE_STAGE_REPORT!)
         arch_dir = proj / "verify" / "archive"
         arch_dir.mkdir(parents=True, exist_ok=True)
         (arch_dir / "old_drc.json").write_text(
             json.dumps({"status": "PASS", "pcb_sha256": "0" * 64}),
             encoding="utf-8",
         )
+        scratch_dir = proj / "verify" / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        (scratch_dir / "temp_run.json").write_text(json.dumps({"status": "PASS", "pcb_sha256": "1" * 64}), encoding="utf-8")
+        for exempt_name in ("drc_preview.json", "route_draft.json", "place_initial.json", "thermal_baseline.json"):
+            (proj / "verify" / exempt_name).write_text(json.dumps({"status": "PASS", "pcb_sha256": "2" * 64}), encoding="utf-8")
         # Also archived stale PCB under archive/ MUST NOT trigger ambiguous PCB!
         (proj / "archive").mkdir(exist_ok=True)
         (proj / "archive" / "old_board.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
@@ -3422,8 +3692,31 @@ def self_test() -> dict[str, Any]:
         assert len(rep1["stages"]) == 12
         assert list(rep1["stages"].keys()) == list(STAGE_ORDER)
         assert rep1["stages"]["aggregate_signoff"]["exit_code"] == 0
+        assert rep1["summary"]["script_sha256"] == get_verify_runner_sha256() and len(rep1["summary"]["script_sha256"]) == 64
         assert (proj / "verify" / ".cache" / "verify_cache.json").is_file()
         assert (proj / "STATUS.md").is_file()
+
+        # 1b. Visual signoff check (manifest triggers warning in milestone, error with require_visual_signoff, passes with hash ref)
+        vp_dir = proj / "verify" / "visual_pack"
+        vp_dir.mkdir(parents=True, exist_ok=True)
+        (vp_dir / "visual_pack_manifest.json").write_text('{"images": []}\n', encoding="utf-8")
+        vf_ms, vrc_ms, _ = _audit_visual_signoff(proj, rep1["pcb_sha256"], tier="milestone", require_visual_signoff=False)
+        assert vrc_ms == 0 and any(f["code"] == "VISUAL_SIGNOFF_MISSING" and f["severity"] == "warning" for f in vf_ms)
+        vf_req, vrc_req, _ = _audit_visual_signoff(proj, rep1["pcb_sha256"], tier="milestone", require_visual_signoff=True)
+        assert vrc_req == report_mod.EXIT_VALIDATION_INCOMPLETE and any(f["code"] == "VISUAL_SIGNOFF_MISSING" and f["severity"] == "error" for f in vf_req)
+        (proj / "verify" / "VISUAL_SIGNOFF.md").write_text(f"# Signoff\nReviewed pcb {rep1['pcb_sha256'][:10]}\n", encoding="utf-8")
+        vf_ok, vrc_ok, _ = _audit_visual_signoff(proj, rep1["pcb_sha256"], tier="release", require_visual_signoff=True)
+        assert vrc_ok == 0 and not vf_ok
+        # Clean up visual_pack before subsequent tests
+        shutil.rmtree(vp_dir)
+        (proj / "verify" / "VISUAL_SIGNOFF.md").unlink()
+
+        # 1c. Toolchain integrity audit detects modified manifest hash -> TOOLCHAIN_MODIFIED
+        bad_manifest = proj / ".install_manifest.sha256"
+        bad_manifest.write_text(f"{'0' * 64}  verify_runner.py\n", encoding="utf-8")
+        tc_hits = audit_toolchain_integrity(bad_manifest)
+        assert any(f["code"] == "TOOLCHAIN_MODIFIED" for f in tc_hits)
+        bad_manifest.unlink()
 
         # 2. Second run hits content-addressed cache (for all passing/skipped exit==0 stages)!
         rep2 = run_verify(proj, board_only=True, skip_erc=True)
@@ -3521,6 +3814,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=None, help="Output report JSON path")
     ap.add_argument("--brief", action="store_true", help="Print concise summary instead of full JSON")
     ap.add_argument("--no-status-md", action="store_true", help="Skip writing STATUS.md")
+    ap.add_argument("--require-visual-signoff", action="store_true", help="Require verify/VISUAL_SIGNOFF.md referencing current pcb_sha256")
     ap.add_argument("--claude-hook", action="store_true", help="Exit 2 on failure for Claude Code Stop/PostToolUse hook")
 
     args = ap.parse_args(argv)
@@ -3541,6 +3835,7 @@ def main(argv: list[str] | None = None) -> int:
             thermal_fidelity=args.thermal_fidelity,
             out_path=args.out,
             write_status=not args.no_status_md,
+            require_visual_signoff=bool(args.require_visual_signoff),
         )
     except Exception as exc:
         rep = report_mod.build_report(

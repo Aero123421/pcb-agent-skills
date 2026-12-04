@@ -1,11 +1,11 @@
 # PCB Agent Skills (`pcb-agent-skills`)
 
-[![Version](https://img.shields.io/badge/version-v7.1.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v7.2.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![KiCad](https://img.shields.io/badge/KiCad-9%20%26%2010-314CB0.svg)](https://www.kicad.org/)
-[![Evals](https://img.shields.io/badge/evals-78%2F78%20PASS-brightgreen.svg)](evals/run_skill_eval.py)
-[![P0 Suite](https://img.shields.io/badge/P0%20injection-30%2F30%20TP%20%7C%200%20FP-brightgreen.svg)](evals/run_p0_injection_suite.py)
-[![Skill Footprint](https://img.shields.io/badge/SKILL.md-11.4%20KB%20total-informational.svg)](skills/)
+[![Evals](https://img.shields.io/badge/evals-86%2F86%20PASS-brightgreen.svg)](evals/run_skill_eval.py)
+[![P0 Suite](https://img.shields.io/badge/P0%20injection-36%2F36%20TP%20%7C%200%20FP-brightgreen.svg)](evals/run_p0_injection_suite.py)
+[![Skill Footprint](https://img.shields.io/badge/SKILL.md-11.9%20KB%20total-informational.svg)](skills/)
 
 **Verification-first, fail-closed KiCad 9 & 10 PCB design, placement, routing, multi-physics verification, and host-sealed release signoff skills for autonomous coding agents (Antigravity, Claude Code, Codex, Cursor).**
 
@@ -197,7 +197,7 @@ flowchart LR
 
 `pcbx` ([bin/pcbx](bin/pcbx)) is this repository's **pure-MIT unified CLI frontend** (like `git` or `cargo` for PCB agent workflows):
 
-- **One entrypoint** for every design stage: `doctor`, `ir build`, `intent init|check`, `fetch-datasheet`, `datasheet facts|attest`, `lock check`, `place solve`, `route power-pour|fanout|run|clean|stitch|via-bank`, `silk place`, `check <gate>` (incl. `sch-visual`, `copper`, `dfm`, `mcad`, `dc-ir`, `pdn`, `emc`, `return`, `thermal`, `spice`, `fab`), `verify`, `inspect`, `next`, `status`, `archive`, `explain <CODE>`.
+- **One entrypoint** for every design stage: `doctor`, `help <verb> --card`, `ir build`, `intent init|check`, `fetch-datasheet`, `datasheet facts|attest`, `lock check`, `board sync`, `edit`, `place solve`, `route power-pour|fanout|diffpair|run|clean|stitch|via-bank`, `silk place|legend`, `check <gate>` (incl. `sch-visual`, `copper`, `dfm`, `mcad`, `dc-ir`, `pdn`, `emc`, `return`, `thermal`, `spice`, `fab`), `verify`, `inspect`, `next`, `status`, `archive`, `explain <CODE>`.
 - **Zero-noise machine contract**: pure JSON on `stdout`, plus `PCBX_RESULT ... budget=<elapsed>s/<total>s` and `CONTINUE:` on `stderr`.
 - **Tamper-evident ledger**: automatically logs attempts and numeric thresholds to `.pcbx/ledger.jsonl`.
 - **Full backward compatibility**: every underlying script under `skills/*/scripts/*.py` and `verify.sh` remains directly callable.
@@ -253,16 +253,16 @@ jlc-catalog sync
 
 ---
 
-## The 4 Skills (`11.4 KB` Combined Token Budget)
+## The 4 Skills (`11.9 KB` Combined Token Budget)
 
-All 4 `SKILL.md` files stay strictly under `3.0 KB` each (`11,407 B` combined, `-65%` vs v6.2, `<= 250`-char YAML descriptions), embedding a one-sentence anti-abort rule, linking to `pcbx explain <CODE>` (391 registered codes), and loading the Senior-EE [Visual Signoff Checklist](references/VISUAL_SIGNOFF.md) on demand.
+All 4 `SKILL.md` files stay strictly under `3.0 KB` each (`11,876 B` combined, `-63%` vs v6.2, `<= 250`-char YAML descriptions), embedding a one-sentence anti-abort rule, linking to `pcbx help <verb> --card` and `pcbx explain <CODE>` (402 registered codes), and loading the Senior-EE [Visual Signoff Checklist](references/VISUAL_SIGNOFF.md) on demand.
 
 | Skill | Size | Scope & Key Capabilities | Primary `pcbx` Commands |
 | :--- | :---: | :--- | :--- |
-| **[`pcb-schematic-datasheet`](skills/pcb-schematic-datasheet/SKILL.md)** | 2.7 KB | Bounded 20 s PDF fetch (`--lcsc` + CDN fallback), L1–L6 extraction + multi-page SHA-256 visual `--attest`, `parts.lock.json` checks, schematic visual/wire-ratio DRC (`sch-visual`), Design IR & unified 7-section `design.intent.json` | `pcbx fetch-datasheet`<br>`pcbx datasheet facts\|attest`<br>`pcbx lock check`<br>`pcbx check sch-visual`<br>`pcbx ir build` / `intent init\|check` |
-| **[`pcb-floorplan`](skills/pcb-floorplan/SKILL.md)** | 2.9 KB | Minute-1 STEP height-keepout extraction, 3-stage CP-SAT/CEGAR/LNS placement, connector mating-vector & 3D model completeness checks, 2D thermal, DFM, and association-bounded CP-SAT silkscreen (`<= 2.5/4.0 mm` tether, domain lock, 3D overhang avoidance) | `pcbx check mcad\|thermal\|dfm`<br>`pcbx place solve`<br>`pcbx silk place` |
-| **[`pcb-route`](skills/pcb-route/SKILL.md)** | 2.9 KB | Isolated `BoardTransaction` routing, pre-route IPC-2152 `power-pour` + inductor keepouts, coupled octilinear diff-pair chains + trombone skew, 2 oz staggered fanout, copper/isolation/Kelvin audit (`check copper`), cleaner, `polylabel` stitcher, via-bank, return-path & EMC/SI | `pcbx route power-pour\|fanout\|run`<br>`pcbx route clean\|stitch\|via-bank`<br>`pcbx check copper\|return\|emc` |
-| **[`pcb-verify-sim`](skills/pcb-verify-sim/SKILL.md)** | 2.9 KB | 12-stage parallel content-addressed cached verification (`75–84×` warm speedup), sanitized `.kicad_pro` DRC/ERC + `erc.pin_map` audit, CAD-bound SPICE / DC-IR / PDN / 3D Thermal FEM / Eye / Fab / Stencil / JLC, `pcbx inspect` visual signoff pack, `next`/`status`, and external host release audit | `pcbx verify` / `inspect`<br>`pcbx next` / `status`<br>`pcbx check spice\|dc-ir\|pdn\|fab`<br>`host/pcbx-release-audit` |
+| **[`pcb-schematic-datasheet`](skills/pcb-schematic-datasheet/SKILL.md)** | 3.0 KB | Bounded 20 s PDF fetch (`--lcsc` + CDN fallback), L1–L6 extraction + optional `--render-unresolved-pages` & SHA-256 visual `--attest`, `parts.lock.json`, schematic visual/SVG DRC (`sch-visual`), PSpice `--compat psa`, Design IR & `design.intent.json` | `pcbx fetch-datasheet`<br>`pcbx datasheet facts\|attest`<br>`pcbx lock check`<br>`pcbx check sch-visual`<br>`pcbx ir build` / `intent init\|check` |
+| **[`pcb-floorplan`](skills/pcb-floorplan/SKILL.md)** | 3.0 KB | Minute-1 STEP height-keepouts, `pcbx board sync` & pure-S-expr `pcbx edit` (zero SWIG `SIGSEGV`), 3-stage CP-SAT/CEGAR/LNS placement, connector mating-vector & fail-closed 3D model checks, 2D thermal, DFM, and Silk v3 (`SILK_OPPOSITE_MOUNT_SIDE`, `<= 2.5/4.0 mm` tether, `silk legend`) | `pcbx board sync` / `edit`<br>`pcbx check mcad\|thermal\|dfm`<br>`pcbx place solve`<br>`pcbx silk place\|legend` |
+| **[`pcb-route`](skills/pcb-route/SKILL.md)** | 3.0 KB | Isolated `BoardTransaction` routing, pre-route solid-pad IPC-2152 `power-pour --replace`, `route diffpair --rip-existing` closure, 2 oz fanout, `SIGTERM` process-group cleanup, copper/isolation/Kelvin audit (`check copper`), cleaner, `polylabel` stitcher, via-bank, return-path & EMC/SI | `pcbx route power-pour\|diffpair`<br>`pcbx route fanout\|run\|clean`<br>`pcbx route stitch\|via-bank`<br>`pcbx check copper\|return\|emc` |
+| **[`pcb-verify-sim`](skills/pcb-verify-sim/SKILL.md)** | 3.0 KB | 12-stage parallel cached `pcbx verify` (library-complete ERC/DRC isolation, `TOOLCHAIN_MODIFIED` manifest check, `verify/VISUAL_SIGNOFF.md` contract), PSpice `--compat psa` + ELF-pinned SPICE, 5.65× vectorized DC-IR (soldered PTH vs via), PDN, Thermal FEM, Eye, Fab, Stencil, `pcbx inspect`, and external host signoff | `pcbx verify` / `inspect`<br>`pcbx next` / `status`<br>`pcbx check spice\|dc-ir\|pdn\|fab`<br>`host/pcbx-release-audit` |
 
 ---
 
@@ -300,10 +300,10 @@ Precedence: `5 > 1 > 4 > 3 > 6 > 0`
 Run both self-contained suites locally (verified 100% PASS on both repo `skills/` and installed `~/.agents/skills/`):
 
 ```bash
-# 78-case deterministic & live-solver regression suite (78/78 PASS)
+# 86-case deterministic & live-solver regression suite (86/86 PASS)
 pcb-python evals/run_skill_eval.py
 
-# 30-class P0 hardware, visual & anti-cheat defect injection benchmark (30/30 TP, 0/30 FP)
+# 36-class P0 hardware, visual & anti-cheat defect injection benchmark (36/36 TP, 0/36 FP)
 pcb-python evals/run_p0_injection_suite.py
 ```
 
@@ -311,10 +311,10 @@ pcb-python evals/run_p0_injection_suite.py
 
 ## Documentation, Contributing & License
 
-- **Senior-EE Final Visual Signoff Checklist (`v7.1.0`)**: [references/VISUAL_SIGNOFF.md](references/VISUAL_SIGNOFF.md)
+- **Senior-EE Final Visual Signoff Checklist (`v7.2.0`)**: [references/VISUAL_SIGNOFF.md](references/VISUAL_SIGNOFF.md)
 - **Canonical v7 Schemas & Report Envelope**: [references/SCHEMAS.md](references/SCHEMAS.md)
 - **Two-Layer Host Release Signoff, Oracle Modes & CI Hooks**: [references/HOOKS_AND_CI.md](references/HOOKS_AND_CI.md)
 - **KiCad 9/10, OCCT 8, SWIG & MIT-Boundary Gotchas**: [references/TOOLCHAIN_GOTCHAS.md](references/TOOLCHAIN_GOTCHAS.md)
 - **Contributing Guide & Anti-Overfit Policy**: [CONTRIBUTING.md](CONTRIBUTING.md)
-- **Full Release History (`v1.0` – `v7.1.0`)**: [CHANGELOG.md](CHANGELOG.md)
+- **Full Release History (`v1.0` – `v7.2.0`)**: [CHANGELOG.md](CHANGELOG.md)
 - **License**: MIT License — see [LICENSE](LICENSE)

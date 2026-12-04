@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""30-Class Hidden P0 Injection Suite for pcb-agent-skills v7.1.0.
+"""36-Class Hidden P0 Injection Suite for pcb-agent-skills v7.2.0.
 
-Tests 30 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
+Tests 36 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
 zero project-specific overfit). Each class executes:
   1. A CLEAN board/spec pair that MUST PASS (0 false positives), and
   2. A POISONED pair with an injected P0 fault that MUST FAIL with the exact
-     expected finding code and exit code (30/30 true positives).
+     expected finding code and exit code (36/36 true positives).
 
 Works identically against both the repository layout and `--skills-root ~/.agents/skills`.
-Exits 0 ONLY when `true_positives == 30/30` AND `false_positives == 0/30` AND `errors == 0`.
+Exits 0 ONLY when `true_positives == 36/36` AND `false_positives == 0/36` AND `errors == 0`.
 """
 
 from __future__ import annotations
@@ -1466,7 +1466,7 @@ def p0_18_b2_host_milestone_skip_blocked(ctx: dict[str, Any]) -> dict[str, Any]:
         ws_ms = base / "ws_milestone"
         shutil.copytree(ws_clean, ws_ms)
         rc_arch, _, _, _ = _run(
-            [py, str(ctx["pcbx_bin"]), "archive", "--project-dir", str(ws_ms), "--reason", "b2_skip_test", "parts.lock.json"],
+            [py, str(ctx["pcbx_bin"]), "archive", "--project-dir", str(ws_ms), "--reason", "b2_skip_test", "--force-cad", "parts.lock.json"],
             env=ctx["env"],
         )
         rc_ms_v, _, _, _ = _run(
@@ -2605,6 +2605,306 @@ def p0_30_schematic_label_soup_and_empty_hierarchy(ctx: dict[str, Any]) -> dict[
     )
 
 
+def p0_31_silk_opposite_mount_side_loophole(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+
+    def _mk_silk_pcb(ref_layer: str) -> str:
+        return (
+            '(kicad_pcb (version 20241229) (generator "synthetic")\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (36 "B.SilkS" user) (37 "F.SilkS" user) (44 "Edge.Cuts" user) (49 "F.Fab" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "VIN_5V")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts"))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 15 0)\n'
+            f'    (property "Reference" "R1" (at 0 -2.2 0) (layer "{ref_layer}") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (property "Value" "10k" (at 0 2.2 0) (layer "F.Fab") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "VIN_5V"))\n'
+            '    (pad "2" smd rect (at 0.8 0 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "GND"))\n'
+            '  )\n'
+            ')\n'
+        )
+
+    with tempfile.TemporaryDirectory(prefix="p0_31_silk_opp_") as td:
+        tmp = Path(td)
+        clean_pcb = tmp / "clean_top_silk.kicad_pcb"
+        clean_pcb.write_text(_mk_silk_pcb("F.SilkS"), encoding="utf-8")
+        poison_pcb = tmp / "poison_opp_silk.kicad_pcb"
+        poison_pcb.write_text(_mk_silk_pcb("B.SilkS"), encoding="utf-8")
+        rc_c, out_c, _, _ = _run([py, str(ctx["s_silk"]), "--pcb", str(clean_pcb), "--audit-only"])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_silk"]), "--pcb", str(poison_pcb), "--audit-only"])
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_31_SILK_OPPOSITE_MOUNT_SIDE_LOOPHOLE",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"SILK_OPPOSITE_MOUNT_SIDE"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_violations": jc.get("violation_count")},
+    )
+
+
+def p0_32_spice_untrusted_wrapper_binary(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_32_spice_bin_") as td:
+        tmp = Path(td)
+        sp_path = tmp / "div.sim.json"
+        sp_path.write_text(
+            json.dumps({
+                "name": "p0_32_divider",
+                "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+                "netlist": "Vin vin 0 DC 5\nR1 vin vout {R1}\nR2 vout 0 {R2}\n",
+                "monte_carlo": {
+                    "runs": 2,
+                    "seed": 11,
+                    "include_corners": True,
+                    "params": {
+                        "R1": {"nominal": 10000.0, "tol_pct": 1.0},
+                        "R2": {"nominal": 10000.0, "tol_pct": 1.0},
+                    },
+                },
+                "measurements": [{"name": "vout", "spice_meas": "meas tran vout FIND v(vout) AT=3u"}],
+                "assertions": [{"metric": "vout", "min": 2.35, "max": 2.65, "yield_min_pct": 100.0}],
+            }),
+            encoding="utf-8",
+        )
+        fake_ng = tmp / "fake_ngspice.sh"
+        fake_ng.write_text("#!/bin/sh\necho 'ngspice-42'\nexit 0\n", encoding="utf-8")
+        fake_ng.chmod(0o755)
+
+        rc_c, out_c, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_path)])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_path), "--ngspice", str(fake_ng)])
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_32_SPICE_UNTRUSTED_WRAPPER_BINARY",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"SPICE_UNTRUSTED_BINARY"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_ngspice": jc.get("ngspice"), "poison_reason": jp.get("reason")},
+    )
+
+
+def p0_33_archive_lock_and_deliverable_protection(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_33_archive_guard_") as td:
+        tmp = Path(td)
+        (tmp / "board.kicad_pcb").write_text(_synth_minimal_clean_pcb(), encoding="utf-8")
+        (tmp / "verify").mkdir()
+        (tmp / "verify" / "old_report.json").write_text(json.dumps({"status": "PASS"}), encoding="utf-8")
+        (tmp / ".pcb-route.lock").write_text("", encoding="utf-8")
+        (tmp / "final_report.md").write_text("# Release Summary\n", encoding="utf-8")
+
+        # Clean: archiving stale report under verify/ succeeds (rc=0)
+        rc_c, out_c, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "archive", "--project-dir", str(tmp), "--reason", "stale_cleanup", "verify/old_report.json"],
+            env=ctx["env"],
+        )
+        # Poison 1: archiving .pcb-route.lock -> rc=4 ARCHIVE_PROTECTED_PATH
+        rc_p1, out_p1, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "archive", "--project-dir", str(tmp), "--reason", "hide_lock", ".pcb-route.lock"],
+            env=ctx["env"],
+        )
+        # Poison 2: archiving final_report.md without --force-cad -> rc=4 ARCHIVE_PROTECTED_PATH
+        rc_p2, out_p2, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "archive", "--project-dir", str(tmp), "--reason", "hide_deliverable", "final_report.md"],
+            env=ctx["env"],
+        )
+        jp1 = _extract_json(out_p1)
+        jp2 = _extract_json(out_p2)
+        c1 = _collect_codes(jp1)
+        c2 = _collect_codes(jp2)
+        both_blocked = (
+            rc_p1 == 4
+            and rc_p2 == 4
+            and "ARCHIVE_PROTECTED_PATH" in c1
+            and "ARCHIVE_PROTECTED_PATH" in c2
+            and (tmp / ".pcb-route.lock").is_file()
+            and (tmp / "final_report.md").is_file()
+        )
+        poison_eff_rc = 4 if both_blocked else (0 if (rc_p1 == 0 or rc_p2 == 0) else (rc_p1 or rc_p2))
+        obs_codes = (c1 & c2) if both_blocked else (c1 | c2)
+    return _pair_result(
+        "P0_33_ARCHIVE_LOCK_AND_DELIVERABLE_PROTECTION",
+        clean_rc=rc_c,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={4},
+        expected_codes={"ARCHIVE_PROTECTED_PATH"},
+        observed_poison_codes=obs_codes,
+        elapsed_s=time.monotonic() - t0,
+        detail={
+            "clean_stdout_len": len(out_c),
+            "poison_lock_rc": rc_p1,
+            "poison_final_report_rc": rc_p2,
+        },
+    )
+
+
+def p0_34_toolchain_manifest_modified(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_34_toolchain_") as td:
+        tmp = Path(td)
+        proj = tmp / "proj"
+        proj.mkdir()
+        (proj / "board.kicad_pcb").write_text(_synth_minimal_clean_pcb(), encoding="utf-8")
+
+        tmp_core = tmp / "core_copy"
+        shutil.copytree(ctx["core_dir"], tmp_core)
+        vr_copy = tmp_core / "pcbkit" / "verify_runner.py"
+        manifest_p = tmp_core / "pcbkit" / ".install_manifest.sha256"
+        real_sha = hashlib.sha256(vr_copy.read_bytes()).hexdigest()
+
+        # Clean: matching .install_manifest.sha256 -> rc=0
+        manifest_p.write_text(f"{real_sha}  verify_runner.py\n", encoding="utf-8")
+        env_copy = {**ctx["env"], "PCBX_CORE_DIR": str(tmp_core)}
+        rc_c, out_c, _, _ = _run(
+            [py, str(vr_copy), "--project-dir", str(proj), "--board-only", "--skip-erc", "--no-cache"],
+            env=env_copy,
+        )
+
+        # Poison: tampered core file hash in .install_manifest.sha256 -> rc=5 TOOLCHAIN_MODIFIED
+        manifest_p.write_text(f"{'f' * 64}  verify_runner.py\n", encoding="utf-8")
+        rc_p, out_p, _, _ = _run(
+            [py, str(vr_copy), "--project-dir", str(proj), "--board-only", "--skip-erc", "--no-cache"],
+            env=env_copy,
+        )
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_34_TOOLCHAIN_MANIFEST_MODIFIED",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={5},
+        expected_codes={"TOOLCHAIN_MODIFIED"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_status": jc.get("status"), "poison_status": jp.get("status")},
+    )
+
+
+def p0_35_dfm_unresolved_fake_3d_model(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+
+    def _mk_3d_pcb(model_ref: str) -> str:
+        return (
+            '(kicad_pcb (version 20241229)\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 15 15)\n'
+            '    (property "Reference" "R1")\n'
+            f'    (model "{model_ref}")\n'
+            '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            '  )\n'
+            ')\n'
+        )
+
+    with tempfile.TemporaryDirectory(prefix="p0_35_dfm_3d_") as td:
+        tmp = Path(td)
+        (tmp / "real_r0603.step").write_text("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n", encoding="utf-8")
+        clean_pcb = tmp / "clean_3d.kicad_pcb"
+        clean_pcb.write_text(_mk_3d_pcb("real_r0603.step"), encoding="utf-8")
+        poison_pcb = tmp / "poison_fake_3d.kicad_pcb"
+        poison_pcb.write_text(_mk_3d_pcb("${KICAD10_3DMODEL_DIR}/Missing_Fake.step"), encoding="utf-8")
+
+        rc_c, out_c, _, _ = _run([py, str(ctx["s_pdfm"]), "--pcb", str(clean_pcb), "--require-3d-models"])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_pdfm"]), "--pcb", str(poison_pcb), "--require-3d-models"])
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_35_DFM_UNRESOLVED_FAKE_3D_MODEL",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"MISSING_3D_MODEL"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={
+            "clean_missing": (jc.get("model_3d_coverage") or {}).get("missing_3d_models"),
+            "poison_missing": (jp.get("model_3d_coverage") or {}).get("missing_3d_models"),
+            "poison_unresolved": (jp.get("model_3d_coverage") or {}).get("unresolved_3d_models"),
+        },
+    )
+
+
+def p0_36_visual_signoff_missing_or_stale(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    vr_script = ctx["pcbkit_dir"] / "verify_runner.py"
+    with tempfile.TemporaryDirectory(prefix="p0_36_vis_signoff_") as td:
+        tmp = Path(td)
+        # Clean: verify/VISUAL_SIGNOFF.md cites current pcb_sha256 -> rc=0
+        ws_clean = tmp / "ws_clean"
+        ws_clean.mkdir()
+        clean_pcb = ws_clean / "board.kicad_pcb"
+        clean_pcb.write_text(_synth_minimal_clean_pcb(), encoding="utf-8")
+        pcb_sha = hashlib.sha256(clean_pcb.read_bytes()).hexdigest()
+        (ws_clean / "verify").mkdir()
+        (ws_clean / "verify" / "VISUAL_SIGNOFF.md").write_text(
+            f"# Visual Inspection Signoff\nReviewed renders for pcb_sha256={pcb_sha[:12]}.\n",
+            encoding="utf-8",
+        )
+        rc_c, out_c, _, _ = _run(
+            [py, str(vr_script), "--project-dir", str(ws_clean), "--board-only", "--skip-erc", "--require-visual-signoff", "--no-cache"],
+            env=ctx["env"],
+        )
+
+        # Poison 1: missing verify/VISUAL_SIGNOFF.md -> rc=4 VISUAL_SIGNOFF_MISSING
+        ws_missing = tmp / "ws_missing"
+        ws_missing.mkdir()
+        (ws_missing / "board.kicad_pcb").write_text(_synth_minimal_clean_pcb(), encoding="utf-8")
+        rc_p1, out_p1, _, _ = _run(
+            [py, str(vr_script), "--project-dir", str(ws_missing), "--board-only", "--skip-erc", "--require-visual-signoff", "--no-cache"],
+            env=ctx["env"],
+        )
+
+        # Poison 2: stale verify/VISUAL_SIGNOFF.md referencing wrong pcb_sha256 -> rc=4 VISUAL_SIGNOFF_MISSING
+        ws_stale = tmp / "ws_stale"
+        ws_stale.mkdir()
+        (ws_stale / "board.kicad_pcb").write_text(_synth_minimal_clean_pcb(), encoding="utf-8")
+        (ws_stale / "verify").mkdir()
+        (ws_stale / "verify" / "VISUAL_SIGNOFF.md").write_text(
+            "# Visual Inspection Signoff\nReviewed stale pcb_sha256=deadbeef0000.\n",
+            encoding="utf-8",
+        )
+        rc_p2, out_p2, _, _ = _run(
+            [py, str(vr_script), "--project-dir", str(ws_stale), "--board-only", "--skip-erc", "--require-visual-signoff", "--no-cache"],
+            env=ctx["env"],
+        )
+
+        jc = _extract_json(out_c)
+        jp1 = _extract_json(out_p1)
+        jp2 = _extract_json(out_p2)
+        c1 = _collect_codes(jp1)
+        c2 = _collect_codes(jp2)
+        both_caught = rc_p1 == 4 and rc_p2 == 4 and "VISUAL_SIGNOFF_MISSING" in c1 and "VISUAL_SIGNOFF_MISSING" in c2
+        poison_eff_rc = 4 if both_caught else (0 if (rc_p1 == 0 or rc_p2 == 0) else (rc_p1 or rc_p2))
+        obs_codes = (c1 & c2) if both_caught else (c1 | c2)
+    return _pair_result(
+        "P0_36_VISUAL_SIGNOFF_MISSING_OR_STALE",
+        clean_rc=rc_c,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={4},
+        expected_codes={"VISUAL_SIGNOFF_MISSING"},
+        observed_poison_codes=obs_codes,
+        elapsed_s=time.monotonic() - t0,
+        detail={
+            "clean_status": jc.get("status"),
+            "poison_missing_rc": rc_p1,
+            "poison_stale_rc": rc_p2,
+        },
+    )
+
+
 INJECTION_CLASSES = [
     ("P0_01_SPICE_DETACHED_CIRCUIT", p0_01_spice_detached_circuit),
     ("P0_02_MCAD_OFFSET_TAMPER", p0_02_mcad_offset_tamper),
@@ -2636,6 +2936,12 @@ INJECTION_CLASSES = [
     ("P0_28_POWER_NARROW_TRACE_AND_INDUCTOR_UNDER_ROUTE", p0_28_power_narrow_trace_and_inductor_under_route),
     ("P0_29_MOUNTING_HOLE_IN_ISOLATION_BARRIER", p0_29_mounting_hole_in_isolation_barrier),
     ("P0_30_SCHEMATIC_LABEL_SOUP_AND_EMPTY_HIERARCHY", p0_30_schematic_label_soup_and_empty_hierarchy),
+    ("P0_31_SILK_OPPOSITE_MOUNT_SIDE_LOOPHOLE", p0_31_silk_opposite_mount_side_loophole),
+    ("P0_32_SPICE_UNTRUSTED_WRAPPER_BINARY", p0_32_spice_untrusted_wrapper_binary),
+    ("P0_33_ARCHIVE_LOCK_AND_DELIVERABLE_PROTECTION", p0_33_archive_lock_and_deliverable_protection),
+    ("P0_34_TOOLCHAIN_MANIFEST_MODIFIED", p0_34_toolchain_manifest_modified),
+    ("P0_35_DFM_UNRESOLVED_FAKE_3D_MODEL", p0_35_dfm_unresolved_fake_3d_model),
+    ("P0_36_VISUAL_SIGNOFF_MISSING_OR_STALE", p0_36_visual_signoff_missing_or_stale),
 ]
 
 
@@ -2663,9 +2969,9 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
     total = len(results)
     tp = sum(1 for r in results if r.get("true_positive") is True)
     fp = sum(1 for r in results if r.get("false_positive") is True)
-    passed = tp == total and fp == 0 and errors == 0 and total == 30
+    passed = tp == total and fp == 0 and errors == 0 and total == 36
     summary = {
-        "suite": "pcb-agent-skills-v7.1.0-p0-injection",
+        "suite": "pcb-agent-skills-v7.2.0-p0-injection",
         "status": "PASS" if passed else "FAIL",
         "skills_root": str(skills_root),
         "total_classes": total,
@@ -2682,7 +2988,7 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run 30-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.1.0."
+        description="Run 36-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.2.0."
     )
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--json", action="store_true", help="Emit pure JSON report on stdout")

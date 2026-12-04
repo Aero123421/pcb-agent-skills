@@ -39,6 +39,24 @@ LEDGER_REL = Path(".pcbx") / "ledger.jsonl"
 SCRIPTS_REL = Path(".pcbx") / "scripts"
 ARCHIVE_REL = Path("tools") / "archive"
 
+_PROTECTED_LOCK_NAMES: frozenset[str] = frozenset({".pcb-route.lock", ".pcbx-tx.lock", ".ledger.lock"})
+_PROTECTED_DELIVERABLE_NAMES: frozenset[str] = frozenset({"status.md", "final_report.md"})
+_PROTECTED_CAD_CONTRACT_NAMES: frozenset[str] = frozenset({"parts.lock.json", "design.intent.json"})
+_PROTECTED_CAD_SUFFIXES: tuple[str, ...] = (".kicad_pcb", ".kicad_sch", ".kicad_pro", ".kicad_dru")
+_VOLATILE_WITNESS_KEYS: frozenset[str] = frozenset({"ts", "timestamp", "duration_ms", "elapsed_s", "started_at"})
+
+
+class ArchiveProtectedPathError(Exception):
+    """Raised when `archive_paths` refuses to archive a protected lockfile, deliverable, or CAD/contract file."""
+
+    code = "ARCHIVE_PROTECTED_PATH"
+    exit_code = 4
+
+    def __init__(self, message: str, *, path: str = "", category: str = "") -> None:
+        super().__init__(message)
+        self.path = path
+        self.category = category
+
 # Thresholds where a HIGHER value is looser (more permissive)
 _UPPER_BOUND_KEYS = (
     "max_drop_mv",
@@ -217,15 +235,45 @@ def append_entry(
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
+def _check_protected_archive_file(cand: Path, raw_label: str, *, force_cad: bool) -> None:
+    """Enforce v7.2.0 protected archive denylist (live lockfiles NEVER archivable; CAD/deliverables need --force-cad)."""
+    low = cand.name.lower()
+    if low.endswith(".lock") or low in _PROTECTED_LOCK_NAMES:
+        raise ArchiveProtectedPathError(
+            f"Refusing to archive live lockfile '{raw_label}' (ARCHIVE_PROTECTED_PATH; lockfiles can never be archived).",
+            path=str(raw_label),
+            category="live_lockfile",
+        )
+    if force_cad:
+        return
+    if low in _PROTECTED_DELIVERABLE_NAMES:
+        raise ArchiveProtectedPathError(
+            f"Refusing to archive session deliverable '{raw_label}' without --force-cad (ARCHIVE_PROTECTED_PATH).",
+            path=str(raw_label),
+            category="session_deliverable",
+        )
+    if low in _PROTECTED_CAD_CONTRACT_NAMES or low.endswith(_PROTECTED_CAD_SUFFIXES):
+        raise ArchiveProtectedPathError(
+            f"Refusing to archive primary CAD/contract file '{raw_label}' without --force-cad (ARCHIVE_PROTECTED_PATH).",
+            path=str(raw_label),
+            category="primary_cad_or_contract",
+        )
+
+
 def archive_paths(
     project_dir: str | Path,
     paths: list[str | Path],
     reason: str = "superseded",
+    *,
+    force_cad: bool = False,
 ) -> dict[str, Any]:
     """Move obsolete files/dirs into `<project_dir>/tools/archive/<UTC_TS>/` and log to ledger.
 
     Never deletes files (`rm`-free safe archiving).
-    Strictly confines archived paths inside `project_dir` and refuses `.pcbx/` and `tools/archive/`.
+    Strictly confines archived paths inside `project_dir` and refuses `.pcbx/` and `tools/archive/` (ValueError -> exit 5).
+    Rejects live lockfiles (`*.lock`, `.pcb-route.lock`, `.pcbx-tx.lock`) ALWAYS and rejects session deliverables
+    (`STATUS.md`, `final_report.md`) and primary CAD/contract files (`*.kicad_pcb`, `*.kicad_sch`, `*.kicad_pro`,
+    `*.kicad_dru`, `parts.lock.json`, `design.intent.json`) with `ArchiveProtectedPathError` (exit 4) unless `force_cad=True`.
     """
     pdir = Path(project_dir).resolve()
     pcbx_root = (pdir / ".pcbx").resolve()
@@ -252,8 +300,20 @@ def archive_paths(
                     or protected_root.is_relative_to(cand)
                 ):
                     raise ValueError(f"Refusing to archive protected path '{protected_name}': {raw}")
+        # Check protected archive denylist (even before checking existence, so missing protected names are still rejected)
+        _check_protected_archive_file(link_loc, str(raw), force_cad=force_cad)
+        if resolved != link_loc:
+            _check_protected_archive_file(resolved, str(raw), force_cad=force_cad)
         if not src.exists() and not src.is_symlink():
             return src, None
+        if resolved.is_dir():
+            for child in sorted(resolved.rglob("*")):
+                if child.is_file() or child.is_symlink():
+                    try:
+                        child_lbl = str(child.relative_to(pdir))
+                    except ValueError:
+                        child_lbl = child.name
+                    _check_protected_archive_file(child, child_lbl, force_cad=force_cad)
         return src, resolved
 
     # Validate ALL requested paths before moving anything (atomic rejection on boundary/protected violation)
@@ -307,6 +367,157 @@ def archive_paths(
         "moved": moved,
         "missing": missing,
         "ledger_seq": entry["seq"],
+    }
+
+
+def _strip_volatile_witness(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            str(k): _strip_volatile_witness(v)
+            for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))
+            if str(k) not in _VOLATILE_WITNESS_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_volatile_witness(x) for x in obj]
+    return obj
+
+
+def compute_content_fingerprint(
+    verb: str,
+    exit_code: int,
+    *,
+    findings: list[dict[str, Any]] | None = None,
+    stdout_text: str | None = None,
+) -> str | None:
+    """Compute a content-hashed failure fingerprint from `(verb, exit_code, sorted finding codes + key witness hash)`.
+
+    Allows genuine engineering progress (e.g. fixing some findings or changing witness counts/targets)
+    to produce a new fingerprint and reset `STREAK`, while identical repeated failures keep the same fingerprint.
+    Falls back to `f"{verb}:rc{exit_code}"` only when no structured JSON findings/errors can be parsed.
+    """
+    ec = int(exit_code)
+    if ec == 0:
+        return None
+
+    parsed_obj: dict[str, Any] | None = None
+    items: list[dict[str, Any]] = []
+    if findings is not None:
+        items = [f for f in findings if isinstance(f, dict)]
+    elif stdout_text:
+        s = stdout_text.strip()
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end > start:
+            try:
+                cand = json.loads(s[start : end + 1])
+                if isinstance(cand, dict):
+                    parsed_obj = cand
+            except json.JSONDecodeError:
+                parsed_obj = None
+        if parsed_obj is not None:
+            for key in ("findings", "violations", "errors"):
+                raw_list = parsed_obj.get(key)
+                if isinstance(raw_list, list) and raw_list:
+                    items = [f for f in raw_list if isinstance(f, dict)]
+                    if items:
+                        break
+
+    if items:
+        err_items = [
+            f for f in items if str(f.get("severity", "error")).lower() in ("error", "critical")
+        ]
+        selected = err_items if err_items else items
+        sig_rows: list[tuple[str, tuple[str, ...], tuple[str, ...], str]] = []
+        for f in selected:
+            code = str(f.get("code") or f.get("type") or "UNKNOWN")
+            raw_refs = f.get("refs") or ([] if not f.get("ref") else [f["ref"]])
+            raw_nets = f.get("nets") or ([] if not f.get("net") else [f["net"]])
+            refs = tuple(sorted(str(r) for r in raw_refs)) if isinstance(raw_refs, list) else (str(raw_refs),)
+            nets = tuple(sorted(str(n) for n in raw_nets)) if isinstance(raw_nets, list) else (str(raw_nets),)
+            witness = f.get("witness")
+            if witness is None and f.get("description"):
+                witness = str(f.get("description"))
+            if witness is not None and witness != {}:
+                w_clean = _strip_volatile_witness(witness)
+                w_blob = json.dumps(w_clean, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                w_hash = hashlib.sha256(w_blob.encode("utf-8")).hexdigest()[:12]
+            else:
+                w_hash = ""
+            sig_rows.append((code, refs, nets, w_hash))
+        sig_rows.sort()
+        payload = json.dumps(
+            {"verb": str(verb), "exit_code": ec, "findings": sig_rows},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+        return f"{verb}:rc{ec}:{digest}"
+
+    if parsed_obj is not None:
+        err_code = str(parsed_obj.get("code") or parsed_obj.get("status") or "")
+        err_msg = str(parsed_obj.get("error") or parsed_obj.get("reason") or "")
+        if err_code or err_msg:
+            payload = json.dumps(
+                {"verb": str(verb), "exit_code": ec, "code": err_code, "error": err_msg},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+            return f"{verb}:rc{ec}:{digest}"
+
+    return f"{verb}:rc{ec}"
+
+
+def check_pcb_hash_discontinuity(
+    project_dir: str | Path,
+    current_pcb_sha256: str | None,
+) -> dict[str, Any] | None:
+    """Return a `PCB_HASH_DISCONTINUITY` warning finding if latest ledger `post.pcb` differs from `current_pcb_sha256`."""
+    if not current_pcb_sha256:
+        return None
+    try:
+        entries = read_ledger(project_dir)
+    except Exception:
+        return None
+    if not entries:
+        return None
+
+    latest_post_pcb: str | None = None
+    latest_seq: Any = None
+    latest_verb: Any = None
+    for entry in reversed(entries):
+        post_d = entry.get("post")
+        if isinstance(post_d, dict) and post_d.get("pcb"):
+            latest_post_pcb = str(post_d["pcb"])
+            latest_seq = entry.get("seq")
+            latest_verb = entry.get("verb")
+            break
+
+    if latest_post_pcb is None:
+        return None
+    curr = str(current_pcb_sha256).strip()
+    if latest_post_pcb.strip().lower() == curr.lower():
+        return None
+
+    return {
+        "code": "PCB_HASH_DISCONTINUITY",
+        "severity": "warning",
+        "scope": "board",
+        "refs": [],
+        "nets": [],
+        "witness": {
+            "current_pcb_sha256": curr,
+            "latest_recorded_post_pcb_sha256": latest_post_pcb,
+            "latest_ledger_seq": latest_seq,
+            "latest_ledger_verb": latest_verb,
+        },
+        "message": (
+            f"Current .kicad_pcb SHA-256 ({curr[:12]}) differs from latest ledger post.pcb "
+            f"({latest_post_pcb[:12]} at seq={latest_seq}, verb={latest_verb}); unledgered raw edit detected."
+        ),
+        "repair": "Run all PCB mutations via `pcbx edit`, `pcbx py`, `pcbx route`, or `pcbx board sync` to preserve unbroken ledger provenance.",
     }
 
 
@@ -811,10 +1022,41 @@ def self_test() -> dict[str, Any]:
             if outside_file.exists():
                 outside_file.unlink()
 
+        # 3b. Protected archive denylist (ARCHIVE_PROTECTED_PATH): live *.lock ALWAYS blocked, CAD/deliverables need force_cad=True
+        for prot_name in (".pcb-route.lock", ".pcbx-tx.lock", "STATUS.md", "final_report.md", "board.kicad_pcb", "parts.lock.json", "design.intent.json"):
+            pf = proj / prot_name
+            pf.write_text("protected\n", encoding="utf-8")
+            try:
+                archive_paths(proj, [pf])
+                raise AssertionError(f"Expected ArchiveProtectedPathError for protected file: {prot_name}")
+            except ArchiveProtectedPathError as exc:
+                assert exc.code == "ARCHIVE_PROTECTED_PATH" and exc.exit_code == 4
+            assert pf.is_file()
+        # Live lockfiles must STILL be blocked even with force_cad=True
+        try:
+            archive_paths(proj, [proj / ".pcb-route.lock"], force_cad=True)
+            raise AssertionError("Expected ArchiveProtectedPathError for .pcb-route.lock even with force_cad=True")
+        except ArchiveProtectedPathError:
+            pass
+        # Primary CAD/contract file succeeds when force_cad=True
+        arc_fc = archive_paths(proj, [proj / "parts.lock.json"], reason="explicit_override", force_cad=True)
+        assert arc_fc["status"] == "OK" and not (proj / "parts.lock.json").exists()
+
+        # 3c. Content-hashed STREAK fingerprint resets when findings change (genuine progress!)
+        fp_v1 = compute_content_fingerprint("check-drc", 3, findings=[{"code": "DESIGN_VIOLATION", "severity": "error", "witness": {"unconnected_count": 10}}])
+        fp_v2 = compute_content_fingerprint("check-drc", 3, findings=[{"code": "DESIGN_VIOLATION", "severity": "error", "witness": {"unconnected_count": 5}}])
+        assert fp_v1 is not None and fp_v2 is not None and fp_v1 != fp_v2
+        assert fp_v1 == compute_content_fingerprint("check-drc", 3, findings=[{"code": "DESIGN_VIOLATION", "severity": "error", "witness": {"unconnected_count": 10}}])
+
+        # 3d. PCB hash discontinuity helper
+        assert check_pcb_hash_discontinuity(proj, pcb_a) is None
+        disc = check_pcb_hash_discontinuity(proj, pcb_b)
+        assert disc is not None and disc["code"] == "PCB_HASH_DISCONTINUITY" and disc["severity"] == "warning"
+
         # 4. Provenance chain verification: valid for pcb_a, PROVENANCE_GAP for unrecorded pcb_b, ledger_head present
         v_ok = verify_provenance_chain(proj, current_pcb_sha256=pcb_a)
         assert v_ok["status"] == "OK" and v_ok["chain_valid"] and v_ok["continuity_valid"] and v_ok["pcb_accounted"]
-        assert v_ok["ledger_head"] is not None and v_ok["ledger_head"]["seq"] == 3
+        assert v_ok["ledger_head"] is not None and v_ok["ledger_head"]["seq"] == 4
 
         v_gap = verify_provenance_chain(proj, current_pcb_sha256=pcb_b)
         assert v_gap["status"] == "PROVENANCE_GAP"

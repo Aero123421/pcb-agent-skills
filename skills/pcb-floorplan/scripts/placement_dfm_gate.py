@@ -669,24 +669,120 @@ def _is_excluded_from_3d_check(fp: FootprintInfo) -> bool:
     return False
 
 
-def _resolve_model_local_exists(mpath: str, pcb_dir: Path) -> bool | None:
-    """Return True/False if model path can be resolved on disk locally, or None if it points to an unset KiCad var."""
+_KICAD_3D_ENV_VARS: tuple[str, ...] = (
+    "KICAD10_3DMODEL_DIR",
+    "KICAD9_3DMODEL_DIR",
+    "KICAD8_3DMODEL_DIR",
+    "KICAD7_3DMODEL_DIR",
+    "KICAD6_3DMODEL_DIR",
+    "KICAD_3DMODEL_DIR",
+    "KISYS3DMOD",
+)
+_STD_KICAD_3D_REL_RE = re.compile(
+    r"^[^/\\]+\.3dshapes[/\\][^/\\]+\.(?:step|stp|wrl|wrz)$",
+    re.IGNORECASE,
+)
+
+
+def _populated_host_kicad_3d_dirs() -> list[Path]:
+    """Return populated standard host KiCad 3D model root directories that exist on disk."""
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    candidates = [
+        Path("/usr/share/kicad/3dmodels"),
+        Path("/usr/share/kicad10/3dmodels"),
+        Path("/usr/local/share/kicad/3dmodels"),
+        Path.home() / ".local" / "share" / "kicad" / "3dmodels",
+        Path.home() / ".local" / "share" / "kicad" / "10.0" / "3dmodels",
+        xdg_home / "pcb-agent-skills" / "kicad-share" / "3dmodels",
+    ]
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for d in candidates:
+        if not d.is_dir():
+            continue
+        try:
+            rd = d.resolve()
+        except OSError:
+            rd = d
+        if rd in seen:
+            continue
+        seen.add(rd)
+        # Only count as a populated KiCad 3D root if it actually contains files or .3dshapes dirs
+        try:
+            if any(rd.iterdir()):
+                roots.append(rd)
+        except OSError:
+            continue
+    return roots
+
+
+def _resolve_model_path_status(mpath: str, pcb_dir: Path) -> tuple[str, Path | None]:
+    """Resolve a footprint `(model ...)` path against project dir, env vars, and standard KiCad 3D dirs.
+
+    Returns `(status, resolved_path)` where `status` is one of:
+      - `"exists"`: resolved file exists on disk
+      - `"missing"`: base directory resolved on disk and file does not exist (or path is empty)
+      - `"unresolved_std_kicad"`: canonical `${KICAD*_3DMODEL_DIR}/<Lib>.3dshapes/<Model>.step|wrl`
+        path when no KiCad 3D root is installed/set on this host
+      - `"unresolved_env"`: env-var path that cannot be resolved on disk and is NOT a valid
+        canonical KiCad `.3dshapes` library model path (or contains placeholder tokens)
+    """
     s = mpath.strip()
     if not s:
-        return False
+        return "missing", None
     if "${KIPRJMOD}" in s:
         rel = s.replace("${KIPRJMOD}", "").lstrip("/\\")
-        return (pcb_dir / rel).is_file()
+        cand = pcb_dir / rel
+        return ("exists", cand) if cand.is_file() else ("missing", cand)
+
     var_m = re.match(r"^\$\{([A-Za-z0-9_]+)\}[/\\](.*)$", s)
     if var_m:
-        env_dir = os.environ.get(var_m.group(1), "").strip()
-        if env_dir and Path(env_dir).is_dir():
-            return (Path(env_dir) / var_m.group(2)).is_file()
-        return None
+        var_name = var_m.group(1)
+        rel_tail = var_m.group(2).lstrip("/\\")
+        env_dir = os.environ.get(var_name, "").strip()
+        if env_dir and Path(env_dir).expanduser().is_dir():
+            cand = Path(env_dir).expanduser() / rel_tail
+            return ("exists", cand) if cand.is_file() else ("missing", cand)
+
+        if var_name in _KICAD_3D_ENV_VARS:
+            # Also check any other set KICAD*_3DMODEL_DIR env var or populated standard host dir
+            search_roots: list[Path] = []
+            for ev in _KICAD_3D_ENV_VARS:
+                ev_val = os.environ.get(ev, "").strip()
+                if ev_val and Path(ev_val).expanduser().is_dir():
+                    search_roots.append(Path(ev_val).expanduser())
+            search_roots.extend(_populated_host_kicad_3d_dirs())
+            if search_roots:
+                for root in search_roots:
+                    cand = root / rel_tail
+                    if cand.is_file():
+                        return "exists", cand
+                return "missing", (search_roots[0] / rel_tail)
+
+            # No KiCad 3D root is installed or configured on this host:
+            # distinguish canonical <Lib>.3dshapes/<Model>.step|wrl vs fake/malformed/placeholder paths.
+            if _STD_KICAD_3D_REL_RE.match(rel_tail) and not PLACEHOLDER_3D_MODEL_RE.search(rel_tail):
+                return "unresolved_std_kicad", None
+            return "unresolved_env", None
+
+        return "unresolved_env", None
+
     p = Path(s)
     if p.is_absolute():
-        return p.is_file()
-    return (pcb_dir / p).is_file()
+        return ("exists", p) if p.is_file() else ("missing", p)
+    cand = pcb_dir / p
+    return ("exists", cand) if cand.is_file() else ("missing", cand)
+
+
+def _resolve_model_local_exists(mpath: str, pcb_dir: Path) -> bool | None:
+    """Return True/False if model path can be resolved on disk locally, or None if it points to an unset KiCad var."""
+    status, _ = _resolve_model_path_status(mpath, pcb_dir)
+    if status == "exists":
+        return True
+    if status == "missing":
+        return False
+    return None
 
 
 def _load_parts_lock_mlcc_map(parts_lock_path: Path | None) -> dict[str, bool]:
@@ -909,6 +1005,7 @@ def analyze_pcb_placement(
     check_3d_models: bool = False,
     require_3d_models: bool = False,
     strict_visual: bool = False,
+    verify_3d_paths: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     # Initialize lists FIRST before any loop can append to them!
     violations: list[dict[str, Any]] = []
@@ -1798,22 +1895,32 @@ def analyze_pcb_placement(
     pcb_dir = pcb_path.parent
     checked_3d_fps = [fp for fp in assembled if not _is_excluded_from_3d_check(fp)]
     missing_3d_refs: list[str] = []
+    unresolved_3d_refs: list[str] = []
     placeholder_3d_refs: list[str] = []
     with_3d_count = 0
     for fp in checked_3d_fps:
         vis_models = [m for m in fp.models if (not m["hidden"]) and bool(m["path"])]
         if any(m["placeholder"] for m in vis_models):
             placeholder_3d_refs.append(fp.ref)
-        valid_models = [
-            m for m in vis_models
-            if _resolve_model_local_exists(m["path"], pcb_dir) is not False
-        ]
-        if valid_models:
+        statuses = [_resolve_model_path_status(m["path"], pcb_dir)[0] for m in vis_models]
+        has_exists = any(st == "exists" for st in statuses)
+        has_unres_std = any(st == "unresolved_std_kicad" for st in statuses)
+        has_unres_env = any(st == "unresolved_env" for st in statuses)
+
+        if not has_exists and (has_unres_std or has_unres_env):
+            unresolved_3d_refs.append(fp.ref)
+
+        if has_exists:
+            with_3d_count += 1
+        elif has_unres_std and not verify_3d_paths:
+            with_3d_count += 1
+        elif has_unres_env and not (eff_require_3d or verify_3d_paths):
             with_3d_count += 1
         else:
             missing_3d_refs.append(fp.ref)
 
     missing_3d_refs.sort()
+    unresolved_3d_refs.sort()
     placeholder_3d_refs.sort()
     total_3d_asm = len(checked_3d_fps)
     model_3d_coverage = {
@@ -1821,7 +1928,9 @@ def analyze_pcb_placement(
         "with_3d_model": with_3d_count,
         "coverage_pct": round(100.0 * with_3d_count / max(1, total_3d_asm), 1) if total_3d_asm > 0 else 100.0,
         "missing_3d_models": missing_3d_refs,
+        "unresolved_3d_models": unresolved_3d_refs,
         "placeholder_3d_models": placeholder_3d_refs,
+        "verify_3d_paths": bool(verify_3d_paths),
     }
     if missing_3d_refs:
         miss_entry = {
@@ -1829,12 +1938,13 @@ def analyze_pcb_placement(
             "missing_count": len(missing_3d_refs),
             "total_assembled": total_3d_asm,
             "missing_refs": missing_3d_refs[:25],
+            "unresolved_refs": [r for r in missing_3d_refs if r in set(unresolved_3d_refs)][:25],
             "detail": (
                 f"{len(missing_3d_refs)}/{total_3d_asm} assembled footprint(s) lack a valid 3D model "
                 f"({', '.join(missing_3d_refs[:10])}{'...' if len(missing_3d_refs) > 10 else ''})."
             ),
         }
-        if eff_require_3d:
+        if eff_require_3d or verify_3d_paths:
             violations.append(miss_entry)
         elif eff_check_3d or (total_3d_asm >= 10 and with_3d_count > 0):
             warnings.append(miss_entry)
@@ -2048,6 +2158,42 @@ def run_self_test(out: Path | None = None) -> int:
             encoding="utf-8",
         )
 
+        # 6. v7.2.0: 3D model fail-closed resolution (existing local .step PASS, missing local & unresolved fake FAIL)
+        models_dir = root / "models"
+        models_dir.mkdir(exist_ok=True)
+        (models_dir / "real_r0603.step").write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+
+        m3d_ok_pcb = root / "m3d_local_ok.kicad_pcb"
+        m3d_ok_pcb.write_text(
+            _make_pcb(
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 20 15)\n'
+                '    (property "Reference" "R1")\n'
+                '    (model "${KIPRJMOD}/models/real_r0603.step")\n'
+                '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+            ),
+            encoding="utf-8",
+        )
+        m3d_fake_pcb = root / "m3d_fake_unresolved.kicad_pcb"
+        m3d_fake_pcb.write_text(
+            _make_pcb(
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 15 15)\n'
+                '    (property "Reference" "R1")\n'
+                '    (model "${KICAD10_3DMODEL_DIR}/Missing_Fake.step")\n'
+                '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 25 15)\n'
+                '    (property "Reference" "R2")\n'
+                '    (model "nonexistent.step")\n'
+                '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+            ),
+            encoding="utf-8",
+        )
+
         rc_clean, out_clean = analyze_pcb_placement(clean_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_graze, out_graze = analyze_pcb_placement(graze_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_bad, out_bad = analyze_pcb_placement(bad_pcb, max_assembly_sides=1, allow_vippo=False)
@@ -2060,6 +2206,12 @@ def run_self_test(out: Path | None = None) -> int:
             check_connector_orientation=True,
             require_3d_models=True,
         )
+        rc_m3d_ok, out_m3d_ok = analyze_pcb_placement(
+            m3d_ok_pcb, max_assembly_sides=1, require_3d_models=True, verify_3d_paths=True
+        )
+        rc_m3d_fake, out_m3d_fake = analyze_pcb_placement(
+            m3d_fake_pcb, max_assembly_sides=1, require_3d_models=True
+        )
 
         clean_warns = {w["code"] for w in out_clean["warnings"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
@@ -2070,6 +2222,15 @@ def run_self_test(out: Path | None = None) -> int:
             and {"CONNECTOR_FACING_INWARD", "CONNECTOR_ENTRY_BLOCKED", "MISSING_3D_MODEL"}.issubset(v71_viol_codes)
             and {"CONNECTOR_EDGE_PROTRUSION", "UNNECESSARY_DOUBLE_SIDED_ASSEMBLY"}.issubset(v71_warn_codes)
             and out_v71.get("model_3d_coverage", {}).get("missing_3d_models") == ["J1"]
+        )
+        v72_3d_fail_closed_ok = (
+            rc_m3d_ok == EXIT_PASS
+            and out_m3d_ok.get("model_3d_coverage", {}).get("missing_3d_models") == []
+            and out_m3d_ok.get("model_3d_coverage", {}).get("unresolved_3d_models") == []
+            and rc_m3d_fake == EXIT_DESIGN_VIOLATION
+            and any(v["code"] == "MISSING_3D_MODEL" for v in out_m3d_fake.get("violations", []))
+            and set(out_m3d_fake.get("model_3d_coverage", {}).get("missing_3d_models", [])) == {"R1", "R2"}
+            and "R1" in (out_m3d_fake.get("model_3d_coverage", {}).get("unresolved_3d_models", []))
         )
         heavy_cu_ok = (
             rc_heavy == EXIT_PASS
@@ -2089,6 +2250,7 @@ def run_self_test(out: Path | None = None) -> int:
             and out_empty.get("reason") == "EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS"
             and heavy_cu_ok
             and v71_ok
+            and v72_3d_fail_closed_ok
             and {
                 "DOUBLE_SIDED_PLACEMENT_FORBIDDEN",
                 "PACKAGE_PAIR_SPACING_VIOLATION",
@@ -2109,6 +2271,7 @@ def run_self_test(out: Path | None = None) -> int:
                 "empty_board_rc": rc_empty,
                 "heavy_copper_fine_pitch_ok": heavy_cu_ok,
                 "v71_connector_3d_single_side_ok": v71_ok,
+                "v72_3d_fail_closed_ok": v72_3d_fail_closed_ok,
                 "v71_viol_codes": sorted(v71_viol_codes),
                 "v71_warn_codes": sorted(v71_warn_codes),
                 "bad_codes": sorted(bad_codes),
@@ -2120,8 +2283,9 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v7.1.0)."
+        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v7.2.0)."
     )
+    parser.add_argument("--example-spec", action="store_true", help="Print a valid example placement DFM spec JSON and exit")
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument(
         "--sides",
@@ -2182,6 +2346,11 @@ def _parse_args() -> argparse.Namespace:
         help="Require valid 3D models on all assembled footprints (emits MISSING_3D_MODEL error, exit 3)",
     )
     parser.add_argument(
+        "--verify-3d-paths",
+        action="store_true",
+        help="Fail closed on any 3D model path (including unset ${KICAD*_3DMODEL_DIR}) that cannot be verified on local disk",
+    )
+    parser.add_argument(
         "--strict-visual",
         action="store_true",
         help="Enable visual/3D completeness checks (activates --check-3d-models)",
@@ -2197,6 +2366,26 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _main_inner(args: argparse.Namespace) -> int:
+    if args.example_spec:
+        print(
+            json.dumps(
+                {
+                    "_example_template": True,
+                    "max_assembly_sides": 1,
+                    "sides": "single",
+                    "allow_vippo": False,
+                    "allow_vippo_pads": ["U1.25"],
+                    "allowed_overhang_refs": ["J1"],
+                    "check_connector_orientation": True,
+                    "strict_connector_protrusion": False,
+                    "check_3d_models": True,
+                    "require_3d_models": True,
+                    "verify_3d_paths": False,
+                },
+                indent=2,
+            )
+        )
+        return EXIT_PASS
 
     if args.self_test:
         return run_self_test(args.out)
@@ -2221,6 +2410,7 @@ def _main_inner(args: argparse.Namespace) -> int:
         check_3d_models=args.check_3d_models,
         require_3d_models=args.require_3d_models,
         strict_visual=args.strict_visual,
+        verify_3d_paths=args.verify_3d_paths,
     )
     _emit_report(result, args.out)
     return rc

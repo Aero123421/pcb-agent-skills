@@ -1,6 +1,6 @@
 # Toolchain & KiCad 9/10 Gotchas (`references/TOOLCHAIN_GOTCHAS.md`)
 
-Lessons distilled from real-board stress tests and multi-model execution forensics for `pcb-agent-skills v7.0.0`.
+Lessons distilled from real-board stress tests and multi-model execution forensics for `pcb-agent-skills v7.2.0`.
 
 ---
 
@@ -11,6 +11,7 @@ Lessons distilled from real-board stress tests and multi-model execution forensi
 - **KiCad 10 `net_count` & 1-arg vs 2-arg `(net ...)`**: KiCad 10 pads may write `(net "VDD")` (1-arg) or `(net 1 "VDD")` (2-arg), and footprint pads without a 4th `(at x y)` angle token default to board-absolute `0.0°` (NOT footprint rotation).
 - **Root `#`-comments in `.kicad_pcb` S-expressions**: Inserting text at byte 0 or before the `(kicad_pcb ...)` root breaks parsers if `#` comments precede root tokens; always insert/edit via `core/pcbkit/sexpr.py` or `pcbx edit` (`adapters/kicad_edit_safe.py`).
 - **`(footprints allowed)` copper keepouts vs component courtyards**: A `(zone (keepout (tracks not_allowed) (vias not_allowed) (copperpour not_allowed) (footprints allowed)))` blocks copper/vias while still allowing component bodies/courtyards above it (e.g., under magnetics or antennas). Do not conflate copper-only keepouts with placement courtyards.
+- **Fine-pitch USB-C NPTH hole-to-pad clearance**: Never shift or shrink contact pads on a fine-pitch connector footprint (e.g. USB-C receptacle) to clear `hole_clearance` DRC against its own plastic locator NPTH pins — shifting pads breaks soldering and mechanical mating. Instead, add a narrowly scoped `.kicad_dru` custom rule (scoped to the connector footprint/NPTH pins and citing the connector mechanical drawing) **before routing**.
 
 ---
 
@@ -35,7 +36,7 @@ Lessons distilled from real-board stress tests and multi-model execution forensi
 ## 4. Pure-MIT Boundary & SWIG `SIGSEGV` Isolation
 
 - **Pure-MIT `core/pcbkit` boundary**: Everything under `core/pcbkit/` uses **Python stdlib only** — zero GPL/LGPL imports (`pcbnew`, `shapely`/GEOS, `OCP`/OCCT, `poppler`). All GPL/LGPL toolkits live strictly behind worker CLI process boundaries.
-- **KiCad SWIG isolation (`adapters/kicad_edit_safe.py`)**: Direct in-process `pcbnew` SWIG mutations inside complex scripts can trigger C++ `SIGSEGV` crashes and silently mutate `.kicad_pro`. Always perform declarative PCB edits via `pcbx edit --pcb ... --ops ...` (which runs inside an isolated `kicad-python` worker with atomic reload verification).
+- **KiCad 10 SWIG `SIGSEGV` hazard (`adapters/kicad_edit_safe.py`)**: **Never call `BOARD.Remove()` or load two `BOARD` instances in the same Python process** — KiCad 10 SWIG ownership/destructor bugs trigger immediate C++ `SIGSEGV` crashes and can silently corrupt `.kicad_pro`. Always perform PCB mutations and netlist updates via `pcbx edit` / `pcbx board sync` (which run inside isolated workers with atomic reload verification).
 - **KiCad 10 SWIG API notes** (when writing isolated `adapters/` workers):
   - `FP_3DMODEL` and `LT_POWER` replace legacy `EDA_3D_MODEL` and `LT_PLANE`.
   - Materialize `list(board.GetTracks())` before indexing or deleting.
@@ -58,7 +59,7 @@ Lessons distilled from real-board stress tests and multi-model execution forensi
 
 - **Board-to-STEP registration**: Export with `kicad-cli pcb export step --subst-models --user-origin 0x0mm --no-extra-pad-thickness`. Never pass `--fuse-shapes` (it destroys XCAF RefDes occurrences).
 - **Verify Y-flip on an asymmetric feature**: KiCad uses `X_step = X_kicad`, `Y_step = -Y_kicad`. Always verify registration against an asymmetric boss, rib, or off-center cutout (symmetric enclosures hide sign errors).
-- **OCCT 8 `Bnd_Box` API**: Check `Bnd_Box.IsVoid()`, then call `CornerMin()` / `CornerMax()` (OCP 8.0.1 `Get()` raises `Bnd_Box::Limits` `TypeError`).
+- **OCCT 8 `Bnd_Box` Python 3.12 binding**: Check `Bnd_Box.IsVoid()`, then use `box.CornerMin().Coord()` / `box.CornerMax().Coord()` instead of `box.Get()` (which raises `TypeError: Unregistered type : Bnd_Box::Limits` under OCP 8 / Python 3.12).
 - **Separate Python venvs**: Keep `mcad-python` (`cadquery-ocp-novtk`), `pcb-python` (`ortools`, `scipy`, `shapely`, `scikit-fem`, `gerbonara`), and `pybert-python` (`pybert`, `scikit-rf`) in isolated venvs under `$XDG_DATA_HOME/pcb-tools/venvs/`. `pcbx` routes every tool to its matching venv automatically. `pcb-python` does not bundle `sexpdata` — use `core/pcbkit/sexpr.py`.
 
 ---

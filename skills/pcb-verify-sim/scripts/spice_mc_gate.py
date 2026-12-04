@@ -1653,12 +1653,33 @@ def _param_corners(pdef: dict[str, Any]) -> tuple[float, float, float]:
 PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 UNSAFE_NETLIST_RE = re.compile(
     r"(?:"
-    r"^\s*\.(?:control|endc|include|lib|csparam|system|shell|meas|measure)\b"
+    r"^\s*\.(?:control|endc|include|lib|csparam|system|shell|cs|meas|measure)\b"
     r"|^\s*(?:shell|system|cd|source|write|wrdata|gnuplot|hardcopy|echo|edit|alter|destroy|quit)\b"
     r"|`|\$\("
     r")",
     re.IGNORECASE | re.MULTILINE,
 )
+UNSAFE_NON_INCLUDE_RE = re.compile(
+    r"(?:"
+    r"^\s*\.(?:control|endc|lib|csparam|system|shell|cs|meas|measure)\b"
+    r"|^\s*(?:shell|system|cd|source|write|wrdata|gnuplot|hardcopy|echo|edit|alter|destroy|quit)\b"
+    r"|`|\$\("
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+INCLUDE_LINE_RE = re.compile(r"^\s*\.include\b(.*)$", re.IGNORECASE)
+FORBIDDEN_MODEL_PATH_CHARS_RE = re.compile(r"[|;&`$()<>?\*\r\n\x00]")
+PSPICE_SYNTAX_RE = re.compile(
+    r"(?:"
+    r"\b(?:VSWITCH|ISWITCH)\b"
+    r"|^\s*\.model\s+\S+\s+(?:vswitch|iswitch)\b"
+    r"|\{[^}]*\bTEMP\b[^}]*\}"
+    r"|\bTABLE\s*\{"
+    r"|\bLIMIT\s*\("
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+VALID_NGBEHAVIOR_MODES = frozenset({"psa", "lt", "ki", "default"})
 SAFE_MEAS_RE = re.compile(r"^\s*meas\s+(?:tran|ac|dc|op|sp)\s+([A-Za-z_][A-Za-z0-9_]*)\b[^\n\r;`]*$", re.IGNORECASE)
 PAR_CALL_RE = re.compile(r"\bpar\(\s*(['\"])(.+?)\1\s*\)", re.IGNORECASE)
 PARAM_MEAS_RE = re.compile(
@@ -1766,15 +1787,262 @@ def _clopper_pearson_lower_95(k: int, n: int, alpha: float = 0.05) -> float:
     return lo
 
 
-def _validate_spec_safety(spec: dict[str, Any], params_cfg: dict[str, dict[str, Any]]) -> str | None:
+def _infer_project_dir(
+    project_dir: Path | None,
+    sch_path: Path | None,
+    pcb_path: Path | None,
+    netlist_xml_path: Path | None,
+    spec_path: Path | None,
+) -> Path | None:
+    if project_dir is not None:
+        return project_dir.resolve()
+    if sch_path is not None:
+        return sch_path.resolve().parent
+    if pcb_path is not None:
+        return pcb_path.resolve().parent
+    if netlist_xml_path is not None:
+        return netlist_xml_path.resolve().parent
+    if spec_path is not None:
+        sp_parent = spec_path.resolve().parent
+        if sp_parent.name in ("sim", "specs") and sp_parent.parent != sp_parent:
+            parent = sp_parent.parent
+            if (
+                (parent / "parts.lock.json").is_file()
+                or any(parent.glob("*.kicad_sch"))
+                or any(parent.glob("*.kicad_pcb"))
+                or any(parent.glob("*.kicad_pro"))
+            ):
+                return parent
+        return sp_parent
+    return None
+
+
+def _parse_include_target(arg_str: str) -> tuple[str | None, str | None]:
+    """Parse target path from a `.include <path>` directive, rejecting pipes/shell/extra tokens."""
+    s = arg_str.strip()
+    if not s:
+        return None, "UNSAFE_SPICE_DIRECTIVE: empty .include directive."
+    if FORBIDDEN_MODEL_PATH_CHARS_RE.search(s):
+        return None, f"UNSAFE_SPICE_DIRECTIVE: forbidden character in .include target {arg_str!r}."
+    if s[0] in ("'", '"'):
+        q = s[0]
+        end = s.find(q, 1)
+        if end < 0 or s[end + 1:].strip():
+            return None, f"UNSAFE_SPICE_DIRECTIVE: malformed quoted .include target {arg_str!r}."
+        target = s[1:end].strip()
+    else:
+        if any(ch.isspace() for ch in s):
+            return None, f"UNSAFE_SPICE_DIRECTIVE: unexpected whitespace/extra tokens in .include target {arg_str!r}."
+        target = s
+    if not target:
+        return None, "UNSAFE_SPICE_DIRECTIVE: empty .include target."
+    return target, None
+
+
+def _resolve_safe_model_file(
+    raw_path: str,
+    project_dir: Path | None,
+    spec_dir: Path | None = None,
+) -> tuple[Path | None, str | None, str | None, str | None, str | None]:
+    """Validate and resolve a project-confined SPICE model file.
+
+    Returns (resolved_path, rel_posix_key, sha256_hex, file_text, error_msg).
+    """
+    raw = str(raw_path or "").strip()
+    if not raw or FORBIDDEN_MODEL_PATH_CHARS_RE.search(raw):
+        return None, None, None, None, f"UNSAFE_SPICE_DIRECTIVE: invalid or unsafe model path {raw_path!r}."
+    p_raw = Path(raw)
+    if ".." in p_raw.parts:
+        return None, None, None, None, f"UNSAFE_SPICE_DIRECTIVE: parent traversal '..' forbidden in model path {raw_path!r}."
+    if project_dir is None:
+        return None, None, None, None, f"UNSAFE_SPICE_DIRECTIVE: model include {raw_path!r} requires a resolved project_dir."
+
+    proj_root = project_dir.resolve()
+    if p_raw.is_absolute():
+        cand = p_raw.resolve()
+    else:
+        cand = (proj_root / p_raw).resolve()
+        if not cand.is_file() and spec_dir is not None:
+            alt = (spec_dir.resolve() / p_raw).resolve()
+            if alt.is_file():
+                cand = alt
+
+    try:
+        rel = cand.relative_to(proj_root)
+    except ValueError:
+        return None, None, None, None, (
+            f"UNSAFE_SPICE_DIRECTIVE: model path {raw_path!r} resolves outside project_dir ({proj_root})."
+        )
+
+    if not cand.is_file():
+        return None, None, None, None, f"UNSAFE_SPICE_DIRECTIVE: model file does not exist inside project_dir: {raw_path!r}."
+
+    try:
+        data = cand.read_bytes()
+    except OSError as exc:
+        return None, None, None, None, f"UNSAFE_SPICE_DIRECTIVE: failed reading model file {raw_path!r}: {exc}"
+
+    sha256_hex = hashlib.sha256(data).hexdigest()
+    text = data.decode("utf-8", errors="replace")
+
+    # Scan non-comment lines of included model file for unsafe SPICE/shell directives
+    for lineno, ln in enumerate(text.splitlines(), 1):
+        st = ln.strip()
+        if not st or st.startswith("*"):
+            continue
+        if UNSAFE_NETLIST_RE.search(st):
+            return None, None, None, None, (
+                f"UNSAFE_SPICE_DIRECTIVE: model file '{rel.as_posix()}' line {lineno} contains forbidden control/include/lib/shell directive."
+            )
+
+    return cand, rel.as_posix(), sha256_hex, text, None
+
+
+def _validate_and_resolve_models(
+    spec: dict[str, Any],
+    project_dir: Path | None,
+    spec_dir: Path | None = None,
+) -> tuple[str | None, dict[str, str], list[Path], str, str]:
+    """Validate spec model_files and netlist .include directives strictly inside project_dir.
+
+    Returns (error_msg, model_file_hashes, extra_include_paths, rewritten_netlist, combined_model_text).
+    """
+    netlist = str(spec.get("netlist") or "")
+    model_hashes: dict[str, str] = {}
+    extra_include_paths: list[Path] = []
+    seen_resolved: set[Path] = set()
+    model_texts: list[str] = []
+
+    # 1. Validate spec["model_files"] allowlist entries
+    mf_raw = spec.get("model_files")
+    if mf_raw is not None:
+        if not isinstance(mf_raw, list):
+            return "UNSAFE_SPICE_DIRECTIVE: spec 'model_files' must be a list of relative file paths.", {}, [], netlist, ""
+        for entry in mf_raw:
+            if not isinstance(entry, str):
+                return f"UNSAFE_SPICE_DIRECTIVE: invalid model_files entry {entry!r}.", {}, [], netlist, ""
+            resolved, rel_key, sha, mtxt, err = _resolve_safe_model_file(entry, project_dir, spec_dir=spec_dir)
+            if err or resolved is None or rel_key is None or sha is None:
+                return err or "UNSAFE_SPICE_DIRECTIVE: invalid model_files entry.", {}, [], netlist, ""
+            model_hashes[rel_key] = sha
+            if resolved not in seen_resolved:
+                seen_resolved.add(resolved)
+                extra_include_paths.append(resolved)
+                model_texts.append(mtxt or "")
+
+    # 2. Validate & rewrite any .include lines inside spec["netlist"]
+    rewritten_lines: list[str] = []
+    for raw_ln in netlist.splitlines():
+        st = raw_ln.strip()
+        if st and not st.startswith("*"):
+            m_inc = INCLUDE_LINE_RE.match(st)
+            if m_inc:
+                target, perr = _parse_include_target(m_inc.group(1))
+                if perr or target is None:
+                    return perr or "UNSAFE_SPICE_DIRECTIVE: invalid .include directive.", {}, [], netlist, ""
+                resolved, rel_key, sha, mtxt, err = _resolve_safe_model_file(target, project_dir, spec_dir=spec_dir)
+                if err or resolved is None or rel_key is None or sha is None:
+                    return err or "UNSAFE_SPICE_DIRECTIVE: disallowed .include directive.", {}, [], netlist, ""
+                model_hashes[rel_key] = sha
+                if resolved not in seen_resolved:
+                    seen_resolved.add(resolved)
+                    model_texts.append(mtxt or "")
+                rewritten_lines.append(f'.include "{resolved}"')
+                continue
+        rewritten_lines.append(raw_ln)
+
+    return None, model_hashes, extra_include_paths, "\n".join(rewritten_lines), "\n".join(model_texts)
+
+
+def _detect_pspice_syntax(netlist: str, model_text: str = "") -> bool:
+    """Detect PSpice syntax (VSWITCH/ISWITCH, PSpice TEMP/TABLE/LIMIT expressions inside .SUBCKT or models)."""
+    combined = (netlist or "") + "\n" + (model_text or "")
+    # Scan non-comment lines only so comments don't trigger compat mode accidentally
+    active_lines = [ln for ln in combined.splitlines() if ln.strip() and not ln.strip().startswith("*")]
+    active = "\n".join(active_lines)
+    if PSPICE_SYNTAX_RE.search(active):
+        return True
+    # Also detect PSpice S<name> switch lines using RON=/ROFF=/VON=/VOFF= inside a .SUBCKT
+    if re.search(r"^\s*\.subckt\b", active, re.IGNORECASE | re.MULTILINE):
+        if re.search(r"^\s*S\w+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+", active, re.IGNORECASE | re.MULTILINE):
+            if re.search(r"\b(?:RON|ROFF|VON|VOFF)\s*=", active, re.IGNORECASE):
+                return True
+    return False
+
+
+def _validate_explicit_ngspice_binary(ngspice_bin: str) -> tuple[str | None, int, str | None]:
+    """Verify explicitly passed --ngspice target is a native ELF binary whose --version reports genuine ngspice."""
+    raw = str(ngspice_bin).strip()
+    if not raw:
+        return None, EXIT_TOOL_MISSING, "Explicit --ngspice path is empty."
+    if os.sep in raw or (os.altsep and os.altsep in raw) or Path(raw).exists():
+        cand = Path(raw)
+    else:
+        found = shutil.which(raw)
+        cand = Path(found) if found else None
+
+    if cand is None or not cand.exists():
+        return None, EXIT_TOOL_MISSING, f"Explicit --ngspice binary not found: {ngspice_bin}"
+
+    resolved = cand.resolve()
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        return None, EXIT_UNSOUND_TAMPER, (
+            f"SPICE_UNTRUSTED_BINARY: --ngspice target '{ngspice_bin}' (resolved '{resolved}') is not an executable regular file."
+        )
+
+    try:
+        with resolved.open("rb") as fh:
+            magic = fh.read(4)
+    except OSError as exc:
+        return None, EXIT_UNSOUND_TAMPER, (
+            f"SPICE_UNTRUSTED_BINARY: unable to read binary header of --ngspice target '{resolved}': {exc}"
+        )
+
+    if magic != b"\x7fELF":
+        return None, EXIT_UNSOUND_TAMPER, (
+            f"SPICE_UNTRUSTED_BINARY: --ngspice target '{ngspice_bin}' (resolved '{resolved}') "
+            "is not a native ELF binary (shell/Python wrapper scripts are rejected)."
+        )
+
+    try:
+        proc = subprocess.run(
+            [str(resolved), "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, EXIT_UNSOUND_TAMPER, (
+            f"SPICE_UNTRUSTED_BINARY: failed running --version on --ngspice target '{resolved}': {exc}"
+        )
+
+    ver_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if proc.returncode != 0 or not re.search(r"\bngspice[-\s]*\d+", ver_out, re.IGNORECASE):
+        return None, EXIT_UNSOUND_TAMPER, (
+            f"SPICE_UNTRUSTED_BINARY: --ngspice target '{resolved}' --version did not report genuine ngspice "
+            f"(rc={proc.returncode})."
+        )
+
+    return str(resolved), EXIT_PASS, None
+
+
+def _validate_spec_safety(
+    spec: dict[str, Any],
+    params_cfg: dict[str, dict[str, Any]],
+    *,
+    allow_validated_includes: bool = False,
+) -> str | None:
     """Reject unmodified example templates, unsafe ngspice directives, shell escapes, invalid parameter identifiers, or non-finite bounds."""
     if _has_example_template_flag(spec):
         return "EXAMPLE_SPEC_UNMODIFIED: Unmodified --example-spec template detected ('_example_template': true). Customize for your design and remove '_example_template'."
     netlist = str(spec.get("netlist") or "")
     if not netlist.strip():
         return "Spec 'netlist' is empty."
-    if UNSAFE_NETLIST_RE.search(netlist):
-        return "UNSAFE_SPICE_DIRECTIVE: netlist contains forbidden control/include/meas/shell directive or backtick."
+    unsafe_re = UNSAFE_NON_INCLUDE_RE if allow_validated_includes else UNSAFE_NETLIST_RE
+    if unsafe_re.search(netlist):
+        return "UNSAFE_SPICE_DIRECTIVE: netlist contains forbidden control/include/lib/meas/shell directive or backtick."
     for k, pdef in params_cfg.items():
         if not PARAM_NAME_RE.match(str(k)):
             return f"UNSAFE_SPICE_DIRECTIVE: invalid parameter name '{k}' (must match [A-Za-z_][A-Za-z0-9_]*)."
@@ -1870,10 +2138,19 @@ def _build_analysis_cmd(analysis: dict[str, Any]) -> str:
     raise ValueError(f"Unsupported analysis type: {atype}")
 
 
-def _build_cir(spec: dict[str, Any], param_values: dict[str, float], nonce: str | None = None) -> str:
+def _build_cir(
+    spec: dict[str, Any],
+    param_values: dict[str, float],
+    nonce: str | None = None,
+    extra_include_paths: list[Path] | None = None,
+) -> str:
     netlist = str(spec["netlist"])
     for key, val in param_values.items():
         netlist = netlist.replace("{" + key + "}", f"{val:.10g}")
+
+    inc_prefix = ""
+    if extra_include_paths:
+        inc_prefix = "\n".join(f'.include "{p}"' for p in extra_include_paths) + "\n"
 
     analysis_cmd = _build_analysis_cmd(spec.get("analysis", {"type": "tran"}))
     meas_lines: list[str] = []
@@ -1895,7 +2172,7 @@ def _build_cir(spec: dict[str, Any], param_values: dict[str, float], nonce: str 
     if nonce:
         control.append(f"echo __SPICE_MEAS_END_{nonce}__")
     control.extend(["quit", ".endc"])
-    return f"* {spec.get('name', 'spice_mc_gate')}\n{netlist.strip()}\n\n" + "\n".join(control) + "\n.end\n"
+    return f"* {spec.get('name', 'spice_mc_gate')}\n{inc_prefix}{netlist.strip()}\n\n" + "\n".join(control) + "\n.end\n"
 
 
 def _parse_measurements(stdout: str, names: list[str], nonce: str | None = None) -> dict[str, float | None]:
@@ -1932,6 +2209,10 @@ def run_monte_carlo(
     netlist_xml_path: Path | None = None,
     derive_from_sch: bool = False,
     pcb_path: Path | None = None,
+    compat: str | None = None,
+    keep_deck: Path | None = None,
+    project_dir: Path | None = None,
+    spec_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     sch_sha256: str | None = None
     netlist_xml_sha256: str | None = None
@@ -2034,11 +2315,49 @@ def run_monte_carlo(
             "error": "--derive-from-sch requires --sch <file.kicad_sch> or --netlist-xml <file.xml>.",
         })
 
-    ngspice = ngspice_bin or shutil.which("ngspice")
-    if not ngspice:
-        return EXIT_TOOL_MISSING, _stamp_hashes({
-            "status": "TOOL_MISSING_FAIL_CLOSED",
-            "error": "ngspice not found in PATH.",
+    if ngspice_bin is not None:
+        ngspice, bin_rc, bin_err = _validate_explicit_ngspice_binary(ngspice_bin)
+        if bin_rc != EXIT_PASS or not ngspice:
+            if bin_rc == EXIT_UNSOUND_TAMPER:
+                return EXIT_UNSOUND_TAMPER, _stamp_hashes({
+                    "status": "UNSOUND_TAMPER",
+                    "reason": "SPICE_UNTRUSTED_BINARY",
+                    "code": "SPICE_UNTRUSTED_BINARY",
+                    "ngspice": str(ngspice_bin),
+                    "error": bin_err or "Untrusted --ngspice binary.",
+                    "findings": [{
+                        "code": "SPICE_UNTRUSTED_BINARY",
+                        "severity": "critical",
+                        "detail": bin_err or "Untrusted --ngspice binary.",
+                    }],
+                })
+            return EXIT_TOOL_MISSING, _stamp_hashes({
+                "status": "TOOL_MISSING_FAIL_CLOSED",
+                "error": bin_err or f"ngspice binary not found: {ngspice_bin}",
+            })
+    else:
+        ngspice = shutil.which("ngspice")
+        if not ngspice:
+            return EXIT_TOOL_MISSING, _stamp_hashes({
+                "status": "TOOL_MISSING_FAIL_CLOSED",
+                "error": "ngspice not found in PATH.",
+            })
+
+    # Validate ngbehavior / --compat mode
+    spec_compat_raw = spec.get("ngbehavior")
+    if compat is not None:
+        req_compat = str(compat).strip().lower()
+        compat_source = "cli"
+    elif spec_compat_raw is not None:
+        req_compat = str(spec_compat_raw).strip().lower()
+        compat_source = "spec"
+    else:
+        req_compat = "default"
+        compat_source = "default"
+    if req_compat not in VALID_NGBEHAVIOR_MODES:
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+            "status": "VALIDATION_INCOMPLETE",
+            "error": f"Invalid ngbehavior/compat mode {req_compat!r} (allowed: psa, lt, ki, default).",
         })
 
     mc = spec.get("monte_carlo", {}) or {}
@@ -2062,13 +2381,35 @@ def run_monte_carlo(
             "error": "Spec must define non-empty 'measurements' and 'assertions'.",
         })
 
-    safety_err = _validate_spec_safety(spec, params_cfg)
+    eff_project_dir = _infer_project_dir(project_dir, sch_path, pcb_path, netlist_xml_path, spec_path)
+    spec_dir = spec_path.resolve().parent if spec_path is not None else None
+    model_err, model_file_hashes, extra_include_paths, rewritten_netlist, combined_model_text = (
+        _validate_and_resolve_models(spec, eff_project_dir, spec_dir=spec_dir)
+    )
+    if model_err:
+        return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
+            "status": "VALIDATION_INCOMPLETE",
+            "reason": "UNSAFE_SPICE_DIRECTIVE",
+            "code": "UNSAFE_SPICE_DIRECTIVE",
+            "error": model_err,
+        })
+
+    safety_err = _validate_spec_safety(spec, params_cfg, allow_validated_includes=True)
     if safety_err:
         return EXIT_VALIDATION_INCOMPLETE, _stamp_hashes({
             "status": "VALIDATION_INCOMPLETE",
             "reason": "UNSAFE_SPICE_DIRECTIVE",
+            "code": "UNSAFE_SPICE_DIRECTIVE",
             "error": safety_err,
         })
+
+    effective_compat = req_compat
+    if effective_compat == "default" and _detect_pspice_syntax(rewritten_netlist, combined_model_text):
+        effective_compat = "psa"
+        compat_source = "auto_detected"
+
+    exec_spec = dict(spec)
+    exec_spec["netlist"] = rewritten_netlist
 
     # Always verify schematic topology & element whitelist — including --derive-from-sch output!
     if sch_data is not None:
@@ -2136,14 +2477,25 @@ def run_monte_carlo(
             ),
         })
 
+    deck_saved = False
+
     def _exec_single_run(tdir: Path, label: str, pvals: dict[str, float]) -> tuple[dict[str, float] | None, dict[str, Any] | None]:
+        nonlocal deck_saved
         cir_path = tdir / f"{label}.cir"
         nonce = os.urandom(8).hex()
-        cir_text = _build_cir(spec, pvals, nonce=nonce)
+        cir_text = _build_cir(exec_spec, pvals, nonce=nonce, extra_include_paths=extra_include_paths)
         cir_path.write_text(cir_text, encoding="utf-8")
+        if keep_deck is not None and not deck_saved:
+            keep_deck.parent.mkdir(parents=True, exist_ok=True)
+            keep_deck.write_text(cir_text, encoding="utf-8")
+            deck_saved = True
+        ng_cmd = [ngspice, "-n"]
+        if effective_compat in ("psa", "lt", "ki"):
+            ng_cmd.extend(["-D", f"ngbehavior={effective_compat}"])
+        ng_cmd.extend(["-b", str(cir_path)])
         try:
             proc = subprocess.run(
-                [ngspice, "-b", str(cir_path)],
+                ng_cmd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -2458,6 +2810,9 @@ def run_monte_carlo(
                     + ([{"code": "JOINT_YIELD_LOW", "failed_runs_sample": failed_runs_sample}] if not joint_passed else []),
         "name": spec.get("name", "unnamed"),
         "ngspice": ngspice,
+        "ngbehavior": effective_compat,
+        "ngbehavior_source": compat_source,
+        "model_file_hashes": model_file_hashes,
         "seed": seed,
         "seed_source": seed_source,
         "corner_strategy": corner_strategy,
@@ -2495,6 +2850,8 @@ def run_monte_carlo(
             "failed_runs_sample": failed_runs_sample,
         },
     }
+    if keep_deck is not None and deck_saved:
+        out_report["kept_deck"] = str(keep_deck)
     if topology_audit is not None:
         out_report["schematic_topology"] = topology_audit
         tb_elems = topology_audit.get("testbench_elements") or []
@@ -2614,6 +2971,53 @@ def run_self_test(out: Path | None = None) -> int:
     rc_opp, out_opp = run_monte_carlo(_opposite_corner_divider_spec())
     rc_example, out_example = run_monte_carlo(json.loads(EXAMPLE_SPEC))
 
+    # v7.2.0 self-tests: PSpice VSWITCH auto/psa compat, safe project-confined .include/model_files,
+    # traversal escape rejection, --keep-deck, and SPICE_UNTRUSTED_BINARY rejecting fake wrapper scripts.
+    with tempfile.TemporaryDirectory(prefix="spice_v72_st_") as td:
+        tdir = Path(td)
+        models_dir = tdir / "models"
+        models_dir.mkdir()
+        sw_lib = models_dir / "pspice_sw.lib"
+        sw_lib.write_text(
+            "* Synthetic PSpice VSWITCH macro\n"
+            ".SUBCKT MY_SW in out ctrl\n"
+            "S1 in out ctrl 0 SWMOD\n"
+            ".MODEL SWMOD VSWITCH (RON=10 ROFF=1MEG VON=2 VOFF=1)\n"
+            ".ENDS MY_SW\n",
+            encoding="utf-8",
+        )
+        pspice_spec = {
+            "name": "pspice_vswitch_local_include",
+            "model_files": ["models/pspice_sw.lib"],
+            "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+            "netlist": "Vin in 0 DC 5\nVctrl ctrl 0 DC 3\nX1 in out ctrl MY_SW\nRload out 0 100\n",
+            "monte_carlo": {"runs": 1, "seed": 1, "include_corners": False, "params": {}},
+            "measurements": [{"name": "vout", "spice_meas": "meas tran vout FIND v(out) AT=3u"}],
+            "assertions": [{"metric": "vout", "min": 4.4, "max": 4.7, "yield_min_pct": 100.0}],
+        }
+        deck_path = tdir / "kept.cir"
+        rc_psa, out_psa = run_monte_carlo(pspice_spec, project_dir=tdir, keep_deck=deck_path)
+        deck_ok = deck_path.is_file() and "MY_SW" in deck_path.read_text(encoding="utf-8")
+
+        escape_spec = dict(pspice_spec, name="escape_test", model_files=["../etc/passwd"])
+        rc_esc, out_esc = run_monte_carlo(escape_spec, project_dir=tdir)
+
+        fake_bin = tdir / "fake_ngspice.sh"
+        fake_bin.write_text("#!/bin/sh\necho 'ngspice-42'\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        rc_fake, out_fake = run_monte_carlo(_opposite_corner_divider_spec(), ngspice_bin=str(fake_bin))
+
+    v72_ok = (
+        rc_psa == EXIT_PASS
+        and out_psa.get("ngbehavior") == "psa"
+        and "models/pspice_sw.lib" in (out_psa.get("model_file_hashes") or {})
+        and deck_ok
+        and rc_esc == EXIT_VALIDATION_INCOMPLETE
+        and out_esc.get("reason") == "UNSAFE_SPICE_DIRECTIVE"
+        and rc_fake == EXIT_UNSOUND_TAMPER
+        and out_fake.get("reason") == "SPICE_UNTRUSTED_BINARY"
+    )
+
     ok = (
         rc_base == EXIT_DESIGN_VIOLATION
         and out_base["joint_yield"]["yield_pct"] == 0.0
@@ -2625,6 +3029,7 @@ def run_self_test(out: Path | None = None) -> int:
         and out_opp["metrics"]["vout_dc"]["max"] > 5.20
         and rc_example == EXIT_VALIDATION_INCOMPLETE
         and out_example.get("reason") == "EXAMPLE_SPEC_UNMODIFIED"
+        and v72_ok
     )
     _emit_report(
         {
@@ -2649,6 +3054,16 @@ def run_self_test(out: Path | None = None) -> int:
                 "exit_code": rc_example,
                 "reason": out_example.get("reason"),
             },
+            "v72_pspice_and_security_cases": {
+                "pspice_rc": rc_psa,
+                "ngbehavior": out_psa.get("ngbehavior"),
+                "model_hashes_count": len(out_psa.get("model_file_hashes") or {}),
+                "keep_deck_ok": deck_ok,
+                "escape_rc": rc_esc,
+                "escape_reason": out_esc.get("reason"),
+                "untrusted_binary_rc": rc_fake,
+                "untrusted_binary_reason": out_fake.get("reason"),
+            },
         },
         0 if ok else 1,
         out,
@@ -2658,14 +3073,17 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _main_inner() -> int:
     parser = argparse.ArgumentParser(
-        description="Seeded ngspice Monte Carlo, schematic-topology & opposite-corner verification gate (v7.0)."
+        description="Seeded ngspice Monte Carlo, schematic-topology & opposite-corner verification gate (v7.2)."
     )
     parser.add_argument("--input", type=Path, help="Path to .sim.json specification")
     parser.add_argument("--sch", type=Path, default=None, help="Optional KiCad .kicad_sch to verify passive values/topology or derive DUT")
     parser.add_argument("--netlist-xml", type=Path, default=None, help="Optional pre-exported KiCad XML netlist for topology check or DUT derivation")
     parser.add_argument("--pcb", type=Path, default=None, help="Optional .kicad_pcb path to stamp top-level pcb_sha256")
+    parser.add_argument("--project-dir", type=Path, default=None, help="Optional project root directory confining local .include / model_files")
     parser.add_argument("--derive-from-sch", action="store_true", help="Derive passive DUT netlist from --sch / --netlist-xml combined with MIT IC macromodels")
-    parser.add_argument("--ngspice", help="Optional explicit ngspice binary path")
+    parser.add_argument("--compat", choices=["psa", "lt", "ki", "default"], default=None, help="ngspice compatibility mode (psa=PSpice, lt=LTspice, ki=KiCad, default)")
+    parser.add_argument("--keep-deck", type=Path, default=None, help="Write exact generated ngspice deck (.cir) to this path for inspection")
+    parser.add_argument("--ngspice", help="Optional explicit ngspice ELF binary path (wrapper scripts rejected with exit 5)")
     parser.add_argument("--timeout", type=int, default=30, help="Per-run ngspice timeout in seconds (default: 30)")
     parser.add_argument("--strict", action="store_true", help="Fail closed (exit 4) if k>5 prevents full 2^k vertex enumeration or corners disabled")
     parser.add_argument("--out", type=Path, help="Optional output path for JSON report (also printed to stdout)")
@@ -2700,6 +3118,10 @@ def _main_inner() -> int:
         netlist_xml_path=args.netlist_xml,
         derive_from_sch=args.derive_from_sch,
         pcb_path=args.pcb,
+        compat=args.compat,
+        keep_deck=args.keep_deck,
+        project_dir=args.project_dir,
+        spec_path=args.input,
     )
     result["spec_sha256"] = spec_sha256
     _emit_report(result, rc, args.out)

@@ -1432,7 +1432,9 @@ def _known_kicad_3dmodel_roots() -> list[Path]:
     roots.extend([
         xdg_home / "pcb-agent-skills" / "kicad-share" / "3dmodels",
         Path("/usr/share/kicad/3dmodels"),
+        Path("/usr/share/kicad10/3dmodels"),
         Path("/usr/local/share/kicad/3dmodels"),
+        Path.home() / ".local" / "share" / "kicad" / "3dmodels",
     ])
     return roots
 
@@ -1576,20 +1578,20 @@ def _audit_model_offset_tamper(
         if not lib_models:
             continue
 
-        # Annotate normalized relative identity & optional file SHA-256 digest on every library and PCB model
-        lib_infos: list[tuple[dict[str, Any], str, str | None]] = []
+        # Annotate normalized relative identity, file existence, & optional file SHA-256 digest on every library and PCB model
+        lib_infos: list[tuple[dict[str, Any], str, str | None, Path | None]] = []
         for lm_item in lib_models:
             l_id, l_file = _normalize_model_identity(
                 lm_item["path"], pcb_dir=pcb_path.parent, lib_mod_path=mod_path, sys_3d_roots=sys_3d_roots
             )
-            lib_infos.append((lm_item, l_id, _file_digest(l_file)))
+            lib_infos.append((lm_item, l_id, _file_digest(l_file), l_file))
 
         lib_vis_count = sum(1 for lm_it in lib_models if not lm_it.get("hide", False))
         pcb_vis_count = sum(1 for pm_it in fpd["models"] if not pm_it.get("hide", False))
 
         if not fpd["models"]:
             # All library 3D models were stripped from the PCB footprint!
-            for lm_item, l_id, _ in lib_infos:
+            for lm_item, l_id, _, l_file in lib_infos:
                 if lm_item.get("hide", False):
                     continue
                 tampered_items.append({
@@ -1609,6 +1611,9 @@ def _audit_model_offset_tamper(
                     "model_removed": True,
                     "lib_visible_model_count": lib_vis_count,
                     "pcb_visible_model_count": pcb_vis_count,
+                    "lib_model_exists": bool(l_file is not None and l_file.is_file()),
+                    "pcb_model_exists": False,
+                    "lib_model_is_stock_kicad": bool(l_id.startswith("<KICAD_3DMODEL_DIR>/")),
                     "path_changed": True,
                     "hide_changed": True,
                     "offset_delta": (0.0, 0.0, 0.0),
@@ -1621,25 +1626,25 @@ def _audit_model_offset_tamper(
                 needs_reexport = True
             continue
 
-        pcb_infos: list[tuple[dict[str, Any], str, str | None]] = []
+        pcb_infos: list[tuple[dict[str, Any], str, str | None, Path | None]] = []
         for pm_item in fpd["models"]:
             p_id, p_file = _normalize_model_identity(
                 pm_item["path"], pcb_dir=pcb_path.parent, lib_mod_path=None, sys_3d_roots=sys_3d_roots
             )
-            pcb_infos.append((pm_item, p_id, _file_digest(p_file)))
+            pcb_infos.append((pm_item, p_id, _file_digest(p_file), p_file))
 
         # 1-to-1 matching against complete library model set by resolved normalized identity (never bare basename!)
         unmatched_lib_idx: list[int] = list(range(len(lib_infos)))
-        matched_pairs: list[tuple[tuple[dict[str, Any], str, str | None], tuple[dict[str, Any], str, str | None]]] = []
-        unmatched_pcb_infos: list[tuple[dict[str, Any], str, str | None]] = []
+        matched_pairs: list[tuple[tuple[dict[str, Any], str, str | None, Path | None], tuple[dict[str, Any], str, str | None, Path | None]]] = []
+        unmatched_pcb_infos: list[tuple[dict[str, Any], str, str | None, Path | None]] = []
 
         # Pass A: exact resolved identity matches (preferring matching digest & closest transform)
         for p_info in pcb_infos:
-            pm_item, p_id, p_dig = p_info
+            pm_item, p_id, p_dig, _ = p_info
             best_l_pos: int | None = None
             best_key: tuple[int, float] | None = None
             for pos, l_idx in enumerate(unmatched_lib_idx):
-                lm_item, l_id, l_dig = lib_infos[l_idx]
+                lm_item, l_id, l_dig, _ = lib_infos[l_idx]
                 if not (p_id and p_id == l_id):
                     continue
                 dig_mismatch = 1 if (p_dig and l_dig and p_dig != l_dig) else 0
@@ -1662,7 +1667,7 @@ def _audit_model_offset_tamper(
                 l_idx = unmatched_lib_idx.pop(0)
                 matched_pairs.append((p_info, lib_infos[l_idx]))
 
-        for (pm, p_id, p_dig), (lm, l_id, l_dig) in matched_pairs:
+        for (pm, p_id, p_dig, p_file), (lm, l_id, l_dig, l_file) in matched_pairs:
             pox, poy, poz = pm["offset_mm"]
             lox, loy, loz = lm["offset_mm"]
             dx, dy, dz = pox - lox, poy - loy, poz - loz
@@ -1697,6 +1702,9 @@ def _audit_model_offset_tamper(
                 "model_removed": False,
                 "lib_visible_model_count": lib_vis_count,
                 "pcb_visible_model_count": pcb_vis_count,
+                "lib_model_exists": bool(l_file is not None and l_file.is_file()),
+                "pcb_model_exists": bool(p_file is not None and p_file.is_file()),
+                "lib_model_is_stock_kicad": bool(l_id.startswith("<KICAD_3DMODEL_DIR>/")),
                 "path_changed": path_changed,
                 "hide_changed": hide_changed,
                 "offset_delta": (dx, dy, dz),
@@ -1710,7 +1718,7 @@ def _audit_model_offset_tamper(
 
         # Pass C: any remaining unmatched visible library model was dropped/removed from the PCB footprint!
         for l_idx in unmatched_lib_idx:
-            lm_item, l_id, l_dig = lib_infos[l_idx]
+            lm_item, l_id, l_dig, l_file = lib_infos[l_idx]
             if lm_item.get("hide", False):
                 continue
             tampered_items.append({
@@ -1730,6 +1738,9 @@ def _audit_model_offset_tamper(
                 "model_removed": True,
                 "lib_visible_model_count": lib_vis_count,
                 "pcb_visible_model_count": pcb_vis_count,
+                "lib_model_exists": bool(l_file is not None and l_file.is_file()),
+                "pcb_model_exists": False,
+                "lib_model_is_stock_kicad": bool(l_id.startswith("<KICAD_3DMODEL_DIR>/")),
                 "path_changed": True,
                 "hide_changed": True,
                 "offset_delta": (0.0, 0.0, 0.0),
@@ -1873,6 +1884,47 @@ def _audit_model_offset_tamper(
             continue
 
         if not cf_occs and requires_original_geom:
+            # Case B (Missing Stock Library Baseline on Host — NOT tamper!):
+            # When the stock KiCad library footprint's referenced ${KICAD*_3DMODEL_DIR}/... file
+            # literally does not exist on disk on this host, while the PCB footprint was NOT hidden
+            # or removed and supplies an existing project-local STEP/WRL replacement, emit
+            # MODEL_BASELINE_UNAVAILABLE (exit 4 VALIDATION_INCOMPLETE) instead of false exit 5 tamper!
+            is_missing_stock_baseline = bool(
+                not item["model_removed"]
+                and not item["hide_changed"]
+                and not pm.get("hide", False)
+                and item["path_changed"]
+                and item.get("lib_model_is_stock_kicad", False)
+                and not item.get("lib_model_exists", False)
+                and item.get("pcb_model_exists", False)
+            )
+            if is_missing_stock_baseline:
+                baseline_detail = (
+                    f"Stock library 3D model baseline '{lm.get('path', '')}' for '{ref}' ({fpd['lib_id']}) "
+                    f"is not present on disk on this host, while PCB supplies existing local model "
+                    f"'{pm.get('path', '')}'; counterfactual baseline check unavailable (not classified as tamper)."
+                )
+                if incomplete_reasons is not None:
+                    incomplete_reasons.append({
+                        "code": "MODEL_BASELINE_UNAVAILABLE",
+                        "severity": "error",
+                        "ref_des": ref,
+                        "lib_id": fpd["lib_id"],
+                        "lib_model_path": lm.get("path", ""),
+                        "pcb_model_path": pm.get("path", ""),
+                        "detail": baseline_detail,
+                    })
+                audit_records.append({
+                    **warn_entry,
+                    "counterfactual_checked": False,
+                    "counterfactual_method": cf_method,
+                    "baseline_unavailable": True,
+                    "baseline_status": "MODEL_BASELINE_UNAVAILABLE",
+                    "detail": baseline_detail,
+                })
+                continue
+
+            # Case A (Genuine Tamper -> MUST KEEP exit 5 UNSOUND_TAMPER):
             # Model hidden/removed/swapped out of STEP and original library geometry could not be re-exported -> fail closed as tamper!
             cf_failed = True
             cf_failure_detail = {
@@ -3861,6 +3913,7 @@ def _emit_report(report: dict[str, Any], out: Path | None, *, exit_code: int | N
             findings.append({
                 "code": ir.get("code", "VALIDATION_INCOMPLETE"),
                 "severity": "error",
+                **({"ref": ir["ref_des"]} if ir.get("ref_des") else {}),
                 "message": ir.get("detail") or str(ir.get("code", "VALIDATION_INCOMPLETE")),
             })
         if report.get("error") and not findings:

@@ -1303,6 +1303,20 @@ def infer_diff_pair_chain(
         else:
             role = _classify_ref_role(ref)
 
+        def _pad_dict(p: Any) -> dict[str, Any]:
+            sx, sy = 0.5, 0.5
+            if getattr(p, "polygon", None) is not None and not p.polygon.is_empty:
+                b = p.polygon.bounds
+                sx = max(0.05, float(b[2] - b[0]))
+                sy = max(0.05, float(b[3] - b[1]))
+            return {
+                "pin": p.pin,
+                "xy": [round(p.x_mm, 5), round(p.y_mm, 5)],
+                "sx": round(sx, 4),
+                "sy": round(sy, 4),
+                "layers": list(p.layers),
+            }
+
         raw_wps.append(
             {
                 "ref": ref,
@@ -1310,8 +1324,8 @@ def infer_diff_pair_chain(
                 "center_mm": [round(cx, 5), round(cy, 5)],
                 "p_entry_mm": [round(px, 5), round(py, 5)],
                 "n_entry_mm": [round(nx, 5), round(ny, 5)],
-                "p_pads": [{"pin": p.pin, "xy": [round(p.x_mm, 5), round(p.y_mm, 5)], "layers": list(p.layers)} for p in p_pads],
-                "n_pads": [{"pin": p.pin, "xy": [round(p.x_mm, 5), round(p.y_mm, 5)], "layers": list(p.layers)} for p in n_pads],
+                "p_pads": [_pad_dict(p) for p in p_pads],
+                "n_pads": [_pad_dict(p) for p in n_pads],
                 "parallel_merged": len(p_pads) > 1 or len(n_pads) > 1,
                 "layers": layers,
             }
@@ -2262,8 +2276,11 @@ def route_coupled_diff_chain(
         if lyr not in existing_n_by_layer:
             existing_n_by_layer[lyr] = _build_single_net_existing_copper(ir, net_n, lyr)
 
-    # Connect parallel same-net pads on reversible connectors directly to their local entry centroid
-    for wp in waypoints:
+    # Connect parallel same-net pads on reversible connectors / pass-through ESD cleanly
+    # (handles symmetric interleaved USB-C A6/B6 + A7/B7 rows without centroid collapse or P/N crossing!)
+    wp_arrive_pn: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {}
+    wp_depart_pn: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {}
+    for wp_idx, wp in enumerate(waypoints):
         wp_allowed = [l for l in wp["layers"] if l in allowed_layers]
         if not wp_allowed:
             return {
@@ -2278,18 +2295,223 @@ def route_coupled_diff_chain(
             }
         lyr_pref = wp_allowed[0]
         _ensure_layer_caches(lyr_pref)
-        if len(wp["p_pads"]) > 1:
-            ep = (wp["p_entry_mm"][0], wp["p_entry_mm"][1])
-            for pp in wp["p_pads"]:
-                pxy = (pp["xy"][0], pp["xy"][1])
-                if math.hypot(pxy[0] - ep[0], pxy[1] - ep[1]) > 1e-4:
-                    p_segs.append((pxy, ep, lyr_pref))
-        if len(wp["n_pads"]) > 1:
-            en = (wp["n_entry_mm"][0], wp["n_entry_mm"][1])
-            for npad in wp["n_pads"]:
+        p_plist = wp["p_pads"]
+        n_plist = wp["n_pads"]
+        ep_def = (wp["p_entry_mm"][0], wp["p_entry_mm"][1])
+        en_def = (wp["n_entry_mm"][0], wp["n_entry_mm"][1])
+
+        if len(p_plist) <= 1 and len(n_plist) <= 1:
+            wp_arrive_pn[wp_idx] = (ep_def, en_def)
+            wp_depart_pn[wp_idx] = (ep_def, en_def)
+            continue
+
+        # Neighbor reference direction for polarity & bridge orientation
+        if wp_idx + 1 < len(waypoints):
+            nbr_wp = waypoints[wp_idx + 1]
+            out_dx = nbr_wp["center_mm"][0] - wp["center_mm"][0]
+            out_dy = nbr_wp["center_mm"][1] - wp["center_mm"][1]
+        elif wp_idx > 0:
+            nbr_wp = waypoints[wp_idx - 1]
+            out_dx = nbr_wp["center_mm"][0] - wp["center_mm"][0]
+            out_dy = nbr_wp["center_mm"][1] - wp["center_mm"][1]
+        else:
+            nbr_wp = None
+            out_dx, out_dy = 1.0, 0.0
+        out_len = math.hypot(out_dx, out_dy)
+        out_ux, out_uy = (out_dx / out_len, out_dy / out_len) if out_len > 1e-6 else (1.0, 0.0)
+
+        # Case A: Intermediate pass-through component (e.g., 4-pin inline ESD TVS) with 2 P + 2 N pads
+        # arranged longitudinally as an entry pair facing prev_wp and an exit pair facing next_wp.
+        handled_multi = False
+        if 0 < wp_idx < len(waypoints) - 1 and len(p_plist) == 2 and len(n_plist) == 2:
+            prev_c = waypoints[wp_idx - 1]["center_mm"]
+            next_c = waypoints[wp_idx + 1]["center_mm"]
+            ax_dx, ax_dy = next_c[0] - prev_c[0], next_c[1] - prev_c[1]
+            ax_l = math.hypot(ax_dx, ax_dy)
+            if ax_l > 1e-6:
+                ax_ux, ax_uy = ax_dx / ax_l, ax_dy / ax_l
+                p_sorted = sorted(p_plist, key=lambda pd: pd["xy"][0] * ax_ux + pd["xy"][1] * ax_uy)
+                n_sorted = sorted(n_plist, key=lambda pd: pd["xy"][0] * ax_ux + pd["xy"][1] * ax_uy)
+                p_in = (p_sorted[0]["xy"][0], p_sorted[0]["xy"][1])
+                p_out = (p_sorted[1]["xy"][0], p_sorted[1]["xy"][1])
+                n_in = (n_sorted[0]["xy"][0], n_sorted[0]["xy"][1])
+                n_out = (n_sorted[1]["xy"][0], n_sorted[1]["xy"][1])
+                sep_p = abs((p_out[0] - p_in[0]) * ax_ux + (p_out[1] - p_in[1]) * ax_uy)
+                sep_n = abs((n_out[0] - n_in[0]) * ax_ux + (n_out[1] - n_in[1]) * ax_uy)
+                ln_p = LineString([p_in, p_out])
+                ln_n = LineString([n_in, n_out])
+                if sep_p > 0.30 and sep_n > 0.30 and not ln_p.intersects(ln_n) and ln_p.distance(ln_n) >= track_width_mm + min(clearance_mm, target_gap_mm) - 0.01:
+                    p_segs.append((p_in, p_out, lyr_pref))
+                    n_segs.append((n_in, n_out, lyr_pref))
+                    wp_arrive_pn[wp_idx] = (p_in, n_in)
+                    wp_depart_pn[wp_idx] = (p_out, n_out)
+                    handled_multi = True
+
+        if handled_multi:
+            continue
+
+        # Check if simple direct-to-centroid bridging is clean (no centroid collapse & no P/N pad collision)
+        direct_ok = math.hypot(ep_def[0] - en_def[0], ep_def[1] - en_def[1]) >= (track_width_mm + min(clearance_mm, target_gap_mm) - 0.01)
+        if direct_ok:
+            p_test_lines = [LineString([(pp["xy"][0], pp["xy"][1]), ep_def]) for pp in p_plist if math.hypot(pp["xy"][0] - ep_def[0], pp["xy"][1] - ep_def[1]) > 1e-4]
+            n_test_lines = [LineString([(npad["xy"][0], npad["xy"][1]), en_def]) for npad in n_plist if math.hypot(npad["xy"][0] - en_def[0], npad["xy"][1] - en_def[1]) > 1e-4]
+            min_clr = track_width_mm + min(clearance_mm, target_gap_mm) - 0.01
+            for pl in p_test_lines:
+                for nl in n_test_lines:
+                    if pl.intersects(nl) or pl.distance(nl) < min_clr:
+                        direct_ok = False
+                        break
+                if not direct_ok:
+                    break
+                for npad in n_plist:
+                    if pl.distance(Point(npad["xy"][0], npad["xy"][1])) < 0.5 * max(npad.get("sx", 0.3), npad.get("sy", 0.3)) + 0.5 * track_width_mm + min(clearance_mm, target_gap_mm) - 0.02:
+                        direct_ok = False
+                        break
+                if not direct_ok:
+                    break
+            if direct_ok:
+                for nl in n_test_lines:
+                    for pp in p_plist:
+                        if nl.distance(Point(pp["xy"][0], pp["xy"][1])) < 0.5 * max(pp.get("sx", 0.3), pp.get("sy", 0.3)) + 0.5 * track_width_mm + min(clearance_mm, target_gap_mm) - 0.02:
+                            direct_ok = False
+                            break
+                    if not direct_ok:
+                        break
+
+        if direct_ok:
+            if len(p_plist) > 1:
+                for pp in p_plist:
+                    pxy = (pp["xy"][0], pp["xy"][1])
+                    if math.hypot(pxy[0] - ep_def[0], pxy[1] - ep_def[1]) > 1e-4:
+                        p_segs.append((pxy, ep_def, lyr_pref))
+            if len(n_plist) > 1:
+                for npad in n_plist:
+                    nxy = (npad["xy"][0], npad["xy"][1])
+                    if math.hypot(nxy[0] - en_def[0], nxy[1] - en_def[1]) > 1e-4:
+                        n_segs.append((nxy, en_def, lyr_pref))
+            wp_arrive_pn[wp_idx] = (ep_def, en_def)
+            wp_depart_pn[wp_idx] = (ep_def, en_def)
+            continue
+
+        # Case B: Symmetric / interleaved reversible connector pads (e.g. USB-C B7, A6, B6, A7).
+        # Determine pad-row axis and perpendicular bridge offset; bridge inner pads directly and
+        # outer pads via a clean 3-segment U-bridge behind the pad row, then pick a polarity-consistent
+        # adjacent (p_pad, n_pad) launch pair facing the next waypoint!
+        all_wp_pads = list(p_plist) + list(n_plist)
+        best_span = -1.0
+        row_a = all_wp_pads[0]["xy"]
+        row_b = all_wp_pads[-1]["xy"]
+        for ia in range(len(all_wp_pads)):
+            for ib in range(ia + 1, len(all_wp_pads)):
+                d_ab = math.hypot(
+                    all_wp_pads[ib]["xy"][0] - all_wp_pads[ia]["xy"][0],
+                    all_wp_pads[ib]["xy"][1] - all_wp_pads[ia]["xy"][1],
+                )
+                if d_ab > best_span:
+                    best_span = d_ab
+                    row_a, row_b = all_wp_pads[ia]["xy"], all_wp_pads[ib]["xy"]
+        if best_span > 1e-6:
+            rux = (row_b[0] - row_a[0]) / best_span
+            ruy = (row_b[1] - row_a[1]) / best_span
+        else:
+            rux, ruy = -out_uy, out_ux
+        # Perpendicular pointing toward next waypoint
+        pux, puy = -ruy, rux
+        if pux * out_ux + puy * out_uy < 0.0:
+            pux, puy = -pux, -puy
+
+        p_projs = sorted((pp["xy"][0] * rux + pp["xy"][1] * ruy, pp) for pp in p_plist)
+        n_projs = sorted((npad["xy"][0] * rux + npad["xy"][1] * ruy, npad) for npad in n_plist)
+        p_span = (p_projs[-1][0] - p_projs[0][0]) if len(p_projs) > 1 else 0.0
+        n_span = (n_projs[-1][0] - n_projs[0][0]) if len(n_projs) > 1 else 0.0
+        max_pad_perp = max(
+            0.5 * (abs(pd.get("sx", 0.5) * pux) + abs(pd.get("sy", 0.5) * puy))
+            for pd in all_wp_pads
+        )
+        u_step = max_pad_perp + 0.5 * track_width_mm + max(clearance_mm, target_gap_mm) + 0.15
+
+        def _bridge_parallel_group(
+            projs: list[tuple[float, dict[str, Any]]],
+            other_pads: list[dict[str, Any]],
+            seg_bucket: list[tuple[tuple[float, float], tuple[float, float], str]],
+        ) -> None:
+            if len(projs) <= 1:
+                return
+            pts_chain = [(item[1]["xy"][0], item[1]["xy"][1]) for item in projs]
+            # Check if direct chain clears all other_pads
+            other_pts = [Point(op["xy"][0], op["xy"][1]).buffer(0.5 * max(op.get("sx", 0.4), op.get("sy", 0.4))) for op in other_pads]
+            other_union = _safe_union(other_pts)
+            direct_clear = True
+            for k in range(len(pts_chain) - 1):
+                seg_ln = LineString([pts_chain[k], pts_chain[k + 1]])
+                if not other_union.is_empty and seg_ln.distance(other_union) < 0.5 * track_width_mm + min(clearance_mm, target_gap_mm) - 0.01:
+                    direct_clear = False
+                    break
+            if direct_clear:
+                for k in range(len(pts_chain) - 1):
+                    seg_bucket.append((pts_chain[k], pts_chain[k + 1], lyr_pref))
+                return
+            # U-bridge behind pad row (-pux, -puy) first so launch corridor stays open; fallback to +pux,+puy
+            obs_l = obstacle_by_layer[lyr_pref]
+            chosen_sign = -1.0
+            for cand_sign in (-1.0, 1.0):
+                off_pts = [(pt[0] + cand_sign * u_step * pux, pt[1] + cand_sign * u_step * puy) for pt in pts_chain]
+                test_segs = [(pts_chain[k], off_pts[k]) for k in range(len(pts_chain))] + [
+                    (off_pts[k], off_pts[k + 1]) for k in range(len(off_pts) - 1)
+                ]
+                ok_cand = True
+                for sa, sb in test_segs:
+                    ln = LineString([sa, sb])
+                    if obs_l is not None and not obs_l.is_empty and ln.distance(obs_l) < 0.5 * track_width_mm + clearance_mm - 0.01:
+                        ok_cand = False
+                        break
+                    if ir.board_outline is not None and not ir.board_outline.is_empty:
+                        if not ir.board_outline.buffer(-(edge_clr + 0.5 * track_width_mm - 0.01)).covers(ln):
+                            ok_cand = False
+                            break
+                if ok_cand:
+                    chosen_sign = cand_sign
+                    break
+            off_pts = [(pt[0] + chosen_sign * u_step * pux, pt[1] + chosen_sign * u_step * puy) for pt in pts_chain]
+            for k in range(len(pts_chain)):
+                seg_bucket.append((pts_chain[k], off_pts[k], lyr_pref))
+            for k in range(len(off_pts) - 1):
+                seg_bucket.append((off_pts[k], off_pts[k + 1], lyr_pref))
+
+        # Bridge inner group first (smaller span), then outer group
+        if p_span <= n_span:
+            _bridge_parallel_group(p_projs, n_plist, p_segs)
+            _bridge_parallel_group(n_projs, p_plist, n_segs)
+        else:
+            _bridge_parallel_group(n_projs, p_plist, n_segs)
+            _bridge_parallel_group(p_projs, n_plist, p_segs)
+
+        # Select adjacent (p_pad, n_pad) launch pair matching neighbor polarity
+        esc_ax_ref = _snap_cardinal_axis(out_dx, out_dy)
+        left_ref = (-esc_ax_ref[1], esc_ax_ref[0])
+        target_side_dot = 0.0
+        if nbr_wp is not None:
+            np_nbr = nbr_wp["p_entry_mm"]
+            nn_nbr = nbr_wp["n_entry_mm"]
+            target_side_dot = (np_nbr[0] - nn_nbr[0]) * left_ref[0] + (np_nbr[1] - nn_nbr[1]) * left_ref[1]
+
+        best_launch: tuple[tuple[float, float], tuple[float, float]] = (ep_def, en_def)
+        best_score = float("inf")
+        for pp in p_plist:
+            pxy = (pp["xy"][0], pp["xy"][1])
+            for npad in n_plist:
                 nxy = (npad["xy"][0], npad["xy"][1])
-                if math.hypot(nxy[0] - en[0], nxy[1] - en[1]) > 1e-4:
-                    n_segs.append((nxy, en, lyr_pref))
+                d_pn = math.hypot(pxy[0] - nxy[0], pxy[1] - nxy[1])
+                if d_pn < track_width_mm + min(clearance_mm, target_gap_mm) - 0.02:
+                    continue
+                sdot = (pxy[0] - nxy[0]) * left_ref[0] + (pxy[1] - nxy[1]) * left_ref[1]
+                pol_pen = 0.0 if (abs(target_side_dot) <= 1e-4 or sdot * target_side_dot >= 0.0) else 100.0
+                score = pol_pen + d_pn
+                if score < best_score:
+                    best_score = score
+                    best_launch = (pxy, nxy)
+        wp_arrive_pn[wp_idx] = best_launch
+        wp_depart_pn[wp_idx] = best_launch
 
     for hop_idx in range(len(waypoints) - 1):
         w0 = waypoints[hop_idx]
@@ -2310,10 +2532,8 @@ def route_coupled_diff_chain(
         _ensure_layer_caches(hop_layer)
         obs_layer = obstacle_by_layer[hop_layer]
 
-        p0 = (w0["p_entry_mm"][0], w0["p_entry_mm"][1])
-        n0 = (w0["n_entry_mm"][0], w0["n_entry_mm"][1])
-        p1 = (w1["p_entry_mm"][0], w1["p_entry_mm"][1])
-        n1 = (w1["n_entry_mm"][0], w1["n_entry_mm"][1])
+        p0, n0 = wp_depart_pn[hop_idx]
+        p1, n1 = wp_arrive_pn[hop_idx + 1]
         c0 = (0.5 * (p0[0] + n0[0]), 0.5 * (p0[1] + n0[1]))
         c1 = (0.5 * (p1[0] + n1[0]), 0.5 * (p1[1] + n1[1]))
 
@@ -2592,6 +2812,374 @@ def route_coupled_diff_chain(
         "emitted_uuids": emitted_uuids,
         "locked": bool(lock_ledger),
         "lock_ledger": lock_ledger,
+    }
+
+
+def _rip_nets_segments_and_vias(
+    pcb_text: str,
+    target_nets: set[str],
+    id_to_net: dict[int, str],
+    net_to_id: dict[str, int],
+) -> tuple[str, int, int]:
+    """Surgically remove top-level `(segment ...)`, `(arc ...)`, and `(via ...)` for `target_nets`.
+
+    Leaves all footprints, pads, zones, and all other nets byte-identical.
+    Returns `(new_pcb_text, ripped_segments, ripped_vias)`.
+    """
+    if not target_nets:
+        return pcb_text, 0, 0
+    spans = _extract_top_level_spans(pcb_text)
+    delete_spans: list[tuple[int, int]] = []
+    ripped_segs = 0
+    ripped_vias = 0
+    for tag, s, e, raw in spans:
+        if tag not in ("segment", "via", "arc"):
+            continue
+        m_net = re.search(r'\(net\s+(?:(\d+)(?:\s+"([^"]*)")?|"([^"]*)")\)', raw)
+        if not m_net:
+            continue
+        node_net = ""
+        if m_net.group(2):
+            node_net = m_net.group(2)
+        elif m_net.group(3):
+            node_net = m_net.group(3)
+        elif m_net.group(1):
+            try:
+                node_net = id_to_net.get(int(m_net.group(1)), "")
+            except ValueError:
+                node_net = ""
+        if not node_net:
+            continue
+        if any(_net_matches(node_net, tn) for tn in target_nets):
+            delete_spans.append((s, e))
+            if tag == "via":
+                ripped_vias += 1
+            else:
+                ripped_segs += 1
+    if not delete_spans:
+        return pcb_text, 0, 0
+    return _apply_span_deletions(pcb_text, delete_spans), ripped_segs, ripped_vias
+
+
+def _compute_diffpair_worst_segments(
+    pcb_path: Path,
+    net_p: str,
+    net_n: str,
+    target_gap_mm: float,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Measure per-segment edge-to-edge partner gap for `(net_p, net_n)` and return worst segments."""
+    emir = _load_em_geometry_ir()
+    ir = _extract_board_ir_safe(emir, pcb_path)
+    p_segs = [s for s in ir.segments if _net_matches(s.net, net_p)]
+    n_segs = [s for s in ir.segments if _net_matches(s.net, net_n)]
+    max_coupled_gap = max(target_gap_mm * 1.5, target_gap_mm + 0.05)
+
+    p_by_l: dict[str, list[tuple[Any, LineString]]] = defaultdict(list)
+    n_by_l: dict[str, list[tuple[Any, LineString]]] = defaultdict(list)
+    for s in p_segs:
+        ln = s.centerline()
+        if ln.length > 1e-6:
+            p_by_l[s.layer].append((s, ln))
+    for s in n_segs:
+        ln = s.centerline()
+        if ln.length > 1e-6:
+            n_by_l[s.layer].append((s, ln))
+
+    rows: list[dict[str, Any]] = []
+    for net_lbl, own_map, partner_map in ((net_p, p_by_l, n_by_l), (net_n, n_by_l, p_by_l)):
+        for lyr, items in own_map.items():
+            partners = partner_map.get(lyr, [])
+            for seg, ln in items:
+                if partners:
+                    min_gap = min(
+                        max(0.0, float(ln.distance(pln)) - 0.5 * (seg.width_mm + pseg.width_mm))
+                        for pseg, pln in partners
+                    )
+                else:
+                    min_gap = float("inf")
+                coupled = min_gap <= max_coupled_gap + 1e-6
+                c0, c1 = ln.coords[0], ln.coords[-1]
+                rows.append(
+                    {
+                        "net": net_lbl,
+                        "layer": lyr,
+                        "start_mm": [round(float(c0[0]), 4), round(float(c0[1]), 4)],
+                        "end_mm": [round(float(c1[0]), 4), round(float(c1[1]), 4)],
+                        "length_mm": round(float(ln.length), 4),
+                        "min_partner_gap_mm": None if not math.isfinite(min_gap) else round(min_gap, 4),
+                        "coupled": coupled,
+                    }
+                )
+    rows.sort(
+        key=lambda r: (
+            0 if not r["coupled"] else 1,
+            -(float("inf") if r["min_partner_gap_mm"] is None else r["min_partner_gap_mm"]),
+            -r["length_mm"],
+        )
+    )
+    uncoupled = [r for r in rows if not r["coupled"]]
+    return (uncoupled if uncoupled else rows)[:limit]
+
+
+def run_diffpair_closure(
+    pcb_path: Path | str,
+    pairs: list[tuple[str, str]],
+    *,
+    rip_existing: bool = False,
+    max_skew_mm: float = 0.5,
+    target_gap_mm: float = 0.2,
+    trace_width_mm: float = 0.25,
+    layer: str = "F.Cu",
+    min_coupling: float = 0.50,
+    lock_on_pass: bool = True,
+    dry_run: bool = False,
+    out_pcb: Path | str | None = None,
+) -> dict[str, Any]:
+    """Rip (optionally) and deterministically close coupled differential pairs inside `BoardTransaction`."""
+    pcb_p = Path(pcb_path).resolve()
+    if not pcb_p.is_file():
+        return {
+            "schema_version": "v7.2.0",
+            "ok": False,
+            "passed": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": f"PCB file not found: {pcb_p}",
+            "pairs": [],
+            "findings": [{"code": "PCB_NOT_FOUND", "severity": "error", "detail": f"PCB file not found: {pcb_p}"}],
+        }
+    if not pairs:
+        return {
+            "schema_version": "v7.2.0",
+            "ok": False,
+            "passed": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": "At least one --pairs P,N differential pair is required for --action diffpair",
+            "pairs": [],
+            "findings": [{"code": "MISSING_DIFF_PAIRS", "severity": "error", "detail": "No --pairs specified"}],
+        }
+
+    emir = _load_em_geometry_ir()
+    orig_text = pcb_p.read_text(encoding="utf-8", errors="strict")
+    tree = _parse_kicad_sexpr(emir, orig_text)
+    root = next((n for n in tree if isinstance(n, list) and n and n[0] == "kicad_pcb"), None)
+    if root is None:
+        return {
+            "schema_version": "v7.2.0",
+            "ok": False,
+            "passed": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": "Missing (kicad_pcb ...) root",
+            "pairs": [],
+            "findings": [{"code": "INVALID_PCB_SEXPR", "severity": "error", "detail": "Missing (kicad_pcb ...) root"}],
+        }
+
+    ir0 = _extract_board_ir_safe(emir, pcb_p)
+    id_to_net, net_to_id = _parse_net_table(root)
+    board_nets = sorted({p.net for p in ir0.pads if p.net} | {n for n in id_to_net.values() if n})
+    board_cu = ir0.copper_layer_names() or ["F.Cu", "B.Cu"]
+
+    layer_str = (layer or "F.Cu").strip()
+    if layer_str.lower() == "auto":
+        lp = identify_allowed_layers(pcb_p, "auto")
+        allowed_layers = lp.get("allowed_layers") or board_cu
+    else:
+        allowed_layers = [x.strip() for x in layer_str.split(",") if x.strip()]
+        if not allowed_layers:
+            allowed_layers = ["F.Cu"]
+
+    def _execute_on_work_pcb(work_pcb: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        pair_reports: list[dict[str, Any]] = []
+        findings_out: list[dict[str, Any]] = []
+        all_ok = True
+        for raw_p, raw_n in pairs:
+            rp = _resolve_board_net_name(raw_p, board_nets)
+            rn = _resolve_board_net_name(raw_n, board_nets)
+            if not rp or not rn or rp == rn:
+                all_ok = False
+                detail = f"Invalid or unresolved differential pair ({raw_p!r}, {raw_n!r})"
+                findings_out.append({"code": "DIFF_PAIR_NET_NOT_FOUND", "severity": "error", "detail": detail})
+                pair_reports.append(
+                    {
+                        "net_p": rp or raw_p,
+                        "net_n": rn or raw_n,
+                        "ripped_segments": 0,
+                        "ripped_vias": 0,
+                        "added_segments": 0,
+                        "len_p_mm": 0.0,
+                        "len_n_mm": 0.0,
+                        "skew_mm": 0.0,
+                        "coupling_ratio": 0.0,
+                        "worst_segments": [],
+                        "passed": False,
+                        "reason": detail,
+                    }
+                )
+                continue
+
+            ripped_segs = 0
+            ripped_vias = 0
+            if rip_existing:
+                cur_txt = work_pcb.read_text(encoding="utf-8", errors="strict")
+                cur_txt, ripped_segs, ripped_vias = _rip_nets_segments_and_vias(
+                    cur_txt, {rp, rn}, id_to_net, net_to_id
+                )
+                work_pcb.write_text(cur_txt, encoding="utf-8")
+
+            dp_res = route_coupled_diff_chain(
+                work_pcb,
+                rp,
+                rn,
+                allowed_layers=allowed_layers,
+                target_gap_mm=float(target_gap_mm),
+                track_width_mm=float(trace_width_mm),
+                max_skew_mm=float(max_skew_mm),
+                min_coupling=float(min_coupling),
+                lock_on_pass=bool(lock_on_pass),
+                out_pcb=work_pcb,
+            )
+            worst_segs = _compute_diffpair_worst_segments(work_pcb, rp, rn, float(target_gap_mm))
+            len_p = float(dp_res.get("len_p_mm", 0.0))
+            len_n = float(dp_res.get("len_n_mm", 0.0))
+            skew_val = float(dp_res.get("skew_mm", abs(len_p - len_n)))
+            cpl_val = float(dp_res.get("coupled_ratio", 0.0))
+            added_segs = int(dp_res.get("segments_added", 0))
+            pair_passed = bool(
+                dp_res.get("ok")
+                and added_segs > 0
+                and skew_val <= float(max_skew_mm) + 1e-6
+                and cpl_val + 1e-9 >= float(min_coupling)
+            )
+            if not pair_passed:
+                all_ok = False
+                findings_out.append(
+                    {
+                        "code": "DIFF_PAIR_CLOSURE_FAILED",
+                        "severity": "error",
+                        "pair": f"{rp},{rn}",
+                        "detail": str(
+                            dp_res.get("reason")
+                            or f"Pair {rp},{rn} failed closure (skew={skew_val:.4f}mm, coupling={cpl_val:.4f})"
+                        ),
+                    }
+                )
+            for conf in dp_res.get("conflicts") or []:
+                findings_out.append(conf)
+            pair_reports.append(
+                {
+                    "net_p": rp,
+                    "net_n": rn,
+                    "ripped_segments": ripped_segs,
+                    "ripped_vias": ripped_vias,
+                    "added_segments": added_segs,
+                    "len_p_mm": round(len_p, 4),
+                    "len_n_mm": round(len_n, 4),
+                    "skew_mm": round(skew_val, 4),
+                    "coupling_ratio": round(cpl_val, 4),
+                    "worst_segments": worst_segs,
+                    "locked": bool(dp_res.get("locked", False)),
+                    "passed": pair_passed,
+                    **({"reason": dp_res["reason"]} if not dp_res.get("ok") and dp_res.get("reason") else {}),
+                }
+            )
+        return pair_reports, findings_out, all_ok
+
+    tx_info: dict[str, Any] = {"dry_run": bool(dry_run), "mutated": False}
+    pair_reports: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    all_passed = False
+
+    if dry_run:
+        with tempfile.TemporaryDirectory(prefix="pcbx_diffpair_dry_") as td_s:
+            tmp_pcb = Path(td_s) / pcb_p.name
+            tmp_pcb.write_text(orig_text, encoding="utf-8")
+            pro_src = pcb_p.with_suffix(".kicad_pro")
+            if pro_src.is_file():
+                (Path(td_s) / pro_src.name).write_bytes(pro_src.read_bytes())
+            pair_reports, findings, all_passed = _execute_on_work_pcb(tmp_pcb)
+    elif out_pcb is not None and Path(out_pcb).resolve() != pcb_p:
+        out_p = Path(out_pcb).resolve()
+        with tempfile.TemporaryDirectory(prefix="pcbx_diffpair_out_") as td_s:
+            tmp_pcb = Path(td_s) / pcb_p.name
+            tmp_pcb.write_text(orig_text, encoding="utf-8")
+            pro_src = pcb_p.with_suffix(".kicad_pro")
+            if pro_src.is_file():
+                (Path(td_s) / pro_src.name).write_bytes(pro_src.read_bytes())
+            pair_reports, findings, all_passed = _execute_on_work_pcb(tmp_pcb)
+            if all_passed:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(tmp_pcb.read_text(encoding="utf-8"), encoding="utf-8")
+                tx_info = {"dry_run": False, "mutated": True, "mode": "out_pcb", "out_pcb": str(out_p)}
+    else:
+        BoardTx = _load_board_transaction()
+        if BoardTx is not None:
+            def _reload_check(frozen_pcb: Path) -> tuple[bool, str]:
+                txt = frozen_pcb.read_text(encoding="utf-8", errors="strict")
+                _, close_idx = _scan_top_level_kicad_pcb(txt)
+                if close_idx < 0:
+                    return False, "Malformed (kicad_pcb ...) S-expression after diffpair closure"
+                return True, "ok"
+
+            with BoardTx(pcb_p.parent, pcb_p, mirror_prefix="pcbx_diffpair_") as tx:
+                assert tx.mirror_pcb_path is not None
+                pair_reports, findings, all_passed = _execute_on_work_pcb(tx.mirror_pcb_path)
+                if all_passed:
+                    prom = tx.promote(
+                        tx.mirror_pcb_path,
+                        require_pro_dru_unchanged=True,
+                        require_sch_unchanged=True,
+                        reload_check_fn=_reload_check,
+                    )
+                    tx_info = {
+                        "dry_run": False,
+                        "mutated": bool(prom.get("promoted")),
+                        "mode": "BoardTransaction",
+                        "promoted": bool(prom.get("promoted")),
+                        "before_sha256": prom.get("before_sha256"),
+                        "after_sha256": prom.get("after_sha256"),
+                    }
+                    if not prom.get("promoted"):
+                        all_passed = False
+                        findings.append(
+                            {
+                                "code": str(prom.get("code") or "TRANSACTION_FAILED"),
+                                "severity": "error",
+                                "detail": str(prom.get("error") or "BoardTransaction promotion failed"),
+                            }
+                        )
+                else:
+                    tx_info = {"dry_run": False, "mutated": False, "mode": "BoardTransaction", "promoted": False}
+        else:
+            with tempfile.TemporaryDirectory(prefix="pcbx_diffpair_loc_") as td_s:
+                tmp_pcb = Path(td_s) / pcb_p.name
+                tmp_pcb.write_text(orig_text, encoding="utf-8")
+                pair_reports, findings, all_passed = _execute_on_work_pcb(tmp_pcb)
+                if all_passed:
+                    tmp_p = pcb_p.parent / f".{pcb_p.name}.diffpair.tmp"
+                    tmp_p.write_text(tmp_pcb.read_text(encoding="utf-8"), encoding="utf-8")
+                    tmp_p.replace(pcb_p)
+                    tx_info = {"dry_run": False, "mutated": True, "mode": "atomic_replace"}
+
+    rc = EXIT_PASS if all_passed else EXIT_DESIGN_VIOLATION
+    return {
+        "schema_version": "v7.2.0",
+        "ok": all_passed,
+        "passed": all_passed,
+        "status": "PASS" if all_passed else "DESIGN_VIOLATION",
+        "exit_code": rc,
+        "pcb": str(pcb_p),
+        "dry_run": bool(dry_run),
+        "rip_existing": bool(rip_existing),
+        "allowed_layers": allowed_layers,
+        "target_gap_mm": float(target_gap_mm),
+        "trace_width_mm": float(trace_width_mm),
+        "max_skew_mm": float(max_skew_mm),
+        "pairs": pair_reports,
+        "transaction": tx_info,
+        "findings": findings,
     }
 
 
@@ -7265,6 +7853,85 @@ def _polygon_to_kicad_pts(poly: Polygon, *, simplify_tol: float = 0.02) -> list[
     return [(float(x), float(y)) for x, y in coords]
 
 
+_HIGH_PRIO_POWER_RAIL_RE = re.compile(
+    r"(?:^|[/_\-.])(?:VIN|VBUS|VOUT|SW|PHASE|VBAT|VSYS|PVIN|PVDD)(?:$|[/_\-.0-9])",
+    re.IGNORECASE,
+)
+_PGND_POUR_NET_RE = re.compile(
+    r"(?:^|[/_\-.])(?:PGND|PWR_?GND)(?:$|[/_\-.0-9])",
+    re.IGNORECASE,
+)
+_OTHER_GND_POUR_NET_RE = re.compile(
+    r"(?:^|[/_\-.])(?:GND|AGND|DGND|SGND|EGND|CHASSIS)(?:$|[/_\-.0-9])",
+    re.IGNORECASE,
+)
+
+
+def _power_pour_priority(net_name: str, amps: float) -> int:
+    """Deterministic zone priority so high-current power pours never lose to base ground fills (0/1)."""
+    norm = net_name.strip().lstrip("/")
+    if _PGND_POUR_NET_RE.search(norm):
+        return 3
+    if _HIGH_PRIO_POWER_RAIL_RE.search(norm):
+        return 4
+    if _OTHER_GND_POUR_NET_RE.search(norm):
+        return 2
+    return 4 if amps >= 3.0 else 2
+
+
+def _remove_zones_for_net_layers(
+    pcb_text: str,
+    target_net_layers: set[tuple[str, str]],
+    id_to_net: dict[int, str],
+    board_cu_layers: list[str],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Remove existing non-keepout copper `(zone ...)` blocks matching `(net_norm, layer)`."""
+    if not target_net_layers:
+        return pcb_text, []
+    spans = _extract_top_level_spans(pcb_text)
+    delete_spans: list[tuple[int, int]] = []
+    removed: list[dict[str, Any]] = []
+    for tag, s, e, raw in spans:
+        if tag != "zone" or "(keepout" in raw:
+            continue
+        m_nname = re.search(r'\(net_name\s+"([^"]*)"\)', raw)
+        z_net = m_nname.group(1).strip() if m_nname else ""
+        if not z_net:
+            m_nid = re.search(r"\(net\s+(\d+)\)", raw)
+            if m_nid:
+                try:
+                    z_net = id_to_net.get(int(m_nid.group(1)), "")
+                except ValueError:
+                    z_net = ""
+        if not z_net:
+            continue
+        z_norm = z_net.strip().lstrip("/")
+        raw_lyrs: list[str] = []
+        m_lyr = re.search(r'\(layer\s+"([^"]+)"\)', raw)
+        if m_lyr:
+            raw_lyrs = [m_lyr.group(1)]
+        else:
+            m_lyrs = re.search(r"\(layers\s+([^)]+)\)", raw)
+            if m_lyrs:
+                raw_lyrs = [tok.strip().strip('"') for tok in m_lyrs.group(1).split() if tok.strip()]
+        decl_lyrs = sorted(_expand_zone_layers(raw_lyrs, board_cu_layers))
+        if not decl_lyrs:
+            continue
+        if any((z_norm, lyr) in target_net_layers for lyr in decl_lyrs):
+            delete_spans.append((s, e))
+            m_name = re.search(r'\(name\s+"([^"]*)"\)', raw)
+            removed.append(
+                {
+                    "net": z_net,
+                    "layers": decl_lyrs,
+                    "name": m_name.group(1) if m_name else "",
+                }
+            )
+    if not delete_spans:
+        return pcb_text, []
+    return _apply_span_deletions(pcb_text, delete_spans), removed
+
+
 def _format_power_zone_sexpr(
     net_id: int,
     net_name: str,
@@ -7275,20 +7942,27 @@ def _format_power_zone_sexpr(
     name: str = "",
     uid: str = "",
     priority: int = 2,
+    solid_pads: bool = False,
 ) -> str:
     pts = _polygon_to_kicad_pts(poly)
     pts_str = " ".join(f"(xy {_fmt_num(x)} {_fmt_num(y)})" for x, y in pts)
     esc_net = net_name.replace("\\", "\\\\").replace('"', '\\"')
     esc_name = (name or f"pwr_pour_{net_name.strip().lstrip('/')}_{layer}").replace("\\", "\\\\").replace('"', '\\"')
     uid_s = uid or _deterministic_uuid(f"pwr_zone:{net_name}:{layer}:{pts_str}")
+    if solid_pads:
+        connect_line = f'    (connect_pads yes (clearance {_fmt_num(clearance_mm)}))\n'
+        fill_line = '    (fill yes)\n'
+    else:
+        connect_line = f'    (connect_pads (clearance {_fmt_num(clearance_mm)}))\n'
+        fill_line = '    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.5))\n'
     return (
         f'  (zone (net {net_id}) (net_name "{esc_net}") (layer "{layer}") (name "{esc_name}") (uuid "{uid_s}")\n'
         f'    (hatch edge 0.5)\n'
         f'    (priority {int(priority)})\n'
-        f'    (connect_pads (clearance {_fmt_num(clearance_mm)}))\n'
+        f'{connect_line}'
         f'    (min_thickness 0.25)\n'
         f'    (filled_areas_thickness no)\n'
-        f'    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.5))\n'
+        f'{fill_line}'
         f'    (polygon\n'
         f'      (pts {pts_str})\n'
         f'    )\n'
@@ -7412,6 +8086,7 @@ def run_power_pour(
     out_pcb: Path | str | None = None,
     edge_clearance_mm: float = 0.5,
     min_power_current_a: float = 3.0,
+    replace: bool = False,
 ) -> dict[str, Any]:
     """Synthesize IPC-2152 high-current copper pours and power-inductor outer-layer signal keepouts.
 
@@ -7542,9 +8217,9 @@ def run_power_pour(
         expand_mm = max(0.6, req_w * 0.35)
 
         for lyr, pads_on_lyr in layer_pad_groups:
-            # Skip duplicating if an existing adequate zone already covers this net on this layer
+            # Skip duplicating if an existing adequate zone already covers this net on this layer (unless replace=True)
             existing_polys = existing_by_nl.get((net_norm, lyr), [])
-            if existing_polys:
+            if existing_polys and not replace:
                 ex_union = _safe_union(existing_polys)
                 covered = sum(1 for pd in pads_on_lyr if ex_union.buffer(0.1).intersects(pd.polygon))
                 if covered >= max(1, int(math.ceil(0.8 * len(pads_on_lyr)))) and ex_union.area >= max(2.0, req_w * 1.5):
@@ -7574,6 +8249,8 @@ def run_power_pour(
             safe_slug = re.sub(r"[^A-Za-z0-9_]+", "_", net_norm).strip("_") or "PWR"
             z_name = f"pwr_pour_{safe_slug}_{lyr.replace('.', '_')}"
             z_uid = _deterministic_uuid(f"v71_pwr_pour:{resolved_net}:{lyr}:{round(pour_poly.area, 2)}")
+            z_solid = bool(amps >= 3.0)
+            z_prio = _power_pour_priority(resolved_net, amps)
             sexpr = _format_power_zone_sexpr(
                 net_id,
                 resolved_net,
@@ -7582,7 +8259,8 @@ def run_power_pour(
                 clearance_mm=clearance_mm,
                 name=z_name,
                 uid=z_uid,
-                priority=2,
+                priority=z_prio,
+                solid_pads=z_solid,
             )
             new_sexpr_blocks.append(sexpr)
             synthesized_zones.append(
@@ -7592,6 +8270,8 @@ def run_power_pour(
                     "layer": lyr,
                     "name": z_name,
                     "uuid": z_uid,
+                    "priority": z_prio,
+                    "solid_pads": z_solid,
                     "pad_count": len(pads_on_lyr),
                     "expand_mm": round(expand_mm, 3),
                     "required_width_mm": round(req_w, 4),
@@ -7645,11 +8325,26 @@ def run_power_pour(
                 }
             )
 
+    replace_target_nl: set[tuple[str, str]] = (
+        {(z["net"].strip().lstrip("/"), z["layer"]) for z in synthesized_zones} if replace else set()
+    )
+    _, replaced_zones_preview = (
+        _remove_zones_for_net_layers(pcb_text, replace_target_nl, id_to_net, board_cu_layers)
+        if replace_target_nl
+        else (pcb_text, [])
+    )
+
+    def _apply_power_pour_text(base_text: str) -> str:
+        cur_txt = base_text
+        if replace_target_nl:
+            cur_txt, _ = _remove_zones_for_net_layers(cur_txt, replace_target_nl, id_to_net, board_cu_layers)
+        return _insert_primitives_into_pcb(cur_txt, new_sexpr_blocks)
+
     tx_info: dict[str, Any] = {"dry_run": bool(dry_run), "mutated": False}
-    if not dry_run and new_sexpr_blocks:
+    if not dry_run and (new_sexpr_blocks or replaced_zones_preview):
         if out_pcb is not None and Path(out_pcb).resolve() != pcb_p:
             out_p = Path(out_pcb).resolve()
-            updated_text = _insert_primitives_into_pcb(pcb_text, new_sexpr_blocks)
+            updated_text = _apply_power_pour_text(pcb_text)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(updated_text, encoding="utf-8")
             tx_info = {"dry_run": False, "mutated": True, "mode": "out_pcb", "out_pcb": str(out_p)}
@@ -7666,7 +8361,7 @@ def run_power_pour(
                 with BoardTx(pcb_p.parent, pcb_p, mirror_prefix="pcbx_pwrpour_") as tx:
                     assert tx.mirror_pcb_path is not None
                     m_text = tx.mirror_pcb_path.read_text(encoding="utf-8", errors="strict")
-                    m_updated = _insert_primitives_into_pcb(m_text, new_sexpr_blocks)
+                    m_updated = _apply_power_pour_text(m_text)
                     tx.mirror_pcb_path.write_text(m_updated, encoding="utf-8")
                     prom = tx.promote(
                         tx.mirror_pcb_path,
@@ -7685,13 +8380,14 @@ def run_power_pour(
                 if not prom.get("promoted"):
                     rc_fail = int(prom.get("exit_code") or EXIT_VALIDATION_INCOMPLETE)
                     return {
-                        "schema_version": "v7.1.0",
+                        "schema_version": "v7.2.0",
                         "ok": False,
                         "status": str(prom.get("status") or "VALIDATION_INCOMPLETE"),
                         "exit_code": rc_fail,
                         "pcb": str(pcb_p),
                         "error": str(prom.get("error") or "BoardTransaction promotion failed"),
                         "synthesized_zones": synthesized_zones,
+                        "replaced_zones": replaced_zones_preview,
                         "inductor_keepouts_added": inductor_keepouts_added,
                         "ipc_requirements": ipc_requirements,
                         "transaction": prom,
@@ -7704,26 +8400,28 @@ def run_power_pour(
                         ],
                     }
             else:
-                updated_text = _insert_primitives_into_pcb(pcb_text, new_sexpr_blocks)
+                updated_text = _apply_power_pour_text(pcb_text)
                 tmp_p = pcb_p.parent / f".{pcb_p.name}.pwrpour.tmp"
                 tmp_p.write_text(updated_text, encoding="utf-8")
                 tmp_p.replace(pcb_p)
                 tx_info = {"dry_run": False, "mutated": True, "mode": "atomic_replace"}
 
     return {
-        "schema_version": "v7.1.0",
+        "schema_version": "v7.2.0",
         "ok": True,
         "status": "PASS",
         "exit_code": EXIT_PASS,
         "pcb": str(pcb_p),
         "intent_path": str(resolved_intent_path) if resolved_intent_path else None,
         "dry_run": bool(dry_run),
+        "replace": bool(replace),
         "copper_oz": float(copper_oz),
         "temp_rise_c": float(temp_rise_c),
         "clearance_mm": float(clearance_mm),
         "edge_clearance_mm": float(edge_clearance_mm),
         "ipc_requirements": ipc_requirements,
         "synthesized_zones": synthesized_zones,
+        "replaced_zones": replaced_zones_preview,
         "skipped_existing_zones": skipped_existing_zones,
         "inductor_keepouts_added": inductor_keepouts_added,
         "inductor_keepouts_skipped": inductor_keepouts_skipped,
@@ -9362,7 +10060,19 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                 temp_rise_c=20.0,
                 dry_run=False,
             )
+            # Re-run with replace=True must remove old zones and re-emit cleanly without duplicating!
+            res_pp_replace = run_power_pour(
+                p_pp,
+                {"VBUS": 10.0, "SW": 10.0},
+                copper_oz=2.0,
+                temp_rise_c=20.0,
+                dry_run=False,
+                replace=True,
+            )
             pp_txt_after = p_pp.read_text(encoding="utf-8")
+            pp_zone_count_after_replace = sum(
+                1 for tag, _, _, raw in _extract_top_level_spans(pp_txt_after) if tag == "zone" and "(keepout" not in raw
+            )
             ipc_10a_2oz = ipc2152_outer_track_width_mm(10.0, copper_oz=2.0, temp_rise_c=20.0)["required_width_mm"]
             tests.append(
                 {
@@ -9376,15 +10086,23 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                         and res_pp_apply["ok"] is True
                         and res_pp_apply["transaction"]["mutated"] is True
                         and "(keepout (tracks not_allowed)" in pp_txt_after
-                        and "(connect_pads (clearance 0.25))" in pp_txt_after
+                        and "(connect_pads yes (clearance 0.25))" in pp_txt_after
+                        and "(priority 4)" in pp_txt_after
+                        and "thermal_bridge_width 0.5" not in pp_txt_after
                         and len(res_pp_rerun["synthesized_zones"]) == 0
                         and len(res_pp_rerun["inductor_keepouts_added"]) == 0
+                        and res_pp_replace["ok"] is True
+                        and len(res_pp_replace["replaced_zones"]) == 2
+                        and len(res_pp_replace["synthesized_zones"]) == 2
+                        and pp_zone_count_after_replace == 2
                     ),
                     "ipc_10a_2oz_mm": ipc_10a_2oz,
                     "zones_added": len(res_pp_apply["synthesized_zones"]),
                     "keepouts_added": len(res_pp_apply["inductor_keepouts_added"]),
                     "rerun_zones": len(res_pp_rerun["synthesized_zones"]),
                     "rerun_keepouts": len(res_pp_rerun["inductor_keepouts_added"]),
+                    "replaced_zones": len(res_pp_replace["replaced_zones"]),
+                    "zone_count_after_replace": pp_zone_count_after_replace,
                 }
             )
 
@@ -9494,6 +10212,86 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                 }
             )
 
+            # Test 12 (v7.2.0): Power-Pour v2 PGND priority 3 + Diff-Pair Closure (`--rip-existing`, dual USB-C pads + inline ESD)
+            p_dp_dir = td / "v72_diffpair"
+            p_dp_dir.mkdir()
+            p_dp = p_dp_dir / "usb_dp.kicad_pcb"
+            p_dp.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 55 35) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "USB_DP") (net 2 "USB_DN") (net 3 "PGND") (net 4 "SIG_OTHER")\n'
+                # Symmetric reversible connector J1 (B7=DN, A6=DP, B6=DP, A7=DN along Y)
+                '  (footprint "Conn:USB_C" (layer "F.Cu") (at 8 18)\n'
+                '    (property "Reference" "J1")\n'
+                '    (pad "B7" smd rect (at 0 -1.5) (size 0.35 0.35) (layers "F.Cu") (net 2 "USB_DN"))\n'
+                '    (pad "A6" smd rect (at 0 -0.5) (size 0.35 0.35) (layers "F.Cu") (net 1 "USB_DP"))\n'
+                '    (pad "B6" smd rect (at 0 0.5) (size 0.35 0.35) (layers "F.Cu") (net 1 "USB_DP"))\n'
+                '    (pad "A7" smd rect (at 0 1.5) (size 0.35 0.35) (layers "F.Cu") (net 2 "USB_DN"))\n'
+                '  )\n'
+                # Inline ESD diode D1
+                '  (footprint "Prot:TVS" (layer "F.Cu") (at 24 18)\n'
+                '    (property "Reference" "D1")\n'
+                '    (pad "1" smd rect (at 0 -0.5) (size 0.45 0.45) (layers "F.Cu") (net 1 "USB_DP"))\n'
+                '    (pad "2" smd rect (at 0 0.5) (size 0.45 0.45) (layers "F.Cu") (net 2 "USB_DN"))\n'
+                '  )\n'
+                # Destination IC U1
+                '  (footprint "Pkg:MCU" (layer "F.Cu") (at 42 18)\n'
+                '    (property "Reference" "U1")\n'
+                '    (pad "1" smd rect (at 0 -0.5) (size 0.45 0.45) (layers "F.Cu") (net 1 "USB_DP"))\n'
+                '    (pad "2" smd rect (at 0 0.5) (size 0.45 0.45) (layers "F.Cu") (net 2 "USB_DN"))\n'
+                '    (pad "3" smd rect (at 0 4.0) (size 1.5 1.5) (layers "F.Cu") (net 3 "PGND"))\n'
+                '  )\n'
+                # Pre-existing uncoupled garbage tracks on USB_DP / USB_DN (plus an untouched foreign SIG_OTHER track)
+                '  (segment (start 8 17.5) (end 24 10) (width 0.2) (layer "F.Cu") (net 1) (uuid "old-dp-1"))\n'
+                '  (segment (start 24 10) (end 42 17.5) (width 0.2) (layer "F.Cu") (net 1) (uuid "old-dp-2"))\n'
+                '  (segment (start 8 19.5) (end 24 26) (width 0.2) (layer "F.Cu") (net 2) (uuid "old-dn-1"))\n'
+                '  (segment (start 24 26) (end 42 18.5) (width 0.2) (layer "F.Cu") (net 2) (uuid "old-dn-2"))\n'
+                '  (via (at 24 26) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 2) (uuid "old-dn-via"))\n'
+                '  (segment (start 5 30) (end 45 30) (width 0.2) (layer "F.Cu") (net 4) (uuid "keep-other"))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (p_dp_dir / "usb_dp.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            res_pgnd = run_power_pour(p_dp, {"PGND": 8.0}, copper_oz=2.0, dry_run=True)
+            pgnd_prio = (res_pgnd.get("synthesized_zones") or [{}])[0].get("priority")
+            pgnd_solid = (res_pgnd.get("synthesized_zones") or [{}])[0].get("solid_pads")
+
+            res_dp = run_diffpair_closure(
+                p_dp,
+                [("USB_DP", "USB_DN")],
+                rip_existing=True,
+                max_skew_mm=0.5,
+                target_gap_mm=0.2,
+                trace_width_mm=0.20,
+                layer="F.Cu",
+                dry_run=False,
+            )
+            dp_after_txt = p_dp.read_text(encoding="utf-8")
+            dp_pair_row = (res_dp.get("pairs") or [{}])[0]
+            tests.append(
+                {
+                    "name": "v72_diffpair_closure_rip_existing_usbc_dual_pads_and_pgnd_prio3",
+                    "passed": (
+                        pgnd_prio == 3
+                        and pgnd_solid is True
+                        and res_dp["passed"] is True
+                        and dp_pair_row.get("passed") is True
+                        and dp_pair_row.get("ripped_segments") == 4
+                        and dp_pair_row.get("ripped_vias") == 1
+                        and dp_pair_row.get("added_segments", 0) > 0
+                        and dp_pair_row.get("skew_mm", 99.0) <= 0.5
+                        and dp_pair_row.get("coupling_ratio", 0.0) >= 0.5
+                        and "old-dp-1" not in dp_after_txt
+                        and "old-dn-via" not in dp_after_txt
+                        and "keep-other" in dp_after_txt
+                    ),
+                    "pgnd_prio": pgnd_prio,
+                    "pgnd_solid": pgnd_solid,
+                    "pair_result": dp_pair_row,
+                }
+            )
+
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "schema_version": SCHEMA_VERSION,
@@ -9524,12 +10322,13 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Pure-MIT PCB Routing & Copper-Repair Algorithm Engine (v7.1.0).")
+    p = argparse.ArgumentParser(description="Pure-MIT PCB Routing & Copper-Repair Algorithm Engine (v7.2.0).")
     p.add_argument("--self-test", action="store_true", help="Run built-in algorithm self-test suite")
+    p.add_argument("--example-spec", action="store_true", help="Print a valid example JSON specification and exit")
     p.add_argument("--pcb", type=Path, default=None, help="Target .kicad_pcb file")
     p.add_argument(
         "--action",
-        choices=["power-pour", "audit-copper"],
+        choices=["power-pour", "audit-copper", "diffpair"],
         default=None,
         help="Standalone algorithm action to run directly",
     )
@@ -9544,10 +10343,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--copper-oz", type=float, default=None, help="Outer copper weight in oz (default: intent fab.copper_oz or 1.0)")
     p.add_argument("--temp-rise-c", type=float, default=20.0, help="Allowed IPC-2152 temperature rise in C (default: 20.0)")
     p.add_argument("--clearance-mm", type=float, default=0.25, help="Synthesized power-pour clearance in mm (default: 0.25)")
+    p.add_argument("--replace", action="store_true", help="Replace existing zones for target power nets before inserting updated pours")
     p.add_argument("--no-inductor-keepouts", action="store_true", help="Skip adding F.Cu signal keepouts under power inductors")
     p.add_argument("--intent", type=Path, default=None, help="Optional design.intent.json path")
-    p.add_argument("--dry-run", action="store_true", help="Compute power-pour synthesis without mutating the .kicad_pcb")
+    p.add_argument("--dry-run", action="store_true", help="Compute synthesis/routing without mutating the .kicad_pcb")
     p.add_argument("--out-pcb", type=Path, default=None, help="Optional output .kicad_pcb path (default: atomic in-place)")
+    p.add_argument(
+        "--pairs",
+        action="append",
+        default=[],
+        help="Differential pair 'NET_P,NET_N' (or 'NET_P:NET_N') for --action diffpair (repeatable)",
+    )
+    p.add_argument("--rip-existing", action="store_true", help="Rip existing segments & vias on specified diff-pair nets before re-routing")
+    p.add_argument("--max-skew-mm", type=float, default=0.5, help="Maximum allowed diff-pair length skew in mm (default: 0.5)")
+    p.add_argument("--target-gap-mm", type=float, default=0.2, help="Target coupled diff-pair edge-to-edge gap in mm (default: 0.2)")
+    p.add_argument("--trace-width-mm", type=float, default=0.25, help="Diff-pair trace width in mm (default: 0.25)")
+    p.add_argument("--layer", default="F.Cu", help="Routing copper layer(s) for --action diffpair (default: F.Cu)")
+    p.add_argument("--min-coupling", type=float, default=0.50, help="Minimum symmetric coupling ratio for --action diffpair (default: 0.50)")
+    p.add_argument("--no-lock", action="store_true", help="Do not stamp (locked yes) on routed diff-pair tracks")
     p.add_argument("--m3-washer-radius-mm", type=float, default=3.5, help="M3 washer radius in mm for isolation barrier audit (default: 3.5)")
     p.add_argument("--creepage-min-mm", type=float, default=2.5, help="Minimum isolation creepage in mm (default: 2.5)")
     p.add_argument("--kelvin-pair", action="append", default=[], help="Explicit Kelvin pair 'NET_P:NET_N' (repeatable)")
@@ -9556,6 +10369,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--strict", action="store_true", help="Treat warning-level copper craftsmanship issues (e.g. analog voiding) as errors")
     p.add_argument("--output-json", "--out", type=Path, help="Optional JSON output report path")
     return p.parse_args(argv)
+
+
+def _parse_cli_diff_pairs(raw_pairs: list[str]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for item in raw_pairs:
+        s = item.strip()
+        if not s:
+            continue
+        if "," in s:
+            a, b = s.split(",", 1)
+        elif ":" in s:
+            a, b = s.split(":", 1)
+        else:
+            raise ValueError(f"Invalid --pairs entry {item!r}; expected 'NET_P,NET_N' or 'NET_P:NET_N'")
+        if not a.strip() or not b.strip():
+            raise ValueError(f"Invalid --pairs entry {item!r}; both P and N nets must be non-empty")
+        out.append((a.strip(), b.strip()))
+    return out
+
+
+_EXAMPLE_SPEC_TEMPLATE: dict[str, Any] = {
+    "_example_template": True,
+    "copper_oz": 2.0,
+    "temp_rise_c": 20.0,
+    "clearance_mm": 0.25,
+    "power_nets": {"VBUS": 5.0, "SW": 5.0, "VOUT": 5.0, "PGND": 5.0},
+    "creepage_min_mm": 2.5,
+    "m3_washer_radius_mm": 3.5,
+    "kelvin_pairs": [["ISNS_P", "ISNS_N"]],
+    "diff_pairs": [
+        {
+            "p": "USB_DP",
+            "n": "USB_DN",
+            "target_gap_mm": 0.2,
+            "trace_width_mm": 0.25,
+            "max_skew_mm": 0.5,
+            "layer": "F.Cu",
+        }
+    ],
+}
 
 
 def _parse_cli_kelvin_pairs(raw_pairs: list[str]) -> list[tuple[str, str]] | None:
@@ -9594,6 +10447,10 @@ def _parse_cli_bbox(raw_bbox: str) -> tuple[float, float, float, float] | None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.example_spec:
+        print(json.dumps(_EXAMPLE_SPEC_TEMPLATE, indent=2))
+        return EXIT_PASS
+
     action = args.action
     if args.power_pour:
         action = "power-pour"
@@ -9602,14 +10459,42 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         rc, report = run_self_test()
-    elif action in ("power-pour", "audit-copper"):
+    elif action in ("power-pour", "audit-copper", "diffpair"):
         if not args.pcb:
             rc = EXIT_VALIDATION_INCOMPLETE
             report = {
-                "schema_version": "v7.1.0",
+                "schema_version": "v7.2.0",
                 "status": "VALIDATION_INCOMPLETE",
                 "error": f"--pcb is required for --action {action}",
             }
+        elif action == "diffpair":
+            try:
+                parsed_pairs = _parse_cli_diff_pairs(args.pairs)
+            except ValueError as exc:
+                rc = EXIT_VALIDATION_INCOMPLETE
+                report = {
+                    "schema_version": "v7.2.0",
+                    "ok": False,
+                    "passed": False,
+                    "status": "VALIDATION_INCOMPLETE",
+                    "error": str(exc),
+                    "pairs": [],
+                }
+            else:
+                report = run_diffpair_closure(
+                    args.pcb,
+                    parsed_pairs,
+                    rip_existing=args.rip_existing,
+                    max_skew_mm=args.max_skew_mm,
+                    target_gap_mm=args.target_gap_mm,
+                    trace_width_mm=args.trace_width_mm,
+                    layer=args.layer,
+                    min_coupling=args.min_coupling,
+                    lock_on_pass=not args.no_lock,
+                    dry_run=args.dry_run,
+                    out_pcb=args.out_pcb,
+                )
+                rc = int(report.get("exit_code", EXIT_PASS if report.get("passed") else EXIT_DESIGN_VIOLATION))
         else:
             intent_data, _ = _load_design_intent(args.intent, args.pcb)
             eff_oz = float(args.copper_oz) if args.copper_oz is not None else float(_extract_intent_copper_oz(intent_data) or 1.0)
@@ -9625,6 +10510,7 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=args.dry_run,
                     intent_path=args.intent,
                     out_pcb=args.out_pcb,
+                    replace=args.replace,
                 )
                 rc = int(report.get("exit_code", EXIT_PASS if report.get("ok") else EXIT_VALIDATION_INCOMPLETE))
             else:
@@ -9647,7 +10533,7 @@ def main(argv: list[str] | None = None) -> int:
         report = {
             "schema_version": SCHEMA_VERSION,
             "status": "VALIDATION_INCOMPLETE",
-            "error": "Invoke via staged_route.py CLI or pass --self-test / --power-pour / --action audit-copper",
+            "error": "Invoke via staged_route.py CLI or pass --self-test / --example-spec / --power-pour / --action audit-copper|diffpair",
         }
     report["exit_code"] = rc
     report["tool_sha256"] = TOOL_SHA256

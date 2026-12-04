@@ -2,6 +2,32 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [7.2.0] — 2026-12-04 (Log-Audit Closure: Board Edit SDK, Silk v3, Diff-Pair Closure, DC-IR 5.65x Speedup, PSpice Compat & Anti-Loophole Hardening)
+
+### Added & Hardened (Driven Directly by 2-Model Forensic Log Audit of 4 Parallel `v7.1.0` Runs)
+- **Board Editing SDK & Compact Cheat Cards (`bin/pcbx`, `adapters/kicad_edit_safe.py`, `core/pcbkit/report.py`, `core/pcbkit/ledger.py`)**:
+  - Added 6 pure-S-expression `pcbx edit` ops (`set_refdes`, `upsert_gr_text`, `set_zone_props`, `set_3d_model`, `merge_copper_from_pcb`, `sync_from_sch`) + `pcbx board sync` inside `BoardTransaction`, eliminating KiCad 10 SWIG `BOARD.Remove()` `SIGSEGV` crashes.
+  - Added `pcbx help <verb> --card` (`<= 25`-line cheat cards across all 18 verbs) to cut help/doc context bloat (previously 39–44% of tool output).
+  - Fixed `pcbx py` exit classification (`rc=1` -> `exit=4 SCRIPT_ERROR`, never `TOOL_MISSING`; `rc > 128` -> `NATIVE_CRASH_SIGNAL`), added content-hashed STREAK fingerprinting, live `.pcb-route.lock` PID guards, protected `pcbx archive` denylist (`ARCHIVE_PROTECTED_PATH`, `--force-cad`), `PCB_HASH_DISCONTINUITY` tracking, `PCB_NEW_SESSION=1` / `PCB_RUN_START_EPOCH` budget reset, and global `--project-dir` normalization.
+  - Registered all 11 new/missing finding codes in `core/pcbkit/defaults.v7.json` (`402` total `pcbx explain` codes, 0 non-stdlib imports).
+- **Silk v3 — Same-Side Mount Enforcement & Legend Placer (`skills/pcb-floorplan/scripts/silk_placer.py`)**:
+  - Closed the `F.Cu -> B.SilkS` RefDes escape hatch with `SILK_OPPOSITE_MOUNT_SIDE` (`exit=3`, optional `--allow-reverse-silk-refs` capped at `<= 5%`), raised default same-side visible coverage floor to `95%`, extended `--normalize-font` to board-level `gr_text`, and added `--nudge-board-legends` + `pcbx silk legend --anchor <REF> --text <TXT>`.
+- **3D Model Fail-Closed & MCAD Missing-Baseline Separation (`placement_dfm_gate.py`, `mcad_fit_gate.py`)**:
+  - Fixed `--require-3d-models` so unresolved/missing `${KICAD*_3DMODEL_DIR}` paths fail closed (`MISSING_3D_MODEL`) instead of treating unknown paths as present; added `--example-spec`.
+  - Separated missing host stock KiCad 3D baselines (`exit=4 MODEL_BASELINE_UNAVAILABLE`) from genuine model offset/rotate/scale/hide tampers (`exit=5 UNSOUND_TAMPER`).
+- **Diff-Pair Closure, Power-Pour v2, `SIGTERM` Process-Group Cleanup & DC-IR PTH Fix (`route_algorithms.py`, `staged_route.py`, `dc_ir_gate.py`)**:
+  - Added `pcbx route diffpair --rip-existing` (handling dual-pad reversible connectors + inline ESD chains) and `--rip-diff-pairs` in `staged_route.py`.
+  - Upgraded `pcbx route power-pour` with solid pad connections on `>= 3 A` nets, deterministic net priority (`4`/`3`), `--replace` idempotency, and `pcbx check copper --example-spec`.
+  - Added `start_new_session=True` process-group `SIGTERM`/`SIGINT` cleanup in `staged_route.py` (kills child/grandchild routers and releases `.pcb-route.lock` immediately).
+  - Separated soldered component PTH pins (`PTH:*`, `max_pth_pin_current_a`) from inter-layer board vias (`VIA_*`, `0.8 A`) in `dc_ir_gate.py` and vectorized mesh/matrix assembly for a **5.65x speedup** (`84.2s -> 14.9s` on a 4L 2 oz power board, `< 0.01%` delta).
+- **Verify Engine Self-Containment, SPICE PSpice Compat & Clean `--check-svg` (`verify_runner.py`, `spice_mc_gate.py`, `extract_datasheet_facts.py`, `sch_visual_gate.py`)**:
+  - Fixed `_stage_erc_sch` to copy `sym-lib-table`, `library/`, and all `${KIPRJMOD}` local symbol dirs (eliminating phantom ERC warnings); exempted `verify/scratch/` & `*_preview/_draft.json` from staleness churn; raised `parts_lock` timeout to `180s`; added real `script_sha256`, optional `.install_manifest.sha256` integrity audit (`TOOLCHAIN_MODIFIED`, exit 5), and `verify/VISUAL_SIGNOFF.md` check (`VISUAL_SIGNOFF_MISSING`).
+  - Added `--compat psa` (`ngbehavior=psa` auto/explicit PSpice compat), project-confined `.include` allowlist with `model_file_hashes`, `--keep-deck`, and ELF binary validation (`SPICE_UNTRUSTED_BINARY`, exit 5) in `spice_mc_gate.py`.
+  - Made `extract_datasheet_facts.py --render-unresolved-pages` accept an optional directory argument (`nargs="?"`), and fixed `sch_visual_gate.py --check-svg` KiCad 10 stroked-text double-emission noise (`329 -> 0` false overlaps on clean schematics).
+- **Updated All 4 `SKILL.md` Files (`11.9 KB` Combined) & Expanded Verification Suites (`86/86` Evals, `36/36` P0)**:
+  - Updated all 4 `SKILL.md` files (each `< 3.0 KB`), `references/VISUAL_SIGNOFF.md`, and `references/TOOLCHAIN_GOTCHAS.md` with `--card` usage, `pcbx edit`/`board sync` SWIG safety, same-side silkscreen discipline, native full-res PNG inspection -> `verify/VISUAL_SIGNOFF.md`, `verify/scratch/`, OCP `CornerMin().Coord()`, and drawing-cited USB-C `.kicad_dru` guidance.
+  - Expanded suites to **86/86 eval cases** and **36/36 P0 defect injection classes (0/36 FP)**.
+
 ## [7.1.0] — 2026-12-04 (Senior-EE Visual Craftsmanship, Power-Pour Pre-Routing, Mating-Vector/3D Gates & Schematic Visual DRC)
 
 ### Added — Visual, Mechanical, Copper & Schematic Quality Gates (From 4-Model Pixel Audit of 22 Boards)

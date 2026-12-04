@@ -606,6 +606,59 @@ _ACTION_IGNORE_RE = re.compile(
 
 _TRACEMAKER_SOFT_ZONES_CACHE: dict[str, bool] = {}
 
+# Process-group child tracking & signal-abort state (v7.2.0 Bug B11 fix)
+_ACTIVE_CHILD_PROCS: list[subprocess.Popen[Any]] = []
+_TERMINATION_SIGNAL: int | None = None
+
+
+class _RouteTerminatedBySignal(BaseException):
+    """Raised by SIGTERM/SIGINT handler so no `except Exception:` block can swallow termination."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = int(signum)
+        self.exit_code = 128 + int(signum)
+        super().__init__(f"Terminated by signal {signum} (exit {self.exit_code})")
+
+
+def _kill_process_group(proc: subprocess.Popen[Any] | None, *, sig: int = signal.SIGKILL) -> bool:
+    """Kill `proc` and its entire child process group (created via `start_new_session=True`)."""
+    if proc is None:
+        return False
+    killed = False
+    try:
+        if proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, sig)
+                killed = True
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                    killed = True
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                if sig != signal.SIGKILL:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return killed
+
+
+def _kill_all_active_children() -> int:
+    """Immediately SIGKILL every tracked active child process group."""
+    killed_cnt = 0
+    for proc in list(_ACTIVE_CHILD_PROCS):
+        if _kill_process_group(proc, sig=signal.SIGKILL):
+            killed_cnt += 1
+    return killed_cnt
+
 
 def _strip_zone_filled_polygons(pcb_text: str) -> tuple[str, int]:
     """Strip saved `(filled_polygon ...)` blocks from copper zones in an isolated scratch PCB.
@@ -892,6 +945,8 @@ def run_subprocess_with_stagnation(
     terminates it cleanly (`SIGTERM` -> `SIGKILL`) so the backend ladder can
     escalate immediately!
     """
+    if _TERMINATION_SIGNAL is not None:
+        raise _RouteTerminatedBySignal(_TERMINATION_SIGNAL)
     if stagnation_timeout_s <= 0 or stagnation_timeout_s >= float(timeout):
         rc, so, se, to = run_subprocess(cmd, cwd=cwd, timeout=timeout, env=env)
         return rc, so, se, to, False
@@ -907,9 +962,11 @@ def run_subprocess_with_stagnation(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=run_env,
+            start_new_session=True,
         )
     except FileNotFoundError as exc:
         return 127, "", str(exc), False, False
+    _ACTIVE_CHILD_PROCS.append(proc)
 
     sel = selectors.DefaultSelector()
     assert proc.stdout is not None and proc.stderr is not None
@@ -1037,6 +1094,9 @@ def run_subprocess_with_stagnation(
 
     try:
         while True:
+            if _TERMINATION_SIGNAL is not None:
+                _kill_process_group(proc, sig=signal.SIGKILL)
+                raise _RouteTerminatedBySignal(_TERMINATION_SIGNAL)
             now = time.monotonic()
             if now - t0 >= float(timeout):
                 timed_out = True
@@ -1093,16 +1153,17 @@ def run_subprocess_with_stagnation(
                     last_progress = time.monotonic()
 
         if timed_out and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+            _kill_process_group(proc, sig=signal.SIGTERM)
+            if proc.poll() is None:
+                _kill_process_group(proc, sig=signal.SIGKILL)
+    except BaseException:
+        _kill_process_group(proc, sig=signal.SIGKILL)
+        raise
     finally:
+        try:
+            _ACTIVE_CHILD_PROCS.remove(proc)
+        except ValueError:
+            pass
         sel.close()
         try:
             proc.stdout.close()
@@ -1126,27 +1187,47 @@ def run_subprocess(
     timeout: int = 300,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str, bool]:
+    if _TERMINATION_SIGNAL is not None:
+        raise _RouteTerminatedBySignal(_TERMINATION_SIGNAL)
     run_env = os.environ.copy()
     run_env["LC_ALL"] = "C"
     if env:
         run_env.update(env)
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(cwd) if cwd else None,
-            capture_output=True,
-            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=run_env,
+            start_new_session=True,
         )
-        out = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
-        err = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else (proc.stderr or "")
-        return proc.returncode, out, err, False
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return 124, out, f"TIMEOUT after {timeout}s\n{err}", True
     except FileNotFoundError as exc:
         return 127, "", str(exc), False
+
+    _ACTIVE_CHILD_PROCS.append(proc)
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+        out = out_b.decode("utf-8", errors="replace") if isinstance(out_b, bytes) else (out_b or "")
+        err = err_b.decode("utf-8", errors="replace") if isinstance(err_b, bytes) else (err_b or "")
+        return int(proc.returncode or 0), out, err, False
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc, sig=signal.SIGKILL)
+        try:
+            out_b, err_b = proc.communicate(timeout=2.0)
+        except Exception:
+            out_b, err_b = b"", b""
+        out = out_b.decode("utf-8", errors="replace") if isinstance(out_b, bytes) else (out_b or "")
+        err = err_b.decode("utf-8", errors="replace") if isinstance(err_b, bytes) else (err_b or "")
+        return 124, out, f"TIMEOUT after {timeout}s\n{err}", True
+    except BaseException:
+        _kill_process_group(proc, sig=signal.SIGKILL)
+        raise
+    finally:
+        try:
+            _ACTIVE_CHILD_PROCS.remove(proc)
+        except ValueError:
+            pass
 
 
 def resolve_tool(env_var: str, candidates: list[str]) -> str | None:
@@ -3154,6 +3235,7 @@ def run_staged_route(
     layers: str = "auto",
     stagnation_timeout_s: float | None = None,
     lock_coupled_diff_pairs: bool | None = None,
+    rip_diff_pairs: bool = False,
     fanout_refs: list[str] | None = None,
     fanout_only: bool = False,
     clean_redundant_copper: bool = False,
@@ -3190,6 +3272,7 @@ def run_staged_route(
         layers=layers,
         stagnation_timeout_s=stagnation_timeout_s,
         lock_coupled_diff_pairs=lock_coupled_diff_pairs,
+        rip_diff_pairs=rip_diff_pairs,
         fanout_refs=fanout_refs,
         fanout_only=fanout_only,
         clean_redundant_copper=clean_redundant_copper,
@@ -3232,6 +3315,7 @@ def _run_staged_route_impl(
     layers: str = "auto",
     stagnation_timeout_s: float | None = None,
     lock_coupled_diff_pairs: bool | None = None,
+    rip_diff_pairs: bool = False,
     fanout_refs: list[str] | None = None,
     fanout_only: bool = False,
     clean_redundant_copper: bool = False,
@@ -3291,6 +3375,7 @@ def _run_staged_route_impl(
             layers=layers,
             stagnation_timeout_s=stagnation_timeout_s,
             lock_coupled_diff_pairs=lock_coupled_diff_pairs,
+            rip_diff_pairs=rip_diff_pairs,
             fanout_refs=fanout_refs,
             fanout_only=fanout_only,
             clean_redundant_copper=clean_redundant_copper,
@@ -3333,7 +3418,8 @@ def _run_staged_route_locked(
     layers: str,
     stagnation_timeout_s: float | None,
     lock_coupled_diff_pairs: bool | None,
-    fanout_refs: list[str] | None,
+    rip_diff_pairs: bool = False,
+    fanout_refs: list[str] | None = None,
     fanout_only: bool,
     clean_redundant_copper: bool,
     clean_only: bool,
@@ -3528,6 +3614,7 @@ def _run_staged_route_locked(
         "keep_vias_off_pads": keep_vias_off_pads,
         "allow_vippo": allow_vippo,
         "lock_coupled_diff_pairs": lock_coupled_diff_pairs,
+        "rip_diff_pairs": bool(rip_diff_pairs),
         "lock_ledger": [],
         "backup": {
             "pcb_sha256_before": orig_pcb_sha,
@@ -3546,17 +3633,28 @@ def _run_staged_route_locked(
     }
 
     # Crash-safe backup outside TemporaryDirectory during live promotion
+    global _TERMINATION_SIGNAL
+    _TERMINATION_SIGNAL = None
     live_backup_path = pcb_path.parent / f".{pcb_path.name}.staged_route.bak.{os.getpid()}"
+    staged_tmp_live_path = pcb_path.parent / f".{pcb_path.name}.staged_route.new.{os.getpid()}"
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
 
     def _sig_handler(signum: int, _frame: Any) -> None:
+        global _TERMINATION_SIGNAL
+        _TERMINATION_SIGNAL = int(signum)
+        _kill_all_active_children()
         if live_backup_path.exists():
             try:
                 os.replace(live_backup_path, pcb_path)
             except Exception:
                 pass
-        raise InterruptedError(f"Terminated by signal {signum}; live PCB restored")
+        if staged_tmp_live_path.exists():
+            try:
+                staged_tmp_live_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise _RouteTerminatedBySignal(signum)
 
     signal.signal(signal.SIGTERM, _sig_handler)
     signal.signal(signal.SIGINT, _sig_handler)
@@ -3816,15 +3914,15 @@ def _run_staged_route_locked(
                     s15_pairs: list[dict[str, Any]] = []
                     bm_cur = parse_board(iso_pcb)
                     for p_net, n_net in diff_pairs:
-                        # Skip if pair already has pre-locked segments (never overwrite user/pre-locked routing)
+                        # Skip if pair already has pre-locked segments unless --rip-diff-pairs explicitly requested
                         pre_lk = sum(
                             cnt
                             for nm, cnt in locked_before.items()
                             if _emc_net_matches(nm, p_net) or _emc_net_matches(nm, n_net)
                         )
-                        if pre_lk > 0:
+                        if pre_lk > 0 and not rip_diff_pairs:
                             continue
-                        # Skip if pair is already routed and meets coupling target
+                        # Skip if pair is already routed and meets coupling target (unless --rip-diff-pairs set)
                         cfg = (
                             pair_configs.get((p_net.strip().lstrip("/"), n_net.strip().lstrip("/")))
                             if pair_configs is not None
@@ -3842,7 +3940,7 @@ def _run_staged_route_locked(
                             pair_configs=pair_configs,
                             default_min_coupling=emc_default_min_cpl,
                         )[0]
-                        if cur_diag["status"] == "OK" and cur_diag["p_segments"] > 0 and cur_diag["n_segments"] > 0:
+                        if not rip_diff_pairs and cur_diag["status"] == "OK" and cur_diag["p_segments"] > 0 and cur_diag["n_segments"] > 0:
                             continue
 
                         chain = ra.infer_diff_pair_chain(iso_pcb, p_net, n_net, emc_spec=emc_spec_dict)
@@ -3853,6 +3951,22 @@ def _run_staged_route_locked(
 
                         s15_dir = work_dir / f"stage1_5_{len(s15_pairs)}"
                         s15_pcb, _, _ = _mirror_project_dir(iso_pcb, s15_dir)
+                        ripped_segs = 0
+                        ripped_vias = 0
+                        if rip_diff_pairs and hasattr(ra, "_rip_nets_segments_and_vias"):
+                            emir_mod = ra._load_em_geometry_ir()
+                            s15_txt = s15_pcb.read_text(encoding="utf-8", errors="strict")
+                            s15_tree = ra._parse_kicad_sexpr(emir_mod, s15_txt)
+                            s15_root = next(
+                                (n for n in s15_tree if isinstance(n, list) and n and n[0] == "kicad_pcb"),
+                                None,
+                            )
+                            if s15_root is not None:
+                                s15_id_to_net, s15_net_to_id = ra._parse_net_table(s15_root)
+                                s15_txt_ripped, ripped_segs, ripped_vias = ra._rip_nets_segments_and_vias(
+                                    s15_txt, {p_net, n_net}, s15_id_to_net, s15_net_to_id
+                                )
+                                s15_pcb.write_text(s15_txt_ripped, encoding="utf-8")
                         dp_res = ra.route_coupled_diff_chain(
                             s15_pcb,
                             p_net,
@@ -3866,6 +3980,9 @@ def _run_staged_route_locked(
                             lock_on_pass=False,
                             out_pcb=s15_pcb,
                         )
+                        if rip_diff_pairs:
+                            dp_res["ripped_segments"] = ripped_segs
+                            dp_res["ripped_vias"] = ripped_vias
                         if dp_res.get("ok") and dp_res.get("segments_added", 0) > 0:
                             dp_sig = extract_board_signature(s15_pcb)
                             dp_drc = run_kicad_drc(
@@ -3953,6 +4070,8 @@ def _run_staged_route_locked(
                 has_copper_zones = int(base_sig.get("copper_zone_count") or 0) > 0
                 base_unc_total = int(base_drc.get("unconnected_count") or 0)
                 for pass_idx in range(1, effective_max_passes + 1):
+                    if _TERMINATION_SIGNAL is not None:
+                        raise _RouteTerminatedBySignal(_TERMINATION_SIGNAL)
                     if best_drc["ok"] and best_drc["unconnected_count"] == 0 and best_drc["drc_errors"] == 0:
                         break
 
@@ -4675,10 +4794,14 @@ def _run_staged_route_locked(
             report["exit_code"] = EXIT_PASS
             return EXIT_PASS, report
     finally:
+        _kill_all_active_children()
+        _TERMINATION_SIGNAL = None
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         if live_backup_path.exists():
             live_backup_path.unlink(missing_ok=True)
+        if staged_tmp_live_path.exists():
+            staged_tmp_live_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -6363,6 +6486,168 @@ sys.exit(0)
                 "aud27_codes": sorted(c for c in aud27_codes if c),
                 "rc27_clean": rc27_clean,
             })
+
+            # 28 (v7.2.0): Bug B11 SIGTERM process-group child cleanup + `--rip-diff-pairs` parsing & rip/reroute
+            ns_rip = parse_args([
+                "--pcb", "board.kicad_pcb",
+                "--diff-pairs", "DP_P:DP_N",
+                "--lock-coupled-diff-pairs",
+                "--rip-diff-pairs",
+            ])
+            # Verify `_kill_process_group` kills BOTH a session-leader child AND its grandchild process!
+            gc_pid_file = td / "grandchild.pid"
+            child_script = (
+                "import os, subprocess, sys, time\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"open({str(gc_pid_file)!r}, 'w').write(str(gc.pid))\n"
+                "time.sleep(30)\n"
+            )
+            pg_child = subprocess.Popen(
+                [sys.executable, "-c", child_script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            t_wait = time.monotonic()
+            while not gc_pid_file.exists() and time.monotonic() - t_wait < 3.0:
+                time.sleep(0.05)
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip()) if gc_pid_file.exists() else -1
+            _ACTIVE_CHILD_PROCS.append(pg_child)
+            killed_n = _kill_all_active_children()
+            try:
+                _ACTIVE_CHILD_PROCS.remove(pg_child)
+            except ValueError:
+                pass
+            time.sleep(0.1)
+            child_dead = pg_child.poll() is not None
+            gc_dead = False
+            if gc_pid > 0:
+                try:
+                    os.kill(gc_pid, 0)
+                    gc_dead = False
+                except ProcessLookupError:
+                    gc_dead = True
+                except PermissionError:
+                    gc_dead = False
+
+            # End-to-end SIGTERM test: spawn a real child `staged_route.py` with a slow router pass 1,
+            # send SIGTERM, verify exit code 143, child killed, lock released, and pass 2 NEVER spawned!
+            sig_dir = td / "t28_sigterm"
+            sig_dir.mkdir()
+            pcb28 = sig_dir / "sig.kicad_pcb"
+            pcb28.write_text(_mini_pcb(routed=False, filled=True), encoding="utf-8")
+            (sig_dir / "sig.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            pass_log28 = sig_dir / "passes.log"
+            slow_tm28 = td / "slow_tm28.py"
+            _write_exec(
+                slow_tm28,
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                f"open({str(pass_log28)!r}, 'a').write('PASS\\n')\n"
+                "if '--help' in sys.argv: sys.exit(0)\n"
+                "time.sleep(30)\n",
+            )
+            sig_env = os.environ.copy()
+            sig_env["PCB_TRACEMAKER_CMD"] = str(slow_tm28)
+            sig_env["PCB_KICAD_CLI"] = str(mock_kicad)
+            sig_env["PCB_PYTHON"] = sys.executable
+            sig_proc = subprocess.Popen(
+                [
+                    sys.executable, str(Path(__file__).resolve()),
+                    "--pcb", str(pcb28),
+                    "--router", "tracemaker",
+                    "--max-passes", "3",
+                    "--timeout", "30",
+                    "--stagnation-timeout-s", "20",
+                ],
+                env=sig_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            t_wait2 = time.monotonic()
+            while not pass_log28.exists() and time.monotonic() - t_wait2 < 5.0:
+                time.sleep(0.05)
+            time.sleep(0.15)
+            sig_proc.send_signal(signal.SIGTERM)
+            try:
+                sig_proc.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                sig_proc.kill()
+                sig_proc.communicate()
+            sig_rc = int(sig_proc.returncode or 0)
+            time.sleep(0.2)
+            pass_lines28 = [ln for ln in pass_log28.read_text(encoding="utf-8").splitlines() if ln.strip()] if pass_log28.exists() else []
+            # Verify lock was cleanly released after SIGTERM
+            lk_ok28, lk_fh28, lk_p28, _ = _acquire_route_lock(sig_dir, pcb28)
+            if lk_ok28:
+                _release_route_lock(lk_fh28, lk_p28)
+
+            # Verify --rip-diff-pairs rips existing uncoupled tracks and re-routes coupled pair on an already-routed board!
+            rip_dir = td / "t28_rip_dp"
+            rip_dir.mkdir()
+            pcb28_dp = rip_dir / "rip_dp.kicad_pcb"
+            pcb28_dp.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 45 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "DP_P") (net 2 "DP_N")\n'
+                '  (footprint "Conn:J1" (layer "F.Cu") (at 6 15) (property "Reference" "J1")\n'
+                '    (pad "1" smd rect (at 0 -0.5) (size 0.5 0.5) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "2" smd rect (at 0 0.5) (size 0.5 0.5) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (footprint "Pkg:U1" (layer "F.Cu") (at 34 15) (property "Reference" "U1")\n'
+                '    (pad "1" smd rect (at 0 -0.5) (size 0.5 0.5) (layers "F.Cu") (net 1 "DP_P"))\n'
+                '    (pad "2" smd rect (at 0 0.5) (size 0.5 0.5) (layers "F.Cu") (net 2 "DP_N"))\n'
+                '  )\n'
+                '  (segment (start 6 14.5) (end 20 8) (width 0.2) (layer "F.Cu") (net 1) (uuid "rip-old-p1"))\n'
+                '  (segment (start 20 8) (end 34 14.5) (width 0.2) (layer "F.Cu") (net 1) (uuid "rip-old-p2"))\n'
+                '  (segment (start 6 15.5) (end 20 22) (width 0.2) (layer "F.Cu") (net 2) (uuid "rip-old-n1"))\n'
+                '  (segment (start 20 22) (end 34 15.5) (width 0.2) (layer "F.Cu") (net 2) (uuid "rip-old-n2"))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (rip_dir / "rip_dp.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            rc28_rip, rep28_rip = run_staged_route(
+                pcb28_dp,
+                critical_nets=[],
+                diff_pairs=[("DP_P", "DP_N")],
+                emc_spec={"diff_pairs": [{"p": "DP_P", "n": "DP_N", "target_gap_mm": 0.15, "min_coupling": 0.60, "max_skew_mm": 0.50}]},
+                router="tracemaker",
+                max_passes=1,
+                timeout=30,
+                lock_coupled_diff_pairs=True,
+                rip_diff_pairs=True,
+            )
+            s15_28 = (rep28_rip.get("stages", {}).get("stage1_5_coupled_diff_pairs") or [{}])[0]
+            pcb28_after = pcb28_dp.read_text(encoding="utf-8")
+            tests.append({
+                "name": "v72_sigterm_pgid_cleanup_and_rip_diff_pairs",
+                "passed": (
+                    ns_rip.rip_diff_pairs is True
+                    and ns_rip.lock_coupled_diff_pairs is True
+                    and killed_n >= 1
+                    and child_dead
+                    and gc_dead
+                    and sig_rc in (143, -15)
+                    and 1 <= len(pass_lines28) <= 2  # --help + single pass 1, NEVER escalated to pass 2/3!
+                    and lk_ok28 is True
+                    and rc28_rip == EXIT_PASS
+                    and s15_28.get("ripped_segments") == 4
+                    and s15_28.get("accepted") is True
+                    and s15_28.get("locked") is True
+                    and "rip-old-p1" not in pcb28_after
+                    and "(locked yes)" in pcb28_after
+                ),
+                "killed_n": killed_n,
+                "child_dead": child_dead,
+                "gc_dead": gc_dead,
+                "sig_rc": sig_rc,
+                "pass_lines28": len(pass_lines28),
+                "lock_released": lk_ok28,
+                "rc28_rip": rc28_rip,
+                "ripped_segments": s15_28.get("ripped_segments"),
+                "s15_accepted": s15_28.get("accepted"),
+            })
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -6435,6 +6720,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="lock_coupled_diff_pairs",
         action="store_false",
         help="Disable automatic locking of verified coupled diff-pair routes",
+    )
+    p.add_argument(
+        "--rip-diff-pairs",
+        action="store_true",
+        help="Rip existing tracks & vias on declared --diff-pairs nets before Stage 1.5 coupled diff-pair routing",
     )
     p.add_argument("--fanout-refs", default="", help="Comma-separated RefDes list (or 'auto') for staggered dogbone fanout")
     p.add_argument("--fanout-only", action="store_true", help="Run staggered dogbone fanout only in DRC-gated mirror and promote")
@@ -6579,6 +6869,7 @@ def main(argv: list[str] | None = None) -> int:
                 layers=args.layers,
                 stagnation_timeout_s=args.stagnation_timeout_s,
                 lock_coupled_diff_pairs=args.lock_coupled_diff_pairs,
+                rip_diff_pairs=args.rip_diff_pairs,
                 fanout_refs=fo_refs or None,
                 fanout_only=args.fanout_only,
                 clean_redundant_copper=args.clean_redundant_copper,
@@ -6601,6 +6892,16 @@ def main(argv: list[str] | None = None) -> int:
                 add_inductor_keepouts=not args.no_inductor_keepouts,
                 intent_path=args.intent,
             )
+    except _RouteTerminatedBySignal as exc:
+        _kill_all_active_children()
+        sig_report = {
+            "status": "TERMINATED_BY_SIGNAL",
+            "signal": exc.signum,
+            "exit_code": exc.exit_code,
+            "error": str(exc),
+        }
+        print(json.dumps(sig_report, indent=2), file=sys.stderr, flush=True)
+        return exc.exit_code
     except ImportError as exc:
         rc = EXIT_TOOL_MISSING
         report = {"status": "TOOL_MISSING", "error": str(exc)}

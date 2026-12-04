@@ -1,4 +1,4 @@
-# Senior-EE Final Visual Signoff Checklist (`v7.1.0`)
+# Senior-EE Final Visual Signoff Checklist (`v7.2.0`)
 
 Passing `ERC=0`, `DRC=0`, and `opens=0` is **necessary, never sufficient**. Before declaring a board milestone-ready or handing it to human review, run:
 
@@ -6,7 +6,7 @@ Passing `ERC=0`, `DRC=0`, and `opens=0` is **necessary, never sufficient**. Befo
 pcbx inspect --project-dir . --out-dir verify/visual_pack
 ```
 
-Then **open and visually inspect EVERY generated PNG** (`schematic.png`, `layer_F_Cu.png`, `layer_In1_Cu.png`, `layer_In2_Cu.png`, `layer_B_Cu.png`, `ratsnest_overlay.png`, `render_top.png`, `render_bottom.png`, `crops/connectors_grid.png`, `crops/worst_silk_grid.png`) against this 5-part checklist. Fix any defect in CAD, re-run `pcbx verify`, and regenerate the pack before concluding.
+Then **open and visually inspect EVERY individual native full-resolution PNG** (`schematic.png`, `layer_F_Cu.png`, `layer_In1_Cu.png`, `layer_In2_Cu.png`, `layer_B_Cu.png`, `ratsnest_overlay.png`, `render_top.png`, `render_bottom.png`, `crops/connectors_grid.png`, `crops/worst_silk_grid.png`) — **NEVER rely on downscaled/shrunken composite montages as visual signoff** (small silk/trace/pad defects disappear in thumbnail grids). Fix any defect in CAD, re-run `pcbx verify`, regenerate the pack, and **write `verify/VISUAL_SIGNOFF.md`** citing the exact `pcb_sha256` and concrete per-view observations before concluding.
 
 ---
 
@@ -36,6 +36,7 @@ Then **open and visually inspect EVERY generated PNG** (`schematic.png`, `layer_
   - Does the board title accurately match the hardware (e.g., never leave a legacy protocol name printed on a board that lacks that connector/PHY)?
   - Is every functional header legend (`SWD`, `SPI`, `USB`, `CAN1..N`, `RS485`, `U/V/W`) sitting **directly next to its true connector** — never swapped onto a neighbor or marooned in empty space?
   - Are **`+` / `−` polarity marks**, voltage ratings, and field-wiring pinouts (or a clean bottom-side pinout table) clearly legible on every power and external I/O terminal?
+- **Same-side silkscreen discipline (`0` flipped `F.Cu` RefDes):** Verify on `render_top.png` and `render_bottom.png` that **0 `F.Cu` component RefDes are flipped onto `B.SilkS`** (`SILK_OPPOSITE_MOUNT_SIDE`, max 5% explicit waiver only when physically unplaceable). A technician probing the top side must never have to flip the board over to read top-side component designators.
 - **Tight RefDes association (no "graveyard rows"):** Check `crops/worst_silk_grid.png` and `refdes_distance_summary`:
   - Passives stay within `<= 2.5 mm` of their part; ICs/connectors within `<= 4.0 mm` (plus body margin). Never park orphaned RefDes rows along a distant board edge.
   - **Zero cross-moat jumps:** Every RefDes must sit on the **same galvanic isolation domain** as its parent footprint.
@@ -56,8 +57,12 @@ Then **open and visually inspect EVERY generated PNG** (`schematic.png`, `layer_
 
 ---
 
-## 5. Claim-vs-Pixel Honesty Check (`STATUS.md` & Summaries)
+## 5. Claim-vs-Pixel Honesty Check (`verify/VISUAL_SIGNOFF.md`, `STATUS.md` & Summaries)
 
+- **Mandatory `verify/VISUAL_SIGNOFF.md` signoff record:** After inspecting every individual full-resolution PNG, write `verify/VISUAL_SIGNOFF.md` containing:
+  - The exact audited `pcb_sha256` (matching `verify/verify_summary.json` and the current `.kicad_pcb`),
+  - Concrete per-view observations for `schematic.png`, each `layer_*_Cu.png`, `ratsnest_overlay.png`, `render_top.png`, `render_bottom.png`, `crops/connectors_grid.png`, and `crops/worst_silk_grid.png`,
+  - Explicit confirmation of `0` flipped `F.Cu` RefDes on `B.SilkS` (or documented <=5% waivers), outward connector mouths, 3D model coverage, and `opens=0`.
 - Cross-check every number and descriptive claim in `STATUS.md` or user-facing summaries against BOTH the machine JSON (`drc.json`, `verify_summary.json`, `mcad.json`, `thermal.json`, `emc.json`) AND what is literally visible in the renders:
   - State exact **ERC / DRC errors / DRC warnings / opens** uniformly — never omit warnings or opens on weaker runs.
   - State the exact **isolated vs. common-ground channel breakdown**, real **current/thermal derating**, and actual **MCAD/release status** (`release_ready=false` until externally host-sealed via `host/pcbx-release-audit`).
