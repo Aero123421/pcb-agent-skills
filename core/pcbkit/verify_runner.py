@@ -49,9 +49,9 @@ except ImportError:  # pragma: no cover (non-POSIX fallback)
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from pcbkit import design_ir, intent as intent_mod, ledger, report as report_mod
+    from pcbkit import design_ir, intent as intent_mod, ledger, report as report_mod, transaction
 else:
-    from . import design_ir, intent as intent_mod, ledger, report as report_mod
+    from . import design_ir, intent as intent_mod, ledger, report as report_mod, transaction
 
 STAGE_ORDER: tuple[str, ...] = (
     "ir_sync",
@@ -916,7 +916,14 @@ def _resolve_stage_specs(stage_name: str, ctx: dict[str, Any]) -> dict[str, Any]
         return {"lock_path": lp, "artifacts": [lp, pcb_path, *sch_files]}
 
     if stage_name == "drc_pcb":
-        return {"pcb_path": pcb_path, "artifacts": [pcb_path, *pro_files, *dru_files, *sch_files]}
+        fp_table = _find_first_existing(pdir, ["fp-lib-table"])
+        local_footprints = [
+            src for src, _ in transaction._extract_local_lib_table_paths(fp_table, pdir)
+        ] if fp_table is not None else []
+        return {
+            "pcb_path": pcb_path,
+            "artifacts": [pcb_path, *pro_files, *dru_files, *sch_files, fp_table, *local_footprints],
+        }
 
     if stage_name == "parity":
         return {"pcb_path": pcb_path, "sch_files": sch_files, "artifacts": [pcb_path, *sch_files, *pro_files, *dru_files]}
@@ -1567,6 +1574,18 @@ def _stage_drc_pcb(ctx: dict[str, Any]) -> dict[str, Any]:
                         _write_sanitized_kicad_pro(aux, tmp_dir / aux.name)
                     else:
                         shutil.copy2(aux, tmp_dir / aux.name)
+        # KiCad validates footprint-library parity as part of native DRC.
+        # Give the temporary board the same project-local footprint library.
+        fp_table = pdir / "fp-lib-table"
+        if fp_table.is_file():
+            shutil.copy2(fp_table, tmp_dir / fp_table.name)
+            for src, relative in transaction._extract_local_lib_table_paths(fp_table, pdir):
+                dst = tmp_dir / relative
+                if src.is_dir():
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                elif src.is_file():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
         drc_json = tmp_dir / "drc_out.json"
         cmd = [kicad_cli, "pcb", "drc", "--format", "json", "--severity-all", "--output", str(drc_json), str(pcb_copy)]
         try:

@@ -13,69 +13,105 @@
 
 ---
 
-## Real Autonomous 0→1 PCB Outputs (Designed End-to-End by AI Agents)
+## Real Autonomous 0→1 PCB Outputs (`v7.1.0`, Designed End-to-End by AI Agents)
 
-Every board below was synthesized autonomously from a plain-text specification + a 3D STEP enclosure file into KiCad 10 schematics, placed & routed 4-layer PCBs, Gerbers, BOM/CPL, and unretouched `kicad-cli` orthographic renders (all counts verified directly against `.kicad_pcb` / `drc.json`; **host signoff (`release_ready=true`) is reserved for external hardware review**):
+Every board below was synthesized autonomously from a plain-text specification + an asymmetric stepped-ceiling 3D STEP enclosure (`mcad/enclosure.step`) into KiCad 10 direct-wired schematics, placed & routed 4-layer single-sided PCBs, Gerbers, BOM/CPL, and unretouched `kicad-cli` renders using **`pcb-agent-skills v7.1.0`** (`gpt-6.2-sol`, all metrics verified directly against `.kicad_pcb` / `STATUS.md`; **external host signoff (`release_ready=true`) is reserved for hardware review**):
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/rtd_frontend_top.png" alt="Precision 4-Wire RTD Instrumentation Front-End Top" width="100%" /><br/>
-      <b>1. Precision 4-Wire RTD Front-End (Top) — Fabrication Candidate</b><br/>
-      <sub>57 footprints (53 assembled RefDes) · 4L 1 oz · <b>0 ERC / 0 DRC errors / 0 warnings / 0 opens</b> · left-to-right Kelvin RTD → ESD → mux → 24-bit ADC → MCU</sub>
+      <img src="docs/images/rtd_frontend_top.png" alt="Precision 4-Wire RTD Instrumentation Front-End Top (v7.1.0)" width="100%" /><br/>
+      <b>1. Precision 4-Wire RTD Front-End (Top) — 12/12 Stages PASS</b><br/>
+      <sub>55 footprints (51 assembled) · 4L 1 oz single-sided · <b>0 ERC / 0 DRC err / 0 warn / 0 opens</b> · 0 VIPPO · 4.81 mm worst Kelvin mismatch · MCAD &amp; silk PASS · <a href="docs/images/rtd_frontend_sch.png">Schematic (67.2% direct wire)</a></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/rtd_frontend_bottom.png" alt="Precision 4-Wire RTD Instrumentation Front-End Bottom" width="100%" /><br/>
+      <img src="docs/images/rtd_frontend_bottom.png" alt="Precision 4-Wire RTD Instrumentation Front-End Bottom (v7.1.0)" width="100%" /><br/>
       <b>1. Precision 4-Wire RTD Front-End (Bottom)</b><br/>
-      <sub>1,093 segments · 213 total vias · 53/53 assembled RefDes visible · return-path gate PASS (known v7.0 caveats: SWD/SPI silk offset &amp; tight mux spacing → enforced in v7.1)</sub>
+      <sub>1,620 segments · 203 vias · 94.6% analog-region ground fill · 83.3% USB pair coupling · bottom harness &amp; SPI pinout legend · 51/51 visible RefDes</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/canfd_gateway_top.png" alt="4-Channel CAN-FD Gateway (2 Isolated + 2 Common-Ground) Top" width="100%" /><br/>
-      <b>2. 4-Ch CAN-FD Gateway — 2 Isolated + 2 Common-Ground (Top)</b><br/>
-      <sub>94 footprints (90 assembled RefDes) · 4L 1 oz · <b>0 ERC / 0 DRC errors / 5 silk warnings / 0 opens</b> · SOIC-16W transceivers straddling CAN1/CAN2 isolation barrier</sub>
+      <img src="docs/images/balanced_dac_top.png" alt="24V Isolated Balanced Stereo DAC Top (v7.1.0)" width="100%" /><br/>
+      <b>2. 24V Isolated Balanced Stereo DAC (Top) — 12/12 Stages PASS</b><br/>
+      <sub>102 footprints (95 assembled) · 4L 1 oz single-sided · <b>0 ERC / 0 DRC err / 0 warn / 0 opens</b> · 3 corner fiducials · 81.25 °C thermal PASS · MCAD, SPICE &amp; silk PASS · <a href="docs/images/balanced_dac_sch.png">Schematic (65.2% direct wire)</a></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/canfd_gateway_bottom.png" alt="4-Channel CAN-FD Gateway (2 Isolated + 2 Common-Ground) Bottom" width="100%" /><br/>
-      <b>2. 4-Ch CAN-FD Gateway (Bottom)</b><br/>
-      <sub>645 segments · 89 vias · two isolated CAN1/CAN2 islands with tucked split-termination passives (release on hold: thermal/EMC &amp; cross-moat R13 silk → locked by v7.1)</sub>
+      <img src="docs/images/balanced_dac_bottom.png" alt="24V Isolated Balanced Stereo DAC Bottom (v7.1.0)" width="100%" /><br/>
+      <b>2. 24V Isolated Balanced Stereo DAC (Bottom)</b><br/>
+      <sub>651 segments · 148 vias · 86.26% USB pair coupling (0.368 mm skew) · primary-to-secondary DC-DC isolation barrier · full Gerber &amp; stencil PASS</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/balanced_dac_top.png" alt="24V Isolated Balanced Stereo DAC Top" width="100%" /><br/>
-      <b>3. 24V Isolated Balanced Stereo DAC (Top)</b><br/>
-      <sub>100 footprints (93 assembled RefDes) · 4L 1 oz · <b>0 ERC / 0 DRC errors / 0 warnings / 0 opens</b> · 3 fiducials · dual balanced outputs (v7.0 caveats: legacy board title silk &amp; 3D-occluded J3 RefDes → caught by v7.1 silk &amp; visual gates)</sub>
+      <img src="docs/images/canfd_gateway_top.png" alt="4-Channel CAN-FD Gateway (2 Isolated + 2 Common-Ground) Top (v7.1.0)" width="100%" /><br/>
+      <b>3. 4-Ch CAN-FD Gateway — 2 Isolated + 2 Common-Ground (Top) — 11/12 PASS</b><br/>
+      <sub>94 footprints (90 assembled) · 4L 1 oz single-sided · <b>0 ERC / 0 DRC err / 0 warn / 0 opens</b> · thermal 83.35 °C, isolation, copper, return-path &amp; MCAD PASS · <a href="docs/images/canfd_gateway_sch.png">Schematic (68.1% direct wire)</a></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/balanced_dac_bottom.png" alt="24V Isolated Balanced Stereo DAC Bottom" width="100%" /><br/>
-      <b>3. 24V Isolated Balanced Stereo DAC (Bottom)</b><br/>
-      <sub>1,315 segments · 143 vias · primary-to-secondary DC-DC isolation moat (release on hold: USB pair coupling 63.5% vs 80% target &amp; edge-parked passive RefDes → bounded in v7.1)</sub>
+      <img src="docs/images/canfd_gateway_bottom.png" alt="4-Channel CAN-FD Gateway (2 Isolated + 2 Common-Ground) Bottom (v7.1.0)" width="100%" /><br/>
+      <b>3. 4-Ch CAN-FD Gateway (Bottom)</b><br/>
+      <sub>692 segments · 143 vias · MCU-side USB 82.2% coupling (0.09 mm skew) · full 24V &amp; CAN1–4 L/H/G bottom pinout legends (engineering review: CAN1–4 &amp; connector-side USB EMC coupling)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/power_buck_2oz_top.png" alt="48V to 12V 10A 4-Layer 2oz Power Controller Top (v7.1.0)" width="100%" /><br/>
+      <b>4. 48V→12V 10A 2 oz Power Controller (Top) — 9/12 PASS (0 Opens / MCAD PASS)</b><br/>
+      <sub>107 footprints (103 assembled) · 4L 2 oz single-sided · <b>0 ERC / 0 DRC err / 0 warn / 0 opens</b> · pre-routed IPC-2152 2 oz power pours · low-profile terminals (4.04 mm roof margin) · real 3D models on all connectors/shunt/fuse · <a href="docs/images/power_buck_2oz_sch.png">Schematic (75.2% direct wire)</a></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/power_buck_2oz_bottom.png" alt="48V to 12V 10A 4-Layer 2oz Power Controller Bottom (v7.1.0)" width="100%" /><br/>
+      <b>4. 48V→12V 10A 2 oz Power Controller (Bottom)</b><br/>
+      <sub>1,159 segments · 212 vias · 18.01 mV power-FET DC-IR drop · 0.517 V transient droop · 6/6 return-path, silk &amp; MCAD PASS (engineering review: peak 119.1 °C thermal, via-A &amp; AC PDN impedance)</sub>
     </td>
   </tr>
 </table>
 
-### Caught by `pcbx`: Fail-Closed Release-Hold Case Study
-
-At thumbnail scale, an unverified 3D render can look plausible even when a board has real electrical or mechanical defects. Below is an unretouched v7.0 4-layer 2 oz power-controller run that **`pcbx` explicitly blocked (`exit 5 UNSOUND_TAMPER`, `release_ready=false`)** instead of silently shipping:
-
+<details>
+<summary><b>Click to inspect all 4 Direct-Wired v7.1.0 Schematics (`pcbx check sch-visual` PASS, 65.2%–75.2% direct intra-block wiring)</b></summary>
+<br/>
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/images/power_buck_2oz_top.png" alt="48V 10A 4-Layer 2oz Power Controller Release-Hold Case Study Top" width="100%" /><br/>
-      <b>Blocked Run: 48V→12V 2 oz Power Controller (Top — Release Hold)</b><br/>
-      <sub>87 footprints · 4L 2 oz · <b>0 ERC / 3 DRC errors / 13 warnings / 1 open (`/VAUX`)</b> · missing 3D model on USB-C `J3` · narrow 1.5 mm power traces instead of 10 A pours</sub>
+      <img src="docs/images/rtd_frontend_sch.png" alt="RTD Front-End Direct-Wired Schematic" width="100%" /><br/>
+      <sub><b>1. RTD Front-End</b> — 0 ERC · 67.2% direct intra-block wire ratio</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/power_buck_2oz_bottom.png" alt="48V 10A 4-Layer 2oz Power Controller Release-Hold Case Study Bottom" width="100%" /><br/>
-      <b>Blocked Run: 48V→12V 2 oz Power Controller (Bottom — Exit 5)</b><br/>
-      <sub>747 segments · 184 vias · <b>Blocked by `pcbx`</b>: post-route drill-rule edit (`UNSOUND_TAMPER`), `9.25 mm³` J4 housing collision, thermal exceedance, and stale MCAD report</sub>
+      <img src="docs/images/balanced_dac_sch.png" alt="Balanced Stereo DAC Direct-Wired Schematic" width="100%" /><br/>
+      <sub><b>2. 24V Balanced Stereo DAC</b> — 0 ERC · 65.2% direct intra-block wire ratio</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/canfd_gateway_sch.png" alt="CAN-FD Gateway Direct-Wired Schematic" width="100%" /><br/>
+      <sub><b>3. 4-Ch CAN-FD Gateway (2 Iso + 2 GND)</b> — 0 ERC · 68.1% direct intra-block wire ratio</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/power_buck_2oz_sch.png" alt="48V to 12V 10A 2oz Power Controller Direct-Wired Schematic" width="100%" /><br/>
+      <sub><b>4. 48V→12V 10A 2 oz Buck Controller</b> — 0 ERC · 75.2% direct intra-block wire ratio</sub>
     </td>
   </tr>
 </table>
+</details>
 
-> **Why we show caveats and blocked runs openly:** A multi-model pixel-level audit of 22 autonomous runs exposed the exact gap between *"passes ERC/DRC"* and *"senior-EE build-ready"* (inward-facing screw terminals, long-tether silkscreen, narrow power traces, and stub-heavy schematics). **`v7.1.0`** converts every single one of those findings into deterministic `pcbx` gates + a mandatory Senior-EE visual signoff checklist.
+<details>
+<summary><b>Caught by `pcbx`: Fail-Closed Release-Hold Case Study (Earlier v7.0 Blocked Run — Exit 5 `UNSOUND_TAMPER`)</b></summary>
+<br/>
+<p>At thumbnail scale, an unverified 3D render can look plausible even when a board has real defects. In our earlier v7.0 campaign, <code>pcbx</code> explicitly blocked release (<code>exit 5 UNSOUND_TAMPER</code>, <code>release_ready=false</code>) on the 2 oz run below instead of silently shipping—catching a post-route drill-rule edit, 3 DRC errors, 1 open (<code>/VAUX</code>), a <code>9.25 mm³</code> enclosure collision, missing USB-C 3D shell, and narrow 1.5 mm power traces. Those exact findings drove the deterministic gates in <code>v7.1.0</code> (compare directly with Row 4 above):</p>
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/blocked_v70_power_top.png" alt="Earlier v7.0 Blocked 2oz Power Controller Top" width="100%" /><br/>
+      <sub><b>Blocked v7.0 Run (Top)</b> — 3 DRC err / 1 open / missing USB-C 3D shell / narrow 1.5 mm power traces</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/blocked_v70_power_bottom.png" alt="Earlier v7.0 Blocked 2oz Power Controller Bottom" width="100%" /><br/>
+      <sub><b>Blocked v7.0 Run (Bottom — Exit 5)</b> — Caught by <code>pcbx</code>: post-route rule edit (<code>UNSOUND_TAMPER</code>) &amp; 9.25 mm³ collision</sub>
+    </td>
+  </tr>
+</table>
+</details>
 
 ---
 
