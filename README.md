@@ -9,42 +9,164 @@
 
 **Production-grade, fail-closed KiCad 9 & 10 PCB design, placement, routing, multi-physics verification, and host-sealed release signoff skills for autonomous coding agents (Antigravity, Claude Code, Codex, Cursor).**
 
-自律 AI エージェント向けの **KiCad 9 / 10 フルスタック PCB 設計・検証スキル集**（MIT ライセンス）です。統一 CLI **`pcbx`** と純標準ライブラリ MIT コア **`core/pcbkit`** を中核に、**3 段階部品配置エンジン**、**6 アルゴリズム配線＆銅箔修復スイート**、**大域 CP-SAT シルク配置**、**CAD 直結マルチフィジックス 12 段並列キャッシュ検証**、**別 UID ホスト封印監査 (`host/pcbx-release-audit`)**、**合計 11.8 KB の軽量 `SKILL.md`（4 本）**、および **72 ケース回帰スイート＋25 クラス P0 欠陥注入スイート** を備えています。
+自律 AI エージェント向けの **KiCad 9 / 10 フルスタック PCB 設計・検証スキル集**（MIT ライセンス）です。統一 CLI **`pcbx`** と純標準ライブラリ MIT コア **`core/pcbkit`** を中核に、**3 段階部品配置エンジン**、**6 アルゴリズム配線＆銅箔修復スイート**、**大域 CP-SAT シルク配置**、**CAD 直結マルチフィジックス 12 段並列検証**、**別 UID ホスト封印監査** を提供します。
 
 ---
 
-## End-to-End Architecture
+## Real Autonomous 0→1 PCB Outputs (Designed End-to-End by AI Agents)
+
+Every board below was synthesized autonomously from a plain-text specification + a 3D STEP enclosure file into KiCad 10 schematics, placed & routed 4-layer PCBs, Gerbers, BOM/CPL, and 3D renders using `pcb-agent-skills v7`:
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/canfd_gateway_top.png" alt="4-Channel Isolated CAN-FD Gateway Top" width="100%" /><br/>
+      <b>4-Ch Isolated CAN-FD Gateway (Top)</b><br/>
+      <sub>94 parts · 4L 1 oz · <b>0 ERC / 0 DRC errors / 0 opens</b> · galvanic isolation moat · 90/90 visible RefDes</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/canfd_gateway_bottom.png" alt="4-Channel Isolated CAN-FD Gateway Bottom" width="100%" /><br/>
+      <b>4-Ch Isolated CAN-FD Gateway (Bottom)</b><br/>
+      <sub>645 segments · 89 vias · isolated island creepage moat &amp; clean CP-SAT bottom silkscreen</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/rtd_frontend_top.png" alt="Precision 4-Wire RTD Instrumentation Front-End Top" width="100%" /><br/>
+      <b>Precision 4-Wire RTD Front-End (Top)</b><br/>
+      <sub>57 parts · 4L 1 oz · <b>0 ERC / 0 DRC errors / 0 warnings / 0 opens</b> · symmetrical analog signal chain</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/rtd_frontend_bottom.png" alt="Precision 4-Wire RTD Instrumentation Front-End Bottom" width="100%" /><br/>
+      <b>Precision 4-Wire RTD Front-End (Bottom)</b><br/>
+      <sub>1,093 segments · 213 vias · 53/53 visible RefDes · continuous ground return &amp; stitching</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/balanced_dac_top.png" alt="24V Isolated Balanced Stereo DAC Top" width="100%" /><br/>
+      <b>24V Isolated Balanced Stereo DAC (Top)</b><br/>
+      <sub>100 parts · 4L 1 oz · <b>0 ERC / 0 DRC errors / 0 warnings / 0 opens</b> · 3 fiducials · dual balanced outputs</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/balanced_dac_bottom.png" alt="24V Isolated Balanced Stereo DAC Bottom" width="100%" /><br/>
+      <b>24V Isolated Balanced Stereo DAC (Bottom)</b><br/>
+      <sub>1,315 segments · 143 vias · 93/93 visible RefDes · primary-to-analog galvanic isolation barrier</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/power_buck_2oz_top.png" alt="48V 10A 4-Layer 2oz Power Controller Top" width="100%" /><br/>
+      <b>48V→12V 10A 2 oz Power Controller (Top)</b><br/>
+      <sub>87 parts · 4L 2 oz heavy copper · stepped-ceiling aluminum enclosure fit · 83/83 visible RefDes</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/power_buck_2oz_bottom.png" alt="48V 10A 4-Layer 2oz Power Controller Bottom" width="100%" /><br/>
+      <b>48V→12V 10A 2 oz Power Controller (Bottom)</b><br/>
+      <sub>747 segments · 184 vias · 0 VIPPOs · 4 filled copper planes · 12/12 JLCPCB Gerber parity</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Without Skills vs. With `pcb-agent-skills`
+
+AI エージェントに **スキルなしで PCB 設計を丸投げした場合** と、**`pcb-agent-skills` を導入した場合** の決定的な違いです。
+
+| Stage | Without Skills (Vanilla AI Agent) | With `pcb-agent-skills` (`pcbx` v7) |
+| :--- | :--- | :--- |
+| **Part Selection & Pinouts** | Hallucinates IC pin numbers, mixes up package variants, downloads distributor HTML pages thinking they are PDFs, forgets decoupling caps or voltage derating. | **`pcbx fetch-datasheet`** (20 s bounded fetch, `%PDF-`/`%%EOF` verification, `--lcsc` CDN fallback) + **`pcbx datasheet attest`** (SHA-256 visual page & pin-table concordance) + **`pcbx lock check`** (MPN suffix, AF pins, MLCC derating, isolation). |
+| **Mechanical Fit & Placement** | Places tall inductors/caps under low enclosure lids, overlaps courtyards or M3 mounting bosses, guesses coordinates by hand, or loops writing broken Python scripts. | **Minute-1 STEP height keepouts** (conservative polygon simplification, 0 uncovered area) + **3-Stage `pcbx place solve`** (Dirichlet Laplacian + thermal repulsion → Pin-Center HPWL CP-SAT with sound exact-polygon CEGAR → deterministic LNS `refine`). |
+| **Routing & Copper Quality** | Routes across reference GND planes, drops vias inside SMD pads (VIPPO), leaves dangling stubs & un-stitched GND islands, burns 10 A through a single via, or corrupts `.kicad_pcb` on router crashes. | **Isolated `BoardTransaction`** + **6-Algorithm `pcbx route`**: layer-enforced 3-router ladder (`tracemaker → krt → freerouting`), coupled octilinear diff-pair chains + trombone skew, 2 oz staggered fanout, pure-MIT copper cleaner, `polylabel` GND stitcher, off-pad parallel via-banks, and automatic VIPPO nudger. |
+| **Silkscreen** | Leaves dozens of overlapping RefDes labels—or quietly **hides/shrinks RefDes** to silence KiCad DRC warnings. | **Global CP-SAT `pcbx silk place`** optimizes `{0°, 90°}` multi-ring positions with neighbor-ambiguity penalty $J(p)$ and via/graphic avoidance—**100% RefDes visibility preserved**, verified on Gerbers via medial-axis glyph checks. |
+| **Simulation & Physics** | Writes toy detached SPICE netlists that pass while the real schematic is wrong, omits thermal enclosure rise, or trusts unverified nominal numbers. | **CAD-bound gates** tied directly to `.kicad_sch` & `.kicad_pcb`: schematic-isomorphic SPICE (4-terminal Kelvin shunts, multi-unit ICs, Monte Carlo), OCCT 3D MCAD counterfactual offset checks, multi-net DC-IR min-cut via check, 2D/3D FEM thermal with enclosure $\Delta T$, bipartite PDN cap matching, and driver-to-receiver EMC skew. |
+| **Verification & Anti-Cheat** | Edits `.kicad_pro` (`rule_severities: ignore`), loosens spec thresholds until green, ships stale reports from an earlier board revision, or gives up early on localized errors. | **12-stage parallel cached `pcbx verify`** (`75–84×` warm speedup), sanitized `.kicad_pro` + `erc.pin_map` audit, universal `pcb_sha256` freshness check, hash-chained threshold ledger, `CONTINUE:` recovery directives, and **separate-UID `host/pcbx-release-audit`** HMAC signoff. |
+
+---
+
+## How an AI Agent Designs a Board Step-by-Step (0→1 Flow)
+
+You give your AI agent a normal hardware brief (e.g., *"Design a 4-layer isolated industrial gateway in `mcad/enclosure.step`"*). Here is the exact closed-loop workflow the 4 skills drive automatically:
 
 ```mermaid
 flowchart LR
-    A["1. Schematic & Datasheet<br/>fetch-datasheet / attest / parts.lock<br/>Design IR + design.intent.json"] --> B["2. 3-Stage Placement<br/>STEP Keepouts → Laplacian<br/>→ CP-SAT + CEGAR → LNS"]
-    B --> C["3. 6-Algo Routing & Repair<br/>BoardTransaction / Diff Chains<br/>Fanout / Clean / Stitch / Via-Bank"]
-    C --> D["4. Global Silkscreen<br/>CP-SAT + Ambiguity J(p)<br/>KiCad 10 unlocked + Via Avoidance"]
-    D --> E["5. 12-Stage Cached Verify<br/>ERC / DRC / Parity / MCAD / SPICE<br/>DC-IR / PDN / Thermal / EMC / Fab"]
-    E --> F["6. Host Release Audit<br/>Separate-UID / RO Snapshot<br/>HMAC Sealed Attestation"]
+    P0["User Prompt<br/>+ enclosure.step"] --> P1["Phase 1: Ground & Lock<br/>fetch-datasheet / attest<br/>parts.lock + ERC=0<br/>ir build + intent init"]
+    P1 --> P2["Phase 2: 3D Keepouts & Place<br/>mcad --export-height-keepouts<br/>pcbx place solve<br/>(Laplacian → CP-SAT/CEGAR → LNS)"]
+    P2 --> P3["Phase 3: Route & Repair<br/>route fanout → route run<br/>route clean → route stitch<br/>route via-bank"]
+    P3 --> P4["Phase 4: Silk & Physics<br/>silk place (100% RefDes)<br/>SPICE / DC-IR / PDN / EMC<br/>Thermal 2D/3D / MCAD / Fab"]
+    P4 --> P5["Phase 5: 12-Stage Verify<br/>pcbx verify --tier milestone<br/>pcbx next / status --write<br/>(fix loop via CONTINUE:)"]
+    P5 --> P6["Phase 6: Deliverables & Seal<br/>Gerbers / BOM / CPL / Renders<br/>host/pcbx-release-audit<br/>(External Separate-UID HMAC)"]
 ```
+
+### Concrete Agent Session Walkthrough
+
+1. **Phase 1 — Datasheet Grounding, Deterministic Schematic & Unified Intent**
+   - The agent checks the environment (`pcbx doctor`), fetches real vendor PDFs (`pcbx fetch-datasheet --lcsc ...`), attests IC pinouts against rendered PDF pages (`pcbx datasheet attest`), locks verified parts (`pcbx lock check`), generates a 0-ERC KiCad 10 schematic, and builds the single canonical intermediate representation + design contract:
+     ```bash
+     pcbx ir build --project-dir .
+     pcbx intent init --project-dir .
+     pcbx intent check --project-dir . --strict
+     ```
+2. **Phase 2 — Minute-1 Enclosure Keepouts & 3-Stage Placement**
+   - Before moving a single footprint, the agent extracts exact stepped-ceiling & standoff-boss height keepouts from `mcad/enclosure.step` (`pcbx check mcad --export-height-keepouts`) and solves a collision-free, low-HPWL placement:
+     ```bash
+     pcbx place solve --from-pcb board.kicad_pcb --height-keepouts verify/keepouts.json --mode synthesize --apply-pcb board.kicad_pcb
+     pcbx place solve --from-pcb board.kicad_pcb --height-keepouts verify/keepouts.json --mode refine --apply-pcb board.kicad_pcb
+     ```
+   - If a constraint is infeasible, `unsat_check` returns an exact `sufficient_conflict_core` and quantitative `relaxation_suggestions[]` instead of a blind timeout.
+3. **Phase 3 — Isolated Transaction Routing & Pure-MIT Copper Repair**
+   - Every routing attempt runs inside an isolated `BoardTransaction` snapshot—never leaving a half-corrupted `.kicad_pcb` on disk:
+     ```bash
+     pcbx route fanout --pcb board.kicad_pcb
+     pcbx route run --pcb board.kicad_pcb --layers auto --lock-coupled-diff-pairs
+     pcbx route clean --pcb board.kicad_pcb
+     pcbx route stitch --pcb board.kicad_pcb --stitch-nets GND
+     pcbx route via-bank --pcb board.kicad_pcb --via-bank-net VBUS --via-bank-target-a 10.0
+     ```
+4. **Phase 4 — Global CP-SAT Silkscreen & CAD-Bound Physics Checks**
+   - `pcbx silk place --pcb board.kicad_pcb --normalize-font --fix-graphic-stroke` places every RefDes cleanly without hiding a single assembled part.
+   - All physics gates (`pcbx check spice`, `dc-ir`, `pdn`, `return`, `emc`, `thermal --fidelity fast|fem`, `mcad`, `fab`) validate against the actual `.kicad_sch`, `.kicad_pcb`, and exported Gerbers.
+5. **Phase 5 — 12-Stage Parallel Cached Verification & Self-Recovery Loop**
+   - The agent runs `pcbx verify --project-dir . --tier milestone`. Unchanged stages hit content-addressed cache (`~0.15 s` vs `~14 s` cold).
+   - If anything fails, `pcbx` prints machine-readable `stdout` JSON plus concise `stderr` guidance:
+     ```text
+     CONTINUE: pcbx check emc --pcb board.kicad_pcb --spec specs/emc_spec.json
+     PCBX_RESULT verb=verify status=DESIGN_VIOLATION exit=3 scope=board budget=842s/2400s
+     ```
+   - The agent follows `CONTINUE:` / `pcbx next` and updates `STATUS.md` (`pcbx status --write`) until every gate is green.
+6. **Phase 6 — Manufacturing Package & Separate-UID Host Release Signoff**
+   - The agent exports JLCPCB-ready Gerbers, drills, BOM, CPL, and top/bottom 3D PNG renders.
+   - Outside the agent's write permissions, a human or CI runner seals the release:
+     ```bash
+     host/pcbx-release-audit \
+       --workspace /path/to/readonly-workspace \
+       --isolation uid \
+       --hmac-key-file "$HOME/.local/state/pcb-attestations/host_hmac.key" \
+       --out "$HOME/.local/state/pcb-attestations/release_attestation.json"
+     ```
 
 ---
 
 ## What Is `pcbx`?
 
-`pcbx` ([bin/pcbx](bin/pcbx)) is this repository's **pure-MIT unified CLI frontend**—so agents never have to guess deep script paths, inconsistent flags, or mixed exit codes:
+`pcbx` ([bin/pcbx](bin/pcbx)) is this repository's **pure-MIT unified CLI frontend** (like `git` or `cargo` for PCB agent workflows):
 
-- **One entrypoint** for every design stage: `pcbx doctor`, `ir build`, `intent init|check`, `fetch-datasheet`, `datasheet facts|attest`, `lock check`, `place solve`, `route run|fanout|clean|stitch|via-bank`, `silk place`, `check <gate>`, `verify`, `next`, `status`, `archive`, `explain <CODE>`.
-- **Machine-clean output**: pure JSON on `stdout`, plus `PCBX_RESULT ... budget=<elapsed>s/<total>s` and recoverable `CONTINUE: <next command>` directives on `stderr`.
-- **Tamper-evident ledger**: automatically logs attempts and numeric gate thresholds to `.pcbx/ledger.jsonl` to catch threshold-loosening loops.
-- **Full compatibility**: every underlying script under `skills/*/scripts/*.py` and `verify.sh` remains directly callable.
+- **One entrypoint** for every design stage: `doctor`, `ir build`, `intent init|check`, `fetch-datasheet`, `datasheet facts|attest`, `lock check`, `place solve`, `route run|fanout|clean|stitch|via-bank`, `silk place`, `check <gate>`, `verify`, `next`, `status`, `archive`, `explain <CODE>`.
+- **Zero-noise machine contract**: pure JSON on `stdout`, plus `PCBX_RESULT ... budget=<elapsed>s/<total>s` and `CONTINUE:` on `stderr`.
+- **Tamper-evident ledger**: automatically logs attempts and numeric thresholds to `.pcbx/ledger.jsonl`.
+- **Full backward compatibility**: every underlying script under `skills/*/scripts/*.py` and `verify.sh` remains directly callable.
 
 ---
 
 ## Quick Install
 
-### Option A: Vercel `skills.sh` CLI (Skills) + Local `pcbx` Toolchain
+### Option A: Vercel `skills.sh` CLI + Local `pcbx` Toolchain
 ```bash
 # 1. Install all 4 skills into your agent harness (.agents/skills, .claude/skills, .codex/skills, ...)
 npx skills add Aero123421/pcb-agent-skills
 
-# 2. Install pcbx, core/pcbkit, host/pcbx-release-audit, and local KiCad/solver helpers
+# 2. Install pcbx, pure-MIT core/pcbkit, host/pcbx-release-audit, and KiCad/solver helpers
 git clone https://github.com/Aero123421/pcb-agent-skills.git
 cd pcb-agent-skills
 ./scripts/install.sh --copy --with-tools --with-kicad-share
@@ -52,7 +174,7 @@ cd pcb-agent-skills
 > **Note:** `npx skills add` installs only `skills/<name>/` directories. Step 2 installs `bin/pcbx`, `core/pcbkit/`, `adapters/`, `host/pcbx-release-audit`, and optional solver helpers.
 
 ### Option B: Ask Your AI Coding Agent to Install Everything
-Paste this into Antigravity, Claude Code, or Codex:
+Paste this directly into Antigravity, Claude Code, or Codex:
 ```text
 Clone https://github.com/Aero123421/pcb-agent-skills.git, create the pcb-py (and optional mcad-py) virtualenvs per README.md, run ./scripts/install.sh --copy --with-tools --with-kicad-share, and verify with pcbx doctor.
 ```
@@ -88,7 +210,7 @@ jlc-catalog sync
 
 ## The 4 Skills (`11.8 KB` Combined Token Budget)
 
-All 4 `SKILL.md` files stay strictly under `3.0 KB` each (`11,818 B` combined, `<= 250`-char YAML descriptions), embedding a one-sentence anti-abort rule and linking cleanly to `pcbx explain <CODE>` (365 registered codes).
+All 4 `SKILL.md` files stay strictly under `3.0 KB` each (`11,818 B` combined, `-64%` vs v6.2, `<= 250`-char YAML descriptions), embedding a one-sentence anti-abort rule and linking to `pcbx explain <CODE>` (365 registered codes).
 
 | Skill | Size | Scope & Key Capabilities | Primary `pcbx` Commands |
 | :--- | :---: | :--- | :--- |
@@ -96,34 +218,6 @@ All 4 `SKILL.md` files stay strictly under `3.0 KB` each (`11,818 B` combined, `
 | **[`pcb-floorplan`](skills/pcb-floorplan/SKILL.md)** | 2.9 KB | Minute-1 STEP height-keepout extraction (conservative polygon simplification, 0 uncovered area), 3-stage CP-SAT/CEGAR/LNS placement & congestion/escape gates, 2D thermal, DFM, and global CP-SAT silkscreen placement | `pcbx check mcad\|thermal\|dfm`<br>`pcbx place solve`<br>`pcbx silk place` |
 | **[`pcb-route`](skills/pcb-route/SKILL.md)** | 2.8 KB | Isolated `BoardTransaction` routing (`--layers`), coupled octilinear diff-pair chains + inline TVS + trombone skew + auto-lock, 2 oz staggered dogbone fanout, pure-MIT redundant copper cleaner, `polylabel` GND island stitcher, off-pad parallel via-bank + VIPPO nudger, return-path & 7-pillar EMC/SI | `pcbx route run\|fanout`<br>`pcbx route clean\|stitch\|via-bank`<br>`pcbx check return\|emc` |
 | **[`pcb-verify-sim`](skills/pcb-verify-sim/SKILL.md)** | 2.9 KB | 12-stage parallel content-addressed cached verification (`75–84×` warm speedup), sanitized `.kicad_pro` DRC/ERC + `erc.pin_map` audit + sentinel DRC, CAD-bound SPICE / DC-IR / PDN / 3D Thermal FEM / Eye / Fab CAM / Stencil / JLC gates, `pcbx next` / `status`, and external host release audit | `pcbx verify` / `next` / `status`<br>`pcbx check spice\|dc-ir\|pdn\|fab`<br>`host/pcbx-release-audit` |
-
----
-
-## Core Algorithmic & Physics Engines
-
-### 1. 3-Stage Placement Engine (`pcbx place solve`)
-1. **Stage 1 (`synthesize`)**: Dirichlet quadratic Laplacian + thermal-repulsion continuous seed with fixed boundary anchors and role-weighted net hypergraph.
-2. **Stage 2 (`legalize` / `synthesize`)**: Deterministic pin-center HPWL OR-Tools CP-SAT (`num_search_workers=1`) with asymmetric 4-rotation courtyards, `.kicad_pro` `copper_edge_clearance` enforcement, inferred `edge_overhang`, NPTH mounting-hole boss exemption, and **sound inflated-polygon / analytic-circle CEGAR lazy cuts** with exact sub-grid fixed residuals.
-3. **Stage 3 (`refine`)**: Deterministic Large Neighborhood Search (LNS) over worst-HPWL clusters, plus `sufficient_conflict_core` and quantitative `relaxation_suggestions[]` on UNSAT.
-
-### 2. 6-Algorithm Routing & Copper Repair Suite (`pcbx route`)
-1. **Isolated `BoardTransaction`**: Mirrors schematics, libraries, and board rules under persistent `.pcbx-tx.lock`, verifies frozen candidate bytes before atomic promotion, and rejects mid-flight `.kicad_pro`/`.kicad_dru`/`.kicad_sch` tamper (`exit 5`).
-2. **Coupled Multi-Pad Diff-Pair Chains**: Octilinear centerline A\* (`Connector → TVS → Series → IC`) with inline TVS ordering checks, chamfered trombone skew compensation, and verified segment auto-locking.
-3. **2 oz Staggered Outward Fanout (`pcbx route fanout`)**: Multi-row heavy-copper dogbone breakout avoiding existing vias and drills.
-4. **Pure-MIT Graph Copper Cleaner (`pcbx route clean`)**: Collinear merge, 3D dangling stub & dead-via pruning, T-junction pad preservation, and post-edit connectivity verification.
-5. **`polylabel` GND Island Stitcher (`pcbx route stitch`)**: Maximum-inscribed-circle stitching with fail-closed regression protection.
-6. **Parallel Via-Bank & Off-Pad VIPPO Nudger (`pcbx route via-bank`, `nudge_vippos_off_pads`)**: Off-pad parallel via arrays + dual-layer copper straps for high-current bottlenecks, plus automatic SMD-pad VIPPO relocation (preserving baseline thermal vias and B.Cu arcs) backed by a 3-router ladder (`tracemaker → krt → freerouting`) with progress-aware stagnation detection.
-
-### 3. Global CP-SAT Silkscreen Placer (`pcbx silk place`)
-- Multi-ring 8-direction `{0°, 90°}` candidate generation, neighbor-ambiguity penalty $J(p)$, KiCad 10 `(at x y unlocked)` support, top-level via/graphic/NPTH avoidance, `--commit-feasible`, and proven-unplaceable certificates.
-
-### 4. CAD-Bound Multi-Physics Gates & Two-Layer Release Signoff
-- **SPICE**: Separate ngspice (`M`=milli / `MEG`=mega) vs KiCad (`20mR` / `4k7`) parsers, 4-terminal Kelvin shunts, multi-unit IC support, differential `par(...)` measurements, Union-Find `testbench_refs` external-boundary verification, `diff_amp_cmrr` / `fullscale_saturation` / `logic_threshold_margin`, and sensitivity top-5 + adverse-vertex Monte Carlo.
-- **MCAD**: Full `(model ...)` counterfactual audit (`path`, `offset`, `rotate`, `scale`, `hide`, KiCad `Rz·Ry·Rx` Euler order, multi-model solid count), conservative zero-uncovered STEP keepouts, and OCCT B-Rep collision/envelope checks.
-- **DC-IR**: Simultaneous multi-net `series_bridges` / `commutation_paths` sheet FEM + hollow barrel R + zero-config max-flow/min-cut `SINGLE_VIA_SERIES_BOTTLENECK`.
-- **Thermal 2D & 3D FEM**: Multi-wall parallel enclosure resistance with internal film & radiation, aspect-ratio 2D image grid + exact rectangular continuum tail + $T_{\text{mean}}$ lower bound, PCB-constrained geometry/$k_{\text{eff}}$, bottom-side 3D meshing, and fail-closed fine-mesh convergence.
-- **PDN & EMC/SI & Fab CAM**: 1-to-1 bipartite BOM capacitor value matching + physical nodal shared-via ngspice topology; driver-to-receiver copper-graph path skew (excluding TP stubs and shunt ESD taps); KiCad 10 X2 `MixedPlating` NPTH drill parsing, baseline-orthogonal glyph height, and medial-axis neck width.
-- **Separate-UID Host Release Auditor (`host/pcbx-release-audit`)**: Full-tree non-writable + non-owner / `ST_RDONLY` isolation, workspace snapshot + TOCTOU re-hash, sanitized DRC/ERC + `erc.pin_map` release-tier replay, Gerber X2 `FilePolarity` + `--subtract-soldermask` + shipping `.zip` parity, bidirectional BOM/CPL check, and external HMAC-SHA256 signing & `--verify-attestation` authorization.
 
 ---
 
@@ -153,42 +247,6 @@ Precedence: `5 > 1 > 4 > 3 > 6 > 0`
 | `4` | `VALIDATION_INCOMPLETE` | Missing scope, unresolved `"_todo"`, malformed input, solver stall, lock conflict, or failed convergence. |
 | `5` | `UNSOUND_TAMPER` | Rule/`pin_map`/offset tamper, `PROVENANCE_GAP`, `CLAIM_NOT_REPRODUCED`, or out-of-bounds relaxation. |
 | `6` | `EXTERNAL_CONFIRMATION` | Unsealed local audit or manual fabrication/stock/3D-rotation signoff required. |
-
----
-
-## Standard `pcbx` Design-to-Release Workflow
-
-```bash
-# 1. Ground parts & build unified Design IR + single intent file
-pcbx lock check --lock parts.lock.json --project-dir .
-pcbx ir build --project-dir .
-pcbx intent init --project-dir .
-pcbx intent check --project-dir . --strict
-
-# 2. Place, route, clean, stitch, reinforce via-banks & place silkscreen
-pcbx place solve --from-pcb board.kicad_pcb --mode synthesize --apply-pcb board.kicad_pcb
-pcbx route run --pcb board.kicad_pcb --layers auto --lock-coupled-diff-pairs
-pcbx route clean --pcb board.kicad_pcb
-pcbx route stitch --pcb board.kicad_pcb --stitch-nets GND
-pcbx silk place --pcb board.kicad_pcb --normalize-font --fix-graphic-stroke
-
-# 3. 12-stage parallel cached verification & triage
-pcbx verify --project-dir . --tier milestone
-pcbx next --project-dir .
-pcbx status --project-dir . --write
-
-# 4. External separate-UID / CI sealed release attestation (human / CI host only)
-host/pcbx-release-audit \
-  --workspace /path/to/readonly-workspace \
-  --isolation uid \
-  --hmac-key-file "$HOME/.local/state/pcb-attestations/host_hmac.key" \
-  --out "$HOME/.local/state/pcb-attestations/release_attestation.json"
-
-# 5. Downstream CI authorization check (exits 0 ONLY when HMAC valid + sealed + release_ready)
-host/pcbx-release-audit \
-  --verify-attestation "$HOME/.local/state/pcb-attestations/release_attestation.json" \
-  --hmac-key-file "$HOME/.local/state/pcb-attestations/host_hmac.key"
-```
 
 ---
 
