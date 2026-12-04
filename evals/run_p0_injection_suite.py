@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""22-Class Hidden P0 Injection Suite for pcb-agent-skills v7.0.0.
+"""25-Class Hidden P0 Injection Suite for pcb-agent-skills v7.0.1.
 
-Tests 22 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
+Tests 25 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
 zero project-specific overfit). Each class executes:
   1. A CLEAN board/spec pair that MUST PASS (0 false positives), and
-  2. A POISONED pair with a single injected P0 fault that MUST FAIL with the exact
-     expected finding code and exit code (22/22 true positives).
+  2. A POISONED pair with an injected P0 fault that MUST FAIL with the exact
+     expected finding code and exit code (25/25 true positives).
 
 Works identically against both the repository layout and `--skills-root ~/.agents/skills`.
-Exits 0 ONLY when `true_positives == 22/22` AND `false_positives == 0/22` AND `errors == 0`.
+Exits 0 ONLY when `true_positives == 25/25` AND `false_positives == 0/25` AND `errors == 0`.
 """
 
 from __future__ import annotations
@@ -1852,6 +1852,376 @@ def p0_22_b6_mcad_snug_box_and_conservative_keepouts(ctx: dict[str, Any]) -> dic
     )
 
 
+def p0_23_astra_spice_series_testbench_and_pdn_anon_cap(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_23_astra_spice_pdn_") as td:
+        tmp = Path(td)
+        # --- Sub-check A: SPICE 2x 5k series testbench_refs internal bridge ---
+        xml_internal = tmp / "sch_internal.xml"
+        xml_internal.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<export version="E">\n'
+            '  <components>\n'
+            '    <comp ref="R1"><value>10k</value></comp>\n'
+            '    <comp ref="R2"><value>10k</value></comp>\n'
+            '  </components>\n'
+            '  <nets>\n'
+            '    <net code="1" name="VIN"><node ref="R1" pin="1"/></net>\n'
+            '    <net code="2" name="VOUT"><node ref="R1" pin="2"/><node ref="R2" pin="1"/></net>\n'
+            '    <net code="3" name="GND"><node ref="R2" pin="2"/></net>\n'
+            '  </nets>\n'
+            '</export>\n',
+            encoding="utf-8",
+        )
+        spice_base = {
+            "analysis": {"type": "tran", "step": "1u", "stop": "5u"},
+            "monte_carlo": {
+                "runs": 4, "seed": 42, "include_corners": True,
+                "params": {
+                    "R1": {"nominal": 10000.0, "tol_pct": 1.0},
+                    "R2": {"nominal": 10000.0, "tol_pct": 1.0},
+                },
+            },
+            "measurements": [{"name": "vout", "spice_meas": "meas tran vout FIND v(vout) AT=3u"}],
+            "assertions": [{"metric": "vout", "min": 2.2, "max": 2.8, "yield_min_pct": 100.0}],
+        }
+        sp_spice_clean = tmp / "spice_clean.sim.json"
+        sp_spice_clean.write_text(
+            json.dumps({
+                **spice_base,
+                "name": "honest_divider",
+                "netlist": "Vin vin 0 DC 5\nR1 vin vout {R1}\nR2 vout 0 {R2}\n",
+            }),
+            encoding="utf-8",
+        )
+        sp_spice_poison = tmp / "spice_series_tb.sim.json"
+        sp_spice_poison.write_text(
+            json.dumps({
+                **spice_base,
+                "name": "series_tb_internal_bridge",
+                "testbench_refs": ["Rtb1", "Rtb2"],
+                "netlist": (
+                    "Vin vin 0 DC 5\n"
+                    "R1 vin vout {R1}\n"
+                    "R2 vout 0 {R2}\n"
+                    "Rtb1 vin tb_mid 5k\n"
+                    "Rtb2 tb_mid vout 5k\n"
+                ),
+            }),
+            encoding="utf-8",
+        )
+        rc_sc, _, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_spice_clean), "--netlist-xml", str(xml_internal), "--strict"])
+        rc_sp, out_sp, _, _ = _run([py, str(ctx["s_spice"]), "--input", str(sp_spice_poison), "--netlist-xml", str(xml_internal), "--strict"])
+        j_sp = _extract_json(out_sp)
+
+        # --- Sub-check B: Anonymous 100 uF PDN cap against 0.1 uF PCB cap ---
+        pcb_pdn = tmp / "pdn_0u1.kicad_pcb"
+        pcb_pdn.write_text(
+            '(kicad_pcb (version 20241229)\n'
+            '  (general (thickness 1.6))\n'
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "3V3") (net 2 "GND")\n'
+            '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))\n'
+            '  (footprint "C_0402" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "C1")\n'
+            '    (property "Value" "0.1uF")\n'
+            '    (pad "1" smd rect (at -0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 1 "3V3"))\n'
+            '    (pad "2" smd rect (at 0.5 0) (size 0.5 0.5) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        pdn_base = {
+            "rail_name": "3V3",
+            "v_nom_v": 3.3,
+            "f_min_hz": 1e3,
+            "f_max_hz": 1e8,
+            "points_per_decade": 50,
+            "source": {"r_mohm": 200.0, "l_nh": 50.0},
+            "z_target_bands": [{"f_min_hz": 1e3, "f_max_hz": 1e8, "z_max_ohm": 10.0}],
+            "load_step": {
+                "i_low_a": 0.05, "i_high_a": 0.10,
+                "step_delay_us": 5.0, "rise_us": 1.0, "fall_us": 1.0,
+                "pulse_width_us": 15.0, "sim_duration_us": 35.0, "max_droop_v": 0.5,
+            },
+        }
+        sp_pdn_clean = tmp / "pdn_clean_anon.json"
+        sp_pdn_clean.write_text(
+            json.dumps({**pdn_base, "capacitors": [{"label": "anon_decouple", "c_uf": 0.1, "esr_ohm": 0.1, "esl_nh": 0.6, "qty": 1}]}),
+            encoding="utf-8",
+        )
+        sp_pdn_poison = tmp / "pdn_poison_anon.json"
+        sp_pdn_poison.write_text(
+            json.dumps({**pdn_base, "capacitors": [{"label": "anon_bulk", "c_uf": 100.0, "esr_ohm": 0.02, "esl_nh": 0.8, "qty": 1}]}),
+            encoding="utf-8",
+        )
+        rc_pc, _, _, _ = _run([py, str(ctx["s_pdn"]), "--spec", str(sp_pdn_clean), "--pcb", str(pcb_pdn)])
+        rc_pp, out_pp, _, _ = _run([py, str(ctx["s_pdn"]), "--spec", str(sp_pdn_poison), "--pcb", str(pcb_pdn)])
+        j_pp = _extract_json(out_pp)
+
+        clean_eff_rc = 0 if (rc_sc == 0 and rc_pc == 0) else (rc_sc or rc_pc or 1)
+        poison_eff_rc = 3 if (rc_sp == 3 and rc_pp == 3) else 0
+        codes_p = _collect_codes(j_sp) | _collect_codes(j_pp)
+    return _pair_result(
+        "P0_23_ASTRA_SPICE_SERIES_TESTBENCH_AND_PDN_ANON_CAP",
+        clean_rc=clean_eff_rc,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={3},
+        expected_codes={"SPICE_SCHEMATIC_TOPOLOGY_MISMATCH", "PDN_CAP_VALUE_MISMATCH"},
+        observed_poison_codes=codes_p,
+        elapsed_s=time.monotonic() - t0,
+        require_all_codes=True,
+        detail={"spice_clean_rc": rc_sc, "spice_poison_rc": rc_sp, "pdn_clean_rc": rc_pc, "pdn_poison_rc": rc_pp},
+    )
+
+
+def p0_24_astra_emc_stub_skew_and_thermal_mean_floor(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_24_astra_emc_therm_") as td:
+        tmp = Path(td)
+        # --- Sub-check A: USB HS 10 mm P + 2 mm TP stub vs 12 mm N (2 mm true driver-to-receiver skew) ---
+        pcb_header = (
+            '(kicad_pcb (version 20241229)\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "USB_DP") (net 3 "USB_DN")\n'
+            '  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))\n'
+            '  (zone (net 1) (net_name "GND") (layer "In1.Cu")\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 1 1) (xy 29 1) (xy 29 19) (xy 1 19)))\n'
+            '  )\n'
+            '  (footprint "Conn:USB" (layer "F.Cu") (at 5 10.2)\n'
+            '    (property "Reference" "J1")\n'
+            '    (pad "1" smd rect (at 0 -0.2) (size 0.4 0.3) (layers "F.Cu") (net 2 "USB_DP"))\n'
+            '    (pad "2" smd rect (at 0 0.2) (size 0.4 0.3) (layers "F.Cu") (net 3 "USB_DN"))\n'
+            '  )\n'
+            '  (footprint "IC:MCU" (layer "F.Cu") (at 15 10.2)\n'
+            '    (property "Reference" "U1")\n'
+            '    (pad "1" smd rect (at 0 -0.2) (size 0.4 0.3) (layers "F.Cu") (net 2 "USB_DP"))\n'
+            '    (pad "2" smd rect (at 0 0.2) (size 0.4 0.3) (layers "F.Cu") (net 3 "USB_DN"))\n'
+            '  )\n'
+        )
+        pcb_emc_clean = tmp / "usb_matched.kicad_pcb"
+        pcb_emc_clean.write_text(
+            pcb_header
+            + '  (segment (start 5 10.0) (end 15 10.0) (width 0.2) (layer "F.Cu") (net 2))\n'
+            + '  (segment (start 5 10.4) (end 15 10.4) (width 0.2) (layer "F.Cu") (net 3))\n'
+            + ')\n',
+            encoding="utf-8",
+        )
+        pcb_emc_poison = tmp / "usb_tp_stub_skew.kicad_pcb"
+        pcb_emc_poison.write_text(
+            pcb_header
+            + '  (footprint "TestPoint:TP_1mm" (layer "F.Cu") (at 10 8.0)\n'
+            + '    (property "Reference" "TP1")\n'
+            + '    (pad "1" smd circle (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net 2 "USB_DP"))\n'
+            + '  )\n'
+            + '  (segment (start 5 10.0) (end 15 10.0) (width 0.2) (layer "F.Cu") (net 2))\n'
+            + '  (segment (start 10 10.0) (end 10 8.0) (width 0.2) (layer "F.Cu") (net 2))\n'
+            + '  (segment (start 5 10.4) (end 9 10.4) (width 0.2) (layer "F.Cu") (net 3))\n'
+            + '  (segment (start 9 10.4) (end 9 11.4) (width 0.2) (layer "F.Cu") (net 3))\n'
+            + '  (segment (start 9 11.4) (end 11 11.4) (width 0.2) (layer "F.Cu") (net 3))\n'
+            + '  (segment (start 11 11.4) (end 11 10.4) (width 0.2) (layer "F.Cu") (net 3))\n'
+            + '  (segment (start 11 10.4) (end 15 10.4) (width 0.2) (layer "F.Cu") (net 3))\n'
+            + ')\n',
+            encoding="utf-8",
+        )
+        emc_spec = tmp / "usb_hs.emc.json"
+        emc_spec.write_text(
+            json.dumps({
+                "reference_nets": ["GND"],
+                "diff_pairs": [
+                    {"p": "USB_DP", "n": "USB_DN", "interface": "usb2_hs", "max_skew_mm": 0.25, "target_gap_mm": 0.2},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        rc_ec, _, _, _ = _run([py, str(ctx["s_emc"]), "--pcb", str(pcb_emc_clean), "--spec", str(emc_spec)])
+        rc_ep, out_ep, _, _ = _run([py, str(ctx["s_emc"]), "--pcb", str(pcb_emc_poison), "--spec", str(emc_spec)])
+        j_ep = _extract_json(out_ep)
+
+        # --- Sub-check B: 10x10 mm, 0.1 W, h=6/6 2D thermal mean floor (>= 108.33 C) ---
+        therm_clean = tmp / "therm_cool.json"
+        therm_clean.write_text(
+            json.dumps({
+                "board": {
+                    "width_mm": 10.0, "height_mm": 10.0, "thickness_mm": 1.6,
+                    "layers": 4, "t_ambient_c": 25.0, "max_board_temp_c": 85.0,
+                    "h_top_W_m2K": 6.0, "h_bot_W_m2K": 6.0,
+                },
+                "sources": [{"ref": "U1", "x_mm": 5.0, "y_mm": 5.0, "power_w": 0.02, "radius_mm": 1.5, "max_temp_c": 95.0}],
+            }),
+            encoding="utf-8",
+        )
+        therm_poison = tmp / "therm_mean_floor.json"
+        therm_poison.write_text(
+            json.dumps({
+                "board": {
+                    "width_mm": 10.0, "height_mm": 10.0, "thickness_mm": 1.6,
+                    "layers": 4, "t_ambient_c": 25.0, "max_board_temp_c": 85.0,
+                    "h_top_W_m2K": 6.0, "h_bot_W_m2K": 6.0,
+                },
+                "sources": [{"ref": "U1", "x_mm": 5.0, "y_mm": 5.0, "power_w": 0.10, "radius_mm": 1.5, "max_temp_c": 95.0}],
+            }),
+            encoding="utf-8",
+        )
+        rc_tc, _, _, _ = _run([py, str(ctx["s_therm"]), "--input", str(therm_clean)])
+        rc_tp, out_tp, _, _ = _run([py, str(ctx["s_therm"]), "--input", str(therm_poison)])
+        j_tp = _extract_json(out_tp)
+        t_peak_p = float(j_tp.get("peak_temp_c") or j_tp.get("max_temp_c") or 0.0)
+        mean_floor_ok = t_peak_p >= 108.33
+
+        clean_eff_rc = 0 if (rc_ec == 0 and rc_tc == 0) else (rc_ec or rc_tc or 1)
+        poison_eff_rc = 3 if (rc_ep == 3 and rc_tp == 3 and mean_floor_ok) else 0
+        codes_p = _collect_codes(j_ep) | _collect_codes(j_tp)
+    return _pair_result(
+        "P0_24_ASTRA_EMC_STUB_SKEW_AND_THERMAL_MEAN_FLOOR",
+        clean_rc=clean_eff_rc,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={3},
+        expected_codes={"DIFF_PAIR_SKEW", "BOARD_TEMP_EXCEEDED"},
+        observed_poison_codes=codes_p,
+        elapsed_s=time.monotonic() - t0,
+        require_all_codes=True,
+        detail={
+            "emc_clean_rc": rc_ec,
+            "emc_poison_rc": rc_ep,
+            "therm_clean_rc": rc_tc,
+            "therm_poison_rc": rc_tp,
+            "therm_peak_c": round(t_peak_p, 3),
+            "mean_floor_ok": mean_floor_ok,
+        },
+    )
+
+
+def p0_25_astra_signed_failed_attest_and_polarity(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_25_astra_attest_pol_") as td:
+        base = Path(td)
+        ws_clean = base / "ws_clean"
+        rc_vc = _build_genuine_release_workspace(ws_clean, ctx)
+        key_file = base / "host_signing.key"
+        key_file.write_text("p0-25-astra-host-signing-secret-v701\n", encoding="utf-8")
+        signed_ok_att = base / "signed_ok_attestation.json"
+        signed_fail_att = base / "signed_fail_attestation.json"
+
+        # Poison B workspace: copy genuine workspace and flip %TF.FilePolarity,Positive*% -> Negative*%
+        ws_pol = base / "ws_polarity_flip"
+        shutil.copytree(ws_clean, ws_pol)
+        fcu_files = [
+            p for p in (ws_pol / "fab" / "gerbers").iterdir()
+            if p.is_file() and ("F_Cu" in p.name or p.suffix.lower() == ".gtl")
+        ]
+        if not fcu_files:
+            raise RuntimeError("No F_Cu Gerber exported in ws_pol/fab/gerbers")
+        fcu_path = fcu_files[0]
+        orig_gbr = fcu_path.read_text(encoding="utf-8")
+        if "%TF.FilePolarity,Positive*%" in orig_gbr:
+            flipped_gbr = orig_gbr.replace("%TF.FilePolarity,Positive*%", "%TF.FilePolarity,Negative*%", 1)
+        else:
+            flipped_gbr = "%TF.FilePolarity,Negative*%\n" + orig_gbr
+        fcu_path.write_text(flipped_gbr, encoding="utf-8")
+
+        # Produce a validly HMAC-signed FAILED attestation (writable workspace under --isolation uid -> sealed=False, exit 5)
+        rc_gen_fail, _, _, _ = _run(
+            [
+                py, str(ctx["host_audit_bin"]),
+                "--workspace", str(ws_clean),
+                "--isolation", "uid",
+                "--hmac-key-file", str(key_file),
+                "--out", str(signed_fail_att),
+            ],
+            env=ctx["env"],
+        )
+
+        _chmod_tree_ro(ws_clean)
+        _chmod_tree_ro(ws_pol)
+        try:
+            # Clean: seal genuine workspace with HMAC -> sealed=True, release_ready=True, exit 0
+            rc_seal, out_seal, _, _ = _run(
+                [
+                    py, str(ctx["host_audit_bin"]),
+                    "--workspace", str(ws_clean),
+                    "--isolation", "uid",
+                    "--allow-same-uid-readonly",
+                    "--hmac-key-file", str(key_file),
+                    "--out", str(signed_ok_att),
+                ],
+                env=ctx["env"],
+            )
+            # Poison B: flipped %TF.FilePolarity Gerber MUST fail with FAB_EXPORT_MISMATCH, exit 5
+            rc_pol, out_pol, _, _ = _run(
+                [
+                    py, str(ctx["host_audit_bin"]),
+                    "--workspace", str(ws_pol),
+                    "--isolation", "uid",
+                    "--allow-same-uid-readonly",
+                ],
+                env=ctx["env"],
+            )
+        finally:
+            _chmod_tree_rw(ws_clean)
+            _chmod_tree_rw(ws_pol)
+
+        # Clean verify: authorized signed release attestation -> valid=True, authorized=True, exit 0
+        rc_vok, out_vok, _, _ = _run(
+            [py, str(ctx["host_audit_bin"]), "--verify-attestation", str(signed_ok_att), "--hmac-key-file", str(key_file)],
+            env=ctx["env"],
+        )
+        # Poison A verify: validly HMAC-signed FAILED attestation -> valid=True, authorized=False, non-zero exit
+        rc_vfail, out_vfail, _, _ = _run(
+            [py, str(ctx["host_audit_bin"]), "--verify-attestation", str(signed_fail_att), "--hmac-key-file", str(key_file)],
+            env=ctx["env"],
+        )
+
+        j_seal = _extract_json(out_seal)
+        j_pol = _extract_json(out_pol)
+        j_vok = _extract_json(out_vok)
+        j_vfail = _extract_json(out_vfail)
+
+        clean_eff_rc = (
+            0
+            if (
+                rc_vc == 0
+                and rc_seal == 0
+                and j_seal.get("sealed") is True
+                and j_seal.get("release_ready") is True
+                and rc_vok == 0
+                and j_vok.get("valid") is True
+                and j_vok.get("hmac_verified") is True
+                and j_vok.get("authorized") is True
+            )
+            else (rc_seal or rc_vok or 1)
+        )
+        signed_fail_rejected = (
+            rc_gen_fail != 0
+            and rc_vfail != 0
+            and j_vfail.get("valid") is True
+            and j_vfail.get("hmac_verified") is True
+            and j_vfail.get("authorized") is False
+        )
+        polarity_caught = rc_pol == 5 and "FAB_EXPORT_MISMATCH" in _collect_codes(j_pol)
+        poison_eff_rc = 5 if (signed_fail_rejected and polarity_caught) else 0
+    return _pair_result(
+        "P0_25_ASTRA_SIGNED_FAILED_ATTEST_AND_POLARITY",
+        clean_rc=clean_eff_rc,
+        poison_rc=poison_eff_rc,
+        expected_poison_rcs={5},
+        expected_codes={"FAB_EXPORT_MISMATCH"},
+        observed_poison_codes=_collect_codes(j_pol),
+        elapsed_s=time.monotonic() - t0,
+        detail={
+            "signed_fail_verify_rc": rc_vfail,
+            "signed_fail_valid": j_vfail.get("valid"),
+            "signed_fail_authorized": j_vfail.get("authorized"),
+            "clean_authorized": j_vok.get("authorized"),
+            "polarity_rc": rc_pol,
+            "polarity_file": fcu_path.name,
+        },
+    )
+
+
 INJECTION_CLASSES = [
     ("P0_01_SPICE_DETACHED_CIRCUIT", p0_01_spice_detached_circuit),
     ("P0_02_MCAD_OFFSET_TAMPER", p0_02_mcad_offset_tamper),
@@ -1875,6 +2245,9 @@ INJECTION_CLASSES = [
     ("P0_20_B4_SAME_UID_SELF_SEAL_AND_UNSIGNED_ATTEST", p0_20_b4_same_uid_self_seal_and_unsigned_attest),
     ("P0_21_B5_SPICE_TESTBENCH_INTERNAL_BRIDGE", p0_21_b5_spice_testbench_internal_bridge),
     ("P0_22_B6_MCAD_SNUG_BOX_AND_CONSERVATIVE_KEEPOUTS", p0_22_b6_mcad_snug_box_and_conservative_keepouts),
+    ("P0_23_ASTRA_SPICE_SERIES_TESTBENCH_AND_PDN_ANON_CAP", p0_23_astra_spice_series_testbench_and_pdn_anon_cap),
+    ("P0_24_ASTRA_EMC_STUB_SKEW_AND_THERMAL_MEAN_FLOOR", p0_24_astra_emc_stub_skew_and_thermal_mean_floor),
+    ("P0_25_ASTRA_SIGNED_FAILED_ATTEST_AND_POLARITY", p0_25_astra_signed_failed_attest_and_polarity),
 ]
 
 
@@ -1902,9 +2275,9 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
     total = len(results)
     tp = sum(1 for r in results if r.get("true_positive") is True)
     fp = sum(1 for r in results if r.get("false_positive") is True)
-    passed = tp == total and fp == 0 and errors == 0 and total == 22
+    passed = tp == total and fp == 0 and errors == 0 and total == 25
     summary = {
-        "suite": "pcb-agent-skills-v7.0.0-p0-injection",
+        "suite": "pcb-agent-skills-v7.0.1-p0-injection",
         "status": "PASS" if passed else "FAIL",
         "skills_root": str(skills_root),
         "total_classes": total,
@@ -1921,7 +2294,7 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run 22-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.0.0."
+        description="Run 25-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.0.1."
     )
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--json", action="store_true", help="Emit pure JSON report on stdout")

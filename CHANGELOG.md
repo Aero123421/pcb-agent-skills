@@ -2,6 +2,36 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [7.0.1] — 2026-12-04 (Astra #3 Mathematical, Physics, Geometry, Routing & Host-Audit P0/P1 Closure)
+
+### Fixed & Hardened
+- **KiCad ERC `pin_map` Matrix Audit, Multi-PDN Keying & Thermal Intent Enforcement (`core/pcbkit/verify_runner.py`, `core/pcbkit/defaults.v7.json`)**:
+  - Audited `erc.pin_map` in `.kicad_pro` against KiCad's default pin-conflict matrix (blocking downgraded `output`-vs-`output` / `power_out` / `no_connect` rules as `UNSOUND_TAMPER`, `exit 5`) and restored canonical `erc.pin_map` in sanitized temporary `.kicad_pro` execution.
+  - Keyed multi-rail PDN stage results distinctly by rail/spec stem so multiple PDN specs in a project all run and report without overwriting each other.
+  - Enforced `design.intent.json` thermal consistency (`THERMAL_INTENT_MISMATCH`) and synced all emitted finding codes into `core/pcbkit/defaults.v7.json` (`365` registered codes, `0` unregistered).
+- **Host Release Auditor Polarity/Zip CAM Parity & Downstream Authorization (`host/pcbx-release-audit`)**:
+  - Preserved manufacturing-significant Gerber X2 attributes (`%TF.FilePolarity,...*%`, `%TF.FileFunction,...*%`, `%TA.*`, `%TO.*`, `%TD.*`) during normalized CAM parity checking and audited every shipping `.zip` CAM archive alongside loose Gerbers (`FAB_EXPORT_MISMATCH`, `exit 5`).
+  - Hardened `--verify-attestation` to enforce release authorization (`authorized = sealed and release_ready and exit_code == 0`), rejecting validly HMAC-signed FAILED attestations (`authorized=False`, non-zero exit).
+- **SPICE Union-Find `testbench_refs` Subcircuit Closure (`skills/pcb-verify-sim/scripts/spice_mc_gate.py`)**:
+  - Replaced single-element `testbench_refs` boundary checks with Union-Find connected-component analysis so multi-element series/bridged testbench chains (e.g., 2×`5 kΩ` via an off-board midpoint) cannot bridge internal non-connector schematic nodes (`SPICE_SCHEMATIC_TOPOLOGY_MISMATCH`, `exit 3`).
+- **Placement Sub-Grid Fixed Residual CEGAR & Verify CAD Preservation (`skills/pcb-floorplan/scripts/unsat_check.py`)**:
+  - Added sub-grid fixed-component residual tracking inside CEGAR exact-polygon overlap detection so fixed parts displaced by `< grid_mm` cannot hide collisions, preserved exact CAD pad/outline geometry during `--verify` / intent merges, and tightened edge-pad clearance checks.
+- **MCAD KiCad Euler Rotation Order, Model Identity & Fail-Closed Counterfactuals (`skills/pcb-floorplan/scripts/mcad_fit_gate.py`)**:
+  - Aligned 3D footprint rotation reconstruction with KiCad's exact intrinsic XYZ Euler order, verified footprint-to-library model path identity, and failed closed with `MCAD_COUNTERFACTUAL_ERROR` whenever counterfactual geometry evaluation errors occur.
+- **EMC/SI True Driver-to-Receiver Path Skew (`skills/pcb-route/scripts/emc_si_gate.py`)**:
+  - Replaced naive sum-of-segments length matching with exact per-layer copper + via connectivity graph splitting and Dijkstra shortest driver-to-receiver path measurement, exposing testpoint/dangling-stub skew masking (e.g., `10 mm` P + `2 mm` TP stub vs `12 mm` N → `2.0 mm` `DIFF_PAIR_SKEW`, `exit 3`).
+- **2D Thermal Mean Floor & 3D Thermal FEM Intent/Bottom-Side/Refinement (`skills/pcb-floorplan/scripts/thermal_green2d.py`, `skills/pcb-verify-sim/scripts/thermal_3d_fem.py`)**:
+  - Upgraded `thermal_green2d.py` with adaptive image-order expansion, exact continuum tail correction, and exact insulated-edge steady-state mean temperature floor ($T_{\text{amb}} + P / (h_{\text{total}} A)$), preventing small-board under-prediction (e.g., `10×10 mm, 0.1 W, h=6/6` → `>= 108.33 °C`, `exit 3`).
+  - Hardened `thermal_3d_fem.py` for intent schema parity (`THERMAL_SPEC_PCB_MISMATCH`), bottom-side heat-source placement (`B.Cu`), and mandatory fine-mesh convergence refinement.
+- **Anonymous PDN 1-to-1 Bipartite Matching (`skills/pcb-verify-sim/scripts/pdn_sim_gate.py`)**:
+  - Matched every anonymous/refless PDN capacitor unit 1-to-1 via maximum bipartite matching against distinct remaining populated PCB capacitors on `{rail, return}` within `±25%` parsed value tolerance (`PDN_CAP_VALUE_MISMATCH`, `exit 3`) and bound matched refs for shared-via ESL auditing.
+- **VIPPO Arc Connectivity & Stagnation Runner (`skills/pcb-route/scripts/route_algorithms.py`, `skills/pcb-route/scripts/staged_route.py`)**:
+  - Added `(arc ...)` trace connectivity handling inside `nudge_vippos_off_pads` and `fanout_unconnected_zone_pads`, and tightened stagnation-aware subprocess handling in `staged_route.py`.
+- **DRC Error-Capable Saturation Fail-Closed (`skills/pcb-verify-sim/scripts/kicad_drc_adapter.py`)**:
+  - Restricted errors-only per-code saturation exemptions strictly to purely cosmetic warning-only silkscreen types so error-capable DRC codes (including excluded `clearance`/`shorting_items` sharing KiCad's per-code budget) always fail closed.
+- **25-Class P0 Defect Injection Suite (`evals/run_p0_injection_suite.py`)**:
+  - Expanded `evals/run_p0_injection_suite.py` from 22 to **25 Clean-vs-Poisoned pairs** (`P0_23` series `testbench_refs` + anonymous PDN cap, `P0_24` USB HS TP stub skew + 2D thermal mean floor, `P0_25` validly signed FAILED attestation rejection + flipped `%TF.FilePolarity` Gerber), verified at **72/72 evals** and **25/25 TP, 0/25 FP** across both repo and installed `~/.agents/skills`.
+
 ## [7.0.0] — 2026-12-03 (Unified `pcbx` & Pure-MIT Core, Verified Placement/Routing/Silk Synthesis, CAD-Bound Physics & Two-Layer Host Release Signoff)
 
 ### Added — Phase 7A: Pure-MIT Core, Zero-Friction Runtime & P0 Hardware/Power Closure

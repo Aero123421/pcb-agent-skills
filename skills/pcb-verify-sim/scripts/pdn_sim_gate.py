@@ -803,7 +803,9 @@ def _verify_pcb_caps_and_shared_vias(
     value_mismatches: list[dict[str, Any]] = []
     refless_qty_total = 0
 
-    for c in cfg["capacitors"]:
+    refless_entries: list[tuple[int, dict[str, Any]]] = []
+
+    for cidx, c in enumerate(cfg["capacitors"]):
         refs_for_entry = list(c.get("refs") or [])
         if not refs_for_entry and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
             refs_for_entry = [c["label"]]
@@ -867,9 +869,12 @@ def _verify_pcb_caps_and_shared_vias(
                         })
         else:
             refless_qty_total += int(c["qty"])
+            refless_entries.append((cidx, c))
 
-    # Enforce that ref-less capacitor entries NEVER exceed actual remaining verified caps on that rail
-    remaining_pcb_caps = len(set(pcb_caps_on_rail) - verified_explicit_refs)
+    # Match EVERY anonymous/refless capacitor unit 1-to-1 against distinct remaining populated PCB capacitors
+    # on {rail, return} whose parsed capacitance matches within +/-25% (exact maximum bipartite matching).
+    remaining_pool = [ref for ref in pcb_caps_on_rail if ref not in verified_explicit_refs]
+    remaining_pcb_caps = len(remaining_pool)
     if refless_qty_total > remaining_pcb_caps:
         missing_or_wrong.append({
             "ref": "<refless_entries>",
@@ -878,6 +883,86 @@ def _verify_pcb_caps_and_shared_vias(
             "remaining_pcb_caps_on_rail": remaining_pcb_caps,
             "pcb_caps_on_rail": pcb_caps_on_rail,
         })
+
+    if refless_entries:
+        left_units: list[tuple[int, dict[str, Any], int]] = []
+        for cidx, c in refless_entries:
+            for u_k in range(int(c["qty"])):
+                left_units.append((cidx, c, u_k))
+        adj: list[list[int]] = []
+        for _, c, _ in left_units:
+            spec_c = float(c["c_uf"])
+            compat: list[int] = []
+            for r_i, ref in enumerate(remaining_pool):
+                pcb_c_uf = footprints[ref].get("c_uf_parsed")
+                if pcb_c_uf is not None and pcb_c_uf > 0.0:
+                    rel_err = abs(spec_c - float(pcb_c_uf)) / float(pcb_c_uf)
+                    if rel_err <= 0.25 + 1e-9:
+                        compat.append(r_i)
+            adj.append(compat)
+
+        match_r: list[int] = [-1] * len(remaining_pool)
+        match_l: list[int] = [-1] * len(left_units)
+
+        def _augment(u: int, visited: list[bool]) -> bool:
+            for r_i in adj[u]:
+                if visited[r_i]:
+                    continue
+                visited[r_i] = True
+                if match_r[r_i] == -1 or _augment(match_r[r_i], visited):
+                    match_r[r_i] = u
+                    match_l[u] = r_i
+                    return True
+            return False
+
+        for u_idx in range(len(left_units)):
+            _augment(u_idx, [False] * len(remaining_pool))
+
+        matched_refs_by_entry: dict[int, list[str]] = {}
+        unmatched_by_entry: dict[int, int] = {}
+        for u_idx, (cidx, c, _) in enumerate(left_units):
+            r_i = match_l[u_idx]
+            if r_i != -1:
+                m_ref = remaining_pool[r_i]
+                matched_refs_by_entry.setdefault(cidx, []).append(m_ref)
+                checked_refs.append(m_ref)
+            else:
+                unmatched_by_entry[cidx] = unmatched_by_entry.get(cidx, 0) + 1
+
+        # Bind matched physical PCB refs back onto anonymous entries so shared-via detection inspects them too
+        for cidx, m_refs in matched_refs_by_entry.items():
+            if not cfg["capacitors"][cidx].get("refs"):
+                cfg["capacitors"][cidx]["refs"] = list(m_refs)
+
+        if unmatched_by_entry:
+            unused_pool = [remaining_pool[i] for i, u in enumerate(match_r) if u == -1]
+            avail_desc = [
+                {
+                    "ref": r,
+                    "pcb_value_str": footprints[r].get("value"),
+                    "pcb_c_uf": round(float(footprints[r]["c_uf_parsed"]), 6) if footprints[r].get("c_uf_parsed") is not None else None,
+                }
+                for r in unused_pool
+            ]
+            for cidx, u_cnt in sorted(unmatched_by_entry.items()):
+                c_ent = cfg["capacitors"][cidx]
+                if unused_pool:
+                    value_mismatches.append({
+                        "ref": f"<anonymous:{c_ent['label']}>",
+                        "label": c_ent["label"],
+                        "unmatched_qty": u_cnt,
+                        "spec_c_uf": float(c_ent["c_uf"]),
+                        "available_unmatched_pcb_caps": avail_desc,
+                        "reason": "anonymous_cap_value_mismatch",
+                    })
+                elif refless_qty_total <= remaining_pcb_caps:
+                    missing_or_wrong.append({
+                        "ref": f"<anonymous:{c_ent['label']}>",
+                        "label": c_ent["label"],
+                        "unmatched_qty": u_cnt,
+                        "spec_c_uf": float(c_ent["c_uf"]),
+                        "reason": "anonymous_cap_unmatched_on_rail",
+                    })
 
     if missing_or_wrong:
         bad_refs = [m["ref"] for m in missing_or_wrong]
@@ -960,51 +1045,16 @@ def _verify_pcb_caps_and_shared_vias(
             for r in unique_refs:
                 ref_shared_vias.setdefault(r, []).append((gid, l_via_nh))
 
-    # Split multi-ref entries into per-ref entries whenever any ref belongs to a shared via group
-    all_grouped_refs = set(ref_shared_vias.keys())
-    for gdef in (cfg.get("shared_via_groups_cfg") or {}).values():
-        all_grouped_refs.update(gdef.get("refs") or [])
-    if all_grouped_refs:
-        expanded_caps: list[dict[str, Any]] = []
-        for c in cfg["capacitors"]:
-            crefs = list(c.get("refs") or [])
-            if len(crefs) > 1 and (set(crefs) & all_grouped_refs):
-                for r in crefs:
-                    item = dict(c)
-                    item["label"] = re.sub(r"[^A-Za-z0-9_]", "_", r)[:24]
-                    item["refs"] = [r]
-                    item["qty"] = 1
-                    expanded_caps.append(item)
-            else:
-                expanded_caps.append(c)
-        cfg["capacitors"] = expanded_caps
-
-    for c in cfg["capacitors"]:
-        crefs = list(c.get("refs") or [])
-        if not crefs and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
-            crefs = [c["label"]]
-        for r in crefs:
-            if r in ref_shared_vias:
-                gids = [g for g, _ in ref_shared_vias[r]]
-                l_sum = sum(lv for _, lv in ref_shared_vias[r])
-                if not c.get("shared_via_group"):
-                    c["shared_via_group"] = "__".join(sorted(gids))
-                if c.get("shared_via_l_nh") is None:
-                    c["shared_via_l_nh"] = round(l_sum, 4)
-
-    # Apply any ref-based shared_via_groups_cfg mappings
-    for gname, gdef in (cfg.get("shared_via_groups_cfg") or {}).items():
-        grefs = set(gdef.get("refs") or [])
-        if not grefs:
-            continue
-        for c in cfg["capacitors"]:
-            if grefs & set(c.get("refs") or []):
-                c["shared_via_group"] = gname
-                if c.get("shared_via_l_nh") is None:
-                    c["shared_via_l_nh"] = gdef["l_nh"]
+    # Merge overlapping auto-detected and explicit shared-via groups cleanly via Union-Find
+    # so capacitors sharing any physical via chain ALWAYS share a single common via branch.
+    cfg["capacitors"] = _apply_union_find_shared_via_groups(
+        cfg["capacitors"],
+        auto_shared_groups=auto_shared_groups,
+        shared_via_groups_cfg=cfg.get("shared_via_groups_cfg") or {},
+    )
 
     pcb_audit = {
-        "pcb_verified": True,
+        "pcb_verified": len(violations) == 0,
         "rail_net": cfg["rail_net"],
         "pcb_caps_on_rail_count": len(pcb_caps_on_rail),
         "pcb_caps_on_rail": pcb_caps_on_rail,
@@ -1012,6 +1062,127 @@ def _verify_pcb_caps_and_shared_vias(
         "auto_shared_via_groups": auto_shared_groups,
     }
     return violations, pcb_audit, None
+
+
+def _apply_union_find_shared_via_groups(
+    caps: list[dict[str, Any]],
+    *,
+    auto_shared_groups: dict[str, dict[str, Any]] | None = None,
+    shared_via_groups_cfg: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Expand grouped multi-ref caps and merge overlapping shared-via groups via Union-Find."""
+    # Collect all group definitions as (group_name, set_of_refs, l_nh, net_tag)
+    group_defs: list[tuple[str, set[str], float | None, str]] = []
+    for gid, gobj in sorted((auto_shared_groups or {}).items()):
+        grefs = {str(r) for r in (gobj.get("refs") or []) if r}
+        if grefs:
+            group_defs.append((gid, grefs, float(gobj["l_nh"]) if gobj.get("l_nh") is not None else None, str(gobj.get("net") or "")))
+    for gname, gdef in sorted((shared_via_groups_cfg or {}).items()):
+        grefs = {str(r) for r in (gdef.get("refs") or []) if r}
+        if grefs:
+            group_defs.append((gname, grefs, float(gdef["l_nh"]) if gdef.get("l_nh") is not None else None, ""))
+
+    # Also capture any explicit per-capacitor `shared_via_group` labels already set in spec
+    pre_group_refs: dict[str, set[str]] = {}
+    pre_group_l: dict[str, list[float]] = {}
+    for c in caps:
+        g_lbl = c.get("shared_via_group")
+        if g_lbl:
+            crefs = list(c.get("refs") or [])
+            if not crefs and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
+                crefs = [c["label"]]
+            if not crefs:
+                crefs = [f"__label:{c['label']}"]
+            pre_group_refs.setdefault(str(g_lbl), set()).update(crefs)
+            if c.get("shared_via_l_nh") is not None:
+                pre_group_l.setdefault(str(g_lbl), []).append(float(c["shared_via_l_nh"]))
+    for g_lbl, grefs in sorted(pre_group_refs.items()):
+        l_val = max(pre_group_l[g_lbl]) if g_lbl in pre_group_l else None
+        group_defs.append((g_lbl, grefs, l_val, ""))
+
+    if not group_defs:
+        return caps
+
+    # Split multi-ref capacitor entries into per-ref entries whenever any ref belongs to a shared via group
+    all_grouped_refs: set[str] = set()
+    for _, grefs, _, _ in group_defs:
+        all_grouped_refs.update(grefs)
+    expanded_caps: list[dict[str, Any]] = []
+    for c in caps:
+        crefs = list(c.get("refs") or [])
+        if len(crefs) > 1 and (set(crefs) & all_grouped_refs):
+            for r in crefs:
+                item = dict(c)
+                item["label"] = re.sub(r"[^A-Za-z0-9_]", "_", r)[:24]
+                item["refs"] = [r]
+                item["qty"] = 1
+                expanded_caps.append(item)
+        else:
+            expanded_caps.append(c)
+
+    # Union-Find across group_defs: union any two groups that share >= 1 ref OR share a group name
+    n_g = len(group_defs)
+    uf_parent = list(range(n_g))
+
+    def _uf_find(x: int) -> int:
+        while uf_parent[x] != x:
+            uf_parent[x] = uf_parent[uf_parent[x]]
+            x = uf_parent[x]
+        return x
+
+    def _uf_union(a: int, b: int) -> None:
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            uf_parent[rb] = ra
+
+    ref_to_gidxs: dict[str, list[int]] = {}
+    name_to_gidxs: dict[str, list[int]] = {}
+    for gi, (gname, grefs, _, _) in enumerate(group_defs):
+        name_to_gidxs.setdefault(gname, []).append(gi)
+        for r in grefs:
+            ref_to_gidxs.setdefault(r, []).append(gi)
+    for idxs in list(ref_to_gidxs.values()) + list(name_to_gidxs.values()):
+        first_i = idxs[0]
+        for other_i in idxs[1:]:
+            _uf_union(first_i, other_i)
+
+    comp_map: dict[int, list[int]] = {}
+    for gi in range(n_g):
+        comp_map.setdefault(_uf_find(gi), []).append(gi)
+
+    ref_to_merged: dict[str, tuple[str, float | None]] = {}
+    for gidxs in comp_map.values():
+        gnames = sorted({group_defs[i][0] for i in gidxs})
+        merged_gid = "__".join(gnames)
+        # Sum max(l_nh) per distinct net (e.g. rail via + GND via add in series; overlapping same-net vias take max)
+        l_by_net: dict[str, list[float]] = {}
+        for i in gidxs:
+            _, _, lv, ntag = group_defs[i]
+            if lv is not None:
+                l_by_net.setdefault(ntag, []).append(lv)
+        if l_by_net:
+            merged_l_nh: float | None = round(sum(max(vs) for vs in l_by_net.values()), 4)
+        else:
+            merged_l_nh = None
+        for i in gidxs:
+            for r in group_defs[i][1]:
+                ref_to_merged[r] = (merged_gid, merged_l_nh)
+
+    for c in expanded_caps:
+        crefs = list(c.get("refs") or [])
+        if not crefs and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
+            crefs = [c["label"]]
+        if not crefs:
+            crefs = [f"__label:{c['label']}"]
+        for r in crefs:
+            if r in ref_to_merged:
+                mgid, ml_nh = ref_to_merged[r]
+                c["shared_via_group"] = mgid
+                if ml_nh is not None:
+                    c["shared_via_l_nh"] = ml_nh
+                break
+
+    return expanded_caps
 
 
 def _cap_bank_netlist_lines(
@@ -1023,15 +1194,8 @@ def _cap_bank_netlist_lines(
     lines: list[str] = []
     sh_cfg = shared_via_groups_cfg or {}
 
-    # Also apply explicit shared_via_groups_cfg ref memberships even without --pcb
-    for gname, gdef in sh_cfg.items():
-        grefs = set(gdef.get("refs") or [])
-        if grefs:
-            for c in caps:
-                if grefs & set(c.get("refs") or []):
-                    c["shared_via_group"] = gname
-                    if c.get("shared_via_l_nh") is None:
-                        c["shared_via_l_nh"] = gdef["l_nh"]
+    # Also apply Union-Find shared_via_groups_cfg merging even when called without --pcb
+    caps = _apply_union_find_shared_via_groups(caps, shared_via_groups_cfg=sh_cfg)
 
     grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     ungrouped: list[tuple[int, dict[str, Any]]] = []

@@ -171,6 +171,7 @@ def _extract_pcb_thermal_geometry(pcb_path: Path) -> tuple[dict[str, Any] | None
         elif tag in ("footprint", "module"):
             fx = fy = frot = 0.0
             ref = ""
+            fp_layer = "F.Cu"
             pad_xs: list[float] = []
             pad_ys: list[float] = []
             crtyd_xs: list[float] = []
@@ -179,7 +180,9 @@ def _extract_pcb_thermal_geometry(pcb_path: Path) -> tuple[dict[str, Any] | None
                 if not isinstance(fc, list) or not fc:
                     continue
                 ft = str(fc[0])
-                if ft == "at" and len(fc) >= 3:
+                if ft == "layer" and len(fc) >= 2:
+                    fp_layer = str(fc[1]).strip()
+                elif ft == "at" and len(fc) >= 3:
                     try:
                         fx, fy = float(str(fc[1])), float(str(fc[2]))
                         if len(fc) >= 4:
@@ -253,6 +256,8 @@ def _extract_pcb_thermal_geometry(pcb_path: Path) -> tuple[dict[str, Any] | None
                 max_h_mm = max(h_mm, (max(crtyd_ys) - min(crtyd_ys)) if crtyd_ys else 0.0)
                 footprints[ref] = {
                     "ref": ref,
+                    "layer": fp_layer,
+                    "side": "bottom" if fp_layer.upper().startswith("B.") else "top",
                     "x_mm": cx_mm,
                     "y_mm": cy_mm,
                     "at_x_mm": fx,
@@ -825,23 +830,32 @@ def validate_and_normalize(
             b["thickness_mm"] = pb["thickness_mm"]
         if "layers" not in b and "copper_layers" not in b and pb.get("copper_layers_count") in DEFAULT_STACKUPS:
             b["layers"] = pb["copper_layers_count"]
+    def _b_or_top(*keys: str, default: Any = None) -> Any:
+        for k in keys:
+            if k in b and b[k] is not None:
+                return b[k]
+        for k in keys:
+            if k in spec and spec[k] is not None:
+                return spec[k]
+        return default
+
     spec_ox = float(_finite(b.get("origin_x_mm", 0.0)) or 0.0)
     spec_oy = float(_finite(b.get("origin_y_mm", 0.0)) or 0.0)
     lx = _finite_pos(b.get("width_mm"))
     ly = _finite_pos(b.get("height_mm"))
     t_mm = _finite_pos(b.get("thickness_mm", 1.6))
-    h_conv_default = b.get("h_conv_W_m2K", b.get("h_conv_w_m2k"))
-    h_top_raw = b.get("h_top_W_m2K", b.get("h_top_w_m2k", h_conv_default if h_conv_default is not None else 10.0))
-    h_bot_raw = b.get("h_bot_W_m2K", b.get("h_bot_w_m2k", h_conv_default if h_conv_default is not None else 8.0))
+    h_conv_default = _b_or_top("h_conv_W_m2K", "h_conv_w_m2k")
+    h_top_raw = _b_or_top("h_top_W_m2K", "h_top_w_m2k", "h_top", default=(h_conv_default if h_conv_default is not None else 10.0))
+    h_bot_raw = _b_or_top("h_bot_W_m2K", "h_bot_w_m2k", "h_bot", default=(h_conv_default if h_conv_default is not None else 8.0))
     h_top = _finite_pos(h_top_raw)
     h_bot = _finite_pos(h_bot_raw)
     if None in (lx, ly, t_mm, h_top, h_bot):
         return None, "Board width_mm, height_mm, thickness_mm, h_top_W_m2K, h_bot_W_m2K must be finite positive.", warnings
     assert lx is not None and ly is not None and t_mm is not None and h_top is not None and h_bot is not None
 
-    t_amb = _finite(b.get("t_ambient_c", 25.0))
-    max_board_t = _finite_pos(b.get("max_board_temp_c", b.get("max_temp_c", 85.0)))
-    max_pkg_t = _finite_pos(b.get("max_pkg_temp_c", b.get("t_j_max_c", max_board_t)))
+    t_amb = _finite(_b_or_top("t_ambient_c", "ambient_c", "ambient_max_c", default=25.0))
+    max_board_t = _finite_pos(_b_or_top("max_board_temp_c", "max_temp_c", default=85.0))
+    max_pkg_t = _finite_pos(_b_or_top("max_pkg_temp_c", "t_j_max_c", "max_source_temp_c", default=max_board_t))
     if t_amb is None or max_board_t is None or max_pkg_t is None:
         return None, "t_ambient_c, max_board_temp_c, and max_pkg_temp_c/t_j_max_c must be finite numbers.", warnings
 
@@ -1104,10 +1118,34 @@ def validate_and_normalize(
         if vol_m3 < 1e-13:
             return None, f"Source {ref} package volume ({vol_m3:.3e} m^3) is too small to resolve in 3D FEM.", warnings
 
+        raw_side = str(s.get("side", po.get("side", "")) or "").strip().lower()
+        raw_layer = str(s.get("layer", po.get("layer", "")) or "").strip()
+        spec_side: str | None = None
+        if raw_side in ("bottom", "bot", "b", "back"):
+            spec_side = "bottom"
+        elif raw_side in ("top", "t", "front"):
+            spec_side = "top"
+        elif raw_layer:
+            spec_side = "bottom" if raw_layer.upper().startswith("B.") else "top"
+        pcb_side = str(fp_match.get("side", "top")) if fp_match is not None else None
+        if pcb_side is not None and spec_side is not None and spec_side != pcb_side:
+            pre_violations.append({
+                "rule_id": "THERMAL_SPEC_PCB_MISMATCH",
+                "code": "THERMAL_SPEC_PCB_MISMATCH",
+                "severity": "error",
+                "ref": raw_ref,
+                "field": "side",
+                "spec_side": spec_side,
+                "pcb_side": pcb_side,
+                "detail": f"Heat source '{raw_ref}' spec side '{spec_side}' disagrees with --pcb footprint side '{pcb_side}'.",
+            })
+        side = pcb_side if pcb_side is not None else (spec_side or "top")
+
         total_p += p_w
         sources.append(
             {
                 "ref": ref,
+                "side": side,
                 "x_mm": x_mm,
                 "y_mm": y_mm,
                 "x0_mm": x0,
@@ -1127,7 +1165,7 @@ def validate_and_normalize(
 
     for i in range(len(sources)):
         for j in range(i + 1, len(sources)):
-            if _boxes_overlap(sources[i], sources[j]):
+            if sources[i].get("side", "top") == sources[j].get("side", "top") and _boxes_overlap(sources[i], sources[j]):
                 return None, f"Overlapping heat source footprints ({sources[i]['ref']} and {sources[j]['ref']}); separate footprints so total power is conserved.", warnings
 
     # Optional thermal via columns (each creates an orthotropic high-kz zone through board)
@@ -1403,7 +1441,8 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         x0, y0 = s["x0_mm"] * 1e-3, s["y0_mm"] * 1e-3
         dx, dy = (s["x1_mm"] - s["x0_mm"]) * 1e-3, (s["y1_mm"] - s["y0_mm"]) * 1e-3
         dz = s["pkg_h_mm"] * 1e-3
-        geo_lines.append(f"Box({vid}) = {{{x0:.9e}, {y0:.9e}, {tz:.9e}, {dx:.9e}, {dy:.9e}, {dz:.9e}}};")
+        z0 = -dz if s.get("side") == "bottom" else tz
+        geo_lines.append(f"Box({vid}) = {{{x0:.9e}, {y0:.9e}, {z0:.9e}, {dx:.9e}, {dy:.9e}, {dz:.9e}}};")
         pkg_boxes.append((vid, s))
 
     # Cut via boxes from PCB first (keeping via boxes intact), then BooleanFragments for conformal faces!
@@ -1435,9 +1474,14 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
     for k, (_, s) in enumerate(pkg_boxes, 1):
         x0, x1 = s["x0_mm"] * 1e-3, s["x1_mm"] * 1e-3
         y0, y1 = s["y0_mm"] * 1e-3, s["y1_mm"] * 1e-3
-        z1 = tz + s["pkg_h_mm"] * 1e-3
+        if s.get("side") == "bottom":
+            z_lo = -s["pkg_h_mm"] * 1e-3
+            z_hi = 0.0
+        else:
+            z_lo = tz
+            z_hi = tz + s["pkg_h_mm"] * 1e-3
         geo_lines.append(
-            f"  If (assigned == 0 && bb(2) >= {tz - eps:.9e} && bb(5) <= {z1 + eps:.9e} "
+            f"  If (assigned == 0 && bb(2) >= {z_lo - eps:.9e} && bb(5) <= {z_hi + eps:.9e} "
             f"&& bb(0) >= {x0 - eps:.9e} && bb(3) <= {x1 + eps:.9e} "
             f"&& bb(1) >= {y0 - eps:.9e} && bb(4) <= {y1 + eps:.9e})"
         )
@@ -1480,6 +1524,9 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         geo_lines.append(f"Physical Volume({100 + k}) = {{pkg_v_{k}()}};")
 
     # Classify exterior top & bottom convection surfaces via CombinedBoundary
+    # (cz < eps covers exposed PCB bottom z=0 AND all bottom-side package exterior faces z<=0;
+    #  cz > tz - eps covers exposed PCB top z=tz AND all top-side package exterior faces z>=tz;
+    #  PCB vertical edges have cz = tz/2 and remain adiabatic.)
     geo_lines.extend([
         "ext_s() = CombinedBoundary{ Volume{all_v()}; };",
         "bot_s() = {};",
@@ -1488,7 +1535,7 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         "  sf = Fabs(ext_s(i));",
         "  bb() = BoundingBox Surface{sf};",
         "  cz = 0.5*(bb(2)+bb(5));",
-        f"  If (Fabs(bb(2)) < {eps:.9e} && Fabs(bb(5)) < {eps:.9e})",
+        f"  If (cz < {eps:.9e})",
         "    bot_s() += sf;",
         f"  ElseIf (cz > {tz - eps:.9e})",
         "    top_s() += sf;",
@@ -1506,14 +1553,19 @@ def _build_gmsh_and_sif(cfg: dict[str, Any], work_dir: Path) -> tuple[Path, Path
         fx1 = min(lx, s["x1_mm"] * 1e-3 + pad_m)
         fy0 = max(0.0, s["y0_mm"] * 1e-3 - pad_m)
         fy1 = min(ly, s["y1_mm"] * 1e-3 + pad_m)
-        fz1 = tz + s["pkg_h_mm"] * 1e-3 + 1.0e-3
+        if s.get("side") == "bottom":
+            fz0 = -(s["pkg_h_mm"] * 1e-3) - 1.0e-3
+            fz1 = tz + 1.0e-3
+        else:
+            fz0 = -1.0e-3
+            fz1 = tz + s["pkg_h_mm"] * 1e-3 + 1.0e-3
         geo_lines.extend([
             f"Field[{k}] = Box;",
             f"Field[{k}].VIn = {lc_s:.9e};",
             f"Field[{k}].VOut = {lc:.9e};",
             f"Field[{k}].XMin = {fx0:.9e}; Field[{k}].XMax = {fx1:.9e};",
             f"Field[{k}].YMin = {fy0:.9e}; Field[{k}].YMax = {fy1:.9e};",
-            f"Field[{k}].ZMin = {-1.0e-3:.9e}; Field[{k}].ZMax = {fz1:.9e};",
+            f"Field[{k}].ZMin = {fz0:.9e}; Field[{k}].ZMax = {fz1:.9e};",
         ])
         field_ids.append(k)
     if field_ids:
@@ -1857,7 +1909,11 @@ def _evaluate_solution_fields(
     for s in cfg["sources"]:
         x0, x1 = s["x0_mm"] * 1e-3 - eps, s["x1_mm"] * 1e-3 + eps
         y0, y1 = s["y0_mm"] * 1e-3 - eps, s["y1_mm"] * 1e-3 + eps
-        pkg_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and z >= tz - eps]
+        is_bot_side = s.get("side") == "bottom"
+        if is_bot_side:
+            pkg_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and z <= eps]
+        else:
+            pkg_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and z >= tz - eps]
         pcb_top_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and abs(z - tz) <= eps]
         pcb_bot_ts = [t for (x, y, z), t in zip(coords, temps) if x0 <= x <= x1 and y0 <= y <= y1 and abs(z) <= eps]
 
@@ -1865,7 +1921,7 @@ def _evaluate_solution_fields(
             return EXIT_INCOMPLETE, {
                 "status": "VALIDATION_INCOMPLETE",
                 "exit_code": EXIT_INCOMPLETE,
-                "error": f"Mesh missed nodes for source {s['ref']} (pkg={len(pkg_ts)}, top={len(pcb_top_ts)}, bot={len(pcb_bot_ts)}); refine lc_src_mm.",
+                "error": f"Mesh missed nodes for source {s['ref']} (side={s.get('side', 'top')}, pkg={len(pkg_ts)}, top={len(pcb_top_ts)}, bot={len(pcb_bot_ts)}); refine lc_src_mm.",
             }
 
         t_pkg = max(pkg_ts)
@@ -1873,15 +1929,16 @@ def _evaluate_solution_fields(
         t_pbot = max(pcb_bot_ts)
         theta_jc = float(s.get("pkg_theta_jc", 0.0) or 0.0)
         t_j_est = t_pkg + s["power_w"] * theta_jc
-        t_peak_src = max(t_j_est, t_pkg, t_ptop)
+        t_peak_src = max(t_j_est, t_pkg, t_ptop, t_pbot)
         exceeded = t_peak_src > s["max_temp_c"]
         src_entry: dict[str, Any] = {
             "ref": s["ref"],
+            "side": s.get("side", "top"),
             "power_w": s["power_w"],
             "t_pcb_top_c": round(t_ptop, 2),
             "t_pcb_bot_c": round(t_pbot, 2),
             "t_pkg_max_c": round(t_pkg, 2),
-            "dt_through_board_c": round(t_ptop - t_pbot, 2),
+            "dt_through_board_c": round((t_pbot - t_ptop) if is_bot_side else (t_ptop - t_pbot), 2),
             "max_temp_c": s["max_temp_c"],
             "pass": not exceeded,
         }
@@ -1896,18 +1953,19 @@ def _evaluate_solution_fields(
                     "severity": "error",
                     "ref": s["ref"],
                     "detail": (
-                        f"{s['ref']} peak temp {t_peak_src:.2f} °C "
-                        f"(pkg {t_pkg:.2f} °C, PCB top {t_ptop:.2f} °C) exceeds limit {s['max_temp_c']:.1f} °C."
+                        f"{s['ref']} ({s.get('side', 'top')}) peak temp {t_peak_src:.2f} °C "
+                        f"(pkg {t_pkg:.2f} °C, PCB top {t_ptop:.2f} °C, PCB bot {t_pbot:.2f} °C) exceeds limit {s['max_temp_c']:.1f} °C."
                     ),
                 }
             )
 
-    if t_top_max > b["max_board_temp_c"]:
+    t_board_max = max(t_top_max, t_bot_max)
+    if t_board_max > b["max_board_temp_c"]:
         findings.append(
             {
                 "rule_id": "THERMAL_3D_BOARD_OVER_TEMP",
                 "severity": "error",
-                "detail": f"Board top peak {t_top_max:.2f} °C exceeds max_board_temp_c={b['max_board_temp_c']:.1f} °C.",
+                "detail": f"Board surface peak {t_board_max:.2f} °C (top={t_top_max:.2f} °C, bot={t_bot_max:.2f} °C) exceeds max_board_temp_c={b['max_board_temp_c']:.1f} °C.",
             }
         )
     if t_global_max > b["max_pkg_temp_c"]:
@@ -1927,7 +1985,7 @@ def _evaluate_solution_fields(
     error_findings = [f for f in findings if f.get("severity", "error") == "error"]
     exit_code = EXIT_VIOLATION if error_findings else EXIT_PASS
     max_temp_overall = max(
-        [t_top_max, t_global_max]
+        [t_board_max, t_global_max]
         + [float(sr.get("t_j_est_c", sr["t_pkg_max_c"])) for sr in src_results]
     )
     report = {
@@ -1965,6 +2023,7 @@ def _evaluate_solution_fields(
         },
         "summary": {
             "total_power_w": round(cfg["total_power_w"], 4),
+            "t_pcb_max_c": round(t_board_max, 2),
             "t_pcb_top_max_c": round(t_top_max, 2),
             "t_pcb_bot_max_c": round(t_bot_max, 2),
             "t_pkg_global_max_c": round(t_global_max, 2),
@@ -2225,26 +2284,40 @@ def run_thermal_3d(
     if rc == EXIT_PASS and conv_enabled:
         b = cfg["board"]
         summ = report.get("summary", {})
-        t_board = float(summ.get("t_pcb_top_max_c", 0.0))
+        t_board_top = float(summ.get("t_pcb_top_max_c", 0.0))
+        t_board_bot = float(summ.get("t_pcb_bot_max_c", 0.0))
+        t_board = max(t_board_top, t_board_bot)
         t_pkg = float(summ.get("t_pkg_global_max_c", 0.0))
         board_margin = b["max_board_temp_c"] - t_board
         pkg_margin = b["max_pkg_temp_c"] - t_pkg
-        src_margins = [
-            float(sr["max_temp_c"]) - max(float(sr["t_pkg_max_c"]), float(sr["t_pcb_top_c"]), float(sr.get("t_j_est_c", 0.0)))
-            for sr in report.get("sources", [])
-        ]
+        coarse_src_peaks: dict[str, float] = {}
+        src_margins: list[float] = []
+        for sr in report.get("sources", []):
+            pk = max(
+                float(sr["t_pkg_max_c"]),
+                float(sr["t_pcb_top_c"]),
+                float(sr.get("t_pcb_bot_c", 0.0)),
+                float(sr.get("t_j_est_c", 0.0)),
+            )
+            coarse_src_peaks[str(sr["ref"])] = pk
+            src_margins.append(float(sr["max_temp_c"]) - pk)
         min_margin = min([board_margin, pkg_margin, *src_margins])
         if min_margin < 5.0:
             fine_cfg = copy.deepcopy(cfg)
-            fine_cfg["mesh"]["lc_mm"] = max(cfg["mesh"]["lc_mm"] * 0.65, 0.8)
-            fine_cfg["mesh"]["lc_src_mm"] = max(cfg["mesh"]["lc_src_mm"] * 0.65, 0.35)
-            fine_deadline = time.monotonic() + min(float(timeout_s), 15.0)
+            # ALWAYS enforce strict refinement (lc_fine <= 0.65 * lc_coarse, never clamping lc_fine == lc_coarse!)
+            coarse_lc = float(cfg["mesh"]["lc_mm"])
+            coarse_lc_src = float(cfg["mesh"]["lc_src_mm"])
+            fine_lc = max(coarse_lc * 0.65, 0.05) if coarse_lc > 0.08 else (coarse_lc * 0.65)
+            fine_lc_src = max(coarse_lc_src * 0.65, 0.04) if coarse_lc_src > 0.06 else (coarse_lc_src * 0.65)
+            fine_cfg["mesh"]["lc_mm"] = round(fine_lc, 5)
+            fine_cfg["mesh"]["lc_src_mm"] = round(fine_lc_src, 5)
+            fine_deadline = time.monotonic() + min(float(timeout_s), 20.0)
             fine_rc, fine_rep = _run_fem_pass(
                 cfg=fine_cfg,
                 bins=bins,
                 warnings=[],
                 plot_path=None,
-                timeout_s=min(timeout_s, 15),
+                timeout_s=min(timeout_s, 20),
                 max_energy_err_pct=max_energy_err_pct,
                 deadline=fine_deadline,
             )
@@ -2252,6 +2325,7 @@ def run_thermal_3d(
             fine_summ = fine_rep.get("summary") if isinstance(fine_rep, dict) else None
             fine_nodes_raw = (fine_rep.get("mesh") or {}).get("nodes") if isinstance(fine_rep, dict) else None
             has_valid_fine = False
+            not_refined_reason: str | None = None
             if (
                 fine_rc in (EXIT_PASS, EXIT_VIOLATION)
                 and isinstance(fine_summ, dict)
@@ -2261,33 +2335,59 @@ def run_thermal_3d(
             ):
                 try:
                     _fn = int(fine_nodes_raw)
-                    _fb = float(fine_summ["t_pcb_top_max_c"])
+                    _fb_top = float(fine_summ["t_pcb_top_max_c"])
+                    _fb_bot = float(fine_summ.get("t_pcb_bot_max_c", _fb_top))
                     _fp = float(fine_summ["t_pkg_global_max_c"])
-                    has_valid_fine = _fn > 0 and math.isfinite(_fb) and math.isfinite(_fp)
+                    if _fn <= coarse_nodes:
+                        not_refined_reason = (
+                            f"fine_mesh_not_refined (fine_nodes={_fn} <= coarse_nodes={coarse_nodes}, "
+                            f"lc={coarse_lc}->{fine_cfg['mesh']['lc_mm']} mm, lc_src={coarse_lc_src}->{fine_cfg['mesh']['lc_src_mm']} mm)"
+                        )
+                    else:
+                        has_valid_fine = math.isfinite(_fb_top) and math.isfinite(_fb_bot) and math.isfinite(_fp)
                 except (TypeError, ValueError):
                     has_valid_fine = False
 
             if has_valid_fine:
                 fine_nodes = int(fine_nodes_raw)
-                fine_board = float(fine_summ["t_pcb_top_max_c"])
+                fine_board_top = float(fine_summ["t_pcb_top_max_c"])
+                fine_board_bot = float(fine_summ.get("t_pcb_bot_max_c", fine_board_top))
+                fine_board = max(fine_board_top, fine_board_bot)
                 fine_pkg = float(fine_summ["t_pkg_global_max_c"])
                 delta_board = fine_board - t_board
                 delta_pkg = fine_pkg - t_pkg
+                src_deltas: dict[str, float] = {}
+                for fsr in (fine_rep.get("sources") or []):
+                    sref = str(fsr.get("ref", ""))
+                    if sref in coarse_src_peaks:
+                        fpk = max(
+                            float(fsr["t_pkg_max_c"]),
+                            float(fsr["t_pcb_top_c"]),
+                            float(fsr.get("t_pcb_bot_c", 0.0)),
+                            float(fsr.get("t_j_est_c", 0.0)),
+                        )
+                        src_deltas[sref] = fpk - coarse_src_peaks[sref]
+                delta_src_max = max((abs(d) for d in src_deltas.values()), default=0.0)
                 report["mesh_convergence"] = {
                     "coarse_nodes": coarse_nodes,
                     "fine_nodes": fine_nodes,
+                    "coarse_lc_mm": coarse_lc,
+                    "fine_lc_mm": fine_cfg["mesh"]["lc_mm"],
+                    "coarse_lc_src_mm": coarse_lc_src,
+                    "fine_lc_src_mm": fine_cfg["mesh"]["lc_src_mm"],
                     "delta_board_c": round(delta_board, 3),
                     "delta_pkg_c": round(delta_pkg, 3),
+                    "delta_source_max_c": round(delta_src_max, 3),
                     "fine_board_max_c": round(fine_board, 2),
                     "fine_pkg_max_c": round(fine_pkg, 2),
                     "coarse_min_margin_c": round(min_margin, 2),
                 }
-                max_delta = max(abs(delta_board), abs(delta_pkg))
+                max_delta = max(abs(delta_board), abs(delta_pkg), delta_src_max)
                 if fine_rc == EXIT_VIOLATION:
                     msg = (
                         f"Fine-mesh verification ({fine_nodes} nodes vs {coarse_nodes}) exceeded thermal limits "
                         f"(fine board={fine_board:.2f} °C, pkg={fine_pkg:.2f} °C; delta_board={delta_board:+.2f} °C, "
-                        f"delta_pkg={delta_pkg:+.2f} °C)."
+                        f"delta_pkg={delta_pkg:+.2f} °C, max|delta_src|={delta_src_max:.2f} °C)."
                     )
                     report.setdefault("findings", []).append(
                         {
@@ -2303,8 +2403,9 @@ def run_thermal_3d(
                 elif max_delta > min_margin:
                     msg = (
                         f"Thermal margin ({min_margin:.2f} °C) is smaller than mesh discretization change "
-                        f"(|delta_board|={abs(delta_board):.2f} °C, |delta_pkg|={abs(delta_pkg):.2f} °C across "
-                        f"{coarse_nodes}->{fine_nodes} nodes); refine mesh or add thermal margin."
+                        f"(|delta_board|={abs(delta_board):.2f} °C, |delta_pkg|={abs(delta_pkg):.2f} °C, "
+                        f"max|delta_src|={delta_src_max:.2f} °C across {coarse_nodes}->{fine_nodes} nodes); "
+                        "refine mesh or add thermal margin."
                     )
                     report.setdefault("findings", []).append(
                         {
@@ -2319,7 +2420,8 @@ def run_thermal_3d(
                     rc = EXIT_VIOLATION
             else:
                 reason = (
-                    (fine_rep.get("error") if isinstance(fine_rep, dict) else None)
+                    not_refined_reason
+                    or (fine_rep.get("error") if isinstance(fine_rep, dict) else None)
                     or f"fine_mesh_incomplete (rc={fine_rc})"
                 )
                 msg = (

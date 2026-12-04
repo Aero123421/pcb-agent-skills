@@ -892,13 +892,23 @@ def evaluate_thermal(
             board["thickness_mm"] = pb["thickness_mm"]
         if "layers" not in board and "copper_layers" not in board and pb.get("copper_layers_count") in DEFAULT_STACKUPS:
             board["layers"] = pb["copper_layers_count"]
+    def _b_or_top(*keys: str, default: Any = None) -> Any:
+        for k in keys:
+            if k in board and board[k] is not None:
+                return board[k]
+        for k in keys:
+            if k in spec and spec[k] is not None:
+                return spec[k]
+        return default
+
     lx_mm = _finite_pos(board.get("width_mm"))
     ly_mm = _finite_pos(board.get("height_mm"))
     ox_mm = _finite_any(board.get("origin_x_mm", 0.0))
     oy_mm = _finite_any(board.get("origin_y_mm", 0.0))
     t_mm = _finite_pos(board.get("thickness_mm", 1.6))
-    h_top = _finite_pos(board.get("h_top_W_m2K", 10.0))
-    h_bot = _finite_pos(board.get("h_bot_W_m2K", 8.0))
+    h_conv_def = _b_or_top("h_conv_W_m2K", "h_conv_w_m2k")
+    h_top = _finite_pos(_b_or_top("h_top_W_m2K", "h_top_w_m2k", "h_top", default=(h_conv_def if h_conv_def is not None else 10.0)))
+    h_bot = _finite_pos(_b_or_top("h_bot_W_m2K", "h_bot_w_m2k", "h_bot", default=(h_conv_def if h_conv_def is not None else 8.0)))
     if None in (lx_mm, ly_mm, t_mm, h_top, h_bot):
         return EXIT_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -945,8 +955,12 @@ def evaluate_thermal(
                 ),
             })
     h_total = h_top + h_bot
-    t_amb = float(board.get("t_ambient_c", 25.0))
-    max_board_temp = float(board.get("max_board_temp_c", 85.0))
+    t_amb_raw = _finite_any(_b_or_top("t_ambient_c", "ambient_c", "ambient_max_c", default=25.0))
+    max_board_raw = _finite_any(_b_or_top("max_board_temp_c", "max_temp_c", default=85.0))
+    if t_amb_raw is None or max_board_raw is None:
+        return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Non-finite ambient or max_board_temp_c."}
+    t_amb = float(t_amb_raw)
+    max_board_temp = float(max_board_raw)
     if not (math.isfinite(k_eff) and k_eff > 0 and math.isfinite(t_amb) and math.isfinite(max_board_temp)):
         return EXIT_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "exit_code": EXIT_INCOMPLETE, "error": "Non-finite k_eff or temperature limits."}
 
@@ -999,6 +1013,17 @@ def evaluate_thermal(
 
     m = math.sqrt(h_total / (k_eff * t_m))
     prefactor_base = 1.0 / (2.0 * math.pi * k_eff * t_m)
+    # Adaptive image-sum convergence: when healing length 1/m is comparable to or larger than board
+    # dimensions (m*L < 2), automatically expand image order to cover >= 10 healing lengths (capped at 16)
+    # and add the exact continuum tail integral beyond the finite image box so the uniform thermal mode is preserved.
+    req_order_x = math.ceil(max(0.0, (10.0 / max(m * lx, 1e-6) - 1.0) * 0.5)) if (m * lx) < 2.5 else image_order
+    req_order_y = math.ceil(max(0.0, (10.0 / max(m * ly, 1e-6) - 1.0) * 0.5)) if (m * ly) < 2.5 else image_order
+    eff_order_x = min(max(image_order, req_order_x), 16)
+    eff_order_y = min(max(image_order, req_order_y), 16)
+    # Equal-area equivalent radius of the included image rectangle [-(2*Nx+1)*lx, +(2*Nx+1)*lx] x [-(2*Ny+1)*ly, +(2*Ny+1)*ly]
+    r_eq_img = math.sqrt((2.0 * (2 * eff_order_x + 1) * lx) * (2.0 * (2 * eff_order_y + 1) * ly) / math.pi)
+    u_eq_img = m * r_eq_img
+    tail_factor = (u_eq_img * k1_fn(u_eq_img)) if (0.0 < u_eq_img < 60.0) else (1.0 if u_eq_img <= 0.0 else 0.0)
 
     sources = []
     total_power = 0.0
@@ -1167,8 +1192,8 @@ def evaluate_thermal(
                 "power_w": p_w,
                 "max_temp_c": max_t_v,
                 "pcb_via_count": fp_match["via_count"] if fp_match is not None else None,
-                "img_x": _image_coords_1d(x_m, lx, image_order),
-                "img_y": _image_coords_1d(y_m, ly, image_order),
+                "img_x": _image_coords_1d(x_m, lx, eff_order_x),
+                "img_y": _image_coords_1d(y_m, ly, eff_order_y),
             }
         )
 
@@ -1212,16 +1237,30 @@ def evaluate_thermal(
     if enc_findings:
         extra_findings.extend(enc_findings)
 
+    # Exact insulated-edge steady-state mean temperature rise from integrating -k*t*laplacian(T) + h_total*(T - T_amb) = q''
+    board_area_m2 = lx * ly
+    dt_board_mean_exact = total_power / (h_total * board_area_m2)
+    t_board_mean_exact = t_amb_eff + dt_board_mean_exact
+    tail_corr_total_c = dt_board_mean_exact * tail_factor
+
     def delta_t_from_source(src: dict[str, Any], px: float, py: float) -> float:
         if src["power_w"] == 0.0:
             return 0.0
         r0 = src["r0_m"]
         ma = m * r0
+        scale = (2.0 * _bessel_i1_as(ma) / ma) if ma > 1e-4 else 1.0
+        max_dist = 40.0 / max(m, 1e-12)
         acc = 0.0
         for ix in src["img_x"]:
-            dx_sq = (px - ix) ** 2
+            dx = px - ix
+            if abs(dx) >= max_dist:
+                continue
+            dx_sq = dx * dx
             for iy in src["img_y"]:
-                r = math.sqrt(dx_sq + (py - iy) ** 2)
+                dy = py - iy
+                if abs(dy) >= max_dist:
+                    continue
+                r = math.sqrt(dx_sq + dy * dy)
                 if r <= 1e-12:
                     acc += _disk_center_kernel(ma, k1_fn)
                 elif r < r0:
@@ -1233,9 +1272,9 @@ def evaluate_thermal(
                 else:
                     arg = m * r
                     if arg < 40.0:
-                        scale = (2.0 * _bessel_i1_as(ma) / ma) if ma > 1e-4 else 1.0
                         acc += scale * k0_fn(arg)
-        return src["power_w"] * prefactor_base * acc
+        dt_tail = (src["power_w"] / (h_total * board_area_m2)) * tail_factor
+        return src["power_w"] * prefactor_base * acc + dt_tail
 
     comp_results = []
     any_violation = any(f.get("severity") == "error" for f in extra_findings)
@@ -1282,7 +1321,9 @@ def evaluate_thermal(
         for t_est, dt, gx, gy in grid_samples[:5]
     ]
     peak_board_temp = max(
-        [c["t_board_est_c"] for c in comp_results] + ([top_hotspots[0]["t_board_est_c"]] if top_hotspots else [t_amb_eff])
+        [t_board_mean_exact]
+        + [c["t_board_est_c"] for c in comp_results]
+        + ([top_hotspots[0]["t_board_est_c"]] if top_hotspots else [t_amb_eff])
     )
     if peak_board_temp > max_board_temp:
         any_violation = True
@@ -1318,7 +1359,11 @@ def evaluate_thermal(
             "t_ambient_effective_c": round(t_amb_eff, 3),
             "delta_t_enclosure_c": round(delta_t_enc, 3),
             "max_board_temp_c": max_board_temp,
+            "t_board_mean_exact_c": round(t_board_mean_exact, 3),
             "image_order": image_order,
+            "effective_image_order_x": eff_order_x,
+            "effective_image_order_y": eff_order_y,
+            "image_tail_correction_c": round(tail_corr_total_c, 4),
         },
         "peak_temp_c": round(peak_board_temp, 3),
         "components": sorted(comp_results, key=lambda c: c["t_board_est_c"], reverse=True),

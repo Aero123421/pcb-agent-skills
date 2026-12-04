@@ -144,7 +144,16 @@ def _resolve_mount_height(component: dict[str, Any], *, ref: str, require_unambi
 
 _MOUNTING_HOLE_REF_RE = re.compile(r"^(H|MH|MTG)\d+$", re.IGNORECASE)
 _GROUND_OR_CHASSIS_NET_RE = re.compile(
-    r"^(?:GND|PGND|AGND|DGND|GNDA|GNDD|GND_?[A-Z0-9_]*|[A-Z0-9_]*_GND|VSS|AVSS|DVSS|CHASSIS|EARTH|PE|SHIELD|FRAME|FG|COM|COM_?[A-Z0-9_]*)$",
+    r"^(?:"
+    r"(?:A|D|P|F|S|C|E|HV|ISO|SYS|PWR|SIG|REF|DIG|ANA|CASE|ENC|MTG|BOARD|CHASSIS|EARTH|SHIELD|FRAME)?_?GND(?:[0-9]+|A|D|P|S|F|_[A-Z0-9_]+)?"
+    r"|[A-Z0-9_]+_GND(?:[0-9]+)?"
+    r"|(?:A|D|P)?VSS(?:[0-9]+|_[A-Z0-9_]+)?"
+    r"|CHASSIS(?:_[A-Z0-9_]+)?"
+    r"|EARTH(?:_[A-Z0-9_]+)?"
+    r"|SHIELD(?:[0-9]*|_[A-Z0-9_]+)?"
+    r"|FRAME(?:_GND)?"
+    r"|PE|FG|COM"
+    r")$",
     re.IGNORECASE,
 )
 _EDGE_CONNECTOR_REF_RE = re.compile(r"^(?:CN|TB|USB|CON|J|P)(?:\d+|_|$)", re.IGNORECASE)
@@ -182,10 +191,24 @@ def _is_edge_connector_comp(comp: dict[str, Any]) -> bool:
 
 
 def _comp_smd_pad_edge_clearance_mm(comp: dict[str, Any], copper_edge_clr_mm: float) -> float:
-    """Return required pad-to-Edge.Cuts clearance for non-connector unlocked SMD components."""
+    """Return required pad-to-Edge.Cuts clearance for non-connector unlocked SMD components.
+
+    Pose-locking applied internally by `--mode verify` (`_verify_pose_locked=True`) does NOT
+    exempt an unlocked non-connector SMD component from `copper_edge_clearance_mm`; only
+    explicit user/CAD `fixed: true` (`_user_fixed=True`), explicit `edge_clearance_mm: 0`,
+    edge connectors / overhang declarations, or mechanical mounting holes are exempt.
+    """
+    if comp.get("edge_clearance_mm") is not None:
+        return max(0.0, float(comp["edge_clearance_mm"]))
     if copper_edge_clr_mm <= 0.0:
         return 0.0
-    if comp.get("fixed") or comp.get("edge") or comp.get("allowed_edge_overhang"):
+    is_user_fixed = bool(comp["_user_fixed"]) if "_user_fixed" in comp else bool(comp.get("fixed"))
+    if (
+        is_user_fixed
+        or comp.get("edge")
+        or comp.get("allowed_edge_overhang")
+        or float(comp.get("edge_overhang_mm") or 0.0) > 0.0
+    ):
         return 0.0
     if _is_edge_connector_comp(comp) or _is_mechanical_mounting_hole(comp):
         return 0.0
@@ -229,7 +252,8 @@ def _is_mechanical_mounting_hole(comp: dict[str, Any], mount_h: float | None = N
             raw_net = str(p.get("net") or "").strip().lstrip("/")
             if not raw_net or raw_net.lower().startswith("unconnected-"):
                 continue
-            if not _GROUND_OR_CHASSIS_NET_RE.match(raw_net):
+            leaf_net = raw_net.rsplit("/", 1)[-1].strip()
+            if not _GROUND_OR_CHASSIS_NET_RE.match(leaf_net):
                 return False
 
     if fp_low.startswith("mountinghole") or fp_tail_low.startswith("mountinghole") or "mounting_hole" in fp_low:
@@ -1288,6 +1312,13 @@ def _check_fixed_components_exact(
     bx0, by0, bx1, by1 = ox_mm, oy_mm, ox_mm + bw_mm, oy_mm + bh_mm
     board_poly, board_hole_circles, is_nonrect_board = _build_board_exact_outline(spec, ox_mm, oy_mm, bw_mm, bh_mm)
     ref_regions = _check_region_membership(spec, comps)
+    board_cfg_fx = spec.get("board") or {}
+    raw_cec_fx = board_cfg_fx.get("copper_edge_clearance_mm")
+    if raw_cec_fx is None:
+        raw_cec_fx = board_cfg_fx.get("edge_clearance_mm")
+    if raw_cec_fx is None and isinstance(spec.get("routing_budget"), dict):
+        raw_cec_fx = spec["routing_budget"].get("edge_clearance_mm")
+    copper_edge_clr_fx = max(0.0, float(raw_cec_fx)) if raw_cec_fx is not None else 0.0
 
     # 1. Board bounds (with allowed_edge_overhang + ALWAYS strict exact pad/drill Edge.Cuts containment!) & edges & regions
     for ref, fb in fixed_boxes.items():
@@ -1331,16 +1362,34 @@ def _check_fixed_components_exact(
                     "detail": f"Fixed {ref} has insufficient inboard anchor (< {min_inb} mm) on '{edge_o}' edge.",
                 })
 
-        # ALWAYS enforce strict exact pad & drill containment inside Edge.Cuts (even with edge_overhang or concave Edge.Cuts!)
+        # ALWAYS enforce strict exact pad & drill containment inside Edge.Cuts (plus copper_edge_clearance_mm for unlocked non-connector SMDs!)
+        pad_ec_mm = _comp_smd_pad_edge_clearance_mm(c, copper_edge_clr_fx)
         pads_ok, pads_msg = _component_pads_contained_in_board(
-            c, fb["fx"], fb["fy"], fb["rot_deg"], board_poly, board_hole_circles, bx0, by0, bx1, by1, is_nonrect_board
+            c,
+            fb["fx"],
+            fb["fy"],
+            fb["rot_deg"],
+            board_poly,
+            board_hole_circles,
+            bx0,
+            by0,
+            bx1,
+            by1,
+            is_nonrect_board,
+            edge_clearance_mm=pad_ec_mm,
         )
         if not pads_ok:
             add_core(f"fixed:{ref}", f"{ref} locked at ({fb['fx']}, {fb['fy']}) mm")
-            add_core(f"pad_bounds:{ref}", f"{ref} pads/drills must lie strictly inside Edge.Cuts")
+            add_core(
+                f"pad_bounds:{ref}",
+                f"{ref} pads/drills must remain inside Edge.Cuts (clearance >= {pad_ec_mm:g} mm)"
+                if pad_ec_mm > 0.0
+                else f"{ref} pads/drills must lie strictly inside Edge.Cuts",
+            )
             violations.append({
                 "code": "EXACT_FIXED_PADS_OUT_OF_BOUNDS",
                 "ref": ref,
+                "edge_clearance_mm": pad_ec_mm,
                 "detail": f"Fixed {ref} {pads_msg}.",
             })
 
@@ -2401,20 +2450,69 @@ def extract_spec_from_pcb(pcb_path: Path) -> tuple[dict[str, Any], str, list[dic
     return spec, pcb_sha, inferred_notices
 
 
+_VERIFY_PRESERVED_BOARD_KEYS = frozenset({
+    "origin_x_mm",
+    "origin_y_mm",
+    "width_mm",
+    "height_mm",
+    "copper_layers",
+    "outline_polygon_mm",
+    "outline_holes_mm",
+    "outline_hole_circles_mm",
+})
+
+_VERIFY_PRESERVED_COMP_KEYS = frozenset({
+    "x_mm",
+    "y_mm",
+    "rotation_deg",
+    "layer",
+    "side",
+    "_pcb_side",
+    "width_mm",
+    "depth_mm",
+    "courtyard_width_mm",
+    "courtyard_height_mm",
+    "courtyard_asym_mm",
+    "pads",
+    "pin_count",
+    "pitch_mm",
+    "through_hole",
+    "local_circles_mm",
+    "local_polygons_mm",
+    "local_polygon_mm",
+    "footprint",
+})
+
+
 def merge_pcb_and_intent_specs(
     pcb_spec: dict[str, Any],
     override_spec: dict[str, Any],
     *,
     allow_missing_refs: bool = False,
+    mode: str | None = None,
+    preserve_pcb_geometry: bool = False,
 ) -> dict[str, Any]:
-    """Merge optional `--input` constraints/regions/overrides onto a `--from-pcb` extracted spec."""
+    """Merge optional `--input` constraints/regions/overrides onto a `--from-pcb` extracted spec.
+
+    When `mode == "verify"` (or `preserve_pcb_geometry=True`), real measured CAD board
+    dimensions and component poses/geometry from `pcb_spec` are strictly preserved and NEVER
+    overwritten by stale coordinates or dimensions in `override_spec`.
+    """
     if not isinstance(override_spec, dict):
         raise ValueError("Override --input spec must be a JSON object.")
     merged = dict(pcb_spec)
+    preserve_cad = bool(preserve_pcb_geometry or mode == "verify")
 
     # Merge board overrides
     if isinstance(override_spec.get("board"), dict):
-        merged["board"] = {**pcb_spec.get("board", {}), **override_spec["board"]}
+        pcb_board = pcb_spec.get("board", {})
+        ov_board = override_spec["board"]
+        if preserve_cad:
+            ov_board = {
+                k: v for k, v in ov_board.items()
+                if not (k in _VERIFY_PRESERVED_BOARD_KEYS and k in pcb_board)
+            }
+        merged["board"] = {**pcb_board, **ov_board}
         if (
             override_spec["board"].get("edge_clearance_mm") is not None
             and "copper_edge_clearance_mm" not in override_spec["board"]
@@ -2440,13 +2538,20 @@ def merge_pcb_and_intent_specs(
         ref = ov.get("ref")
         if ref and str(ref) in by_ref:
             idx = by_ref[str(ref)]
-            comps[idx] = {**comps[idx], **ov}
-            # Synchronize layer/side if override specified one
-            if "side" in ov and "layer" not in ov:
-                s = str(ov["side"])
-                comps[idx]["layer"] = "B.Cu" if s in ("bottom", "B.Cu") else "F.Cu"
-            elif "layer" in ov and "side" not in ov:
-                comps[idx]["side"] = "bottom" if str(ov["layer"]).startswith("B.") else "top"
+            base_c = comps[idx]
+            ov_eff = (
+                {k: v for k, v in ov.items() if not (k in _VERIFY_PRESERVED_COMP_KEYS and k in base_c)}
+                if preserve_cad
+                else ov
+            )
+            comps[idx] = {**base_c, **ov_eff}
+            # Synchronize layer/side if override specified one (and was not preserved from CAD)
+            if not preserve_cad:
+                if "side" in ov_eff and "layer" not in ov_eff:
+                    s = str(ov_eff["side"])
+                    comps[idx]["layer"] = "B.Cu" if s in ("bottom", "B.Cu") else "F.Cu"
+                elif "layer" in ov_eff and "side" not in ov_eff:
+                    comps[idx]["side"] = "bottom" if str(ov_eff["layer"]).startswith("B.") else "top"
         elif ov.get("refs") or ov.get("ref_prefix"):
             target_refs = set(str(r) for r in (ov.get("refs") or []))
             pref = str(ov.get("ref_prefix") or "")
@@ -2454,7 +2559,12 @@ def merge_pcb_and_intent_specs(
             for idx, c in enumerate(comps):
                 r = str(c["ref"])
                 if r in target_refs or (pref and r.startswith(pref)):
-                    comps[idx] = {**comps[idx], **patch}
+                    patch_eff = (
+                        {k: v for k, v in patch.items() if not (k in _VERIFY_PRESERVED_COMP_KEYS and k in c)}
+                        if preserve_cad
+                        else patch
+                    )
+                    comps[idx] = {**c, **patch_eff}
         elif ref:
             has_geom = ov.get("width_mm") is not None and _footprint_depth(ov) is not None
             if allow_missing_refs and not has_geom:
@@ -3904,16 +4014,32 @@ def _build_comp_rot_geometry(
                 is_cegar_nonrect = True
                 min_fill_ratio = min(min_fill_ratio, fr)
                 # Use floor inward so inscribed box stays strictly inside the true shape on grid!
-                i_l = _mm_to_units_floor(-ins[0], scale)
-                i_r = _mm_to_units_floor(ins[2], scale)
-                i_b = _mm_to_units_floor(-ins[1], scale)
-                i_t = _mm_to_units_floor(ins[3], scale)
-                if i_l + i_r < 0:
-                    mid_x = _mm_to_units_round(0.5 * (ins[0] + ins[2]), scale)
-                    i_l, i_r = -mid_x, mid_x
-                if i_b + i_t < 0:
-                    mid_y = _mm_to_units_round(0.5 * (ins[1] + ins[3]), scale)
-                    i_b, i_t = -mid_y, mid_y
+                if c.get("fixed") and len(allowed_rots) == 1:
+                    fx_mm = float(c["x_mm"])
+                    fy_mm = float(c["y_mm"])
+                    fx = _mm_to_units_round(fx_mm, scale)
+                    fy = _mm_to_units_round(fy_mm, scale)
+                    i_l = fx - _mm_to_units_ceil(fx_mm + ins[0], scale)
+                    i_r = _mm_to_units_floor(fx_mm + ins[2], scale) - fx
+                    i_b = fy - _mm_to_units_ceil(fy_mm + ins[1], scale)
+                    i_t = _mm_to_units_floor(fy_mm + ins[3], scale) - fy
+                    if i_l + i_r < 0:
+                        mid_x_u = _mm_to_units_round(fx_mm + 0.5 * (ins[0] + ins[2]), scale)
+                        i_l, i_r = fx - mid_x_u, mid_x_u - fx
+                    if i_b + i_t < 0:
+                        mid_y_u = _mm_to_units_round(fy_mm + 0.5 * (ins[1] + ins[3]), scale)
+                        i_b, i_t = fy - mid_y_u, mid_y_u - fy
+                else:
+                    i_l = _mm_to_units_floor(-ins[0], scale)
+                    i_r = _mm_to_units_floor(ins[2], scale)
+                    i_b = _mm_to_units_floor(-ins[1], scale)
+                    i_t = _mm_to_units_floor(ins[3], scale)
+                    if i_l + i_r < 0:
+                        mid_x = _mm_to_units_round(0.5 * (ins[0] + ins[2]), scale)
+                        i_l, i_r = -mid_x, mid_x
+                    if i_b + i_t < 0:
+                        mid_y = _mm_to_units_round(0.5 * (ins[1] + ins[3]), scale)
+                        i_b, i_t = -mid_y, mid_y
                 inner_u.append((i_l, i_r, i_b, i_t))
             else:
                 inner_u.append(outer_u[-1])
@@ -4020,6 +4146,8 @@ def _find_cegar_polygon_overlaps(
 
     comp_by_ref = {str(c["ref"]): c for c in comps}
     world_pos: dict[str, tuple[float, float, float]] = {}
+    res_x_mm: dict[str, float] = {}
+    res_y_mm: dict[str, float] = {}
     local_shapes: dict[str, _ExactShape] = {}
     world_shapes: dict[str, _ExactShape] = {}
 
@@ -4027,8 +4155,16 @@ def _find_cegar_polygon_overlaps(
         ref = str(c["ref"])
         xu, yu, r_idx = solved_xyr[ref]
         r_deg = comp_geom[ref]["allowed_rots"][r_idx]
-        xm = float(c["x_mm"]) if c.get("fixed") else _units_to_mm(xu, scale)
-        ym = float(c["y_mm"]) if c.get("fixed") else _units_to_mm(yu, scale)
+        if c.get("fixed"):
+            xm = float(c["x_mm"])
+            ym = float(c["y_mm"])
+            res_x_mm[ref] = xm - _units_to_mm(xu, scale)
+            res_y_mm[ref] = ym - _units_to_mm(yu, scale)
+        else:
+            xm = _units_to_mm(xu, scale)
+            ym = _units_to_mm(yu, scale)
+            res_x_mm[ref] = 0.0
+            res_y_mm[ref] = 0.0
         world_pos[ref] = (xm, ym, r_deg)
         if need_shapely:
             ls = _build_world_exact_shape(c, 0.0, 0.0, r_deg)
@@ -4074,6 +4210,10 @@ def _find_cegar_polygon_overlaps(
                 dx0_u, dy0_u = x2_u - x1_u, y2_u - y1_u
                 dx0_mm = world_pos[r2][0] - world_pos[r1][0]
                 dy0_mm = world_pos[r2][1] - world_pos[r1][1]
+                # Exact fractional-grid residual for (r2 - r1): true world displacement for any integer
+                # (dx_u, dy_u) = (x_vars[r2] - x_vars[r1], y_vars[r2] - y_vars[r1]) is (dx_u/scale + dres_x, dy_u/scale + dres_y).
+                dres_x = res_x_mm[r2] - res_x_mm[r1]
+                dres_y = res_y_mm[r2] - res_y_mm[r1]
                 s1_loc, s2_loc = local_shapes[r1], local_shapes[r2]
 
                 # Default to 100% sound exact relative displacement point cut
@@ -4106,14 +4246,14 @@ def _find_cegar_polygon_overlaps(
                     ry_p = _ray_extent(0.0, 1.0)
                     ry_n = _ray_extent(0.0, -1.0)
 
-                    cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - rx_n, scale))
-                    cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + rx_p, scale))
-                    cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - ry_n, scale))
-                    cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + ry_p, scale))
+                    cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - rx_n - dres_x, scale))
+                    cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + rx_p - dres_x, scale))
+                    cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - ry_n - dres_y, scale))
+                    cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + ry_p - dres_y, scale))
 
                     for _ in range(16):
                         corners = [(cand_lx, cand_ly), (cand_hx, cand_ly), (cand_hx, cand_hy), (cand_lx, cand_hy)]
-                        if all(_overlaps_at(cx / scale, cy / scale) for cx, cy in corners):
+                        if all(_overlaps_at(cx / scale + dres_x, cy / scale + dres_y) for cx, cy in corners):
                             lo_x_u, hi_x_u, lo_y_u, hi_y_u = cand_lx, cand_hx, cand_ly, cand_hy
                             break
                         if cand_lx == dx0_u and cand_hx == dx0_u and cand_ly == dy0_u and cand_hy == dy0_u:
@@ -4175,15 +4315,15 @@ def _find_cegar_polygon_overlaps(
                             return lo
 
                         if sign > 0:
-                            cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - _ray_in_tgt(-1.0, 0.0), scale))
-                            cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + _ray_in_tgt(1.0, 0.0), scale))
-                            cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - _ray_in_tgt(0.0, -1.0), scale))
-                            cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + _ray_in_tgt(0.0, 1.0), scale))
+                            cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - _ray_in_tgt(-1.0, 0.0) - dres_x, scale))
+                            cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + _ray_in_tgt(1.0, 0.0) - dres_x, scale))
+                            cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - _ray_in_tgt(0.0, -1.0) - dres_y, scale))
+                            cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + _ray_in_tgt(0.0, 1.0) - dres_y, scale))
                         else:
-                            cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - _ray_in_tgt(1.0, 0.0), scale))
-                            cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + _ray_in_tgt(-1.0, 0.0), scale))
-                            cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - _ray_in_tgt(0.0, 1.0), scale))
-                            cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + _ray_in_tgt(0.0, -1.0), scale))
+                            cand_lx = min(dx0_u, _mm_to_units_ceil(dx0_mm - _ray_in_tgt(1.0, 0.0) - dres_x, scale))
+                            cand_hx = max(dx0_u, _mm_to_units_floor(dx0_mm + _ray_in_tgt(-1.0, 0.0) - dres_x, scale))
+                            cand_ly = min(dy0_u, _mm_to_units_ceil(dy0_mm - _ray_in_tgt(0.0, 1.0) - dres_y, scale))
+                            cand_hy = max(dy0_u, _mm_to_units_floor(dy0_mm + _ray_in_tgt(0.0, -1.0) - dres_y, scale))
 
                         # First try small trims (handles rounded buffer corners without halving a huge box!)
                         r_trim = max(1, _mm_to_units_ceil(clr_mm, scale)) if clr_mm > 0.0 else 1
@@ -4198,20 +4338,23 @@ def _find_cegar_polygon_overlaps(
                                 return False
                             if sign > 0:
                                 r_sweep = shapely_box(
-                                    wx_p + blx / scale,
-                                    wy_p + bly / scale,
-                                    wx_p + bhx / scale,
-                                    wy_p + bhy / scale,
+                                    wx_p + blx / scale + dres_x,
+                                    wy_p + bly / scale + dres_y,
+                                    wx_p + bhx / scale + dres_x,
+                                    wy_p + bhy / scale + dres_y,
                                 )
                             else:
                                 r_sweep = shapely_box(
-                                    wx_p - bhx / scale,
-                                    wy_p - bhy / scale,
-                                    wx_p - blx / scale,
-                                    wy_p - bly / scale,
+                                    wx_p - (bhx / scale + dres_x),
+                                    wy_p - (bhy / scale + dres_y),
+                                    wx_p - (blx / scale + dres_x),
+                                    wy_p - (bly / scale + dres_y),
                                 )
                             corners = [(blx, bly), (bhx, bly), (bhx, bhy), (blx, bhy)]
-                            return bool(g_tgt_in.covers(r_sweep) and all(_overlaps_at(cx / scale, cy / scale) for cx, cy in corners))
+                            return bool(
+                                g_tgt_in.covers(r_sweep)
+                                and all(_overlaps_at(cx / scale + dres_x, cy / scale + dres_y) for cx, cy in corners)
+                            )
 
                         best_trim = None
                         best_trim_area = 1
@@ -4310,14 +4453,21 @@ def _find_cegar_polygon_overlaps(
                         hi = mid
                 return lo
 
-            clx = min(xu_s, _mm_to_units_ceil(xm_s - _ray_ko(-1.0, 0.0), scale))
-            chx = max(xu_s, _mm_to_units_floor(xm_s + _ray_ko(1.0, 0.0), scale))
-            cly = min(yu_s, _mm_to_units_ceil(ym_s - _ray_ko(0.0, -1.0), scale))
-            chy = max(yu_s, _mm_to_units_floor(ym_s + _ray_ko(0.0, 1.0), scale))
+            rx_s = res_x_mm[ref_s]
+            ry_s = res_y_mm[ref_s]
+            clx = min(xu_s, _mm_to_units_ceil(xm_s - _ray_ko(-1.0, 0.0) - rx_s, scale))
+            chx = max(xu_s, _mm_to_units_floor(xm_s + _ray_ko(1.0, 0.0) - rx_s, scale))
+            cly = min(yu_s, _mm_to_units_ceil(ym_s - _ray_ko(0.0, -1.0) - ry_s, scale))
+            chy = max(yu_s, _mm_to_units_floor(ym_s + _ray_ko(0.0, 1.0) - ry_s, scale))
             for _ in range(16):
                 if clx == xu_s and chx == xu_s and cly == yu_s and chy == yu_s:
                     break
-                r_sw = sbox_s2(wx_l + clx / scale, wy_l + cly / scale, wx_l + chx / scale, wy_l + chy / scale)
+                r_sw = sbox_s2(
+                    wx_l + clx / scale + rx_s,
+                    wy_l + cly / scale + ry_s,
+                    wx_l + chx / scale + rx_s,
+                    wy_l + chy / scale + ry_s,
+                )
                 if ko_in.covers(r_sw):
                     return clx, chx, cly, chy
                 clx = xu_s - (xu_s - clx) // 2
@@ -4535,18 +4685,20 @@ def _find_cegar_polygon_overlaps(
                                 hi = mid
                         return lo
 
-                    cand_lx = min(xu, _mm_to_units_ceil(xm - _ray_outside(-1.0, 0.0), scale))
-                    cand_hx = max(xu, _mm_to_units_floor(xm + _ray_outside(1.0, 0.0), scale))
-                    cand_ly = min(yu, _mm_to_units_ceil(ym - _ray_outside(0.0, -1.0), scale))
-                    cand_hy = max(yu, _mm_to_units_floor(ym + _ray_outside(0.0, 1.0), scale))
+                    rx_r = res_x_mm[ref]
+                    ry_r = res_y_mm[ref]
+                    cand_lx = min(xu, _mm_to_units_ceil(xm - _ray_outside(-1.0, 0.0) - rx_r, scale))
+                    cand_hx = max(xu, _mm_to_units_floor(xm + _ray_outside(1.0, 0.0) - rx_r, scale))
+                    cand_ly = min(yu, _mm_to_units_ceil(ym - _ray_outside(0.0, -1.0) - ry_r, scale))
+                    cand_hy = max(yu, _mm_to_units_floor(ym + _ray_outside(0.0, 1.0) - ry_r, scale))
                     for _ in range(16):
                         if cand_lx == xu and cand_hx == xu and cand_ly == yu and cand_hy == yu:
                             break
                         r_sweep = shapely_box(
-                            wlx + cand_lx / scale,
-                            wly + cand_ly / scale,
-                            wlx + cand_hx / scale,
-                            wly + cand_hy / scale,
+                            wlx + cand_lx / scale + rx_r,
+                            wly + cand_ly / scale + ry_r,
+                            wlx + cand_hx / scale + rx_r,
+                            wly + cand_hy / scale + ry_r,
                         )
                         if not r_buf.intersects(r_sweep):
                             lo_x_u, hi_x_u, lo_y_u, hi_y_u = cand_lx, cand_hx, cand_ly, cand_hy
@@ -5114,7 +5266,7 @@ def _build_and_solve_cpsat_stage(
             raw_cec_cp = spec["routing_budget"].get("edge_clearance_mm")
         copper_edge_clr_cp = max(0.0, float(raw_cec_cp)) if raw_cec_cp is not None else 0.0
         pad_ec_mm = _comp_smd_pad_edge_clearance_mm(c, copper_edge_clr_cp)
-        if any(pb is not None for pb in g["pad_bounds_u"]):
+        if any(pb is not None for pb in g["pad_bounds_u"]) and not (c.get("fixed") and len(g["allowed_rots"]) == 1):
             if pad_ec_mm > 0.0 and "pad_bounds_mm" in g:
                 pb_eff = [
                     (
@@ -6021,7 +6173,15 @@ def _solve_on_grid(
                         "error": f"Component '{c.get('ref')}' lacks x_mm/y_mm coordinates in --mode verify.",
                     }
                 rot_exact = round(float(c.get("rotation_deg", 0.0)) % 360.0, 4)
-                comps[idx] = {**c, "fixed": True, "allowed_rotations": [rot_exact], "allowed_rotations_deg": [rot_exact]}
+                user_fixed = bool(c.get("_user_fixed", c.get("fixed", False)))
+                comps[idx] = {
+                    **c,
+                    "_user_fixed": user_fixed,
+                    "_verify_pose_locked": True,
+                    "fixed": True,
+                    "allowed_rotations": [rot_exact],
+                    "allowed_rotations_deg": [rot_exact],
+                }
     spec = {**spec, "components": comps}
     side_layers = {"top": "F.Cu", "bottom": "B.Cu", "F.Cu": "F.Cu", "B.Cu": "B.Cu"}
     seen_refs: set[str] = set()
@@ -8234,6 +8394,7 @@ def _main_inner(args: argparse.Namespace) -> int:
                     pcb_spec,
                     override_spec,
                     allow_missing_refs=args.allow_missing_refs,
+                    mode=args.mode,
                 )
             else:
                 spec = pcb_spec
@@ -8262,6 +8423,13 @@ def _main_inner(args: argparse.Namespace) -> int:
         comps_raw = spec.get("components") if isinstance(spec, dict) else []
         has_free = any(isinstance(c, dict) and not c.get("fixed", False) for c in (comps_raw or []))
         effective_mode = "legalize" if has_free else "verify"
+        if effective_mode == "verify" and args.input:
+            spec = merge_pcb_and_intent_specs(
+                pcb_spec,
+                override_spec,
+                allow_missing_refs=args.allow_missing_refs,
+                mode="verify",
+            )
 
     effective_budget = float(args.time_budget_s) if args.time_budget_s is not None else float(args.timeout)
 

@@ -1,4 +1,4 @@
-"""pcbkit v7.0.0 — Pure-stdlib MIT core library for pcb-agent-skills.
+"""pcbkit v7.0.1 — Pure-stdlib MIT core library for pcb-agent-skills.
 
 MIT Core Cleanliness Guarantee:
 - All modules in `core/pcbkit` import ONLY Python standard library modules.
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from .transaction import BoardTransaction
 
-__version__ = "7.0.0"
+__version__ = "7.0.1"
 
 __all__ = [
     "__version__",

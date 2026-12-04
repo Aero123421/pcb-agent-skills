@@ -1,6 +1,6 @@
 {
   "schema": "pcb.defaults.v7",
-  "version": "7.0.0",
+  "version": "7.0.1",
   "exit_codes": {
     "0": "PASS",
     "1": "TOOL_MISSING",
@@ -2382,6 +2382,349 @@
       "meaning": "SPICE Monte Carlo topology verification accepted explicit off-board or connector/stimulus boundary elements declared in `testbench_refs` (never bridging internal non-connector schematic nodes).",
       "formula": "len(accepted_testbench_elements) > 0 AND all(boundary_ok(e) for e in testbench_refs)",
       "repair_hint": "Audit the listed `testbench_elements` to confirm every `testbench_refs` passive represents a legitimate external load, cable, or source impedance rather than an undocumented on-board component."
+    },
+    "THERMAL_INTENT_MISMATCH": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "The thermal simulation spec disagrees with `design.intent.json` (e.g., spec ambient temperature is lower than `intent.thermal.ambient_max_c`, convection exceeds intent limits, or enclosure mode diverges).",
+      "formula": "spec.t_ambient_c < intent.thermal.ambient_max_c OR spec.enclosure != intent.thermal.enclosure",
+      "repair_hint": "Align the thermal spec ambient temperature, convection limits, and enclosure parameters with `design.intent.json` and re-run thermal verification."
+    },
+    "MCAD_COUNTERFACTUAL_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Counterfactual 3D model-offset tamper check failed to execute or evaluate the un-offset reference geometry cleanly, failing closed rather than assuming safety.",
+      "formula": "counterfactual_3d_eval_error is not None",
+      "repair_hint": "Verify STEP models, footprint library paths (`--lib-fp-dir`), and OCCT geometry validity, then re-run `mcad_fit_gate.py`."
+    },
+    "MCAD_SPEC_NOT_FOUND": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Specified MCAD JSON spec file does not exist at the supplied path.",
+      "formula": "not Path(spec_path).is_file()",
+      "repair_hint": "Pass a valid `--spec` path (or generate a starting template with `mcad_fit_gate.py --example-spec`)."
+    },
+    "MCAD_SPEC_PARSE_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "MCAD JSON spec file could not be parsed as valid JSON.",
+      "formula": "json.loads(spec_text) raises JSONDecodeError",
+      "repair_hint": "Fix JSON syntax errors in the MCAD spec and re-run `mcad_fit_gate.py`."
+    },
+    "MCAD_SPEC_INVALID": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "MCAD JSON spec failed structural or schema validation (missing required fields or invalid types).",
+      "formula": "schema_valid(mcad_spec) == False",
+      "repair_hint": "Compare the MCAD spec against `mcad_fit_gate.py --example-spec` and fix invalid fields."
+    },
+    "MCAD_SPEC_NONFINITE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "MCAD JSON spec contains NaN, Infinity, or non-finite numeric parameters.",
+      "formula": "not math.isfinite(param)",
+      "repair_hint": "Replace non-finite numeric fields in the MCAD spec with finite millimeter/degree values."
+    },
+    "MCAD_INVALID_REGISTRATION_TRANSFORM": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Board-to-enclosure registration offset or rotation vector is malformed or non-finite.",
+      "formula": "len(offset) != 3 OR len(rotation) != 3 OR nonfinite",
+      "repair_hint": "Specify finite 3-element `(x, y, z)` translation and `(rx, ry, rz)` rotation tuples."
+    },
+    "MCAD_BOARD_STEP_REQUIRED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "MCAD 3D fit verification was invoked without `--board-step` outside enclosure-only height-keepout export mode.",
+      "formula": "board_step is None AND not enclosure_only_keepout_mode",
+      "repair_hint": "Export the PCB 3D STEP model via `kicad-cli pcb export step` and pass `--board-step`."
+    },
+    "MCAD_ENCLOSURE_ONLY_UNSUPPORTED_ARGS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Fit-check-only arguments (`--pcb`, `expected_critical_refs`, or `access_envelopes`) were passed in enclosure-only height-keepout export mode.",
+      "formula": "enclosure_only_mode AND fit_only_args_present",
+      "repair_hint": "Remove fit-only flags during pre-placement `--export-height-keepouts`, or supply `--board-step` for a full 3D fit check."
+    },
+    "MCAD_BOARD_BOUNDS_REQUIRED": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Enclosure-only height-keepout export requires explicit `--board-bounds-mm x0,y0,x1,y1` to clip keepouts to the PCB footprint.",
+      "formula": "enclosure_only_mode AND board_bounds_mm is None",
+      "repair_hint": "Pass `--board-bounds-mm x0,y0,x1,y1` matching the PCB `Edge.Cuts` outline."
+    },
+    "MCAD_BOARD_STEP_READ_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "OCCT XCAF reader failed to load the PCB STEP assembly file.",
+      "formula": "xcaf_read(board_step) != IFSelect_RetDone",
+      "repair_hint": "Verify `--board-step` exists and was exported cleanly by `kicad-cli pcb export step`."
+    },
+    "MCAD_ENCLOSURE_STEP_READ_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "OCCT XCAF reader failed to load the enclosure STEP file.",
+      "formula": "xcaf_read(enclosure_step) != IFSelect_RetDone",
+      "repair_hint": "Verify `--enclosure-step` is a valid AP214/AP242 STEP solid file."
+    },
+    "MCAD_INVALID_BREP_SHAPE": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Loaded STEP assembly contains null, empty, or invalid B-Rep solid geometry.",
+      "formula": "shape.IsNull() OR len(solids) == 0",
+      "repair_hint": "Re-export the STEP file with valid closed B-Rep solids (not empty assemblies or wireframes)."
+    },
+    "MCAD_EMPTY_HEIGHT_KEEPOUTS": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Height-keepout extraction produced zero overlapping enclosure solids inside the board bounds.",
+      "formula": "len(height_keepout_regions) == 0",
+      "repair_hint": "Verify `--board-bounds-mm` and board-to-enclosure Z/XY registration match the enclosure coordinate frame."
+    },
+    "MCAD_PCB_READ_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Failed to parse the `.kicad_pcb` file supplied alongside `--board-step` for model-offset and connector datum auditing.",
+      "formula": "parse_pcb(pcb_path) failed",
+      "repair_hint": "Confirm `--pcb` points to a readable, syntactically valid `.kicad_pcb` file."
+    },
+    "MCAD_EXACT_QUERY_ERROR": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Exact OCCT B-Rep distance or boolean intersection query raised an exception; gate failed closed.",
+      "formula": "occt_exact_query_failed == True",
+      "repair_hint": "Inspect the offending STEP component solid for self-intersections or degenerate faces and re-export."
+    },
+    "MCAD_INVALID_ACCESS_ENVELOPE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "An access/plug insertion envelope in the MCAD spec has invalid dimensions, zero direction vector, or malformed geometry.",
+      "formula": "envelope_geom_valid == False",
+      "repair_hint": "Provide positive envelope `(width, height, length)` dimensions, valid `origin_mm`, and a non-zero unit insertion axis."
+    },
+    "PLACEHOLDER_3D_MODEL": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Footprint references a placeholder or missing 3D model path that cannot be verified for accurate mechanical clearance.",
+      "formula": "model_path matches placeholder OR file missing",
+      "repair_hint": "Assign a real vendor or KiCad library STEP/WRL 3D model to the footprint."
+    },
+    "DOUBLE_SIDED_PLACEMENT_FORBIDDEN": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Components were placed on `B.Cu` when the DFM/assembly policy restricts populated parts to single-sided (`F.Cu`) assembly.",
+      "formula": "single_sided_only AND len(bottom_components) > 0",
+      "repair_hint": "Move bottom-side populated components to `F.Cu` or explicitly authorize double-sided PCBA."
+    },
+    "PACKAGE_PAIR_SPACING_VIOLATION": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Body-to-body spacing between two adjacent SMD/THT packages is below the reflow/rework DFM clearance minimum.",
+      "formula": "body_gap_mm(comp_a, comp_b) < min_pair_spacing_mm",
+      "repair_hint": "Increase component-to-component spacing to satisfy package-class reflow and rework clearances."
+    },
+    "MLCC_EDGE_REVIEW": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Ceramic capacitor sits in the advisory board-edge/mounting-hole flex review zone; verify orientation perpendicular to flex stress.",
+      "formula": "min_flex_err_mm <= dist(mlcc, edge_or_hole) < review_zone_mm",
+      "repair_hint": "Rotate MLCC perpendicular to board edge or move further from depaneling/mounting stress zones."
+    },
+    "COMPONENT_TOO_CLOSE_TO_EDGE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Component courtyard or copper pad lies closer to `Edge.Cuts` than the allowed panelization/routing clearance.",
+      "formula": "dist(component, Edge.Cuts) < min_edge_clearance_mm",
+      "repair_hint": "Move the component inward from the board outline (or declare an authorized edge-overhanging connector)."
+    },
+    "MOUNTING_HOLE_ASYMMETRY": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Board mounting holes show unexpected dimensional or symmetry deviation that may impede enclosure fastening.",
+      "formula": "mounting_hole_symmetry_err > tol",
+      "repair_hint": "Verify mounting hole coordinates and drill diameters against the mechanical enclosure drawing."
+    },
+    "THT_ANNULAR_RING_INSUFFICIENT": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Through-hole pad annular ring is smaller than the DFM minimum fabrication requirement.",
+      "formula": "(pad_outer_mm - drill_mm) / 2 < min_tht_annular_ring_mm",
+      "repair_hint": "Enlarge the THT pad outer diameter or reduce the drill size within lead tolerance."
+    },
+    "THT_HOLE_TOLERANCE_TIGHT": {
+      "severity": "warning",
+      "scope": "part",
+      "meaning": "Through-hole finished drill diameter provides tight radial clearance for the component lead.",
+      "formula": "drill_mm - lead_max_mm < recommended_clearance_mm",
+      "repair_hint": "Confirm lead diameter from the component datasheet and allow >= 0.20 mm drill clearance where possible."
+    },
+    "VIPPO_DECLARED_VERIFY_FAB_TIER": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Via-in-pad plated over (VIPPO/POFV) is declared on the board; confirm target fab process supports epoxy-filled capped vias.",
+      "formula": "vippo_declared == True",
+      "repair_hint": "Verify VIPPO process support and pricing tier in the fab order spec (`jlc_order_gate.py`)."
+    },
+    "MISSING_ADJACENT_REFERENCE": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Signal trace on an outer or inner copper layer has no adjacent solid reference plane copper directly beneath/above it.",
+      "formula": "adjacent_ref_plane_layers(signal_layer) == empty",
+      "repair_hint": "Assign a solid reference plane on an immediately adjacent layer or move the signal to a referenced layer."
+    },
+    "RETURN_STITCH_VIA_DISCONNECTED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A nearby via next to a signal layer transition belongs to the wrong net or fails to span both reference plane layers.",
+      "formula": "nearby_via_net != ref_net OR not spans(ref_layer_a, ref_layer_b)",
+      "repair_hint": "Place a same-net GND stitching via spanning both reference layers within 2.5 mm of the signal via."
+    },
+    "DATASHEET_FACTS_UNVERIFIED_PROVENANCE": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Datasheet facts JSON referenced by `parts.lock.json` lacks verified PDF SHA-256 provenance or attestation metadata.",
+      "formula": "facts.pdf_sha256 missing OR provenance unverified",
+      "repair_hint": "Re-extract and attest datasheet facts with `pcbx datasheet facts` and `pcbx datasheet attest`."
+    },
+    "ECONOMIC_MATRIX_OR_RULE_VIOLATION": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Requested fabrication/assembly parameters violate the target fab house economic process matrix or capability rules.",
+      "formula": "fab_params not in supported_fab_matrix",
+      "repair_hint": "Adjust board thickness, copper weight, trace/space, or solder-mask options to match the selected fab tier."
+    },
+    "VIPPO_4L_MANUAL_QUOTE_REQUIRED": {
+      "severity": "warning",
+      "scope": "release",
+      "meaning": "4-layer VIPPO/POFV build requires paid manual quote confirmation rather than standard automatic pricing.",
+      "formula": "layers == 4 AND vippo_present",
+      "repair_hint": "Either remove SMD via-in-pad (dogbone fanout) or obtain explicit fab quote confirmation (exit 6)."
+    },
+    "VIPPO_6L_CONDITIONAL_FREE_POFV": {
+      "severity": "info",
+      "scope": "release",
+      "meaning": "6-layer board uses VIPPO/POFV, which is conditionally supported under 6L+ standard POFV rules if drill/pad limits are met.",
+      "formula": "layers >= 6 AND vippo_present",
+      "repair_hint": "Confirm via drill diameter and pad geometry meet the fab's 6L+ POFV process rules."
+    },
+    "VIPPO_UNSUPPORTED_ON_2L": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Via-in-pad plated over (VIPPO/POFV) is not supported on 2-layer standard PCB fabrication.",
+      "formula": "layers <= 2 AND vippo_present",
+      "repair_hint": "Move vias off SMD pads using dogbone fanout or upgrade stackup to >= 4 layers with VIPPO."
+    },
+    "RELEASE_REQUIRES_REAL_BOM_CPL_CSV": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Release-tier order gate requires real exported BOM and CPL CSV files rather than placeholder or omitted assembly files.",
+      "formula": "tier == release AND (bom_csv missing OR cpl_csv missing)",
+      "repair_hint": "Export production BOM and CPL CSV files from KiCad and pass `--bom` and `--cpl`."
+    },
+    "EMPTY_BOM_OR_CPL": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Supplied BOM or CPL CSV file contains zero populated component rows.",
+      "formula": "len(bom_rows) == 0 OR len(cpl_rows) == 0",
+      "repair_hint": "Re-export BOM and CPL CSVs with populated component entries and verify CSV headers."
+    },
+    "DUPLICATE_REF_IN_BOM": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "One or more component reference designators appear multiple times in the BOM CSV.",
+      "formula": "len(bom_refs) != len(set(bom_refs))",
+      "repair_hint": "Deduplicate repeated reference designators in the BOM export so each physical RefDes maps to one part."
+    },
+    "DUPLICATE_REF_IN_CPL": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "One or more component reference designators appear multiple times in the CPL pick-and-place CSV.",
+      "formula": "len(cpl_refs) != len(set(cpl_refs))",
+      "repair_hint": "Deduplicate repeated reference designators in the CPL export from `.kicad_pcb`."
+    },
+    "BOM_MISSING_LCSC_PART": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "One or more populated BOM line items lack a valid vendor/LCSC part number required for turnkey PCBA.",
+      "formula": "lcsc_part_id missing for populated BOM row",
+      "repair_hint": "Populate verified LCSC/supplier part numbers in `parts.lock.json` and regenerate the BOM CSV."
+    },
+    "BOM_POPULATED_REF_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Populated component reference set in BOM disagrees with populated footprints on the `.kicad_pcb`.",
+      "formula": "set(bom_populated_refs) != set(pcb_populated_refs)",
+      "repair_hint": "Reconcile DNP flags and regenerate BOM/CPL from the synchronized schematic and `.kicad_pcb`."
+    },
+    "CPL_UNKNOWN_SIDE": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "A CPL CSV row specifies an unrecognized PCB assembly side (expected `top`/`bottom`).",
+      "formula": "cpl_row.layer.lower() not in {top, bottom}",
+      "repair_hint": "Normalize CPL `Layer` column values to `top` or `bottom`."
+    },
+    "CPL_SIDE_MISMATCH": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "Component side (`top`/`bottom`) in the CPL CSV disagrees with the footprint layer (`F.Cu`/`B.Cu`) in `.kicad_pcb`.",
+      "formula": "cpl_side(ref) != pcb_side(ref)",
+      "repair_hint": "Regenerate the CPL CSV directly from the final `.kicad_pcb`."
+    },
+    "CPL_INVALID_COORDS_OR_ROTATION": {
+      "severity": "error",
+      "scope": "release",
+      "meaning": "A CPL CSV row contains missing, non-numeric, or non-finite X/Y coordinates or rotation angle.",
+      "formula": "not all(isfinite(x, y, rot))",
+      "repair_hint": "Re-export the pick-and-place CPL CSV with valid millimeter coordinates and degree rotations."
+    },
+    "CPL_ROTATION_EVIDENCE_REQUIRED": {
+      "severity": "warning",
+      "scope": "release",
+      "meaning": "Polarized or multi-pin components require verified pin-1 CPL rotation signoff evidence before turnkey PCBA release.",
+      "formula": "polarized_or_ic_refs present AND rotation_evidence missing",
+      "repair_hint": "Verify component pin-1 rotations in assembly preview/fab viewer and record rotation signoff evidence."
+    },
+    "LLM_CLAIM": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Unverified natural-language claim quarantined during review until backed by deterministic gate artifacts.",
+      "formula": "claim_source == llm AND tool_evidence_missing",
+      "repair_hint": "Back the claim with a deterministic `pcbx verify` or gate report artifact."
+    },
+    "STENCIL_THICKNESS_INVALID": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Configured solder-paste stencil thickness is non-positive, non-finite, or outside physical fabrication limits.",
+      "formula": "not (0 < thickness_mm <= 0.50)",
+      "repair_hint": "Set stencil thickness to a standard physical value (typically 0.10 mm or 0.12 mm)."
+    },
+    "NO_PASTE_APERTURES_FOUND": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Stencil gate found zero solder-paste (`F.Paste`/`B.Paste`) apertures on a board with SMD footprints.",
+      "formula": "len(paste_apertures) == 0",
+      "repair_hint": "Check footprint paste layer assignments and ensure `F.Paste`/`B.Paste` Gerbers or PCB paste pads are present."
+    },
+    "THERMAL_3D_SOURCE_OVER_TEMP": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "3D thermal FEM predicted a heat-source component temperature exceeding its configured `max_temp_c` limit.",
+      "formula": "T_source_3d_c > source.max_temp_c",
+      "repair_hint": "Improve copper spreading, add thermal vias under the exposed pad, lower power loss, or improve heat sinking."
+    },
+    "THERMAL_3D_BOARD_OVER_TEMP": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "3D thermal FEM predicted peak PCB substrate temperature exceeding `max_board_temp_c`.",
+      "formula": "T_board_max_3d_c > max_board_temp_c",
+      "repair_hint": "Spread hot components, increase copper plane coverage/weight, or reduce total dissipated power."
+    },
+    "THERMAL_3D_GLOBAL_OVER_TEMP": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "3D thermal FEM predicted global domain peak temperature exceeding the configured thermal ceiling.",
+      "formula": "T_global_max_3d_c > max_global_temp_c",
+      "repair_hint": "Reduce power dissipation, improve thermal paths to ambient/enclosure, or address local hotspots."
     }
   }
 }

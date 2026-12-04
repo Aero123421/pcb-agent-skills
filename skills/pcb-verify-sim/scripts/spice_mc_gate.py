@@ -992,20 +992,22 @@ def _verify_spice_against_schematic(
                     connector_san_nets.add(san)
                     connector_san_nets.add(cnet.lower())
 
-        stimulus_nodes: set[str] = set()
+        source_nodes: set[str] = set()
         for src in spice_sources:
             for sn in (src["n1"], src["n2"]):
                 if sn != "0":
-                    stimulus_nodes.add(sn)
+                    source_nodes.add(sn)
+        explicit_stim_nodes: set[str] = set()
         for snet in (spec.get("stimulus_nets") or []):
             sn_raw = _canon_gnd(str(snet))
             if sn_raw and sn_raw != "0":
-                stimulus_nodes.add(_sanitize_spice_node(sn_raw))
-                stimulus_nodes.add(sn_raw.lower())
+                explicit_stim_nodes.add(_sanitize_spice_node(sn_raw))
+                explicit_stim_nodes.add(sn_raw.lower())
                 if node_map:
                     for sp_k, sch_v in node_map.items():
                         if sch_v == sn_raw and sp_k != "0":
-                            stimulus_nodes.add(sp_k)
+                            explicit_stim_nodes.add(sp_k)
+        stimulus_nodes: set[str] = source_nodes | explicit_stim_nodes
 
         def _is_internal_sch_node(sp_node: str) -> bool:
             if sp_node == "0":
@@ -1021,61 +1023,104 @@ def _verify_spice_against_schematic(
                 return node_map[sp_node] in connector_sch_nets
             return sp_node in connector_san_nets
 
-        for tbp in tb_passives_objs:
-            n1, n2 = tbp["n1"], tbp["n2"]
-            n1_offboard = (n1 != "0") and (not _is_internal_sch_node(n1))
-            n2_offboard = (n2 != "0") and (not _is_internal_sch_node(n2))
-            n1_conn = _is_connector_node(n1)
-            n2_conn = _is_connector_node(n2)
-            n1_stim = (n1 != "0") and (n1 in stimulus_nodes)
-            n2_stim = (n2 != "0") and (n2 in stimulus_nodes)
+        offboard_source_nodes: set[str] = {
+            sn for sn in source_nodes if sn != "0" and not _is_internal_sch_node(sn)
+        }
 
-            boundary_ok = False
+        # Build connected components of the testbench_refs passive subgraph across shared non-ground offboard nodes.
+        # This prevents multi-element external subcircuits (e.g., two 5k resistors in series through `tb_mid`)
+        # from bridging internal non-connector schematic DUT nodes with identical terminal admittance.
+        n_tb = len(tb_passives_objs)
+        uf_parent = list(range(n_tb))
+
+        def _uf_find(x: int) -> int:
+            while uf_parent[x] != x:
+                uf_parent[x] = uf_parent[uf_parent[x]]
+                x = uf_parent[x]
+            return x
+
+        def _uf_union(a: int, b: int) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                uf_parent[rb] = ra
+
+        offboard_node_to_elems: dict[str, list[int]] = {}
+        for idx_tb, tbp in enumerate(tb_passives_objs):
+            for nd in (tbp["n1"], tbp["n2"]):
+                if nd != "0" and not _is_internal_sch_node(nd):
+                    offboard_node_to_elems.setdefault(nd, []).append(idx_tb)
+        for elem_idxs in offboard_node_to_elems.values():
+            first_i = elem_idxs[0]
+            for other_i in elem_idxs[1:]:
+                _uf_union(first_i, other_i)
+
+        components_map: dict[int, list[int]] = {}
+        for idx_tb in range(n_tb):
+            components_map.setdefault(_uf_find(idx_tb), []).append(idx_tb)
+
+        for comp_idxs in sorted(components_map.values(), key=lambda g: tb_passives_objs[g[0]]["ref"]):
+            comp_elems = [tb_passives_objs[i] for i in comp_idxs]
+            comp_refs = sorted(e["ref"] for e in comp_elems)
+            comp_nodes = {nd for e in comp_elems for nd in (e["n1"], e["n2"])}
+            has_gnd = "0" in comp_nodes
+            offboard_nodes = sorted(nd for nd in comp_nodes if nd != "0" and not _is_internal_sch_node(nd))
+            dut_nodes = sorted(nd for nd in comp_nodes if nd != "0" and _is_internal_sch_node(nd))
+            non_conn_dut = [nd for nd in dut_nodes if not _is_connector_node(nd)]
+            has_offboard_source = any(nd in offboard_source_nodes for nd in offboard_nodes)
+
+            comp_ok = False
             boundary_reason = ""
-            if n1 == "0" and n2 == "0":
-                boundary_ok = False
-            elif n1 == "0":
-                if n2_offboard:
-                    boundary_ok, boundary_reason = True, "ground_to_offboard_node"
-                elif n2_conn:
-                    boundary_ok, boundary_reason = True, "ground_to_connector_or_testpoint_net"
-                elif n2_stim:
-                    boundary_ok, boundary_reason = True, "ground_to_stimulus_node"
-            elif n2 == "0":
-                if n1_offboard:
-                    boundary_ok, boundary_reason = True, "ground_to_offboard_node"
-                elif n1_conn:
-                    boundary_ok, boundary_reason = True, "ground_to_connector_or_testpoint_net"
-                elif n1_stim:
-                    boundary_ok, boundary_reason = True, "ground_to_stimulus_node"
+            if all(e["n1"] == "0" and e["n2"] == "0" for e in comp_elems):
+                comp_ok = False
+            elif len(dut_nodes) == 0:
+                comp_ok, boundary_reason = True, "offboard_subcircuit"
+            elif len(dut_nodes) == 1:
+                u = dut_nodes[0]
+                if _is_connector_node(u):
+                    comp_ok, boundary_reason = True, "connector_or_testpoint_net"
+                elif u in stimulus_nodes:
+                    comp_ok, boundary_reason = True, "stimulus_node"
+                elif has_offboard_source:
+                    comp_ok, boundary_reason = True, "offboard_stimulus_source"
+                elif not has_gnd:
+                    comp_ok, boundary_reason = True, "offboard_single_node_probe"
+                else:
+                    comp_ok = False
             else:
-                if n1_offboard or n2_offboard:
-                    boundary_ok, boundary_reason = True, "offboard_node"
-                elif n1_conn or n2_conn:
-                    boundary_ok, boundary_reason = True, "connector_or_testpoint_net"
+                if len(non_conn_dut) == 0:
+                    comp_ok, boundary_reason = True, "connector_or_testpoint_subcircuit"
+                elif len(non_conn_dut) == 1 and non_conn_dut[0] in explicit_stim_nodes:
+                    comp_ok, boundary_reason = True, "connector_and_stimulus_subcircuit"
+                else:
+                    comp_ok = False
 
-            if not boundary_ok:
+            if not comp_ok:
                 mismatches.append({
                     "code": "SPICE_SCHEMATIC_TOPOLOGY_MISMATCH",
-                    "reason": "testbench_ref_bridges_internal_nodes",
-                    "ref": tbp["ref"],
-                    "nodes": [n1, n2],
+                    "reason": "testbench_subcircuit_bridges_internal_nodes",
+                    "refs": comp_refs,
+                    "ref": comp_refs[0],
+                    "dut_attachment_nodes": dut_nodes,
+                    "non_connector_dut_nodes": non_conn_dut,
+                    "offboard_nodes": offboard_nodes,
                     "mapped_schematic_nets": [
-                        node_map.get(n1) if node_map else None,
-                        node_map.get(n2) if node_map else None,
+                        node_map.get(nd) if node_map else None for nd in dut_nodes
                     ],
                     "detail": (
-                        f"testbench_refs passive '{tbp['ref']}' ({n1}, {n2}) bridges internal non-connector "
-                        "schematic nodes; every testbench_refs element must terminate on an off-board node, "
-                        "a connector/testpoint net (J*/P*/CN*/TP*/TB*), or ground paired with a connector/stimulus node."
+                        f"testbench_refs passive subcircuit {comp_refs} bridges internal non-connector "
+                        f"schematic DUT node(s) {non_conn_dut or dut_nodes}"
+                        + (f" via offboard node(s) {offboard_nodes}" if offboard_nodes else "")
+                        + "; connected testbench subcircuits may only attach to connector/testpoint nets "
+                        "(J*/P*/CN*/TP*/TB*) or single verified stimulus ports."
                     ),
                 })
             else:
-                accepted_tb_elements.append({
-                    "ref": tbp["ref"],
-                    "nodes": [n1, n2],
-                    "boundary_reason": boundary_reason,
-                })
+                for tbp in comp_elems:
+                    accepted_tb_elements.append({
+                        "ref": tbp["ref"],
+                        "nodes": [tbp["n1"], tbp["n2"]],
+                        "boundary_reason": boundary_reason,
+                    })
 
     audit_out: dict[str, Any] = {
         "verified_refs": matched_refs,

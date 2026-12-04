@@ -422,6 +422,49 @@ def _discover_all_sim_specs(project_dir: Path, explicit: str | Path | None = Non
     return sorted(found)
 
 
+def _discover_all_pdn_specs(project_dir: Path, explicit: str | Path | None = None, intent_doc: dict[str, Any] | None = None) -> list[Path]:
+    """Discover ALL matching PDN spec files across root, verify/, specs/, and sim/."""
+    pdir = project_dir.resolve()
+    if explicit:
+        p = Path(explicit)
+        cand = p if p.is_absolute() else (pdir / p)
+        return [cand.resolve()] if cand.is_file() else []
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        if rp.is_file() and not is_excluded_path(rp, pdir) and rp not in seen:
+            seen.add(rp)
+            found.append(rp)
+
+    for rel in (
+        "pdn_spec.json",
+        "verify/pdn_spec.json",
+        "specs/pdn_spec.json",
+        "specs/pdn.json",
+        "sim/pdn_spec.json",
+        "sim/pdn.json",
+    ):
+        _add(pdir / rel)
+    for search_dir in (pdir, pdir / "verify", pdir / "specs", pdir / "sim"):
+        if not search_dir.is_dir() or is_excluded_path(search_dir, pdir):
+            continue
+        for pat in ("pdn_*.json", "pdn-*.json", "*_pdn.json", "*-pdn.json", "*.pdn.json"):
+            for cand in sorted(search_dir.glob(pat)):
+                _add(cand)
+    if isinstance(intent_doc, dict):
+        power = intent_doc.get("power")
+        if isinstance(power, dict):
+            pdn_sec = power.get("pdn")
+            if isinstance(pdn_sec, dict):
+                for entry in pdn_sec.get("pdn_specs") or pdn_sec.get("specs") or []:
+                    if isinstance(entry, str) and entry.strip() and entry.strip().lower() != "none":
+                        ep = Path(entry.strip())
+                        _add(ep if ep.is_absolute() else (pdir / ep))
+    return sorted(found)
+
+
 # Critical KiCad .kicad_pro DRC/ERC rules that MUST NEVER be downgraded to `ignore` or `warning`
 _CRITICAL_DRC_RULES: frozenset[str] = frozenset(
     {
@@ -459,13 +502,44 @@ _CRITICAL_ERC_NO_IGNORE_RULES: frozenset[str] = frozenset(
         "multiple_net_names",
     }
 )
+# KiCad stock default 12x12 ERC pin conflict matrix (0=OK, 1=Warning, 2=Error).
+# Rows/cols follow KiCad ELECTRICAL_PINTYPE order (erc_settings.cpp).
+_KICAD_ERC_PIN_TYPE_NAMES: tuple[str, ...] = (
+    "input",
+    "output",
+    "bidirectional",
+    "tri_state",
+    "passive",
+    "free",
+    "unspecified",
+    "power_in",
+    "power_out",
+    "open_collector",
+    "open_emitter",
+    "no_connect",
+)
+_KICAD_DEFAULT_ERC_PIN_MAP: tuple[tuple[int, ...], ...] = (
+    (0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2),  # 0: input
+    (0, 2, 0, 1, 0, 0, 1, 0, 2, 2, 2, 2),  # 1: output
+    (0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 2),  # 2: bidirectional
+    (0, 1, 0, 0, 0, 0, 1, 1, 2, 1, 1, 2),  # 3: tri_state
+    (0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2),  # 4: passive
+    (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2),  # 5: free
+    (1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 2),  # 6: unspecified
+    (0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 2),  # 7: power_in
+    (0, 2, 1, 2, 0, 0, 1, 0, 2, 2, 2, 2),  # 8: power_out
+    (0, 2, 0, 1, 0, 0, 1, 0, 2, 0, 0, 2),  # 9: open_collector
+    (0, 2, 1, 1, 0, 0, 1, 0, 2, 0, 0, 2),  # 10: open_emitter
+    (2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2),  # 11: no_connect
+)
 
 
 def _write_sanitized_kicad_pro(src_pro: Path, dst_pro: Path) -> None:
-    """Write a sanitized `.kicad_pro` copy with rule_severities and DRC/ERC exclusions stripped.
+    """Write a sanitized `.kicad_pro` copy with rule_severities, pin_map, and DRC/ERC exclusions stripped.
 
     Preserves physical design rules (netclasses, clearance/width/drill limits, plot settings)
-    while guaranteeing KiCad runs DRC & ERC with true default severities and zero exclusions.
+    while guaranteeing KiCad runs DRC & ERC with true default severities, default pin-conflict matrix,
+    and zero exclusions.
     """
     try:
         data = json.loads(src_pro.read_text(encoding="utf-8"))
@@ -488,6 +562,7 @@ def _write_sanitized_kicad_pro(src_pro: Path, dst_pro: Path) -> None:
     if isinstance(erc, dict):
         erc.pop("rule_severities", None)
         erc.pop("erc_exclusions", None)
+        erc.pop("pin_map", None)
     data.pop("erc_exclusions", None)
 
     dst_pro.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -572,6 +647,65 @@ def audit_kicad_pro_tamper(project_dir: Path, *, mode: str = "both") -> list[dic
                         repair=f"Remove erc_exclusions from `{pro.name}` and fix the underlying ERC violations.",
                     )
                 )
+            if "pin_map" in erc and erc["pin_map"] is not None:
+                raw_pm = erc["pin_map"]
+                pm_downgrades: list[dict[str, Any]] = []
+                pm_malformed = False
+                if not isinstance(raw_pm, list) or len(raw_pm) < len(_KICAD_DEFAULT_ERC_PIN_MAP):
+                    pm_malformed = True
+                else:
+                    for i, exp_row in enumerate(_KICAD_DEFAULT_ERC_PIN_MAP):
+                        row = raw_pm[i]
+                        if not isinstance(row, list) or len(row) < len(exp_row):
+                            pm_malformed = True
+                            break
+                        for j, exp_val in enumerate(exp_row):
+                            if exp_val <= 0:
+                                continue
+                            raw_cell = row[j]
+                            if isinstance(raw_cell, bool):
+                                pm_malformed = True
+                                break
+                            try:
+                                act_val = int(raw_cell)
+                            except (TypeError, ValueError):
+                                pm_malformed = True
+                                break
+                            if act_val < exp_val:
+                                pm_downgrades.append(
+                                    {
+                                        "pin_a": _KICAD_ERC_PIN_TYPE_NAMES[i],
+                                        "pin_b": _KICAD_ERC_PIN_TYPE_NAMES[j],
+                                        "actual": act_val,
+                                        "default": exp_val,
+                                    }
+                                )
+                        if pm_malformed:
+                            break
+                if pm_malformed or pm_downgrades:
+                    sample_desc = (
+                        "malformed/truncated pin_map"
+                        if pm_malformed
+                        else ", ".join(
+                            f"{d['pin_a']}x{d['pin_b']}={d['actual']}(default {d['default']})"
+                            for d in pm_downgrades[:6]
+                        )
+                    )
+                    findings.append(
+                        report_mod.make_finding(
+                            "UNSOUND_TAMPER",
+                            severity="error",
+                            scope="release",
+                            witness={
+                                "file": pro.name,
+                                "pin_map_malformed": pm_malformed,
+                                "pin_map_downgrades_count": len(pm_downgrades),
+                                "pin_map_downgrades": pm_downgrades[:20],
+                            },
+                            message=f"Project file `{pro.name}` modifies `erc.pin_map` below KiCad stock ERC defaults ({sample_desc}).",
+                            repair=f"Restore stock KiCad `erc.pin_map` defaults (or remove custom `erc.pin_map`) in `{pro.name}` and fix the real schematic pin conflict.",
+                        )
+                    )
     return findings
 
 
@@ -831,19 +965,13 @@ def _resolve_stage_specs(stage_name: str, ctx: dict[str, Any]) -> dict[str, Any]
                 "sim/dc-ir.json",
             ],
         )
-        ps = _find_first_existing(
-            pdir,
-            [
-                ctx.get("pdn_spec"),
-                "pdn_spec.json",
-                "verify/pdn_spec.json",
-                "specs/pdn_spec.json",
-                "specs/pdn.json",
-                "sim/pdn_spec.json",
-                "sim/pdn.json",
-            ],
-        )
-        return {"dc_spec": ds, "pdn_spec": ps, "artifacts": [pcb_path, ds, ps]}
+        pdn_specs = _discover_all_pdn_specs(pdir, explicit=ctx.get("pdn_spec"), intent_doc=intent_doc)
+        return {
+            "dc_spec": ds,
+            "pdn_specs": pdn_specs,
+            "pdn_spec": pdn_specs[0] if pdn_specs else None,
+            "artifacts": [pcb_path, ds, *pdn_specs],
+        }
 
     if stage_name == "return_emc":
         rs = _find_first_existing(
@@ -942,21 +1070,58 @@ def _materialize_thermal_spec_from_intent(ctx: dict[str, Any]) -> tuple[dict[str
         return None, None
     t_amb = therm.get("ambient_max_c")
     if not intent_mod._is_finite_number(t_amb):
+        t_amb = therm.get("t_ambient_c")
+    if not intent_mod._is_finite_number(t_amb):
+        t_amb = therm.get("ambient_c")
+    if not intent_mod._is_finite_number(t_amb):
         return None, None
+
+    def _pick_num(*vals: Any, default: float) -> float:
+        for v in vals:
+            if intent_mod._is_finite_number(v):
+                return float(v)
+        return float(default)
+
+    h_top_val = _pick_num(therm.get("h_top_W_m2K"), therm.get("h_top_w_m2k"), therm.get("h_top"), default=9.5)
+    h_bot_val = _pick_num(therm.get("h_bot_W_m2K"), therm.get("h_bot_w_m2k"), therm.get("h_bot"), default=7.0)
+    max_board_val = _pick_num(therm.get("max_board_temp_c"), default=85.0)
+    max_pkg_val = _pick_num(
+        therm.get("max_pkg_temp_c"),
+        therm.get("t_j_max_c"),
+        therm.get("max_source_temp_c"),
+        default=105.0,
+    )
+
+    ir_comp_by_ref = {
+        str(c.get("ref")): c
+        for c in (ir.get("components") or [])
+        if isinstance(c, dict) and c.get("ref")
+    }
     sources_out: list[dict[str, Any]] = []
     for hs in therm.get("heat_sources") or []:
         if not isinstance(hs, dict):
             continue
         pw = hs.get("power_w")
         if intent_mod._is_finite_number(pw) and float(pw) > 0.0:
-            sources_out.append(
-                {
-                    "ref": str(hs.get("ref", "")),
-                    "x_mm": float(hs.get("x_mm", 0.0)),
-                    "y_mm": float(hs.get("y_mm", 0.0)),
-                    "power_w": float(pw),
-                }
-            )
+            s_ref = str(hs.get("ref", ""))
+            src_item: dict[str, Any] = {
+                "ref": s_ref,
+                "x_mm": float(hs.get("x_mm", 0.0)),
+                "y_mm": float(hs.get("y_mm", 0.0)),
+                "power_w": float(pw),
+            }
+            for opt_k in ("width_mm", "height_mm", "r0_mm", "max_temp_c", "t_j_max_c", "pkg_height_mm", "pkg_theta_jc"):
+                if intent_mod._is_finite_number(hs.get(opt_k)):
+                    src_item[opt_k] = float(hs[opt_k])
+            if hs.get("side"):
+                src_item["side"] = str(hs["side"])
+            elif hs.get("layer"):
+                src_item["layer"] = str(hs["layer"])
+            elif s_ref in ir_comp_by_ref:
+                pose = ir_comp_by_ref[s_ref].get("pose")
+                if isinstance(pose, dict) and pose.get("side"):
+                    src_item["side"] = str(pose["side"])
+            sources_out.append(src_item)
     if not sources_out:
         return None, None
     board = ir.get("board") if isinstance(ir.get("board"), dict) else {}
@@ -966,23 +1131,36 @@ def _materialize_thermal_spec_from_intent(ctx: dict[str, Any]) -> tuple[dict[str
     if w_mm <= 0.0 or h_mm <= 0.0:
         return None, None
     fab = intent_doc.get("fab") if isinstance(intent_doc.get("fab"), dict) else {}
+    board_obj: dict[str, Any] = {
+        "width_mm": w_mm,
+        "height_mm": h_mm,
+        "thickness_mm": float(board.get("thickness_mm") or 1.6),
+        "layers": int(fab.get("layers") or len(board.get("copper_layers") or []) or 4),
+        "copper_oz": float(fab.get("copper_oz") or 1.0),
+        "t_ambient_c": float(t_amb),
+        "h_top_W_m2K": h_top_val,
+        "h_bot_W_m2K": h_bot_val,
+        "max_board_temp_c": max_board_val,
+        "max_pkg_temp_c": max_pkg_val,
+    }
+    if intent_mod._is_finite_number(bbox.get("min_x_mm")):
+        board_obj["origin_x_mm"] = float(bbox["min_x_mm"])
+    if intent_mod._is_finite_number(bbox.get("min_y_mm")):
+        board_obj["origin_y_mm"] = float(bbox["min_y_mm"])
+    if isinstance(therm.get("cooling"), dict):
+        board_obj["cooling"] = dict(therm["cooling"])
     spec_obj: dict[str, Any] = {
         "derived_from": "design.intent.json",
-        "board": {
-            "width_mm": w_mm,
-            "height_mm": h_mm,
-            "thickness_mm": float(board.get("thickness_mm") or 1.6),
-            "layers": int(fab.get("layers") or len(board.get("copper_layers") or []) or 4),
-            "copper_oz": float(fab.get("copper_oz") or 1.0),
-        },
-        "ambient_c": float(t_amb),
+        "board": board_obj,
         "t_ambient_c": float(t_amb),
-        "h_top": float(therm.get("h_top") or 9.5),
-        "h_bot": float(therm.get("h_bot") or 7.0),
-        "max_board_temp_c": float(therm.get("max_board_temp_c") or 85.0),
-        "max_source_temp_c": float(therm.get("t_j_max_c") or 105.0),
+        "h_top_W_m2K": h_top_val,
+        "h_bot_W_m2K": h_bot_val,
+        "max_board_temp_c": max_board_val,
+        "max_pkg_temp_c": max_pkg_val,
         "sources": sources_out,
     }
+    if isinstance(therm.get("enclosure"), dict):
+        spec_obj["enclosure"] = dict(therm["enclosure"])
     pdir: Path = ctx["project_dir"]
     derived_path = pdir / "verify" / ".cache" / "derived_specs" / "thermal_from_intent.json"
     try:
@@ -1647,9 +1825,9 @@ def _stage_dc_ir_pdn(ctx: dict[str, Any]) -> dict[str, Any]:
     pcb_path: Path | None = ctx.get("pcb_path")
     resolved = _resolve_stage_specs("dc_ir_pdn", ctx)
     dc_spec: Path | None = resolved["dc_spec"]
-    pdn_spec: Path | None = resolved["pdn_spec"]
+    pdn_specs: list[Path] = list(resolved.get("pdn_specs") or [])
 
-    if dc_spec is None and pdn_spec is None:
+    if dc_spec is None and not pdn_specs:
         intent_doc = ctx.get("intent_doc") if isinstance(ctx.get("intent_doc"), dict) else {}
         ir = ctx.get("ir") if isinstance(ctx.get("ir"), dict) else {}
         active_rails = (intent_doc.get("power") or {}).get("rails") or (ir.get("derived") or {}).get("power_path_nets") or []
@@ -1694,21 +1872,61 @@ def _stage_dc_ir_pdn(ctx: dict[str, Any]) -> dict[str, Any]:
             rc, payload, _ = _run_json_subprocess(cmd, timeout=120)
             rcs.append(rc)
             findings.extend(_extract_sub_findings("dc_ir", payload, rc))
-            sub_details["dc_ir"] = {"status": payload.get("status"), "exit_code": rc, "spec": str(dc_spec)}
+            sub_details["dc_ir"] = {
+                "status": payload.get("status"),
+                "exit_code": rc,
+                "spec": str(dc_spec),
+                "spec_sha256": report_mod.sha256_file(dc_spec),
+            }
 
-    if pdn_spec is not None:
+    if pdn_specs:
         script = find_skill_script("pdn_sim_gate.py")
         if script is None:
             rcs.append(report_mod.EXIT_TOOL_MISSING)
             findings.append(report_mod.make_finding("TOOL_MISSING", scope="board", message="pdn_sim_gate.py not found."))
         else:
-            cmd = [resolve_core_python(), str(script), "--spec", str(pdn_spec)]
-            if pcb_path is not None:
-                cmd.extend(["--pcb", str(pcb_path)])
-            rc, payload, _ = _run_json_subprocess(cmd, timeout=120)
-            rcs.append(rc)
-            findings.extend(_extract_sub_findings("pdn", payload, rc))
-            sub_details["pdn"] = {"status": payload.get("status"), "exit_code": rc, "spec": str(pdn_spec)}
+            pdn_runs: list[dict[str, Any]] = []
+            pdn_rcs: list[int] = [0]
+            for pspec in pdn_specs:
+                cmd = [resolve_core_python(), str(script), "--spec", str(pspec)]
+                if pcb_path is not None:
+                    cmd.extend(["--pcb", str(pcb_path)])
+                rc, payload, _ = _run_json_subprocess(cmd, timeout=120)
+                rcs.append(rc)
+                pdn_rcs.append(rc)
+                rail_name = str(
+                    payload.get("rail_net")
+                    or payload.get("rail_name")
+                    or (payload.get("summary") or {}).get("rail_net")
+                    or (payload.get("summary") or {}).get("rail_name")
+                    or (payload.get("pcb_audit") or {}).get("rail_net")
+                    or ""
+                )
+                if not rail_name:
+                    try:
+                        _ps_obj = json.loads(pspec.read_text(encoding="utf-8"))
+                        if isinstance(_ps_obj, dict):
+                            rail_name = str(_ps_obj.get("rail_net") or _ps_obj.get("rail_name") or _ps_obj.get("rail") or "")
+                    except Exception:
+                        rail_name = ""
+                findings.extend(_extract_sub_findings(f"pdn:{rail_name or pspec.stem}", payload, rc))
+                pdn_runs.append(
+                    {
+                        "spec": str(pspec),
+                        "spec_stem": pspec.stem,
+                        "rail_net": rail_name,
+                        "spec_sha256": report_mod.sha256_file(pspec),
+                        "status": payload.get("status"),
+                        "exit_code": rc,
+                    }
+                )
+            agg_pdn_rc = report_mod.combine_exit_codes(pdn_rcs)
+            sub_details["pdn"] = {
+                "status": report_mod.EXIT_STATUS_NAMES.get(agg_pdn_rc, "VALIDATION_INCOMPLETE"),
+                "exit_code": agg_pdn_rc,
+                "spec": str(pdn_specs[0]),
+                "runs": pdn_runs,
+            }
 
     final_rc = report_mod.combine_exit_codes(rcs)
     return _make_stage_result(
@@ -1825,14 +2043,21 @@ def _stage_thermal_spice(ctx: dict[str, Any]) -> dict[str, Any]:
         if derived_path is not None:
             therm_spec = derived_path
 
+    intent_doc = ctx.get("intent_doc") if isinstance(ctx.get("intent_doc"), dict) else {}
+    ir = ctx.get("ir") if isinstance(ctx.get("ir"), dict) else {}
+    heat_sources = (intent_doc.get("thermal") or {}).get("heat_sources") or [
+        c for c in (ir.get("components") or [])
+        if isinstance(c, dict) and not c.get("dnp") and c.get("category") in intent_mod._HEAT_SOURCE_CATEGORIES
+    ]
+    missing_release_thermal = (
+        therm_spec is None
+        and derived_thermal_obj is None
+        and ctx.get("tier") == "release"
+        and bool(heat_sources)
+    )
+
     if therm_spec is None and derived_thermal_obj is None and not sim_specs:
-        intent_doc = ctx.get("intent_doc") if isinstance(ctx.get("intent_doc"), dict) else {}
-        ir = ctx.get("ir") if isinstance(ctx.get("ir"), dict) else {}
-        heat_sources = (intent_doc.get("thermal") or {}).get("heat_sources") or [
-            c for c in (ir.get("components") or [])
-            if isinstance(c, dict) and not c.get("dnp") and c.get("category") in intent_mod._HEAT_SOURCE_CATEGORIES
-        ]
-        if ctx.get("tier") == "release" and heat_sources:
+        if missing_release_thermal:
             return _make_stage_result(
                 "thermal_spice",
                 "VALIDATION_INCOMPLETE",
@@ -1847,6 +2072,16 @@ def _stage_thermal_spice(ctx: dict[str, Any]) -> dict[str, Any]:
                         repair="Author specs/thermal-3d.json (or populate power_w & ambient_max_c in design.intent.json) and re-run `pcbx verify`.",
                     )
                 ],
+                detail={
+                    "thermal": {
+                        "tool": "thermal_3d_fem.py" if use_fem else "thermal_green2d.py",
+                        "fidelity": "fem" if use_fem else "fast",
+                        "status": "VALIDATION_INCOMPLETE",
+                        "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE,
+                        "spec": None,
+                        "reason": "missing_thermal_spec_with_active_heat_sources",
+                    }
+                },
                 duration_ms=(time.monotonic() - t0) * 1000.0,
             )
         return _make_stage_result(
@@ -1882,14 +2117,83 @@ def _stage_thermal_spice(ctx: dict[str, Any]) -> dict[str, Any]:
                 if ctx.get("tier") == "release":
                     cmd.append("--strict-cooling")
                 rc, payload, _ = _run_json_subprocess(cmd, timeout=180)
+                # Audit effective solver thermal boundary conditions against design.intent.json!
+                therm_intent = intent_doc.get("thermal") if isinstance(intent_doc.get("thermal"), dict) else None
+                eff_board = payload.get("board") if isinstance(payload.get("board"), dict) else (
+                    payload.get("board_model") if isinstance(payload.get("board_model"), dict) else None
+                )
+                if therm_intent and eff_board:
+                    intent_drifts: list[str] = []
+                    i_amb = therm_intent.get("ambient_max_c")
+                    eff_amb = eff_board.get("t_ambient_c")
+                    if intent_mod._is_finite_number(i_amb) and intent_mod._is_finite_number(eff_amb):
+                        tol = 0.05 if derived_thermal_obj is not None else 1.0
+                        if float(eff_amb) < float(i_amb) - tol:
+                            intent_drifts.append(f"t_ambient_c={eff_amb} < intent ambient_max_c={i_amb}")
+                    i_mb = therm_intent.get("max_board_temp_c")
+                    eff_mb = eff_board.get("max_board_temp_c")
+                    if intent_mod._is_finite_number(i_mb) and intent_mod._is_finite_number(eff_mb):
+                        tol = 0.05 if derived_thermal_obj is not None else 1.0
+                        if float(eff_mb) > float(i_mb) + tol:
+                            intent_drifts.append(f"max_board_temp_c={eff_mb} > intent max_board_temp_c={i_mb}")
+                    i_mp = therm_intent.get("max_pkg_temp_c", therm_intent.get("t_j_max_c"))
+                    eff_mp = eff_board.get("max_pkg_temp_c")
+                    if intent_mod._is_finite_number(i_mp) and intent_mod._is_finite_number(eff_mp):
+                        tol = 0.05 if derived_thermal_obj is not None else 1.0
+                        if float(eff_mp) > float(i_mp) + tol:
+                            intent_drifts.append(f"max_pkg_temp_c={eff_mp} > intent max_pkg_temp_c={i_mp}")
+                    if derived_thermal_obj is not None:
+                        for h_key, i_keys in (
+                            ("h_top_W_m2K", ("h_top_W_m2K", "h_top")),
+                            ("h_bot_W_m2K", ("h_bot_W_m2K", "h_bot")),
+                        ):
+                            i_h = next((therm_intent[k] for k in i_keys if intent_mod._is_finite_number(therm_intent.get(k))), None)
+                            eff_h = eff_board.get(h_key)
+                            if i_h is not None and intent_mod._is_finite_number(eff_h):
+                                if abs(float(eff_h) - float(i_h)) > 0.05:
+                                    intent_drifts.append(f"{h_key}={eff_h} != intent {i_h}")
+                    if intent_drifts:
+                        rc = report_mod.combine_exit_codes([rc, report_mod.EXIT_DESIGN_VIOLATION])
+                        findings.append(
+                            report_mod.make_finding(
+                                "THERMAL_INTENT_MISMATCH",
+                                severity="error",
+                                scope="board",
+                                witness={"drifts": intent_drifts, "effective_board": eff_board},
+                                message=f"Effective thermal solver inputs diverged from design.intent.json: {'; '.join(intent_drifts)}.",
+                                repair="Align thermal spec boundary conditions with design.intent.json.",
+                            )
+                        )
                 rcs.append(rc)
                 findings.extend(_extract_sub_findings("thermal", payload, rc))
                 sub_details["thermal"] = {
                     "tool": script_name,
-                    "status": payload.get("status"),
+                    "fidelity": "fem" if use_fem else "fast",
+                    "status": report_mod.EXIT_STATUS_NAMES.get(rc, payload.get("status")),
                     "exit_code": rc,
                     "spec": str(eff_therm),
+                    "spec_sha256": report_mod.sha256_file(eff_therm) if eff_therm and eff_therm.is_file() else None,
                 }
+    elif missing_release_thermal:
+        # Thermal and SPICE release-tier requirements are strictly independent: a passing SPICE run
+        # NEVER covers a missing thermal evaluation when active heat sources exist!
+        rcs.append(report_mod.EXIT_VALIDATION_INCOMPLETE)
+        findings.append(
+            report_mod.make_finding(
+                "VALIDATION_INCOMPLETE",
+                scope="board",
+                message=f"Active heat sources ({len(heat_sources)}) detected but no thermal spec was evaluated under --tier release.",
+                repair="Author specs/thermal-3d.json (or populate power_w & ambient_max_c in design.intent.json) and re-run `pcbx verify`.",
+            )
+        )
+        sub_details["thermal"] = {
+            "tool": "thermal_3d_fem.py" if use_fem else "thermal_green2d.py",
+            "fidelity": "fem" if use_fem else "fast",
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE,
+            "spec": None,
+            "reason": "missing_thermal_spec_with_active_heat_sources",
+        }
 
     if sim_specs:
         script = find_skill_script("spice_mc_gate.py")
@@ -1911,7 +2215,15 @@ def _stage_thermal_spice(ctx: dict[str, Any]) -> dict[str, Any]:
                 rcs.append(rc)
                 spice_rcs.append(rc)
                 findings.extend(_extract_sub_findings(f"spice:{sspec.name}", payload, rc))
-                spice_runs.append({"spec": str(sspec), "status": payload.get("status"), "exit_code": rc})
+                spice_runs.append(
+                    {
+                        "spec": str(sspec),
+                        "spec_stem": sspec.stem,
+                        "spec_sha256": report_mod.sha256_file(sspec),
+                        "status": payload.get("status"),
+                        "exit_code": rc,
+                    }
+                )
             agg_spice_rc = report_mod.combine_exit_codes(spice_rcs)
             sub_details["spice"] = {
                 "status": report_mod.EXIT_STATUS_NAMES.get(agg_spice_rc, "VALIDATION_INCOMPLETE"),
@@ -3083,7 +3395,9 @@ def self_test() -> dict[str, Any]:
             else:
                 os.environ["PCB_RUN_BUDGET_S"] = prev_budget
 
-        # 4b. Sanitized .kicad_pro & warning/ignore critical tamper checks (Fable B1)
+        # 4b. Sanitized .kicad_pro & warning/ignore/pin_map critical tamper checks (Fable B1 + Astra #3)
+        tampered_pm = [list(r) for r in _KICAD_DEFAULT_ERC_PIN_MAP]
+        tampered_pm[1][1] = 0  # permit output x output short
         pro_file = proj / "board.kicad_pro"
         pro_file.write_text(
             json.dumps(
@@ -3097,13 +3411,15 @@ def self_test() -> dict[str, Any]:
                     "erc": {
                         "rule_severities": {"pin_not_connected": "warning"},
                         "erc_exclusions": ["fake_erc_excl"],
+                        "pin_map": tampered_pm,
                     },
                 }
             ),
             encoding="utf-8",
         )
         t_hits = audit_kicad_pro_tamper(proj, mode="both")
-        assert len(t_hits) >= 4 and all(f["code"] == "UNSOUND_TAMPER" for f in t_hits)
+        assert len(t_hits) >= 5 and all(f["code"] == "UNSOUND_TAMPER" for f in t_hits)
+        assert any("pin_map" in str(f.get("message", "")) for f in t_hits)
         san_pro = proj / "sanitized.kicad_pro"
         _write_sanitized_kicad_pro(pro_file, san_pro)
         san_doc = json.loads(san_pro.read_text(encoding="utf-8"))
@@ -3111,6 +3427,7 @@ def self_test() -> dict[str, Any]:
         assert "drc_exclusions" not in san_doc.get("board", {}).get("design_settings", {})
         assert "rule_severities" not in san_doc.get("erc", {})
         assert "erc_exclusions" not in san_doc.get("erc", {})
+        assert "pin_map" not in san_doc.get("erc", {})
 
     return {
         "module": "core.pcbkit.verify_runner",

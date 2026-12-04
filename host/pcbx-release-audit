@@ -99,13 +99,14 @@ from pcbkit import design_ir, intent as intent_mod, ledger, report as report_mod
 
 SCHEMA_NAME = "pcbx.release_attestation.v7"
 
-# Timestamp / generator / X2 metadata lines stripped during normalized Gerber/Excellon parity check
+# Timestamp / generator / volatile X2 metadata lines stripped during normalized Gerber/Excellon parity check.
+# IMPORTANT: NEVER strip manufacturing-significant X2 attributes such as `%TF.FilePolarity,...*%`,
+# `%TF.FileFunction,...*%`, `%TA.*`, `%TO.*`, `%TD.*` so opposite polarity/function is always caught!
 _CAM_VOLATILE_RE = re.compile(
     r"^(?:"
-    r"%T[FAOD][^*]*\*%|"
+    r"%TF\.(?:CreationDate|GenerationSoftware|MD5|Part|ProjectId|SameCoordinates)(?:,[^*]*)?\*%|"
     r"G04[^*]*\*?|"
-    r";\s*#@!\s*TF\.CreationDate,.*|"
-    r";\s*#@!\s*TF\.GenerationSoftware,.*|"
+    r";\s*#@!\s*TF\.(?:CreationDate|GenerationSoftware|MD5|Part|ProjectId|SameCoordinates)(?:,.*)?|"
     r";\s*DRILL\s+file.*date.*|"
     r";\s*FORMAT=.*"
     r")$",
@@ -207,17 +208,16 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 def _is_path_writable(p: Path) -> bool:
     try:
-        st = p.lstat()
+        p.lstat()
     except OSError:
         return True
-    mode_writable = bool(st.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
     if os.geteuid() == 0:
-        # Root bypasses DAC W_OK; require mode bits stripped or RO filesystem
+        # Root (CAP_DAC_OVERRIDE) bypasses chmod mode bits; ONLY a read-only filesystem mount (ST_RDONLY) prevents writes.
         try:
             fs_ro = bool(os.statvfs(p).f_flag & getattr(os, "ST_RDONLY", 1))
         except OSError:
             fs_ro = False
-        return (not fs_ro) and mode_writable
+        return not fs_ro
     return os.access(p, os.W_OK)
 
 
@@ -419,9 +419,64 @@ def _normalize_claim_key(raw_key: str) -> str | None:
     return None
 
 
+def _norm_claim_qual(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+    return s
+
+
+def _extract_multi_claim_qualifier(gate: str, *, stem: str = "", rail: str = "", obj: dict[str, Any] | None = None) -> str:
+    """Return a stable sub-key qualifier (rail or circuit stem) for multi-instance gates (`pdn`, `spice`)."""
+    if gate == "pdn":
+        r = str(rail or "").strip()
+        if not r and isinstance(obj, dict):
+            r = str(
+                obj.get("rail_net")
+                or obj.get("rail_name")
+                or (obj.get("summary") or {}).get("rail_net")
+                or (obj.get("summary") or {}).get("rail_name")
+                or (obj.get("pcb_audit") or {}).get("rail_net")
+                or ""
+            ).strip()
+        if r:
+            q = _norm_claim_qual(r)
+            if q:
+                return q
+        st_n = _norm_claim_qual(stem)
+        for prefix in ("pdn_sim_gate_", "pdn_sim_", "pdn_spec_", "pdn_"):
+            if st_n.startswith(prefix):
+                st_n = st_n[len(prefix):]
+                break
+        for suffix in ("_pdn_sim_gate", "_pdn_sim", "_pdn_spec", "_pdn"):
+            if st_n.endswith(suffix):
+                st_n = st_n[: -len(suffix)]
+                break
+        if st_n and st_n not in ("pdn", "pdn_sim", "pdn_sim_gate", "pdn_spec", "spec"):
+            return st_n
+        return ""
+    if gate == "spice":
+        st_raw = str(stem or "").strip()
+        if st_raw.lower().endswith(".sim"):
+            st_raw = st_raw[:-4]
+        st_n = _norm_claim_qual(st_raw)
+        for prefix in ("spice_mc_gate_", "spice_mc_", "spice_spec_", "spice_"):
+            if st_n.startswith(prefix):
+                st_n = st_n[len(prefix):]
+                break
+        for suffix in ("_spice_mc_gate", "_spice_mc", "_spice_spec", "_spice", "_sim"):
+            if st_n.endswith(suffix):
+                st_n = st_n[: -len(suffix)]
+                break
+        if st_n and st_n not in ("spice", "spice_mc", "spice_mc_gate", "spice_spec", "sim", "spec"):
+            return st_n
+        return ""
+    return ""
+
+
 def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
     """Collect ALL workspace claims from `verify/verify_report.json` and `verify/*.json`.
 
+    Multi-instance gates (`pdn`, `spice`) are keyed by `(gate, stem_or_rail)` as `f"{gate}:{qual}"`
+    so two rail/circuit claims NEVER overwrite each other.
     Returns `(claims_by_key, verify_report_obj, non_pass_claims)`.
     """
     claims: dict[str, dict[str, Any]] = {}
@@ -431,14 +486,60 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
     if not vdir.is_dir():
         return claims, None, non_pass_claims
 
-    def _record_claim(key: str, source: str, status: str, exit_code: Any) -> None:
+    def _record_claim(
+        key: str,
+        source: str,
+        status: str,
+        exit_code: Any,
+        *,
+        gate: str | None = None,
+        qual: str = "",
+        spec_sha256: str | None = None,
+        fidelity: str | None = None,
+        rail_net: str | None = None,
+        spec_stem: str | None = None,
+        is_standalone: bool = False,
+    ) -> None:
         st = status.upper().strip()
         if st == "SKIPPED" or st.startswith("EXPORTED_"):
             return
         is_ok_status = st in ("PASS", "SAT")
         rc = _safe_int(exit_code, default=(0 if is_ok_status else 4)) if exit_code is not None else (0 if is_ok_status else 4)
-        rec = {"key": key, "source": source, "status": st, "exit_code": rc}
-        claims[key] = rec
+        eff_key = key
+        # Never allow two distinct standalone report files to silently overwrite each other!
+        if eff_key in claims and is_standalone:
+            prev = claims[eff_key]
+            if prev.get("is_standalone") and prev.get("source") != source:
+                disamb = _norm_claim_qual(Path(source).stem)
+                eff_key = f"{eff_key}@{disamb}" if disamb else f"{eff_key}#{len(claims)}"
+        rec: dict[str, Any] = {
+            "key": eff_key,
+            "gate": gate or eff_key.split(":", 1)[0],
+            "qualifier": qual,
+            "source": source,
+            "status": st,
+            "exit_code": rc,
+            "is_standalone": is_standalone,
+        }
+        if spec_sha256:
+            rec["spec_sha256"] = spec_sha256
+        if fidelity:
+            rec["fidelity"] = fidelity
+        if rail_net:
+            rec["rail_net"] = rail_net
+        if spec_stem:
+            rec["spec_stem"] = spec_stem
+        # If same key came from verify_report.json earlier, preserve non-PASS if either failed
+        if eff_key in claims and not is_standalone:
+            claims[eff_key] = rec
+        elif eff_key in claims and is_standalone:
+            prev = claims[eff_key]
+            if prev.get("exit_code", 0) != 0 and rc == 0:
+                pass
+            else:
+                claims[eff_key] = rec
+        else:
+            claims[eff_key] = rec
         if (not is_ok_status) or rc != 0:
             non_pass_claims.append(rec)
 
@@ -462,9 +563,40 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
                                 has_sub = False
                                 if isinstance(detail, dict):
                                     for sub_k, sub_v in detail.items():
-                                        if isinstance(sub_v, dict) and "status" in sub_v:
-                                            sub_m = _normalize_claim_key(sub_k) or sub_k
-                                            _record_claim(sub_m, f"verify/verify_report.json:{sname}.{sub_k}", str(sub_v.get("status", "")), sub_v.get("exit_code"))
+                                        if not isinstance(sub_v, dict):
+                                            continue
+                                        sub_m = _normalize_claim_key(sub_k) or sub_k
+                                        runs = sub_v.get("runs")
+                                        if sub_m in ("pdn", "spice") and isinstance(runs, list) and runs:
+                                            for r_idx, r_item in enumerate(runs):
+                                                if not isinstance(r_item, dict) or not r_item.get("status"):
+                                                    continue
+                                                r_stem = str(r_item.get("spec_stem") or (Path(str(r_item.get("spec", ""))).stem if r_item.get("spec") else ""))
+                                                r_rail = str(r_item.get("rail_net") or "")
+                                                q = _extract_multi_claim_qualifier(sub_m, stem=r_stem, rail=r_rail)
+                                                ckey = f"{sub_m}:{q}" if q else (f"{sub_m}:run_{r_idx}" if len(runs) > 1 else sub_m)
+                                                _record_claim(
+                                                    ckey,
+                                                    f"verify/verify_report.json:{sname}.{sub_k}[{r_idx}]",
+                                                    str(r_item.get("status", "")),
+                                                    r_item.get("exit_code"),
+                                                    gate=sub_m,
+                                                    qual=q,
+                                                    spec_sha256=r_item.get("spec_sha256"),
+                                                    rail_net=r_rail or None,
+                                                    spec_stem=r_stem or None,
+                                                )
+                                                has_sub = True
+                                        elif "status" in sub_v:
+                                            _record_claim(
+                                                sub_m,
+                                                f"verify/verify_report.json:{sname}.{sub_k}",
+                                                str(sub_v.get("status", "")),
+                                                sub_v.get("exit_code"),
+                                                gate=sub_m,
+                                                spec_sha256=sub_v.get("spec_sha256"),
+                                                fidelity=sub_v.get("fidelity"),
+                                            )
                                             has_sub = True
                                 if not has_sub and (st != "PASS" or _safe_int(rc, 0) != 0):
                                     _record_claim(sname, f"verify/verify_report.json:{sname}", st, rc)
@@ -492,8 +624,33 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
         if st == "SKIPPED" or st.startswith("EXPORTED_"):
             continue
         rel_src = str(jp.relative_to(workspace))
-        eff_key = key or f"custom:{jp.stem.lower().replace('-', '_')}"
-        _record_claim(eff_key, rel_src, st, obj.get("exit_code"))
+        qual = ""
+        rail_net = str(
+            obj.get("rail_net")
+            or obj.get("rail_name")
+            or (obj.get("summary") or {}).get("rail_net")
+            or (obj.get("summary") or {}).get("rail_name")
+            or (obj.get("pcb_audit") or {}).get("rail_net")
+            or ""
+        ).strip()
+        if key in ("pdn", "spice"):
+            qual = _extract_multi_claim_qualifier(key, stem=jp.stem, rail=rail_net, obj=obj)
+            eff_key = f"{key}:{qual}" if qual else key
+        else:
+            eff_key = key or f"custom:{jp.stem.lower().replace('-', '_')}"
+        _record_claim(
+            eff_key,
+            rel_src,
+            st,
+            obj.get("exit_code"),
+            gate=key or eff_key,
+            qual=qual,
+            spec_sha256=str(obj.get("spec_sha256") or "") or None,
+            fidelity=str(obj.get("fidelity") or "") or None,
+            rail_net=rail_net or None,
+            spec_stem=jp.stem,
+            is_standalone=True,
+        )
 
     return claims, vrep_obj, non_pass_claims
 
@@ -835,48 +992,63 @@ def _check_fab_export_parity(
         if lkey:
             reexp_by_layer[lkey] = p
 
-    # Collect workspace Gerbers/drills recursively; extract .zip if no loose Gerbers exist
+    # Collect workspace Gerbers/drills recursively; ALSO locate any shipping .zip CAM archives!
     ws_cam_dir = fab_target if fab_target.is_dir() else fab_target.parent
+    fab_search_root = ws_cam_dir.parent if ws_cam_dir.name.lower() == "gerbers" and ws_cam_dir.parent != workspace else ws_cam_dir
     ws_by_layer: dict[str, Path] = {}
     extra_ws_files: list[str] = []
 
-    def _collect_cam_from_dir(root_d: Path, *, check_excl: bool = True) -> None:
+    _CAM_FILE_EXTS = (".gbr", ".gtl", ".gbl", ".gts", ".gbs", ".gto", ".gbo", ".gtp", ".gbp", ".gm1", ".g1", ".g2", ".g3", ".g4", ".g5", ".g6", ".g7", ".g8", ".drl", ".xln")
+
+    def _collect_cam_from_dir(root_d: Path, target_map: dict[str, Path], extra_list: list[str], *, check_excl: bool = True) -> None:
         for p in sorted(root_d.rglob("*")):
             if not p.is_file():
                 continue
             if check_excl and verify_runner.is_excluded_path(p, workspace):
                 continue
-            if p.suffix.lower() not in (".gbr", ".gtl", ".gbl", ".gts", ".gbs", ".gto", ".gbo", ".gtp", ".gbp", ".gm1", ".g1", ".g2", ".g3", ".g4", ".g5", ".g6", ".g7", ".g8", ".drl", ".xln"):
+            if p.suffix.lower() not in _CAM_FILE_EXTS:
                 continue
             lkey = _canonical_cam_layer_key(p.name)
             if lkey:
-                if lkey not in ws_by_layer:
-                    ws_by_layer[lkey] = p
+                if lkey not in target_map:
+                    target_map[lkey] = p
                 else:
                     # Prefer file directly inside `gerbers/` over sibling copies
-                    if "gerbers" in p.parts and "gerbers" not in ws_by_layer[lkey].parts:
-                        ws_by_layer[lkey] = p
+                    if "gerbers" in p.parts and "gerbers" not in target_map[lkey].parts:
+                        target_map[lkey] = p
             elif not any(tok in p.name.lower() for tok in _INFO_ONLY_CAM_TOKENS):
-                extra_ws_files.append(p.name)
+                extra_list.append(p.name)
 
-    _collect_cam_from_dir(ws_cam_dir, check_excl=True)
-    if not ws_by_layer:
-        zips = sorted(p for p in ws_cam_dir.rglob("*.zip") if p.is_file() and not verify_runner.is_excluded_path(p, workspace))
-        if zips:
-            zip_ext = tmp_dir / "ws_zip_extract"
-            zip_ext.mkdir(parents=True, exist_ok=True)
-            try:
-                with zipfile.ZipFile(zips[0], "r") as zf:
-                    for member in zf.infolist():
-                        if member.is_dir():
-                            continue
-                        safe_name = Path(member.filename).name
-                        if not safe_name:
-                            continue
-                        (zip_ext / safe_name).write_bytes(zf.read(member))
-                _collect_cam_from_dir(zip_ext, check_excl=False)
-            except Exception:
-                pass
+    _collect_cam_from_dir(ws_cam_dir, ws_by_layer, extra_ws_files, check_excl=True)
+    # Find ALL non-excluded .zip archives in ws_cam_dir and parent fab_search_root
+    zip_candidates: list[Path] = []
+    seen_zips: set[Path] = set()
+    for search_root in (ws_cam_dir, fab_search_root):
+        if not search_root.is_dir():
+            continue
+        for zp in sorted(search_root.rglob("*.zip")):
+            rp = zp.resolve()
+            if zp.is_file() and rp not in seen_zips and not verify_runner.is_excluded_path(zp, workspace):
+                seen_zips.add(rp)
+                zip_candidates.append(zp)
+
+    used_zip_as_primary = False
+    if not ws_by_layer and zip_candidates:
+        zip_ext = tmp_dir / "ws_zip_extract_primary"
+        zip_ext.mkdir(parents=True, exist_ok=True)
+        try:
+            with zipfile.ZipFile(zip_candidates[0], "r") as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    safe_name = Path(member.filename).name
+                    if not safe_name:
+                        continue
+                    (zip_ext / safe_name).write_bytes(zf.read(member))
+            _collect_cam_from_dir(zip_ext, ws_by_layer, extra_ws_files, check_excl=False)
+            used_zip_as_primary = True
+        except Exception as exc:
+            extra_ws_files.append(f"CORRUPT_ZIP:{zip_candidates[0].name}:{exc}")
 
     missing_layers: list[str] = []
     mismatched_files: list[dict[str, str]] = []
@@ -924,29 +1096,104 @@ def _check_fab_export_parity(
             pass
         return reexp_silk_sub
 
-    for lkey, rpath in sorted(reexp_by_layer.items()):
-        wpath = ws_by_layer.get(lkey)
-        if wpath is None:
-            # NPTH drill file is omitted by KiCad when a board has 0 NPTH holes; don't false-fail if reexp NPTH is empty
-            if lkey == "NPTH" and "T1" not in rpath.read_text(encoding="utf-8", errors="replace"):
+    def _compare_cam_layer_map(
+        candidate_map: dict[str, Path],
+        *,
+        pkg_label: str | None = None,
+    ) -> tuple[int, list[str], list[dict[str, str]], list[str]]:
+        c_matched = 0
+        c_missing: list[str] = []
+        c_mismatched: list[dict[str, str]] = []
+        c_extra: list[str] = []
+        prefix = f"{pkg_label}:" if pkg_label else ""
+        for lkey, rpath in sorted(reexp_by_layer.items()):
+            wpath = candidate_map.get(lkey)
+            if wpath is None:
+                if lkey == "NPTH" and "T1" not in rpath.read_text(encoding="utf-8", errors="replace"):
+                    continue
+                c_missing.append(f"{prefix}{lkey} ({rpath.name})")
                 continue
-            missing_layers.append(f"{lkey} ({rpath.name})")
-            continue
-        rh = _normalize_cam_bytes(rpath)
-        wh = _normalize_cam_bytes(wpath)
-        if rh != wh and lkey in ("F_Silkscreen", "B_Silkscreen"):
-            silk_alt = _get_silk_subtracted_reexport().get(lkey)
-            if silk_alt is not None and _normalize_cam_bytes(silk_alt) == wh:
-                rh = wh
-        if rh != wh:
-            mismatched_files.append({"layer": lkey, "reexported": rpath.name, "workspace": wpath.name, "reexported_sha": rh, "workspace_sha": wh})
-        else:
-            matched_count += 1
+            rh = _normalize_cam_bytes(rpath)
+            wh = _normalize_cam_bytes(wpath)
+            if rh != wh and lkey in ("F_Silkscreen", "B_Silkscreen"):
+                silk_alt = _get_silk_subtracted_reexport().get(lkey)
+                if silk_alt is not None and _normalize_cam_bytes(silk_alt) == wh:
+                    rh = wh
+            if rh != wh:
+                c_mismatched.append(
+                    {
+                        "layer": lkey,
+                        "package": pkg_label or "loose",
+                        "reexported": rpath.name,
+                        "workspace": f"{prefix}{wpath.name}",
+                        "reexported_sha": rh,
+                        "workspace_sha": wh,
+                    }
+                )
+            else:
+                c_matched += 1
+        for lkey, wpath in sorted(candidate_map.items()):
+            if lkey not in reexp_by_layer:
+                c_extra.append(f"{prefix}{lkey} ({wpath.name})")
+        return c_matched, c_missing, c_mismatched, c_extra
 
-    # Flag workspace-only extra CAM layers that don't correspond to any re-exported layer
-    for lkey, wpath in sorted(ws_by_layer.items()):
-        if lkey not in reexp_by_layer:
-            extra_ws_files.append(f"{lkey} ({wpath.name})")
+    matched_count, c_miss, c_mism, c_ext = _compare_cam_layer_map(ws_by_layer)
+    missing_layers.extend(c_miss)
+    mismatched_files.extend(c_mism)
+    extra_ws_files.extend(c_ext)
+
+    # Also verify EVERY shipping .zip CAM archive present alongside loose Gerbers (or additional zips)!
+    package_digests: dict[str, str] = {}
+    zips_to_audit = zip_candidates[1:] if used_zip_as_primary else zip_candidates
+    if used_zip_as_primary and zip_candidates:
+        try:
+            zrel = str(zip_candidates[0].relative_to(workspace))
+        except ValueError:
+            zrel = zip_candidates[0].name
+        package_digests[zrel] = report_mod.sha256_file(zip_candidates[0]) or ""
+
+    for z_idx, zp in enumerate(zips_to_audit):
+        try:
+            zrel = str(zp.relative_to(workspace))
+        except ValueError:
+            zrel = zp.name
+        z_sha = report_mod.sha256_file(zp) or ""
+        z_ext_dir = tmp_dir / f"ws_zip_audit_{z_idx}"
+        z_ext_dir.mkdir(parents=True, exist_ok=True)
+        z_by_layer: dict[str, Path] = {}
+        z_extra_raw: list[str] = []
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                cam_member_count = 0
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    safe_name = Path(member.filename).name
+                    if not safe_name:
+                        continue
+                    if Path(safe_name).suffix.lower() in _CAM_FILE_EXTS:
+                        cam_member_count += 1
+                    (z_ext_dir / safe_name).write_bytes(zf.read(member))
+            if cam_member_count == 0:
+                continue
+            package_digests[zrel] = z_sha
+            _collect_cam_from_dir(z_ext_dir, z_by_layer, z_extra_raw, check_excl=False)
+            _, zm_miss, zm_mism, zm_ext = _compare_cam_layer_map(z_by_layer, pkg_label=zrel)
+            missing_layers.extend(zm_miss)
+            mismatched_files.extend(zm_mism)
+            extra_ws_files.extend([f"{zrel}:{e}" for e in z_extra_raw] + zm_ext)
+        except Exception as exc:
+            mismatched_files.append(
+                {
+                    "layer": "ZIP_ARCHIVE",
+                    "package": zrel,
+                    "reexported": "",
+                    "workspace": zrel,
+                    "reexported_sha": "",
+                    "workspace_sha": z_sha,
+                    "error": f"Failed to read CAM zip archive: {exc}",
+                }
+            )
 
     try:
         fab_rel_lbl = str(ws_cam_dir.relative_to(workspace))
@@ -964,17 +1211,17 @@ def _check_fab_export_parity(
                     "missing_layers": missing_layers,
                     "mismatched_files": mismatched_files,
                     "extra_workspace_cam_files": extra_ws_files,
+                    "package_digests": package_digests,
                 },
                 message=(
                     f"Workspace fab outputs diverge from independent KiCad re-export "
                     f"(missing={len(missing_layers)}, mismatched={len(mismatched_files)}, extra={len(extra_ws_files)})."
                 ),
-                repair="Refill zones and re-export a fresh Gerber/drill package from the final `.kicad_pcb`.",
+                repair="Refill zones and re-export a fresh Gerber/drill package (and shipping .zip if present) from the final `.kicad_pcb`.",
             )
         )
 
     # Bidirectional BOM/CPL parity cross-check (search parent fab dir recursively so fab/assembly/BOM.csv is found!)
-    fab_search_root = ws_cam_dir.parent if ws_cam_dir.name.lower() == "gerbers" and ws_cam_dir.parent != workspace else ws_cam_dir
     ir_comps = [c for c in (rebuilt_ir.get("components") or []) if isinstance(c, dict) and c.get("ref")]
     ir_pop_refs = {
         str(c["ref"])
@@ -1097,6 +1344,7 @@ def _check_fab_export_parity(
         "missing_layers": missing_layers,
         "mismatched_files": mismatched_files,
         "extra_workspace_cam_files": extra_ws_files,
+        "package_digests": package_digests,
         "csv_checked": csv_checked,
     }, findings
 
@@ -1108,16 +1356,16 @@ def _compute_attestation_digest(att_dict: dict[str, Any]) -> tuple[bytes, str]:
 
 
 def verify_attestation_file(att_path: str | Path, *, hmac_key_file: str | Path | None = None) -> dict[str, Any]:
-    """Verify integrity (SHA-256 + optional HMAC-SHA256) of a generated `release_attestation.json`."""
+    """Verify integrity (SHA-256 + mandatory HMAC-SHA256) AND release authorization of `release_attestation.json`."""
     p = Path(att_path).resolve()
     if not p.is_file():
-        return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"Attestation not found: {p}"}
+        return {"valid": False, "authorized": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"Attestation not found: {p}"}
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
     except Exception as exc:
-        return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"Invalid JSON: {exc}"}
+        return {"valid": False, "authorized": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"Invalid JSON: {exc}"}
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA_NAME:
-        return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "Invalid attestation schema"}
+        return {"valid": False, "authorized": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "Invalid attestation schema"}
 
     canon, expected_sha = _compute_attestation_digest(doc)
     stored_sha = str(doc.get("attestation_sha256") or "")
@@ -1125,6 +1373,7 @@ def verify_attestation_file(att_path: str | Path, *, hmac_key_file: str | Path |
     if not sha_ok:
         return {
             "valid": False,
+            "authorized": False,
             "exit_code": report_mod.EXIT_UNSOUND_TAMPER,
             "error": "attestation_sha256 mismatch (attestation was modified after sealing)",
         }
@@ -1133,31 +1382,74 @@ def verify_attestation_file(att_path: str | Path, *, hmac_key_file: str | Path |
     if not isinstance(stored_hmac, str) or not stored_hmac.strip():
         return {
             "valid": False,
+            "authorized": False,
             "exit_code": report_mod.EXIT_UNSOUND_TAMPER,
             "error": "Attestation is unsigned (missing attestation_hmac_sha256); unsigned attestations cannot pass verification.",
         }
     if hmac_key_file is None:
         return {
             "valid": False,
+            "authorized": False,
             "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE,
             "error": "Attestation carries HMAC signature; pass --hmac-key-file to verify it.",
         }
     kp = Path(hmac_key_file).resolve()
     if not kp.is_file():
-        return {"valid": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"HMAC key file not found: {kp}"}
+        return {"valid": False, "authorized": False, "exit_code": report_mod.EXIT_VALIDATION_INCOMPLETE, "error": f"HMAC key file not found: {kp}"}
     key_bytes = kp.read_bytes().strip()
+    if not key_bytes:
+        return {
+            "valid": False,
+            "authorized": False,
+            "exit_code": report_mod.EXIT_UNSOUND_TAMPER,
+            "error": "HMAC key file is empty; refusing empty-key verification.",
+        }
     expected_hmac = hmac.new(key_bytes, canon, hashlib.sha256).hexdigest()
     hmac_verified = hmac.compare_digest(stored_hmac, expected_hmac)
     if not hmac_verified:
-        return {"valid": False, "exit_code": report_mod.EXIT_UNSOUND_TAMPER, "error": "attestation_hmac_sha256 signature verification failed"}
+        return {
+            "valid": False,
+            "authorized": False,
+            "exit_code": report_mod.EXIT_UNSOUND_TAMPER,
+            "error": "attestation_hmac_sha256 signature verification failed",
+        }
+
+    sealed = doc.get("sealed") is True
+    release_ready = doc.get("release_ready") is True
+    att_rc_raw = doc.get("exit_code")
+    att_rc_ok = isinstance(att_rc_raw, int) and not isinstance(att_rc_raw, bool) and att_rc_raw == 0
+    authorized = bool(sealed and release_ready and att_rc_ok)
+    if not authorized:
+        fail_rc = (
+            int(att_rc_raw)
+            if isinstance(att_rc_raw, int) and not isinstance(att_rc_raw, bool) and att_rc_raw in (1, 3, 4, 5)
+            else report_mod.EXIT_DESIGN_VIOLATION
+        )
+        return {
+            "valid": True,
+            "authorized": False,
+            "exit_code": fail_rc,
+            "sha256_verified": True,
+            "hmac_verified": hmac_verified,
+            "sealed": sealed,
+            "release_ready": release_ready,
+            "attestation_exit_code": att_rc_raw,
+            "workspace": doc.get("workspace"),
+            "error": (
+                f"Attestation signature is valid, but release is NOT authorized "
+                f"(sealed={sealed}, release_ready={release_ready}, exit_code={att_rc_raw})."
+            ),
+        }
 
     return {
         "valid": True,
+        "authorized": True,
         "exit_code": 0,
         "sha256_verified": True,
         "hmac_verified": hmac_verified,
-        "sealed": bool(doc.get("sealed")),
-        "release_ready": bool(doc.get("release_ready")),
+        "sealed": True,
+        "release_ready": True,
+        "attestation_exit_code": 0,
         "workspace": doc.get("workspace"),
     }
 
@@ -1224,7 +1516,19 @@ def run_release_audit(
             )
             exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
         else:
-            hmac_key_bytes = kp_res.read_bytes().strip()
+            raw_key_bytes = kp_res.read_bytes().strip()
+            if not raw_key_bytes:
+                findings.append(
+                    report_mod.make_finding(
+                        "UNSOUND_TAMPER",
+                        severity="error",
+                        scope="release",
+                        message="--hmac-key-file is empty; refusing empty-key attestation signing.",
+                    )
+                )
+                exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+            else:
+                hmac_key_bytes = raw_key_bytes
 
     policy: dict[str, Any] = {}
     if policy_path:
@@ -1621,8 +1925,41 @@ def run_release_audit(
                 if isinstance(sub_obj, dict):
                     sub_rc = _safe_int(sub_obj.get("exit_code"), 4)
                     sub_st = str(sub_obj.get("status") or report_mod.EXIT_STATUS_NAMES.get(sub_rc, "VALIDATION_INCOMPLETE"))
-                    replayed_checks[sub_name] = {"status": sub_st, "exit_code": sub_rc}
-                    _compare_claim(sub_name, sub_ckeys, sub_rc, sub_st, sub_obj)
+                    runs = sub_obj.get("runs")
+                    if sub_name in ("pdn", "spice") and isinstance(runs, list) and runs:
+                        replayed_checks[sub_name] = {"status": sub_st, "exit_code": sub_rc, "runs": runs}
+                        for r_idx, r_item in enumerate(runs):
+                            if not isinstance(r_item, dict):
+                                continue
+                            r_rc = _safe_int(r_item.get("exit_code"), 4)
+                            r_st = str(r_item.get("status") or report_mod.EXIT_STATUS_NAMES.get(r_rc, "VALIDATION_INCOMPLETE"))
+                            r_stem = str(r_item.get("spec_stem") or (Path(str(r_item.get("spec", ""))).stem if r_item.get("spec") else ""))
+                            r_rail = str(r_item.get("rail_net") or "")
+                            cand_keys: list[str] = []
+                            q_rail = _extract_multi_claim_qualifier(sub_name, rail=r_rail) if r_rail else ""
+                            q_stem = _extract_multi_claim_qualifier(sub_name, stem=r_stem) if r_stem else ""
+                            if q_rail:
+                                cand_keys.append(f"{sub_name}:{q_rail}")
+                            if q_stem and f"{sub_name}:{q_stem}" not in cand_keys:
+                                cand_keys.append(f"{sub_name}:{q_stem}")
+                            if len(runs) == 1:
+                                for ck in sub_ckeys:
+                                    if ck not in cand_keys:
+                                        cand_keys.append(ck)
+                            elif not cand_keys:
+                                cand_keys.append(f"{sub_name}:run_{r_idx}")
+                            lbl = f"{sub_name}:{q_rail or q_stem or r_idx}"
+                            replayed_checks[lbl] = {"status": r_st, "exit_code": r_rc, "spec": r_item.get("spec"), "rail_net": r_rail or None}
+                            _compare_claim(lbl, tuple(cand_keys), r_rc, r_st, r_item)
+                        if len(runs) > 1:
+                            # If workspace ALSO had an unqualified aggregate `pdn`/`spice` claim, compare against aggregate sub_rc
+                            if any(ck in ws_claims for ck in sub_ckeys):
+                                _compare_claim(sub_name, sub_ckeys, sub_rc, sub_st, sub_obj)
+                            else:
+                                replayed_claim_keys.add(sub_name)
+                    else:
+                        replayed_checks[sub_name] = {"status": sub_st, "exit_code": sub_rc}
+                        _compare_claim(sub_name, sub_ckeys, sub_rc, sub_st, sub_obj)
 
         # Propagate aggregate_signoff mandatory-stage failures (deduplicating STALE_STAGE_REPORT already audited above)
         agg_stage = rel_stages.get("aggregate_signoff")
@@ -2034,7 +2371,18 @@ def self_test() -> dict[str, Any]:
             assert r_ro["exit_code"] == 0
             assert out_att.is_file() and r_ro.get("attestation_hmac_sha256")
             ver_ok = verify_attestation_file(out_att, hmac_key_file=key_file)
-            assert ver_ok["valid"] is True and ver_ok["hmac_verified"] is True
+            assert ver_ok["valid"] is True and ver_ok["authorized"] is True and ver_ok["hmac_verified"] is True and ver_ok["exit_code"] == 0
+            # 6b. Astra #3 B4: signed FAILED/unsealed attestation -> valid=True, authorized=False, exit != 0!
+            failed_signed_att = base / "failed_signed_attestation.json"
+            r_fail_signed = run_release_audit(ws, isolation="none", out_path=failed_signed_att, hmac_key_file=key_file)
+            assert r_fail_signed["sealed"] is False and r_fail_signed.get("attestation_hmac_sha256")
+            ver_fail_signed = verify_attestation_file(failed_signed_att, hmac_key_file=key_file)
+            assert ver_fail_signed["valid"] is True and ver_fail_signed["authorized"] is False and ver_fail_signed["exit_code"] != 0
+            # 6c. Empty HMAC key file -> rejected with exit 5!
+            empty_key = base / "empty.key"
+            empty_key.write_text("   \n", encoding="utf-8")
+            ver_empty = verify_attestation_file(out_att, hmac_key_file=empty_key)
+            assert ver_empty["valid"] is False and ver_empty["authorized"] is False and ver_empty["exit_code"] == report_mod.EXIT_UNSOUND_TAMPER
         finally:
             _chmod_tree(ws, 0o755, 0o644)
 

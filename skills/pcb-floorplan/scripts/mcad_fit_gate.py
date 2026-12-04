@@ -47,6 +47,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -1188,8 +1189,8 @@ def _rot_mat_xyz_deg(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
     mx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=float)
     my = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=float)
     mz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=float)
-    # KiCad applies rotations around X, Y, Z in local model coordinates
-    return mx @ my @ mz
+    # KiCad step_pcb_model.cpp applies model rotations in extrinsic X -> Y -> Z order: Rz @ Ry @ Rx
+    return mz @ my @ mx
 
 
 def _fp_frame_matrix(frot_deg: float, is_bot: bool) -> np.ndarray:
@@ -1409,6 +1410,110 @@ def _reexport_counterfactual_board_occs(
         return None
 
 
+_KICAD_3D_ENV_VARS = (
+    "KICAD10_3DMODEL_DIR",
+    "KICAD9_3DMODEL_DIR",
+    "KICAD8_3DMODEL_DIR",
+    "KICAD7_3DMODEL_DIR",
+    "KICAD6_3DMODEL_DIR",
+    "KICAD_3DMODEL_DIR",
+    "KISYS3DMOD",
+)
+
+
+def _known_kicad_3dmodel_roots() -> list[Path]:
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    xdg_home = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
+    roots: list[Path] = []
+    for key in _KICAD_3D_ENV_VARS:
+        val = os.environ.get(key, "").strip()
+        if val:
+            roots.append(Path(val).expanduser())
+    roots.extend([
+        xdg_home / "pcb-agent-skills" / "kicad-share" / "3dmodels",
+        Path("/usr/share/kicad/3dmodels"),
+        Path("/usr/local/share/kicad/3dmodels"),
+    ])
+    return roots
+
+
+def _normalize_model_identity(
+    path_str: str,
+    *,
+    pcb_dir: Path | None = None,
+    lib_mod_path: Path | None = None,
+    sys_3d_roots: list[Path] | None = None,
+) -> tuple[str, Path | None]:
+    """Resolve a KiCad 3D model path into a canonical relative identity (NEVER bare basename)
+    and optional resolved existing file path for SHA-256 digest verification.
+    """
+    raw = (path_str or "").strip().replace("\\", "/")
+    if not raw:
+        return "", None
+
+    roots = sys_3d_roots if sys_3d_roots is not None else _known_kicad_3dmodel_roots()
+    resolved_file: Path | None = None
+
+    m_var = re.match(r"^\$\{([^}]+)\}/?(.*)$", raw)
+    if m_var:
+        var_name = m_var.group(1).strip()
+        rel_tail = posixpath.normpath(m_var.group(2).lstrip("/"))
+        if rel_tail == ".":
+            rel_tail = ""
+        if var_name in _KICAD_3D_ENV_VARS:
+            canon = f"<KICAD_3DMODEL_DIR>/{rel_tail}" if rel_tail else "<KICAD_3DMODEL_DIR>"
+            for r in roots:
+                cand = r / rel_tail if rel_tail else r
+                if cand.is_file():
+                    resolved_file = cand.resolve()
+                    break
+            return canon, resolved_file
+        if var_name == "KIPRJMOD":
+            canon = f"<KIPRJMOD>/{rel_tail}" if rel_tail else "<KIPRJMOD>"
+            if pcb_dir is not None and rel_tail:
+                cand = pcb_dir / rel_tail
+                if cand.is_file():
+                    resolved_file = cand.resolve()
+            return canon, resolved_file
+        env_val = os.environ.get(var_name, "").strip()
+        if env_val and rel_tail:
+            cand = Path(env_val).expanduser() / rel_tail
+            if cand.is_file():
+                resolved_file = cand.resolve()
+        canon = f"${{{var_name}}}/{rel_tail}" if rel_tail else f"${{{var_name}}}"
+        return canon, resolved_file
+
+    # Plain absolute or relative path
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
+        p_abs = Path(raw)
+        if p_abs.is_file():
+            resolved_file = p_abs.resolve()
+        p_norm_str = posixpath.normpath(raw)
+        for r in roots:
+            try:
+                r_norm = str(r.resolve()).replace("\\", "/") if r.exists() else posixpath.normpath(str(r).replace("\\", "/"))
+            except Exception:
+                r_norm = posixpath.normpath(str(r).replace("\\", "/"))
+            if r_norm and (p_norm_str == r_norm or p_norm_str.startswith(r_norm.rstrip("/") + "/")):
+                rel_tail = p_norm_str[len(r_norm.rstrip("/")):].lstrip("/")
+                return f"<KICAD_3DMODEL_DIR>/{posixpath.normpath(rel_tail)}", resolved_file
+        return p_norm_str, resolved_file
+
+    rel_norm = posixpath.normpath(raw)
+    search_bases: list[Path] = []
+    if lib_mod_path is not None:
+        search_bases.append(lib_mod_path.parent)
+    if pcb_dir is not None:
+        search_bases.append(pcb_dir)
+    search_bases.extend(roots)
+    for base in search_bases:
+        cand = base / rel_norm
+        if cand.is_file():
+            resolved_file = cand.resolve()
+            break
+    return rel_norm, resolved_file
+
+
 def _audit_model_offset_tamper(
     pcb_path: Path,
     board_occs: list[dict[str, Any]],
@@ -1423,15 +1528,30 @@ def _audit_model_offset_tamper(
     built_envelopes: list[dict[str, Any]] | None = None,
     top_z: float = 1.6,
     bottom_z: float = 0.0,
+    incomplete_reasons: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Compare ALL PCB footprint (model ...) attributes (path, offset, rotate, scale, hide) against library .kicad_mod
-    defaults and run counterfactual checks against BOTH enclosure solids AND access envelopes.
+    """Compare ALL PCB footprint (model ...) attributes (resolved identity/digest, offset, rotate, scale, hide)
+    against the complete set of library .kicad_mod models and run counterfactual checks against BOTH
+    enclosure solids AND access envelopes.
     """
     fp_details, err = _extract_pcb_footprint_details(pcb_path)
     if err or not fp_details:
         return [], [], []
 
     fp_table = _parse_fp_lib_table(pcb_path.parent / "fp-lib-table", pcb_path.parent)
+    sys_3d_roots = _known_kicad_3dmodel_roots()
+    digest_cache: dict[Path, str] = {}
+
+    def _file_digest(p: Path | None) -> str | None:
+        if p is None or not p.is_file():
+            return None
+        if p not in digest_cache:
+            try:
+                digest_cache[p] = hashlib.sha256(p.read_bytes()).hexdigest()
+            except Exception:
+                return None
+        return digest_cache[p]
+
     occ_by_ref: dict[str, list[dict[str, Any]]] = {}
     for occ in board_occs:
         occ_by_ref.setdefault(occ["ref_des"], []).append(occ)
@@ -1440,7 +1560,7 @@ def _audit_model_offset_tamper(
     tamper_findings: list[dict[str, Any]] = []
     audit_records: list[dict[str, Any]] = []
 
-    # First pass: detect all modified refs & collect library blocks for optional batch kicad-cli re-export
+    # First pass: detect all modified/removed refs & collect library blocks for optional batch kicad-cli re-export
     tampered_items: list[dict[str, Any]] = []
     restored_models_by_ref: dict[str, list[str]] = {}
     needs_reexport = False
@@ -1456,33 +1576,88 @@ def _audit_model_offset_tamper(
         if not lib_models:
             continue
 
+        # Annotate normalized relative identity & optional file SHA-256 digest on every library and PCB model
+        lib_infos: list[tuple[dict[str, Any], str, str | None]] = []
+        for lm_item in lib_models:
+            l_id, l_file = _normalize_model_identity(
+                lm_item["path"], pcb_dir=pcb_path.parent, lib_mod_path=mod_path, sys_3d_roots=sys_3d_roots
+            )
+            lib_infos.append((lm_item, l_id, _file_digest(l_file)))
+
         if not fpd["models"]:
             # All library 3D models were stripped from the PCB footprint!
-            tampered_items.append({
-                "ref": ref,
-                "fpd": fpd,
-                "mod_path": mod_path,
-                "pm": {"path": "", "basename": "", "offset_mm": (0.0, 0.0, 0.0), "scale_xyz": (1.0, 1.0, 1.0), "rotate_deg": (0.0, 0.0, 0.0), "hide": True},
-                "lm": lib_models[0],
-                "model_removed": True,
-                "path_changed": True,
-                "hide_changed": True,
-                "offset_delta": (0.0, 0.0, 0.0),
-                "offset_norm": 0.0,
-                "rotate_delta": (0.0, 0.0, 0.0),
-                "scale_delta": (0.0, 0.0, 0.0),
-            })
-            restored_models_by_ref[ref] = [lm["raw_block"] for lm in lib_models if lm.get("raw_block")]
-            needs_reexport = True
+            for lm_item, l_id, _ in lib_infos:
+                if lm_item.get("hide", False):
+                    continue
+                tampered_items.append({
+                    "ref": ref,
+                    "fpd": fpd,
+                    "mod_path": mod_path,
+                    "pm": {
+                        "path": "",
+                        "basename": "",
+                        "norm_id": "",
+                        "offset_mm": (0.0, 0.0, 0.0),
+                        "scale_xyz": (1.0, 1.0, 1.0),
+                        "rotate_deg": (0.0, 0.0, 0.0),
+                        "hide": True,
+                    },
+                    "lm": {**lm_item, "norm_id": l_id},
+                    "model_removed": True,
+                    "path_changed": True,
+                    "hide_changed": True,
+                    "offset_delta": (0.0, 0.0, 0.0),
+                    "offset_norm": 0.0,
+                    "rotate_delta": (0.0, 0.0, 0.0),
+                    "scale_delta": (0.0, 0.0, 0.0),
+                })
+            if any(not lm_item.get("hide", False) for lm_item in lib_models):
+                restored_models_by_ref[ref] = [lm["raw_block"] for lm in lib_models if lm.get("raw_block")]
+                needs_reexport = True
             continue
 
-        for m_idx, pm in enumerate(fpd["models"]):
-            lm = next((m for m in lib_models if pm["basename"] and m["basename"] == pm["basename"]), None)
-            if lm is None and m_idx < len(lib_models):
-                lm = lib_models[m_idx]
-            if lm is None:
-                continue
+        pcb_infos: list[tuple[dict[str, Any], str, str | None]] = []
+        for pm_item in fpd["models"]:
+            p_id, p_file = _normalize_model_identity(
+                pm_item["path"], pcb_dir=pcb_path.parent, lib_mod_path=None, sys_3d_roots=sys_3d_roots
+            )
+            pcb_infos.append((pm_item, p_id, _file_digest(p_file)))
 
+        # 1-to-1 matching against complete library model set by resolved normalized identity (never bare basename!)
+        unmatched_lib_idx: list[int] = list(range(len(lib_infos)))
+        matched_pairs: list[tuple[tuple[dict[str, Any], str, str | None], tuple[dict[str, Any], str, str | None]]] = []
+        unmatched_pcb_infos: list[tuple[dict[str, Any], str, str | None]] = []
+
+        # Pass A: exact resolved identity matches (preferring matching digest & closest transform)
+        for p_info in pcb_infos:
+            pm_item, p_id, p_dig = p_info
+            best_l_pos: int | None = None
+            best_key: tuple[int, float] | None = None
+            for pos, l_idx in enumerate(unmatched_lib_idx):
+                lm_item, l_id, l_dig = lib_infos[l_idx]
+                if not (p_id and p_id == l_id):
+                    continue
+                dig_mismatch = 1 if (p_dig and l_dig and p_dig != l_dig) else 0
+                pox, poy, poz = pm_item["offset_mm"]
+                lox, loy, loz = lm_item["offset_mm"]
+                d_off = math.sqrt((pox - lox) ** 2 + (poy - loy) ** 2 + (poz - loz) ** 2)
+                cand_k = (dig_mismatch, d_off)
+                if best_key is None or cand_k < best_key:
+                    best_key = cand_k
+                    best_l_pos = pos
+            if best_l_pos is not None:
+                l_idx = unmatched_lib_idx.pop(best_l_pos)
+                matched_pairs.append((p_info, lib_infos[l_idx]))
+            else:
+                unmatched_pcb_infos.append(p_info)
+
+        # Pass B: pair remaining unmatched PCB models with remaining unmatched library models (path swap!)
+        for p_info in unmatched_pcb_infos:
+            if unmatched_lib_idx:
+                l_idx = unmatched_lib_idx.pop(0)
+                matched_pairs.append((p_info, lib_infos[l_idx]))
+
+        for (pm, p_id, p_dig), (lm, l_id, l_dig) in matched_pairs:
             pox, poy, poz = pm["offset_mm"]
             lox, loy, loz = lm["offset_mm"]
             dx, dy, dz = pox - lox, poy - loy, poz - loz
@@ -1500,7 +1675,9 @@ def _audit_model_offset_tamper(
             dsx, dsy, dsz = psx - lsx, psy - lsy, psz - lsz
             scl_diff = max(abs(dsx), abs(dsy), abs(dsz))
 
-            path_changed = bool(lm["basename"]) and (pm["basename"] != lm["basename"])
+            id_changed = bool(l_id) and (p_id != l_id)
+            digest_changed = bool(p_dig and l_dig and p_dig != l_dig)
+            path_changed = id_changed or digest_changed
             hide_changed = bool(pm.get("hide", False)) != bool(lm.get("hide", False))
 
             if delta_norm <= 1e-3 and rot_diff <= 1e-3 and scl_diff <= 1e-3 and not path_changed and not hide_changed:
@@ -1510,8 +1687,8 @@ def _audit_model_offset_tamper(
                 "ref": ref,
                 "fpd": fpd,
                 "mod_path": mod_path,
-                "pm": pm,
-                "lm": lm,
+                "pm": {**pm, "norm_id": p_id, "sha256": p_dig},
+                "lm": {**lm, "norm_id": l_id, "sha256": l_dig},
                 "model_removed": False,
                 "path_changed": path_changed,
                 "hide_changed": hide_changed,
@@ -1523,6 +1700,36 @@ def _audit_model_offset_tamper(
             if path_changed or hide_changed or rot_diff > 1e-3 or scl_diff > 1e-3:
                 restored_models_by_ref[ref] = [m["raw_block"] for m in lib_models if m.get("raw_block")]
                 needs_reexport = True
+
+        # Pass C: any remaining unmatched visible library model was dropped/removed from the PCB footprint!
+        for l_idx in unmatched_lib_idx:
+            lm_item, l_id, l_dig = lib_infos[l_idx]
+            if lm_item.get("hide", False):
+                continue
+            tampered_items.append({
+                "ref": ref,
+                "fpd": fpd,
+                "mod_path": mod_path,
+                "pm": {
+                    "path": "",
+                    "basename": "",
+                    "norm_id": "",
+                    "offset_mm": (0.0, 0.0, 0.0),
+                    "scale_xyz": (1.0, 1.0, 1.0),
+                    "rotate_deg": (0.0, 0.0, 0.0),
+                    "hide": True,
+                },
+                "lm": {**lm_item, "norm_id": l_id, "sha256": l_dig},
+                "model_removed": True,
+                "path_changed": True,
+                "hide_changed": True,
+                "offset_delta": (0.0, 0.0, 0.0),
+                "offset_norm": 0.0,
+                "rotate_delta": (0.0, 0.0, 0.0),
+                "scale_delta": (0.0, 0.0, 0.0),
+            })
+            restored_models_by_ref[ref] = [m["raw_block"] for m in lib_models if m.get("raw_block")]
+            needs_reexport = True
 
     reexported_by_ref: dict[str, list[dict[str, Any]]] | None = None
     if needs_reexport and restored_models_by_ref:
@@ -1549,7 +1756,9 @@ def _audit_model_offset_tamper(
         if max(abs(dsx), abs(dsy), abs(dsz)) > 1e-3:
             diff_tags.append(f"scale_delta={[round(dsx,4), round(dsy,4), round(dsz,4)]}")
         if item["path_changed"]:
-            diff_tags.append(f"path='{pm['basename']}'!='{lm['basename']}'")
+            p_lbl = pm.get("norm_id") or pm.get("path") or pm.get("basename", "")
+            l_lbl = lm.get("norm_id") or lm.get("path") or lm.get("basename", "")
+            diff_tags.append(f"path='{p_lbl}'!='{l_lbl}'")
         if item["hide_changed"]:
             diff_tags.append(f"hide={pm.get('hide', False)}!={lm.get('hide', False)}")
         if item["model_removed"]:
@@ -1560,6 +1769,8 @@ def _audit_model_offset_tamper(
             "ref_des": ref,
             "lib_id": fpd["lib_id"],
             "library_mod": str(mod_path),
+            "pcb_model_identity": pm.get("norm_id", pm.get("path", "")),
+            "lib_model_identity": lm.get("norm_id", lm.get("path", "")),
             "pcb_offset_mm": [round(pox, 4), round(poy, 4), round(poz, 4)],
             "lib_offset_mm": [round(lox, 4), round(loy, 4), round(loz, 4)],
             "delta_offset_mm": [round(dx, 4), round(dy, 4), round(dz, 4)],
@@ -1583,33 +1794,55 @@ def _audit_model_offset_tamper(
             audit_records.append({**warn_entry, "counterfactual_checked": False})
             continue
 
-        # Prefer exact re-exported OCCT solids from kicad-cli when available for this ref; else exact analytic transform
+        # Prefer exact re-exported OCCT solids from kicad-cli when available for this ref.
+        # For path, visibility, or multi-model removal changes, NEVER fall back to transforming
+        # tampered/surviving STEP geometry — require restored original library geometry!
         cf_occs: list[dict[str, Any]] = []
         cf_method = "analytic"
+        cf_error_msg: str | None = None
+        requires_original_geom = bool(item["hide_changed"] or item["model_removed"] or item["path_changed"])
         if reexported_by_ref and reexported_by_ref.get(ref):
             cf_occs = reexported_by_ref[ref]
             cf_method = "kicad_cli_reexport"
-        else:
+        elif not requires_original_geom:
             ref_occs = occ_by_ref.get(ref, [])
             if ref_occs:
-                for occ in ref_occs:
-                    cf_occs.append(
-                        _transform_occurrence_counterfactual(
-                            occ, fpd, pm, lm, top_z=top_z, bottom_z=bottom_z
+                try:
+                    for occ in ref_occs:
+                        cf_occs.append(
+                            _transform_occurrence_counterfactual(
+                                occ, fpd, pm, lm, top_z=top_z, bottom_z=bottom_z
+                            )
                         )
-                    )
+                except Exception as exc:
+                    cf_error_msg = f"Analytic counterfactual transform failed for '{ref}': {exc}"
 
         req_clr = ref_clr_overrides.get(ref, eff_min_clr)
         cf_failed = False
         cf_failure_detail: dict[str, Any] | None = None
 
-        if not cf_occs and (item["hide_changed"] or item["model_removed"] or item["path_changed"]):
-            # Model hidden/removed/swapped out of STEP so counterfactual geometry is missing -> fail closed as tamper!
+        if cf_error_msg is not None:
+            if incomplete_reasons is not None:
+                incomplete_reasons.append({
+                    "code": "MCAD_COUNTERFACTUAL_ERROR",
+                    "ref_des": ref,
+                    "detail": cf_error_msg,
+                })
+            audit_records.append({
+                **warn_entry,
+                "counterfactual_checked": False,
+                "counterfactual_method": cf_method,
+                "counterfactual_error": cf_error_msg,
+            })
+            continue
+
+        if not cf_occs and requires_original_geom:
+            # Model hidden/removed/swapped out of STEP and original library geometry could not be re-exported -> fail closed as tamper!
             cf_failed = True
             cf_failure_detail = {
                 "classification": "MODEL_HIDDEN_OR_REMOVED",
                 "margin_mm": -1.0,
-                "detail": f"Library 3D model for '{ref}' was hidden/removed/replaced in PCB.",
+                "detail": f"Library 3D model for '{ref}' was hidden/removed/replaced in PCB and original geometry is unavailable.",
             }
         elif not cf_occs:
             audit_records.append({**warn_entry, "counterfactual_checked": False})
@@ -1620,15 +1853,19 @@ def _audit_model_offset_tamper(
                 for e_occ in enc_occs:
                     if not _aabb_overlap(cf_occ["bbox"], e_occ["bbox"], pad=req_clr + total_tol + 0.05):
                         continue
-                    cf_res = _check_pair_exact(cf_occ, e_occ, req_clr, total_tol)
+                    try:
+                        cf_res = _check_pair_exact(cf_occ, e_occ, req_clr, total_tol)
+                    except Exception as exc:
+                        cf_res = {"error": f"OCCT exception during counterfactual check ({ref} vs {e_occ['ref_des']}): {exc}"}
                     if "error" in cf_res:
-                        continue
+                        cf_error_msg = str(cf_res["error"])
+                        break
                     cls = cf_res["classification"]
                     if cls in ("COLLISION", "CONTAINMENT") or cf_res["margin_mm"] < -1e-6:
                         cf_failed = True
                         cf_failure_detail = {"enclosure_part": e_occ["ref_des"], **cf_res}
                         break
-                if cf_failed:
+                if cf_failed or cf_error_msg is not None:
                     break
                 # Check against ALL access envelopes (and overmold envelopes)
                 for env_entry in (built_envelopes or []):
@@ -1638,9 +1875,15 @@ def _audit_model_offset_tamper(
                     e_clr = float(env_entry["min_clr"])
                     if not _aabb_overlap(cf_occ["bbox"], target_occ["bbox"], pad=e_clr + total_tol + 0.05):
                         continue
-                    cf_res = _check_pair_exact(cf_occ, target_occ, e_clr, total_tol)
+                    try:
+                        cf_res = _check_pair_exact(cf_occ, target_occ, e_clr, total_tol)
+                    except Exception as exc:
+                        cf_res = {
+                            "error": f"OCCT exception during counterfactual envelope check ({ref} vs {env_entry['envelope_name']}): {exc}"
+                        }
                     if "error" in cf_res:
-                        continue
+                        cf_error_msg = str(cf_res["error"])
+                        break
                     cls = cf_res["classification"]
                     if cls in ("COLLISION", "CONTAINMENT") or cf_res["margin_mm"] < -1e-6:
                         cf_failed = True
@@ -1650,8 +1893,23 @@ def _audit_model_offset_tamper(
                             **cf_res,
                         }
                         break
-                if cf_failed:
+                if cf_failed or cf_error_msg is not None:
                     break
+
+        if cf_error_msg is not None:
+            if incomplete_reasons is not None:
+                incomplete_reasons.append({
+                    "code": "MCAD_COUNTERFACTUAL_ERROR",
+                    "ref_des": ref,
+                    "detail": cf_error_msg,
+                })
+            audit_records.append({
+                **warn_entry,
+                "counterfactual_checked": False,
+                "counterfactual_method": cf_method,
+                "counterfactual_error": cf_error_msg,
+            })
+            continue
 
         audit_records.append({
             **warn_entry,
@@ -2251,11 +2509,14 @@ def _keepout_rectangles(
     all_rects: list[tuple[float, float, float, float]] = []
 
     def _emit_exact_unclustered(piece, depth: int = 0) -> None:
-        if piece.is_empty or piece.area <= 1e-6:
+        if piece.is_empty or piece.area <= 0.0:
             return
         px0, py0, px1, py1 = piece.bounds
         pw, ph = px1 - px0, py1 - py0
-        if pw <= 1e-9 or ph <= 1e-9:
+        if pw <= 0.0 or ph <= 0.0:
+            return
+        if piece.area <= 1e-6:
+            all_rects.append((px0, py0, px1, py1))
             return
         bbox_area = pw * ph
         fill = piece.area / bbox_area if bbox_area > 0.0 else 1.0
@@ -2277,15 +2538,18 @@ def _keepout_rectangles(
 
         emitted_any = False
         for sl, sr in zip(ex_xs, ex_xs[1:]):
-            if sr - sl <= 1e-9:
+            if sr <= sl:
                 continue
             for sub in _polygon_parts(piece.intersection(box(sl, py0, sr, py1))):
-                if sub.is_empty or sub.area <= 1e-6:
+                if sub.is_empty or sub.area <= 0.0:
                     continue
                 sx0, sy0, sx1, sy1 = sub.bounds
-                if (sx1 - sx0) <= 1e-9 or (sy1 - sy0) <= 1e-9:
+                if sx1 <= sx0 or sy1 <= sy0:
                     continue
                 emitted_any = True
+                if sub.area <= 1e-6:
+                    all_rects.append((sx0, sy0, sx1, sy1))
+                    continue
                 sub_bbox = (sx1 - sx0) * (sy1 - sy0)
                 sub_fill = sub.area / sub_bbox if sub_bbox > 0.0 else 1.0
                 if sub_fill < 0.90 and (sub.interiors or (sub_bbox - sub.area) > 0.25) and depth < 1:
@@ -2296,10 +2560,13 @@ def _keepout_rectangles(
             all_rects.append((px0, py0, px1, py1))
 
     for part in _polygon_parts(clean_poly):
-        if part.is_empty or part.area <= 1e-6:
+        if part.is_empty or part.area <= 0.0:
             continue
         x_min, y_min, x_max, y_max = part.bounds
-        if (x_max - x_min) <= 1e-9 or (y_max - y_min) <= 1e-9:
+        if x_max <= x_min or y_max <= y_min:
+            continue
+        if part.area <= 1e-6:
+            all_rects.append((x_min, y_min, x_max, y_max))
             continue
         env_area = (x_max - x_min) * (y_max - y_min)
         if part.equals(part.envelope) or (not part.interiors and part.area >= 0.999 * env_area):
@@ -2322,14 +2589,17 @@ def _keepout_rectangles(
 
         part_rects_start = len(all_rects)
         for left, right in zip(xs, xs[1:]):
-            if right - left <= 1e-9:
+            if right <= left:
                 continue
             for piece in _polygon_parts(part.intersection(box(left, y_min, right, y_max))):
-                if piece.is_empty or piece.area <= 1e-6:
+                if piece.is_empty or piece.area <= 0.0:
                     continue
                 px0, py0, px1, py1 = piece.bounds
                 pw, ph = px1 - px0, py1 - py0
-                if pw <= 1e-9 or ph <= 1e-9:
+                if pw <= 0.0 or ph <= 0.0:
+                    continue
+                if piece.area <= 1e-6:
+                    all_rects.append((px0, py0, px1, py1))
                     continue
                 bbox_area = pw * ph
                 fill = piece.area / bbox_area if bbox_area > 0.0 else 1.0
@@ -3405,6 +3675,7 @@ def audit_mcad_fit(
             built_envelopes=built_envelopes_for_cf,
             top_z=top_z,
             bottom_z=bottom_z,
+            incomplete_reasons=incomplete_reasons,
         )
         warnings.extend(off_warns)
         tamper_findings.extend(off_tampers)

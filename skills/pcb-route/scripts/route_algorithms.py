@@ -5445,6 +5445,9 @@ def nudge_vippos_off_pads(
         if poly is None or poly.is_empty:
             continue
         ep_rec = {
+            "ref": str(ep.get("ref") or ""),
+            "pin": str(ep.get("pin") or ""),
+            "pad_id": str(ep.get("pad_id") or ""),
             "pad_key": ep["pad_key"],
             "net": ep["net"],
             "pad_type": ep["pad_type"],
@@ -5472,6 +5475,13 @@ def nudge_vippos_off_pads(
         if pts and len(pts) >= 2:
             ls = LineString(pts)
             arcs_by_layer[arc.layer].append((ls, ls.bounds, max(float(arc.width_mm), 0.10), arc.net))
+    if not arcs_by_layer:
+        for seg_ir in getattr(ir, "segments", []):
+            if getattr(seg_ir, "is_arc", False):
+                pts = getattr(seg_ir, "polyline", None)
+                if pts and len(pts) >= 2:
+                    ls = LineString(pts)
+                    arcs_by_layer[seg_ir.layer].append((ls, ls.bounds, max(float(seg_ir.width_mm), 0.10), seg_ir.net))
 
     ko_vias_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)
     ko_tracks_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)
@@ -5580,36 +5590,105 @@ def nudge_vippos_off_pads(
         sn_norm = str(sr["net"] or "").strip().lstrip("/")
         if sn_norm and sr["width"] > 0.0:
             seg_widths_by_net[sn_norm].append(float(sr["width"]))
+    for lyr_arcs in arcs_by_layer.values():
+        for _als, _ab, aw, anet in lyr_arcs:
+            an_norm = str(anet or "").strip().lstrip("/")
+            if an_norm and aw > 0.0:
+                seg_widths_by_net[an_norm].append(float(aw))
 
-    # Normalize optional baseline_vippos (pre-existing intentional thermal/pad vias that must NEVER be evicted)
-    baseline_xy_mm: list[tuple[float, float]] = []
+    # Normalize optional baseline_vippos (pre-existing intentional thermal/pad vias that must NEVER be evicted).
+    # Preserve `(via_xy, pad_key / (pad_ref, pad_num), layer)` identity so a new via on a different pad/layer is NOT masked!
+    def _norm_pad_ref_num(val: str) -> tuple[str, str] | None:
+        s = str(val or "").strip()
+        if not s:
+            return None
+        base = re.split(r"[#@]", s, maxsplit=1)[0]
+        if "." in base:
+            r, p = base.split(".", 1)
+            return (r.strip(), p.strip())
+        if ":" in base:
+            r, p = base.split(":", 1)
+            return (r.strip(), p.strip())
+        return None
+
+    baseline_entries: list[tuple[float, float, str | None, tuple[str, str] | None, str | None]] = []
     if baseline_vippos:
         for entry in baseline_vippos:
             try:
                 if isinstance(entry, dict):
+                    bx = by = None
                     if isinstance(entry.get("via_xy"), (list, tuple)) and len(entry["via_xy"]) >= 2:
-                        baseline_xy_mm.append((float(entry["via_xy"][0]), float(entry["via_xy"][1])))
+                        bx, by = float(entry["via_xy"][0]), float(entry["via_xy"][1])
                     elif "x_mm" in entry and "y_mm" in entry:
-                        baseline_xy_mm.append((float(entry["x_mm"]), float(entry["y_mm"])))
+                        bx, by = float(entry["x_mm"]), float(entry["y_mm"])
                     elif "vx" in entry and "vy" in entry:
-                        baseline_xy_mm.append((float(entry["vx"]), float(entry["vy"])))
+                        bx, by = float(entry["vx"]), float(entry["vy"])
+                    if bx is None or by is None:
+                        continue
+                    pk = str(entry.get("pad_key") or "").strip() or None
+                    pref = entry.get("pad_ref") if entry.get("pad_ref") is not None else entry.get("ref")
+                    pnum = entry.get("pad_num") if entry.get("pad_num") is not None else entry.get("pin")
+                    prn = (str(pref).strip(), str(pnum).strip()) if (pref is not None and pnum is not None) else (_norm_pad_ref_num(pk) if pk else None)
+                    blyr = str(entry.get("layer") or "").strip() or None
+                    baseline_entries.append((bx, by, pk, prn, blyr))
                 elif isinstance(entry, (list, tuple)) and len(entry) >= 3:
-                    # Standard extract_vippo_contacts format: [via_x_nm, via_y_nm, pad_key, layer]
-                    baseline_xy_mm.append((float(entry[0]) / 1_000_000.0, float(entry[1]) / 1_000_000.0))
+                    if isinstance(entry[0], (list, tuple)) and len(entry[0]) >= 2:
+                        # (via_xy, pad_ref, pad_num[, layer])
+                        bx, by = float(entry[0][0]), float(entry[0][1])
+                        prn = (str(entry[1]).strip(), str(entry[2]).strip())
+                        blyr = str(entry[3]).strip() if len(entry) >= 4 and entry[3] else None
+                        baseline_entries.append((bx, by, None, prn, blyr))
+                    else:
+                        # Standard extract_vippo_contacts format: [via_x_nm, via_y_nm, pad_key, layer]
+                        x0, y0 = float(entry[0]), float(entry[1])
+                        if isinstance(entry[0], int) and isinstance(entry[1], int) and (abs(x0) > 10000 or abs(y0) > 10000):
+                            bx, by = x0 / 1_000_000.0, y0 / 1_000_000.0
+                        else:
+                            bx, by = x0, y0
+                        pk = str(entry[2]).strip() or None
+                        prn = _norm_pad_ref_num(pk) if pk else None
+                        blyr = str(entry[3]).strip() if len(entry) >= 4 and entry[3] else None
+                        baseline_entries.append((bx, by, pk, prn, blyr))
                 elif isinstance(entry, (list, tuple)) and len(entry) == 2:
                     x0, y0 = float(entry[0]), float(entry[1])
                     if isinstance(entry[0], int) and isinstance(entry[1], int) and (abs(x0) > 10000 or abs(y0) > 10000):
-                        baseline_xy_mm.append((x0 / 1_000_000.0, y0 / 1_000_000.0))
+                        bx, by = x0 / 1_000_000.0, y0 / 1_000_000.0
                     else:
-                        baseline_xy_mm.append((x0, y0))
+                        bx, by = x0, y0
+                    baseline_entries.append((bx, by, None, None, None))
             except Exception:
                 continue
 
-    def _is_baseline_vippo(vx_mm: float, vy_mm: float) -> bool:
-        for bx, by in baseline_xy_mm:
-            if math.hypot(vx_mm - bx, vy_mm - by) <= 0.025:
-                return True
-        return False
+    def _is_baseline_vippo(vx_mm: float, vy_mm: float, vr_layers: set[str], hits: list[dict[str, Any]]) -> bool:
+        if not baseline_entries:
+            return False
+        contacts: list[tuple[dict[str, Any], str]] = []
+        for sp in hits:
+            for lyr in sorted(vr_layers & sp["layers"]):
+                contacts.append((sp, lyr))
+        if not contacts:
+            return False
+        for sp, lyr in contacts:
+            sp_key = str(sp.get("pad_key") or "")
+            sp_rn = (str(sp.get("ref") or "").strip(), str(sp.get("pin") or "").strip())
+            matched_contact = False
+            for bx, by, b_pk, b_rn, b_lyr in baseline_entries:
+                if math.hypot(vx_mm - bx, vy_mm - by) > 0.025:
+                    continue
+                if b_lyr is not None and b_lyr != lyr:
+                    continue
+                if b_pk is not None and b_pk == sp_key:
+                    matched_contact = True
+                    break
+                if b_rn is not None and b_rn == sp_rn:
+                    matched_contact = True
+                    break
+                if b_pk is None and b_rn is None:
+                    matched_contact = True
+                    break
+            if not matched_contact:
+                return False
+        return True
 
     # Identify newly-introduced VIPPO vias (matching extract_vippo_contacts drill_r = 0.5*drill + 0.02)
     vippo_vias: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
@@ -5629,7 +5708,7 @@ def nudge_vippos_off_pads(
             if sp["polygon"].distance(vpt) < drill_r:
                 hits.append(sp)
         if hits:
-            if _is_baseline_vippo(vr["vx"], vr["vy"]):
+            if _is_baseline_vippo(vr["vx"], vr["vy"], vr["layers"], hits):
                 baseline_vippos_preserved += 1
                 continue
             vippo_vias.append((vr, hits))
@@ -5771,8 +5850,9 @@ def nudge_vippos_off_pads(
                     pad_layers_needed.add(lyr)
                     pad_anchor_by_layer.setdefault(lyr, (vx, vy))
 
-        # Find all same-net segments touching or passing through (vx, vy) per layer
+        # Find all same-net segments AND arcs touching or passing through (vx, vy) per layer
         incident_by_layer: dict[str, list[tuple[dict[str, Any], str]]] = defaultdict(list)
+        incident_arcs_by_layer: dict[str, list[tuple[LineString, float]]] = defaultdict(list)
         for lyr in v_lyrs:
             for sr in segs_by_layer.get(lyr, []):
                 if not _net_matches(sr["net"], v_net):
@@ -5785,25 +5865,32 @@ def nudge_vippos_off_pads(
                     incident_by_layer[lyr].append((sr, "start"))
                 elif d2 <= 0.025:
                     incident_by_layer[lyr].append((sr, "end"))
-                elif sr["line"].distance(vpt_old) <= 0.025:
+                elif sr["line"].distance(vpt_old) <= max(0.025, v_half_s + 0.5 * sr["width"]):
                     incident_by_layer[lyr].append((sr, "pass"))
+            for als, _ab, aw, anet in arcs_by_layer.get(lyr, []):
+                if not _net_matches(anet, v_net):
+                    continue
+                if als.distance(vpt_old) <= max(0.025, v_half_s + 0.5 * aw):
+                    incident_arcs_by_layer[lyr].append((als, float(aw)))
 
-        # Inner plane zones containing the old via (must keep moved via inside those zones!)
+        # Copper zones containing the old via (must keep moved via inside inner zones, or bridged on outer zones!)
         required_zones: list[Polygon] = []
+        outer_zone_by_layer: dict[str, Polygon] = {}
         for lyr in v_lyrs:
-            if lyr in ("F.Cu", "B.Cu"):
-                continue
-            if incident_by_layer.get(lyr):
+            if lyr in pad_layers_needed or incident_by_layer.get(lyr) or incident_arcs_by_layer.get(lyr):
                 continue
             for zp in zone_polys_by_nl.get((v_net_norm, lyr), []):
                 if zp.contains(vpt_old):
-                    required_zones.append(zp)
+                    if lyr in ("F.Cu", "B.Cu"):
+                        outer_zone_by_layer[lyr] = zp
+                    else:
+                        required_zones.append(zp)
                     break
 
         # Combined overlapping pad union (to compute exact pad exit distance along each ray)
         hit_union = _safe_union([sp["polygon"] for sp in hit_pads])
 
-        # Determine preferred neck width per layer: inherit net's existing track width
+        # Determine preferred neck width per layer: inherit net's existing track/arc width
         # (or .kicad_pro netclass width, falling back to 0.25 mm) — never clamp power nets to 0.15-0.35 mm!
         nc_w_for_net = _resolve_netclass_track_width(v_net, nc_exact, nc_patterns, nc_default_w)
         all_inc_widths = [
@@ -5811,13 +5898,22 @@ def nudge_vippos_off_pads(
             for lst in incident_by_layer.values()
             for sr, _ in lst
             if sr["width"] > 0.0
+        ] + [
+            float(aw)
+            for lst in incident_arcs_by_layer.values()
+            for _als, aw in lst
+            if aw > 0.0
         ]
         net_existing_widths = seg_widths_by_net.get(v_net_norm) or []
 
         def _neck_width_for_layer(lyr: str) -> float:
             inc = incident_by_layer.get(lyr) or []
-            if inc:
-                w = min(float(sr["width"]) for sr, _ in inc if sr["width"] > 0.0)
+            inc_a = incident_arcs_by_layer.get(lyr) or []
+            lyr_ws = [float(sr["width"]) for sr, _ in inc if sr["width"] > 0.0] + [
+                float(aw) for _als, aw in inc_a if aw > 0.0
+            ]
+            if lyr_ws:
+                w = min(lyr_ws)
             elif all_inc_widths:
                 w = min(all_inc_widths)
             elif net_existing_widths:
@@ -6018,8 +6114,10 @@ def nudge_vippos_off_pads(
                         neck_ok = False
                         break
                     neck_plan.append((anchor, (nx, ny), nw, plyr))
-                    # If anchor != (vx, vy) and there are incident segments at (vx, vy) on plyr, connect them too
-                    if math.hypot(anchor[0] - vx, anchor[1] - vy) > 0.02 and incident_by_layer.get(plyr):
+                    # If anchor != (vx, vy) and there are incident segments or arcs at (vx, vy) on plyr, connect them too
+                    if math.hypot(anchor[0] - vx, anchor[1] - vy) > 0.02 and (
+                        incident_by_layer.get(plyr) or incident_arcs_by_layer.get(plyr)
+                    ):
                         bline = LineString([(vx, vy), (nx, ny)])
                         if not _segment_is_clean(bline, nw, plyr, v_net, ignore_via_id=vr["id"]):
                             neck_ok = False
@@ -6028,20 +6126,44 @@ def nudge_vippos_off_pads(
                 if not neck_ok:
                     continue
 
-                # 9. Validate incident/passing segments on every OTHER copper layer (direct re-attach or clean bridge)
+                # 9. Validate incident/passing segments, arcs, and outer zones on every OTHER copper layer
                 reattach_plan: list[tuple[dict[str, Any], str]] = []
                 bridge_plan: list[tuple[tuple[float, float], tuple[float, float], float, str]] = []
                 other_ok = True
                 used_bridge = False
 
-                for lyr, inc_list in incident_by_layer.items():
-                    if lyr in pad_layers_needed or not inc_list:
+                other_copper_layers = sorted(
+                    (set(incident_by_layer.keys()) | set(incident_arcs_by_layer.keys()) | set(outer_zone_by_layer.keys()))
+                    - pad_layers_needed
+                )
+                for lyr in other_copper_layers:
+                    inc_list = incident_by_layer.get(lyr) or []
+                    inc_arcs = incident_arcs_by_layer.get(lyr) or []
+                    ozp = outer_zone_by_layer.get(lyr)
+                    if not inc_list and not inc_arcs:
+                        if ozp is not None and not ozp.contains(npt):
+                            if allowed_set is not None and lyr not in allowed_set:
+                                other_ok = False
+                                break
+                            bw = _neck_width_for_layer(lyr)
+                            bline = LineString([(vx, vy), (nx, ny)])
+                            if _segment_is_clean(bline, bw, lyr, v_net, ignore_via_id=vr["id"]):
+                                bridge_plan.append(((vx, vy), (nx, ny), bw, lyr))
+                                used_bridge = True
+                            else:
+                                other_ok = False
+                                break
                         continue
                     if allowed_set is not None and lyr not in allowed_set:
                         other_ok = False
                         break
-                    # Try direct endpoint re-attach if ALL incident segments on this layer are unlocked single-endpoint
-                    can_direct = all((not sr["locked"]) and (kind in ("start", "end")) for sr, kind in inc_list)
+                    # Try direct endpoint re-attach ONLY if there are no incident arcs and ALL incident segments
+                    # on this layer are unlocked single-endpoint segments
+                    can_direct = (
+                        not inc_arcs
+                        and bool(inc_list)
+                        and all((not sr["locked"]) and (kind in ("start", "end")) for sr, kind in inc_list)
+                    )
                     if can_direct:
                         for sr, kind in inc_list:
                             other_pt = (sr["x2"], sr["y2"]) if kind == "start" else (sr["x1"], sr["y1"])
@@ -6062,6 +6184,45 @@ def nudge_vippos_off_pads(
                             other_ok = False
                             break
                 if not other_ok:
+                    continue
+
+                # 10. Explicit post-move copper connectivity proof across segments, arcs, pads, and zones
+                planned_by_lyr: dict[str, list[tuple[tuple[float, float], tuple[float, float]]]] = defaultdict(list)
+                for pa, pb, _pw, plyr_p in neck_plan + bridge_plan:
+                    planned_by_lyr[plyr_p].append((pa, pb))
+                reattached_ids = {sr["id"] for sr, _k in reattach_plan}
+                conn_ok = True
+                for plyr in pad_layers_needed:
+                    anc = pad_anchor_by_layer[plyr]
+                    if not any(
+                        math.hypot(pa[0] - anc[0], pa[1] - anc[1]) <= 0.025 and math.hypot(pb[0] - nx, pb[1] - ny) <= 0.025
+                        for pa, pb in planned_by_lyr.get(plyr, ())
+                    ):
+                        conn_ok = False
+                        break
+                if conn_ok:
+                    for lyr, inc_list in incident_by_layer.items():
+                        if not inc_list:
+                            continue
+                        if all(sr["id"] in reattached_ids for sr, _k in inc_list):
+                            continue
+                        if not any(
+                            math.hypot(pa[0] - vx, pa[1] - vy) <= 0.025 and math.hypot(pb[0] - nx, pb[1] - ny) <= 0.025
+                            for pa, pb in planned_by_lyr.get(lyr, ())
+                        ):
+                            conn_ok = False
+                            break
+                if conn_ok:
+                    for lyr, inc_arcs in incident_arcs_by_layer.items():
+                        if not inc_arcs:
+                            continue
+                        if not any(
+                            math.hypot(pa[0] - vx, pa[1] - vy) <= 0.025 and math.hypot(pb[0] - nx, pb[1] - ny) <= 0.025
+                            for pa, pb in planned_by_lyr.get(lyr, ())
+                        ):
+                            conn_ok = False
+                            break
+                if not conn_ok:
                     continue
 
                 # Score candidate: prefer annular-clear off-pad > direct re-attach > octilinear > shortest move
@@ -6204,12 +6365,27 @@ def nudge_vippos_off_pads(
         ver = extract_vippo_contacts(Path(tf_ver.name))
     if ver.get("ok"):
         ver_contacts = ver.get("vippo_contacts") or []
-        if baseline_xy_mm:
-            remaining_cnt = sum(
-                1
-                for c in ver_contacts
-                if not _is_baseline_vippo(float(c[0]) / 1_000_000.0, float(c[1]) / 1_000_000.0)
-            )
+        if baseline_entries:
+            def _contact_in_baseline(c_item: list[Any]) -> bool:
+                cx_mm = float(c_item[0]) / 1_000_000.0
+                cy_mm = float(c_item[1]) / 1_000_000.0
+                c_pk = str(c_item[2]).strip() if len(c_item) >= 3 else ""
+                c_rn = _norm_pad_ref_num(c_pk)
+                c_lyr = str(c_item[3]).strip() if len(c_item) >= 4 else ""
+                for bx, by, b_pk, b_rn, b_lyr in baseline_entries:
+                    if math.hypot(cx_mm - bx, cy_mm - by) > 0.025:
+                        continue
+                    if b_lyr is not None and c_lyr and b_lyr != c_lyr:
+                        continue
+                    if b_pk is not None and b_pk == c_pk:
+                        return True
+                    if b_rn is not None and c_rn is not None and b_rn == c_rn:
+                        return True
+                    if b_pk is None and b_rn is None:
+                        return True
+                return False
+
+            remaining_cnt = sum(1 for c in ver_contacts if not _contact_in_baseline(c))
         else:
             remaining_cnt = int(ver.get("vippo_count", len(unrepaired_vias)))
     else:
@@ -6310,6 +6486,9 @@ def fanout_unconnected_zone_pads(
         if poly is None or poly.is_empty:
             continue
         ep_rec = {
+            "ref": str(ep.get("ref") or ""),
+            "pin": str(ep.get("pin") or ""),
+            "pad_id": str(ep.get("pad_id") or ""),
             "pad_key": ep["pad_key"],
             "net": ep["net"],
             "pad_type": ep["pad_type"],
@@ -6337,6 +6516,13 @@ def fanout_unconnected_zone_pads(
         if pts and len(pts) >= 2:
             ls = LineString(pts)
             arcs_by_layer[arc.layer].append((ls, ls.bounds, max(float(arc.width_mm), 0.10), arc.net))
+    if not arcs_by_layer:
+        for seg_ir in getattr(ir, "segments", []):
+            if getattr(seg_ir, "is_arc", False):
+                pts = getattr(seg_ir, "polyline", None)
+                if pts and len(pts) >= 2:
+                    ls = LineString(pts)
+                    arcs_by_layer[seg_ir.layer].append((ls, ls.bounds, max(float(seg_ir.width_mm), 0.10), seg_ir.net))
 
     ko_vias_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)
     ko_tracks_by_layer: dict[str, list[tuple[Polygon, tuple[float, float, float, float]]]] = defaultdict(list)

@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -1711,6 +1712,333 @@ def _calc_diff_coupling_ratio_symmetric(
     return min(1.0, min(c_pn, c_np) / denom)
 
 
+_DIFF_STUB_PAD_REF_RE = re.compile(r"^(?:TP|TEST|PROBE|MP|FID)(?:\d|_|$)", re.IGNORECASE)
+_DIFF_PRIMARY_REF_RE = re.compile(r"^(?:U|IC|MCU|SOC|FPGA|PHY|ETH|J|P|CN|CON|USB|HDMI|X|MOD|SW|S)(?:\d|_|$)", re.IGNORECASE)
+
+
+def _build_net_copper_graph(
+    bm: BoardModel,
+    net_name: str,
+    net_segs: list[SegmentObj],
+) -> dict[str, Any]:
+    """Build exact per-layer copper + via connectivity graph for `net_name`, splitting segments
+    at interior T-junctions, crossings, vias, and pad touch points so Dijkstra measures true
+    driver-to-receiver copper path length (excluding test-point branches and dangling stubs).
+    """
+    net_pads = [p for p in bm.pads if _net_matches(p.net, net_name)]
+    net_vias = [v for v in bm.vias if _net_matches(v.net, net_name)]
+    total_seg_len = sum(s.length for s in net_segs)
+    total_via_z = bm.net_via_z_length_mm(net_name, net_segs)
+
+    segs_by_layer: dict[str, list[SegmentObj]] = defaultdict(list)
+    for s in net_segs:
+        if s.length > 1e-6:
+            segs_by_layer[s.layer].append(s)
+
+    junc_tol = 0.025
+    adj: dict[Any, list[tuple[Any, float, bool]]] = defaultdict(list)
+    cu_coords: dict[tuple[str, int], tuple[float, float]] = {}
+
+    def _add_edge(u: Any, v: Any, w: float, is_xy: bool) -> None:
+        if u == v:
+            return
+        adj[u].append((v, w, is_xy))
+        adj[v].append((u, w, is_xy))
+
+    layer_nodes: dict[str, list[tuple[int, float, float]]] = defaultdict(list)
+    layer_grid: dict[str, dict[tuple[int, int], list[int]]] = defaultdict(lambda: defaultdict(list))
+
+    def _get_cu_node(lyr: str, x: float, y: float) -> tuple[str, str, int]:
+        gx = int(round(x / junc_tol))
+        gy = int(round(y / junc_tol))
+        gmap = layer_grid[lyr]
+        nodes = layer_nodes[lyr]
+        best_cid: int | None = None
+        best_d = junc_tol + 1e-9
+        for dx_g in (-1, 0, 1):
+            for dy_g in (-1, 0, 1):
+                for cid in gmap.get((gx + dx_g, gy + dy_g), ()):
+                    _, nx, ny = nodes[cid]
+                    d = math.hypot(x - nx, y - ny)
+                    if d < best_d:
+                        best_d = d
+                        best_cid = cid
+        if best_cid is not None:
+            return ("cu", lyr, best_cid)
+        cid = len(nodes)
+        nodes.append((cid, x, y))
+        gmap[(gx, gy)].append(cid)
+        cu_coords[(lyr, cid)] = (x, y)
+        return ("cu", lyr, cid)
+
+    def _project_t(s: SegmentObj, px: float, py: float) -> tuple[float, float]:
+        dx, dy = s.x2 - s.x1, s.y2 - s.y1
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            return 0.0, math.hypot(px - s.x1, py - s.y1)
+        t = ((px - s.x1) * dx + (py - s.y1) * dy) / l2
+        tc = max(0.0, min(1.0, t))
+        qx, qy = s.x1 + tc * dx, s.y1 + tc * dy
+        return tc, math.hypot(px - qx, py - qy)
+
+    # Split each segment at interior T-junctions, crossings, vias, and pad touch points
+    for lyr, lsegs in segs_by_layer.items():
+        lyr_vias = [v for v in net_vias if lyr in v.layers]
+        lyr_pads = [p for p in net_pads if lyr in p.layers]
+        for idx_a, sa in enumerate(lsegs):
+            ts: list[float] = [0.0, 1.0]
+            for idx_b, sb in enumerate(lsegs):
+                if idx_a == idx_b:
+                    continue
+                for px, py in ((sb.x1, sb.y1), (sb.x2, sb.y2)):
+                    t, dist = _project_t(sa, px, py)
+                    if dist <= junc_tol and 1e-5 < t < 1.0 - 1e-5:
+                        ts.append(t)
+                if sa.line.intersects(sb.line):
+                    inter = sa.line.intersection(sb.line)
+                    pts_i: list[tuple[float, float]] = []
+                    if inter.geom_type == "Point":
+                        pts_i.append((float(inter.x), float(inter.y)))
+                    elif inter.geom_type == "MultiPoint":
+                        pts_i.extend((float(pt.x), float(pt.y)) for pt in inter.geoms)
+                    for px, py in pts_i:
+                        t, dist = _project_t(sa, px, py)
+                        if dist <= junc_tol and 1e-5 < t < 1.0 - 1e-5:
+                            ts.append(t)
+            for v in lyr_vias:
+                v_tol = max(0.5 * v.size + 0.5 * sa.width, 0.05)
+                t, dist = _project_t(sa, v.x, v.y)
+                if dist <= v_tol and 1e-5 < t < 1.0 - 1e-5:
+                    ts.append(t)
+            for p in lyr_pads:
+                if p.geom.buffer(0.025).intersects(sa.geom):
+                    t, _ = _project_t(sa, p.x, p.y)
+                    if 1e-5 < t < 1.0 - 1e-5:
+                        ts.append(t)
+            ts.sort()
+            uniq_ts = [ts[0]]
+            for t in ts[1:]:
+                if (t - uniq_ts[-1]) * sa.length > 1e-4:
+                    uniq_ts.append(t)
+            if uniq_ts[-1] < 1.0 - 1e-6:
+                uniq_ts.append(1.0)
+            dx, dy = sa.x2 - sa.x1, sa.y2 - sa.y1
+            for ta, tb in zip(uniq_ts, uniq_ts[1:]):
+                xa, ya = sa.x1 + ta * dx, sa.y1 + ta * dy
+                xb, yb = sa.x1 + tb * dx, sa.y1 + tb * dy
+                sub_len = math.hypot(xb - xa, yb - ya)
+                if sub_len <= 1e-6:
+                    continue
+                na = _get_cu_node(lyr, xa, ya)
+                nb = _get_cu_node(lyr, xb, yb)
+                _add_edge(na, nb, sub_len, True)
+
+    # Connect vias across touched copper layers with exact vertical Z-barrel span
+    via_layer_nodes: dict[tuple[int, str], tuple[str, int, str]] = {}
+    for v_idx, v in enumerate(net_vias):
+        touched_lyrs: list[str] = []
+        for lyr in v.layers:
+            v_node = ("via", v_idx, lyr)
+            connected_here = False
+            v_tol = max(0.5 * v.size + 0.05, 0.25)
+            for cid, nx, ny in layer_nodes.get(lyr, []):
+                if math.hypot(nx - v.x, ny - v.y) <= v_tol:
+                    _add_edge(v_node, ("cu", lyr, cid), 0.0, True)
+                    connected_here = True
+            for p_idx, p in enumerate(net_pads):
+                if lyr in p.layers and p.geom.buffer(0.05).intersects(v.geom):
+                    _add_edge(v_node, ("pad", p_idx), 0.0, True)
+                    connected_here = True
+            if connected_here:
+                via_layer_nodes[(v_idx, lyr)] = v_node
+                touched_lyrs.append(lyr)
+        for i_l in range(len(touched_lyrs)):
+            for j_l in range(i_l + 1, len(touched_lyrs)):
+                la, lb = touched_lyrs[i_l], touched_lyrs[j_l]
+                z_span = bm.layer_z_span_mm(la, lb)
+                _add_edge(via_layer_nodes[(v_idx, la)], via_layer_nodes[(v_idx, lb)], z_span, False)
+
+    # Connect pads to touching copper nodes on their copper layers
+    for p_idx, p in enumerate(net_pads):
+        p_node = ("pad", p_idx)
+        p_buf = p.geom.buffer(0.025)
+        for lyr in p.layers:
+            for cid, nx, ny in layer_nodes.get(lyr, []):
+                if math.hypot(nx - p.x, ny - p.y) <= junc_tol or p_buf.covers(Point(nx, ny)):
+                    _add_edge(p_node, ("cu", lyr, cid), 0.0, True)
+
+    def _dijkstra(src: Any) -> dict[Any, tuple[float, float, float]]:
+        dist: dict[Any, tuple[float, float, float]] = {src: (0.0, 0.0, 0.0)}
+        pq: list[tuple[float, int, Any]] = [(0.0, 0, src)]
+        seq = 1
+        while pq:
+            d_cur, _, u = heapq.heappop(pq)
+            cur_rec = dist[u]
+            if d_cur > cur_rec[0] + 1e-12:
+                continue
+            for v, w, is_xy in adj.get(u, ()):
+                nd = cur_rec[0] + w
+                prev = dist.get(v)
+                if prev is None or nd + 1e-12 < prev[0]:
+                    nxy = cur_rec[1] + (w if is_xy else 0.0)
+                    nz = cur_rec[2] + (0.0 if is_xy else w)
+                    dist[v] = (nd, nxy, nz)
+                    heapq.heappush(pq, (nd, seq, v))
+                    seq += 1
+        return dist
+
+    return {
+        "pads": net_pads,
+        "adj": adj,
+        "dijkstra": _dijkstra,
+        "total_seg_len": total_seg_len,
+        "total_via_z": total_via_z,
+        "total_copper": total_seg_len + total_via_z,
+    }
+
+
+def _compute_diff_pair_path_lengths(
+    bm: BoardModel,
+    p_net: str,
+    n_net: str,
+    segs_p: list[SegmentObj],
+    segs_n: list[SegmentObj],
+) -> dict[str, Any]:
+    """Compute actual driver-to-receiver path length and branch/stub length for a differential pair.
+
+    Excludes test-point (`TP*`/`TEST*`/`PROBE*`) and single-pad stub branches from the primary
+    driver-to-receiver path so a shorter main path + stub branch can NEVER mask skew!
+    """
+    gp = _build_net_copper_graph(bm, p_net, segs_p)
+    gn = _build_net_copper_graph(bm, n_net, segs_n)
+
+    fp_pad_counts: dict[str, int] = defaultdict(int)
+    for p in bm.pads:
+        if p.ref:
+            fp_pad_counts[p.ref] += 1
+
+    def _is_stub_pad(p: PadObj) -> bool:
+        if _DIFF_STUB_PAD_REF_RE.match(p.ref or ""):
+            return True
+        if p.ref and fp_pad_counts.get(p.ref, 0) == 1 and not _DIFF_PRIMARY_REF_RE.match(p.ref):
+            return True
+        return False
+
+    def _pad_pair_dists(g: dict[str, Any], pad_indices: list[int]) -> dict[tuple[int, int], tuple[float, float, float]]:
+        out: dict[tuple[int, int], tuple[float, float, float]] = {}
+        d_cache: dict[int, dict[Any, tuple[float, float, float]]] = {}
+        for i in pad_indices:
+            d_cache[i] = g["dijkstra"](("pad", i))
+        for a_pos, i in enumerate(pad_indices):
+            for j in pad_indices[a_pos + 1 :]:
+                rec = d_cache[i].get(("pad", j))
+                if rec is not None:
+                    out[(i, j)] = rec
+        return out
+
+    pads_p: list[PadObj] = gp["pads"]
+    pads_n: list[PadObj] = gn["pads"]
+    non_stub_p = [i for i, p in enumerate(pads_p) if not _is_stub_pad(p)]
+    non_stub_n = [i for i, p in enumerate(pads_n) if not _is_stub_pad(p)]
+
+    dists_p = _pad_pair_dists(gp, non_stub_p)
+    dists_n = _pad_pair_dists(gn, non_stub_n)
+
+    # Group reachable non-stub pad pairs by unordered component ref pair (ref_a, ref_b)
+    def _by_ref_pair(
+        pads: list[PadObj],
+        dists: dict[tuple[int, int], tuple[float, float, float]],
+    ) -> dict[tuple[str, str], tuple[float, float, float, int, int]]:
+        best: dict[tuple[str, str], tuple[float, float, float, int, int]] = {}
+        for (i, j), (dtot, dxy, dz) in dists.items():
+            ra, rb = pads[i].ref, pads[j].ref
+            if not ra or not rb or ra == rb:
+                continue
+            key = (ra, rb) if ra < rb else (rb, ra)
+            prev = best.get(key)
+            if prev is None or dtot > prev[0]:
+                best[key] = (dtot, dxy, dz, i, j)
+        return best
+
+    ref_pairs_p = _by_ref_pair(pads_p, dists_p)
+    ref_pairs_n = _by_ref_pair(pads_n, dists_n)
+    shared_keys = set(ref_pairs_p.keys()) & set(ref_pairs_n.keys())
+
+    chosen_p: tuple[float, float, float, list[str], str] | None = None
+    chosen_n: tuple[float, float, float, list[str], str] | None = None
+
+    if shared_keys:
+        prim_shared = [
+            k for k in shared_keys
+            if _DIFF_PRIMARY_REF_RE.match(k[0]) and _DIFF_PRIMARY_REF_RE.match(k[1])
+        ]
+        cand_keys = prim_shared if prim_shared else sorted(shared_keys)
+        best_k = max(cand_keys, key=lambda k: max(ref_pairs_p[k][0], ref_pairs_n[k][0]))
+        dp_t, dp_xy, dp_z, pi, pj = ref_pairs_p[best_k]
+        dn_t, dn_xy, dn_z, ni, nj = ref_pairs_n[best_k]
+        chosen_p = (dp_t, dp_xy, dp_z, sorted([f"{pads_p[pi].ref}:{pads_p[pi].pad_num}", f"{pads_p[pj].ref}:{pads_p[pj].pad_num}"]), "driver_receiver_pads")
+        chosen_n = (dn_t, dn_xy, dn_z, sorted([f"{pads_n[ni].ref}:{pads_n[ni].pad_num}", f"{pads_n[nj].ref}:{pads_n[nj].pad_num}"]), "driver_receiver_pads")
+
+    def _resolve_single_net(
+        g: dict[str, Any],
+        non_stub: list[int],
+        dists: dict[tuple[int, int], tuple[float, float, float]],
+    ) -> tuple[float, float, float, list[str], str]:
+        pads: list[PadObj] = g["pads"]
+        prim_pairs = [
+            ((i, j), rec)
+            for (i, j), rec in dists.items()
+            if pads[i].ref != pads[j].ref
+            and _DIFF_PRIMARY_REF_RE.match(pads[i].ref or "")
+            and _DIFF_PRIMARY_REF_RE.match(pads[j].ref or "")
+        ]
+        all_pairs = [((i, j), rec) for (i, j), rec in dists.items() if pads[i].ref != pads[j].ref]
+        use_pairs = prim_pairs if prim_pairs else (all_pairs if all_pairs else list(dists.items()))
+        if use_pairs:
+            (bi, bj), (dtot, dxy, dz) = max(use_pairs, key=lambda kv: kv[1][0])
+            eps = sorted([f"{pads[bi].ref}:{pads[bi].pad_num}", f"{pads[bj].ref}:{pads[bj].pad_num}"])
+            return dtot, dxy, dz, eps, "driver_receiver_pads"
+
+        # Fallback for segment-only / padless synthetic boards: longest path between degree-1 trace tips
+        adj_g = g["adj"]
+        tips = [u for u, nbrs in adj_g.items() if isinstance(u, tuple) and u[0] == "cu" and len(nbrs) == 1]
+        if len(tips) >= 2:
+            best_tip: tuple[float, float, float] | None = None
+            for idx_t, ta in enumerate(tips):
+                dm = g["dijkstra"](ta)
+                for tb in tips[idx_t + 1 :]:
+                    rec = dm.get(tb)
+                    if rec is not None and (best_tip is None or rec[0] > best_tip[0]):
+                        best_tip = rec
+            if best_tip is not None:
+                return best_tip[0], best_tip[1], best_tip[2], [], "copper_graph_diameter"
+
+        return g["total_copper"], g["total_seg_len"], g["total_via_z"], [], "whole_net_fallback"
+
+    if chosen_p is None:
+        chosen_p = _resolve_single_net(gp, non_stub_p, dists_p)
+    if chosen_n is None:
+        chosen_n = _resolve_single_net(gn, non_stub_n, dists_n)
+
+    len_p, xy_p, _, eps_p, method_p = chosen_p
+    len_n, xy_n, _, eps_n, method_n = chosen_n
+    stub_p = max(0.0, gp["total_seg_len"] - xy_p)
+    stub_n = max(0.0, gn["total_seg_len"] - xy_n)
+
+    return {
+        "len_p": len_p,
+        "len_n": len_n,
+        "stub_p": stub_p,
+        "stub_n": stub_n,
+        "total_copper_p": gp["total_copper"],
+        "total_copper_n": gn["total_copper"],
+        "endpoints_p": eps_p,
+        "endpoints_n": eps_n,
+        "method_p": method_p,
+        "method_n": method_n,
+    }
+
+
 def check_diff_pairs(
     bm: BoardModel,
     spec: dict[str, Any],
@@ -1742,8 +2070,11 @@ def check_diff_pairs(
         segs_n = [s for s in bm.segments if _net_matches(s.net, n_net)]
         lyrs_p = sorted({s.layer for s in segs_p})
         lyrs_n = sorted({s.layer for s in segs_n})
-        len_p = sum(s.length for s in segs_p) + bm.net_via_z_length_mm(p_net, segs_p)
-        len_n = sum(s.length for s in segs_n) + bm.net_via_z_length_mm(n_net, segs_n)
+        path_info = _compute_diff_pair_path_lengths(bm, p_net, n_net, segs_p, segs_n)
+        len_p = path_info["len_p"]
+        len_n = path_info["len_n"]
+        stub_p = path_info["stub_p"]
+        stub_n = path_info["stub_n"]
         skew = abs(len_p - len_n)
         coupling = _calc_diff_coupling_ratio_symmetric(segs_p, segs_n, target_gap)
 
@@ -1766,6 +2097,13 @@ def check_diff_pairs(
                 "length_p_mm": round(len_p, 3),
                 "length_n_mm": round(len_n, 3),
                 "skew_mm": round(skew, 3),
+                "stub_length_p_mm": round(stub_p, 3),
+                "stub_length_n_mm": round(stub_n, 3),
+                "total_copper_p_mm": round(path_info["total_copper_p"], 3),
+                "total_copper_n_mm": round(path_info["total_copper_n"], 3),
+                "endpoints_p": path_info["endpoints_p"],
+                "endpoints_n": path_info["endpoints_n"],
+                "path_method": path_info["method_p"] if path_info["method_p"] == path_info["method_n"] else f"{path_info['method_p']}/{path_info['method_n']}",
                 "target_gap_mm": target_gap,
                 "effective_max_gap_mm": round(target_gap * 1.5, 4) if target_gap is not None else None,
                 "pro_diff_pair_gap_mm": pro_gap,
@@ -1851,10 +2189,13 @@ def check_diff_pairs(
                     "n": n_net,
                     "length_p_mm": round(len_p, 3),
                     "length_n_mm": round(len_n, 3),
+                    "stub_length_p_mm": round(stub_p, 3),
+                    "stub_length_n_mm": round(stub_n, 3),
                     "skew_mm": round(skew, 3),
                     "max_skew_mm": max_skew,
                     "detail": (
-                        f"Diff pair ({p_net}, {n_net}) length skew {skew:.3f} mm "
+                        f"Diff pair ({p_net}, {n_net}) driver-to-receiver length skew {skew:.3f} mm "
+                        f"({len_p:.3f} mm vs {len_n:.3f} mm; stubs {stub_p:.3f}/{stub_n:.3f} mm) "
                         f"> limit {max_skew:.3f} mm."
                     ),
                 }

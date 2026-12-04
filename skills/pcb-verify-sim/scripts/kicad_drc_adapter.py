@@ -73,6 +73,17 @@ CRITICAL_VIOLATION_TYPES = frozenset(
     }
 )
 
+# Purely cosmetic warning-only silkscreen DRC types exempt from errors-only saturation blocking
+# when no active error-severity record is present. All error-capable types (including excluded
+# clearance / shorting_items / etc., which share KiCad's per-code budget) fail closed!
+WARNING_ONLY_SILK_TYPES = frozenset(
+    {
+        "silk_over_copper",
+        "silk_overlap",
+        "silk_edge_clearance",
+    }
+)
+
 # Cache keyed by (resolved_path_str, mtime_ns, size) -> capability dict
 _CAPABILITY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
@@ -653,7 +664,12 @@ def analyze_drc_report(drc_json: dict[str, Any]) -> dict[str, Any]:
         by_array_type[f"{arr_name}:{vtype}"] = entry
         if is_capped:
             capped_entries.append(entry)
-            if active_err > 0 or arr_name in ("unconnected_items", "schematic_parity"):
+            is_warning_only_silk = (
+                arr_name == "violations"
+                and vtype in WARNING_ONLY_SILK_TYPES
+                and active_err == 0
+            )
+            if not is_warning_only_silk:
                 blocking_capped.append(vtype)
 
     unconnected_truncated = any(
@@ -929,8 +945,11 @@ def compare_drc_reports(
             if e["type"] == t
             and (
                 not errors_only
-                or e["active_error_count"] > 0
-                or e["array"] in ("unconnected_items", "schematic_parity")
+                or not (
+                    e["array"] == "violations"
+                    and e["type"] in WARNING_ONLY_SILK_TYPES
+                    and e["active_error_count"] == 0
+                )
             )
         )
         lim = error_limit_for_type(t)

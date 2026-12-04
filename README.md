@@ -1,12 +1,14 @@
-# PCB Agent Skills (`pcb-agent-skills` v7.0.0)
+# PCB Agent Skills (`pcb-agent-skills` v7.0.1)
 
 **Full-stack cross-harness (Antigravity / Claude Code / Codex) 0→1 and ECO PCB synthesis, repair, multi-physics verification, and two-layer release signoff for KiCad 9 & 10 — centered on a unified `pcbx` CLI and pure-stdlib MIT `core/pcbkit` engine.**
 
-自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けに、**単一入口 `pcbx` CLI・純 MIT 標準ライブラリ `core/pcbkit`（統一 Design IR / 単一 `design.intent.json` / 単一既定値表 `defaults.v7.json` / 原子的 `BoardTransaction` / ハッシュ鎖来歴台帳）**、**3 段配置合成エンジン**、**6 アルゴリズム配線＆銅箔修復スイート**、**大域 CP-SAT シルク配置**、**CAD 直結マルチフィジックス＆アンチチート検証（12 段並列キャッシュ）**、**別 UID ホスト封印監査 (`host/pcbx-release-audit`)**、**合計 `<= 12 KB` 軽量 `SKILL.md`（4 本）**、および **72 ケース自己完結回帰スイート＋22 クラス P0 注入欠陥スイート** を提供する OSS リポジトリです。特定基板・特定 IC への過学習は完全に排除されています。
+自律 PCB 設計エージェント（Antigravity / Claude Code / Codex）向けに、**単一入口 `pcbx` CLI・純 MIT 標準ライブラリ `core/pcbkit`（統一 Design IR / 単一 `design.intent.json` / 単一既定値表 `defaults.v7.json` / 原子的 `BoardTransaction` / ハッシュ鎖来歴台帳）**、**3 段配置合成エンジン**、**6 アルゴリズム配線＆銅箔修復スイート**、**大域 CP-SAT シルク配置**、**CAD 直結マルチフィジックス＆アンチチート検証（12 段並列キャッシュ）**、**別 UID ホスト封印監査 (`host/pcbx-release-audit`)**、**合計 `<= 12 KB` 軽量 `SKILL.md`（4 本）**、および **72 ケース自己完結回帰スイート＋25 クラス P0 注入欠陥スイート** を提供する OSS リポジトリです。特定基板・特定 IC への過学習は完全に排除されています。
 
 ---
 
-## What's New in `v7.0.0`
+## What's New in `v7.0.1` & `v7.0.0`
+
+- **`v7.0.1` Mathematical, Physics, Geometry, Routing & Host-Audit Hardening**: Closed all Astra #3 P0/P1 findings — `erc.pin_map` matrix tamper audit, multi-PDN rail keying, `%TF.FilePolarity` + `.zip` CAM parity, downstream `--verify-attestation` release authorization, Union-Find `testbench_refs` subcircuit boundary audit, sub-grid fixed residual CEGAR + edge-pad clearance, KiCad XYZ Euler rotation + model identity, Dijkstra driver-to-receiver EMC path skew, 2D thermal mean floor + 3D FEM intent/bottom-side/refinement, anonymous PDN 1-to-1 bipartite cap matching, VIPPO `(arc ...)` connectivity, DRC error-capable saturation fail-closed, and **25-class** P0 defect injection coverage (`72/72` evals, `25/25 TP / 0/25 FP`).
 
 - **Unified `pcbx` CLI & Pure-MIT `core/pcbkit`**: One entrypoint (`pcbx doctor`, `ir build`, `intent init/check`, `lib variants/show-symbol/diff-symbol/sync-cache`, `fetch-datasheet`, `datasheet facts/attest`, `lock check`, `place solve`, `route run/fanout/clean/stitch/via-bank`, `silk place`, `check <gate>`, `verify`, `next`, `status`, `edit`, `py`, `archive`, `explain <CODE>`). Underlying `skills/*/scripts/*.py` and `verify.sh` remain directly callable for full v6 compatibility.
 - **3-Stage Placement Engine (`pcbx place solve`)**:
@@ -109,7 +111,7 @@ jlc-catalog sync
 # 72-case self-contained deterministic & live-solver regression suite (0 FAIL, 0 NOT_RUN, 0 ERROR)
 pcb-python evals/run_skill_eval.py
 
-# 22-class P0 hardware/anti-cheat defect injection benchmark
+# 25-class P0 hardware/anti-cheat defect injection benchmark
 pcb-python evals/run_p0_injection_suite.py
 ```
 
