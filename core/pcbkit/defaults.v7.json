@@ -1,6 +1,6 @@
 {
   "schema": "pcb.defaults.v7",
-  "version": "7.0.1",
+  "version": "7.0.2",
   "exit_codes": {
     "0": "PASS",
     "1": "TOOL_MISSING",

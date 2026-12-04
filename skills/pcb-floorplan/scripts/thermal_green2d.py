@@ -1013,17 +1013,29 @@ def evaluate_thermal(
 
     m = math.sqrt(h_total / (k_eff * t_m))
     prefactor_base = 1.0 / (2.0 * math.pi * k_eff * t_m)
-    # Adaptive image-sum convergence: when healing length 1/m is comparable to or larger than board
-    # dimensions (m*L < 2), automatically expand image order to cover >= 10 healing lengths (capped at 16)
-    # and add the exact continuum tail integral beyond the finite image box so the uniform thermal mode is preserved.
-    req_order_x = math.ceil(max(0.0, (10.0 / max(m * lx, 1e-6) - 1.0) * 0.5)) if (m * lx) < 2.5 else image_order
-    req_order_y = math.ceil(max(0.0, (10.0 / max(m * ly, 1e-6) - 1.0) * 0.5)) if (m * ly) < 2.5 else image_order
-    eff_order_x = min(max(image_order, req_order_x), 16)
-    eff_order_y = min(max(image_order, req_order_y), 16)
-    # Equal-area equivalent radius of the included image rectangle [-(2*Nx+1)*lx, +(2*Nx+1)*lx] x [-(2*Ny+1)*ly, +(2*Ny+1)*ly]
-    r_eq_img = math.sqrt((2.0 * (2 * eff_order_x + 1) * lx) * (2.0 * (2 * eff_order_y + 1) * ly) / math.pi)
-    u_eq_img = m * r_eq_img
-    tail_factor = (u_eq_img * k1_fn(u_eq_img)) if (0.0 < u_eq_img < 60.0) else (1.0 if u_eq_img <= 0.0 else 0.0)
+    # Adaptive per-axis image-sum convergence: sum enough reflections along each axis independently
+    # (N_axis >= ceil(6.0 / (m * L_axis)), capped at 28) so high-aspect-ratio boards (e.g. 5x40 mm)
+    # converge cleanly along the narrow axis, AND compute the exact 2D continuum tail integral over
+    # the complement of the included rectangular image box [-A, A] x [-B, B] via polar quadrature:
+    #   tail_factor = (2/pi) * int_0^(pi/2) u(theta) * K1(u(theta)) dtheta,  u = m * min(A/cos, B/sin).
+    req_order_x = math.ceil(6.0 / max(m * lx, 1e-6)) if (m * lx) < 2.5 else image_order
+    req_order_y = math.ceil(6.0 / max(m * ly, 1e-6)) if (m * ly) < 2.5 else image_order
+    eff_order_x = min(max(image_order, req_order_x), 28)
+    eff_order_y = min(max(image_order, req_order_y), 28)
+    img_half_x = (2 * eff_order_x + 1) * lx
+    img_half_y = (2 * eff_order_y + 1) * ly
+    _n_quad = 64
+    _dth = (0.5 * math.pi) / _n_quad
+    _tail_acc = 0.0
+    for _qi in range(_n_quad):
+        _th = (_qi + 0.5) * _dth
+        _r_bnd = min(img_half_x / max(math.cos(_th), 1e-15), img_half_y / max(math.sin(_th), 1e-15))
+        _u = m * _r_bnd
+        if _u <= 0.0:
+            _tail_acc += 1.0
+        elif _u < 60.0:
+            _tail_acc += _u * k1_fn(_u)
+    tail_factor = (2.0 / math.pi) * _tail_acc * _dth
 
     sources = []
     total_power = 0.0

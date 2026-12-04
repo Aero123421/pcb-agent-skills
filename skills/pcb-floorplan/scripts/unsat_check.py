@@ -191,21 +191,20 @@ def _is_edge_connector_comp(comp: dict[str, Any]) -> bool:
 
 
 def _comp_smd_pad_edge_clearance_mm(comp: dict[str, Any], copper_edge_clr_mm: float) -> float:
-    """Return required pad-to-Edge.Cuts clearance for non-connector unlocked SMD components.
+    """Return required pad-to-Edge.Cuts clearance for non-connector SMD components.
 
-    Pose-locking applied internally by `--mode verify` (`_verify_pose_locked=True`) does NOT
-    exempt an unlocked non-connector SMD component from `copper_edge_clearance_mm`; only
-    explicit user/CAD `fixed: true` (`_user_fixed=True`), explicit `edge_clearance_mm: 0`,
-    edge connectors / overhang declarations, or mechanical mounting holes are exempt.
+    Neither `--mode verify` pose-locking (`_verify_pose_locked=True`) nor `fixed=true`
+    exempts an ordinary non-connector SMD component (e.g. `R1`, `C1`, `U1`) from
+    `copper_edge_clearance_mm`; only explicit `edge_clearance_mm`, genuine edge connectors,
+    explicit overhang declarations (`edge`, `allowed_edge_overhang`, `edge_overhang_mm > 0`),
+    or mechanical mounting holes are exempt.
     """
     if comp.get("edge_clearance_mm") is not None:
         return max(0.0, float(comp["edge_clearance_mm"]))
     if copper_edge_clr_mm <= 0.0:
         return 0.0
-    is_user_fixed = bool(comp["_user_fixed"]) if "_user_fixed" in comp else bool(comp.get("fixed"))
     if (
-        is_user_fixed
-        or comp.get("edge")
+        comp.get("edge")
         or comp.get("allowed_edge_overhang")
         or float(comp.get("edge_overhang_mm") or 0.0) > 0.0
     ):

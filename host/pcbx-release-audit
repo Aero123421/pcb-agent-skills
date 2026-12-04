@@ -100,18 +100,20 @@ from pcbkit import design_ir, intent as intent_mod, ledger, report as report_mod
 SCHEMA_NAME = "pcbx.release_attestation.v7"
 
 # Timestamp / generator / volatile X2 metadata lines stripped during normalized Gerber/Excellon parity check.
-# IMPORTANT: NEVER strip manufacturing-significant X2 attributes such as `%TF.FilePolarity,...*%`,
-# `%TF.FileFunction,...*%`, `%TA.*`, `%TO.*`, `%TD.*` so opposite polarity/function is always caught!
+# IMPORTANT: NEVER strip manufacturing-significant X2 attributes (either `%TF.*` or `G04 #@! TF.*` / `TA.*` / `TO.*` / `TD.*`),
+# such as `FilePolarity`, `FileFunction`, `AperFunction`, so opposite polarity/function is always caught!
 _CAM_VOLATILE_RE = re.compile(
     r"^(?:"
     r"%TF\.(?:CreationDate|GenerationSoftware|MD5|Part|ProjectId|SameCoordinates)(?:,[^*]*)?\*%|"
-    r"G04[^*]*\*?|"
+    r"G04\s*#@!\s*TF\.(?:CreationDate|GenerationSoftware|MD5|Part|ProjectId|SameCoordinates)(?:,[^*]*)?\*?|"
+    r"G04(?!\s*#@!)[^*]*\*?|"
     r";\s*#@!\s*TF\.(?:CreationDate|GenerationSoftware|MD5|Part|ProjectId|SameCoordinates)(?:,.*)?|"
     r";\s*DRILL\s+file.*date.*|"
     r";\s*FORMAT=.*"
     r")$",
     re.IGNORECASE,
 )
+_G04_X2_ATTR_RE = re.compile(r"^G04\s*#@!\s*(.+?)\*?$", re.IGNORECASE)
 
 # Canonical layer mapping for KiCad & Protel Gerber/Excellon naming
 _PROTEL_EXT_TO_LAYER: dict[str, str] = {
@@ -398,13 +400,22 @@ def _canonical_cam_layer_key(filename: str) -> str | None:
 
 
 def _normalize_cam_bytes(path: Path) -> str:
-    """Compute SHA-256 of Gerber/Excellon file after stripping volatile timestamp/header lines."""
+    """Compute SHA-256 of Gerber/Excellon file after stripping volatile timestamp/header lines.
+
+    Preserves all non-volatile Gerber X2 attributes (including `FilePolarity`, `FileFunction`,
+    `AperFunction`) in BOTH `%TF...*%` and `G04 #@! TF...*` forms (canonicalizing `G04 #@! <attr>*`
+    to `%<attr>*%` per Gerber X2 §5.1.1 so polarity/function reversals always change the digest).
+    """
     h = hashlib.sha256()
     text = path.read_text(encoding="utf-8", errors="replace")
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or _CAM_VOLATILE_RE.match(line):
             continue
+        m_x2 = _G04_X2_ATTR_RE.match(line)
+        if m_x2:
+            payload = m_x2.group(1).strip().rstrip("*")
+            line = f"%{payload}*%"
         h.update((line + "\n").encode("utf-8"))
     return h.hexdigest()
 
@@ -419,8 +430,15 @@ def _normalize_claim_key(raw_key: str) -> str | None:
     return None
 
 
-def _norm_claim_qual(raw: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().lower()).strip("_")
+def _norm_claim_qual(raw: str, *, preserve_sign: bool = False) -> str:
+    s = str(raw or "").strip()
+    if preserve_sign and s:
+        # Preserve rail polarity explicitly so `+5V` -> `pos_5v` and `-5V` -> `neg_5v` NEVER collapse!
+        s = re.sub(r"(?:^|(?<=[\s/_:-]))\+(?=[A-Za-z0-9])", "pos_", s)
+        s = re.sub(r"(?:^|(?<=[\s/_:-]))-(?=[A-Za-z0-9])", "neg_", s)
+        s = re.sub(r"\+(?=$|[\s/_:])", "_pos", s)
+        s = re.sub(r"-(?=$|[\s/_:])", "_neg", s)
+    s = re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
     return s
 
 
@@ -438,10 +456,10 @@ def _extract_multi_claim_qualifier(gate: str, *, stem: str = "", rail: str = "",
                 or ""
             ).strip()
         if r:
-            q = _norm_claim_qual(r)
+            q = _norm_claim_qual(r, preserve_sign=True)
             if q:
                 return q
-        st_n = _norm_claim_qual(stem)
+        st_n = _norm_claim_qual(stem, preserve_sign=True)
         for prefix in ("pdn_sim_gate_", "pdn_sim_", "pdn_spec_", "pdn_"):
             if st_n.startswith(prefix):
                 st_n = st_n[len(prefix):]
@@ -582,7 +600,8 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
                                                     r_item.get("exit_code"),
                                                     gate=sub_m,
                                                     qual=q,
-                                                    spec_sha256=r_item.get("spec_sha256"),
+                                                    spec_sha256=str(r_item.get("spec_sha256") or r_item.get("input_sha256") or "") or None,
+                                                    fidelity=str(r_item.get("fidelity") or "") or None,
                                                     rail_net=r_rail or None,
                                                     spec_stem=r_stem or None,
                                                 )
@@ -594,14 +613,22 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
                                                 str(sub_v.get("status", "")),
                                                 sub_v.get("exit_code"),
                                                 gate=sub_m,
-                                                spec_sha256=sub_v.get("spec_sha256"),
-                                                fidelity=sub_v.get("fidelity"),
+                                                spec_sha256=str(sub_v.get("spec_sha256") or sub_v.get("input_sha256") or "") or None,
+                                                fidelity=str(sub_v.get("fidelity") or "") or None,
                                             )
                                             has_sub = True
                                 if not has_sub and (st != "PASS" or _safe_int(rc, 0) != 0):
                                     _record_claim(sname, f"verify/verify_report.json:{sname}", st, rc)
                             elif sname not in ("ir_sync", "aggregate_signoff"):
-                                _record_claim(mapped, f"verify/verify_report.json:{sname}", st, rc)
+                                s_det = sdata.get("detail") if isinstance(sdata.get("detail"), dict) else {}
+                                _record_claim(
+                                    mapped,
+                                    f"verify/verify_report.json:{sname}",
+                                    st,
+                                    rc,
+                                    spec_sha256=str(sdata.get("spec_sha256") or sdata.get("input_sha256") or s_det.get("spec_sha256") or s_det.get("input_sha256") or "") or None,
+                                    fidelity=str(sdata.get("fidelity") or s_det.get("fidelity") or "") or None,
+                                )
                             elif st != "PASS" or _safe_int(rc, 0) != 0:
                                 _record_claim(sname, f"verify/verify_report.json:{sname}", st, rc)
         except Exception:
@@ -645,7 +672,7 @@ def _load_workspace_claims(workspace: Path) -> tuple[dict[str, dict[str, Any]], 
             obj.get("exit_code"),
             gate=key or eff_key,
             qual=qual,
-            spec_sha256=str(obj.get("spec_sha256") or "") or None,
+            spec_sha256=str(obj.get("spec_sha256") or obj.get("input_sha256") or "") or None,
             fidelity=str(obj.get("fidelity") or "") or None,
             rail_net=rail_net or None,
             spec_stem=jp.stem,
@@ -1174,15 +1201,27 @@ def _check_fab_export_parity(
                     if Path(safe_name).suffix.lower() in _CAM_FILE_EXTS:
                         cam_member_count += 1
                     (z_ext_dir / safe_name).write_bytes(zf.read(member))
-            if cam_member_count == 0:
-                continue
             package_digests[zrel] = z_sha
+            if cam_member_count == 0:
+                mismatched_files.append(
+                    {
+                        "layer": "ZIP_ARCHIVE",
+                        "package": zrel,
+                        "reexported": "",
+                        "workspace": zrel,
+                        "reexported_sha": "",
+                        "workspace_sha": z_sha,
+                        "error": f"Shipping ZIP archive '{zrel}' contains zero recognized Gerber/drill CAM members.",
+                    }
+                )
+                continue
             _collect_cam_from_dir(z_ext_dir, z_by_layer, z_extra_raw, check_excl=False)
             _, zm_miss, zm_mism, zm_ext = _compare_cam_layer_map(z_by_layer, pkg_label=zrel)
             missing_layers.extend(zm_miss)
             mismatched_files.extend(zm_mism)
             extra_ws_files.extend([f"{zrel}:{e}" for e in z_extra_raw] + zm_ext)
         except Exception as exc:
+            package_digests[zrel] = z_sha
             mismatched_files.append(
                 {
                     "layer": "ZIP_ARCHIVE",
@@ -1825,17 +1864,36 @@ def run_release_audit(
                     break
             claimed_ok = _claimed_pass(matched_claim)
             repro_ok = (replay_rc == 0)
-            entry = {
+            mismatch_reasons: list[str] = []
+            if claimed_ok and isinstance(matched_claim, dict):
+                cl_sha = str(matched_claim.get("spec_sha256") or matched_claim.get("input_sha256") or "").strip().lower()
+                rp_sha = str((replay_detail or {}).get("spec_sha256") or (replay_detail or {}).get("input_sha256") or "").strip().lower()
+                if cl_sha and (not rp_sha or cl_sha != rp_sha):
+                    repro_ok = False
+                    mismatch_reasons.append(
+                        f"spec_sha256 mismatch (workspace={cl_sha[:16]}... vs host_replay={rp_sha[:16] + '...' if rp_sha else 'missing'})"
+                    )
+                cl_fid = str(matched_claim.get("fidelity") or "").strip().lower()
+                rp_fid = str((replay_detail or {}).get("fidelity") or "").strip().lower()
+                if cl_fid and (not rp_fid or cl_fid != rp_fid):
+                    repro_ok = False
+                    mismatch_reasons.append(
+                        f"fidelity mismatch (workspace={cl_fid} vs host_replay={rp_fid or 'missing'})"
+                    )
+            entry: dict[str, Any] = {
                 "check": check_name,
                 "workspace_claim": matched_claim,
                 "replay_status": replay_status,
                 "replay_exit_code": replay_rc,
                 "reproduced": (not claimed_ok) or repro_ok,
             }
+            if mismatch_reasons:
+                entry["mismatch_reasons"] = mismatch_reasons
             claims_comparison.append(entry)
             if claimed_ok and not repro_ok:
                 unverified_claims += 1
                 exit_codes.append(report_mod.EXIT_UNSOUND_TAMPER)
+                reason_tail = f" ({'; '.join(mismatch_reasons)})" if mismatch_reasons else f" (status={replay_status}, exit={replay_rc})"
                 findings.append(
                     report_mod.make_finding(
                         "CLAIM_NOT_REPRODUCED",
@@ -1847,9 +1905,10 @@ def run_release_audit(
                             "replay_status": replay_status,
                             "replay_exit_code": replay_rc,
                             "replay_detail": replay_detail,
+                            "mismatch_reasons": mismatch_reasons,
                         },
-                        message=f"Workspace claimed PASS on `{check_name}`, but independent host replay failed (status={replay_status}, exit={replay_rc}).",
-                        repair=f"Re-run `{check_name}` cleanly and fix all violations before requesting release signoff.",
+                        message=f"Workspace claimed PASS on `{check_name}`, but independent host replay did not reproduce it{reason_tail}.",
+                        repair=f"Re-run `{check_name}` cleanly against the final inputs at release fidelity before requesting release signoff.",
                     )
                 )
 

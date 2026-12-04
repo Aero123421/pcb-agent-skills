@@ -924,11 +924,11 @@ def run_subprocess_with_stagnation(
     last_progress = t0
     best_opens: int | None = None
     best_routed: int | None = None
-    best_expansions: int | None = None
-    best_searches: int | None = None
     best_nets: int | None = None
     # Work/churn counters (tracked separately from actual routing improvement so a cycling router
-    # doing endless passes/ripups with zero open reduction still triggers stagnation cleanly!)
+    # doing endless passes/ripups/searches/expansions with zero open reduction still stagnates cleanly!)
+    work_expansions: int | None = None
+    work_searches: int | None = None
     work_pass: int | None = None
     work_ripups: int | None = None
     seen_action_sigs: set[str] = set()
@@ -937,8 +937,8 @@ def run_subprocess_with_stagnation(
     stagnated = False
 
     def _check_progress_text(chunk: str) -> bool:
-        nonlocal best_opens, best_routed, best_expansions, best_searches
-        nonlocal best_nets, work_pass, work_ripups
+        nonlocal best_opens, best_routed, best_nets
+        nonlocal work_expansions, work_searches, work_pass, work_ripups
         progressed = False
         for raw_line in chunk.splitlines():
             s = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
@@ -949,7 +949,6 @@ def run_subprocess_with_stagnation(
                 continue
 
             matched_counter = False
-            opens_stalled_on_line = False
 
             # Decreasing routing-improvement counter: unrouted / opens / remaining / unconnected
             m_open = re.search(r"\b(?:unrouted|opens|remaining|unconnected)\b\s*[:=\s]\s*(\d+)", s, re.I)
@@ -963,28 +962,30 @@ def run_subprocess_with_stagnation(
                 elif val < best_opens:
                     best_opens = val
                     progressed = True
-                else:
-                    opens_stalled_on_line = True
 
-            # Increasing search counter: expansions (> 0) — ignored if opens are stalled on the same line
+            # Work-only search counter: expansions (> 0) — NEVER resets stagnation once `opens` is being tracked;
+            # before any `opens` line appears, only the initial 0->positive startup transition counts once.
             m_exp = re.search(r"\b(\d+)\s+expansions?\b|\bexpansions?\b\s*[:=]\s*(\d+)", s, re.I)
             if m_exp:
                 matched_counter = True
                 val = int(m_exp.group(1) or m_exp.group(2))
-                if val > 0 and (best_expansions is None or val > best_expansions):
-                    best_expansions = val
-                    if not opens_stalled_on_line:
+                if val > 0:
+                    if best_opens is None and work_expansions is None:
                         progressed = True
+                    if work_expansions is None or val > work_expansions:
+                        work_expansions = val
 
-            # Increasing search counter: searches (> 0) — ignored if opens are stalled on the same line
+            # Work-only search counter: searches (> 0) — NEVER resets stagnation once `opens` is being tracked;
+            # before any `opens` line appears, only the initial 0->positive startup transition counts once.
             m_srch = re.search(r"\bsearches?\b\s*[:=]\s*(\d+)|\b(\d+)\s+searches?\b", s, re.I)
             if m_srch:
                 matched_counter = True
                 val = int(m_srch.group(1) or m_srch.group(2))
-                if val > 0 and (best_searches is None or val > best_searches):
-                    best_searches = val
-                    if not opens_stalled_on_line:
+                if val > 0:
+                    if best_opens is None and work_searches is None:
                         progressed = True
+                    if work_searches is None or val > work_searches:
+                        work_searches = val
 
             # Increasing routing-improvement counter: routed / completed / connected / successful (> 0)
             m_routed = re.search(

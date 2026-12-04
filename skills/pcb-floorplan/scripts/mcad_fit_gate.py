@@ -1584,6 +1584,9 @@ def _audit_model_offset_tamper(
             )
             lib_infos.append((lm_item, l_id, _file_digest(l_file)))
 
+        lib_vis_count = sum(1 for lm_it in lib_models if not lm_it.get("hide", False))
+        pcb_vis_count = sum(1 for pm_it in fpd["models"] if not pm_it.get("hide", False))
+
         if not fpd["models"]:
             # All library 3D models were stripped from the PCB footprint!
             for lm_item, l_id, _ in lib_infos:
@@ -1604,6 +1607,8 @@ def _audit_model_offset_tamper(
                     },
                     "lm": {**lm_item, "norm_id": l_id},
                     "model_removed": True,
+                    "lib_visible_model_count": lib_vis_count,
+                    "pcb_visible_model_count": pcb_vis_count,
                     "path_changed": True,
                     "hide_changed": True,
                     "offset_delta": (0.0, 0.0, 0.0),
@@ -1690,6 +1695,8 @@ def _audit_model_offset_tamper(
                 "pm": {**pm, "norm_id": p_id, "sha256": p_dig},
                 "lm": {**lm, "norm_id": l_id, "sha256": l_dig},
                 "model_removed": False,
+                "lib_visible_model_count": lib_vis_count,
+                "pcb_visible_model_count": pcb_vis_count,
                 "path_changed": path_changed,
                 "hide_changed": hide_changed,
                 "offset_delta": (dx, dy, dz),
@@ -1721,6 +1728,8 @@ def _audit_model_offset_tamper(
                 },
                 "lm": {**lm_item, "norm_id": l_id, "sha256": l_dig},
                 "model_removed": True,
+                "lib_visible_model_count": lib_vis_count,
+                "pcb_visible_model_count": pcb_vis_count,
                 "path_changed": True,
                 "hide_changed": True,
                 "offset_delta": (0.0, 0.0, 0.0),
@@ -1794,6 +1803,16 @@ def _audit_model_offset_tamper(
             audit_records.append({**warn_entry, "counterfactual_checked": False})
             continue
 
+        def _count_occ_solids(occs_list: list[dict[str, Any]]) -> int:
+            total_s = 0
+            for o in occs_list:
+                sols = o.get("solids")
+                if isinstance(sols, list) and sols:
+                    total_s += len(sols)
+                else:
+                    total_s += 1
+            return total_s
+
         # Prefer exact re-exported OCCT solids from kicad-cli when available for this ref.
         # For path, visibility, or multi-model removal changes, NEVER fall back to transforming
         # tampered/surviving STEP geometry — require restored original library geometry!
@@ -1801,9 +1820,26 @@ def _audit_model_offset_tamper(
         cf_method = "analytic"
         cf_error_msg: str | None = None
         requires_original_geom = bool(item["hide_changed"] or item["model_removed"] or item["path_changed"])
+        restored_missing_model = bool(
+            item["model_removed"]
+            or (item["hide_changed"] and bool(pm.get("hide", False)) and not bool(lm.get("hide", False)))
+        )
         if reexported_by_ref and reexported_by_ref.get(ref):
             cf_occs = reexported_by_ref[ref]
             cf_method = "kicad_cli_reexport"
+            if restored_missing_model:
+                exp_vis = max(1, int(item.get("lib_visible_model_count") or 1))
+                pcb_vis = max(0, int(item.get("pcb_visible_model_count") or 0))
+                missing_cnt = max(1, exp_vis - pcb_vis)
+                orig_solids = _count_occ_solids(occ_by_ref.get(ref, []))
+                cf_solids = _count_occ_solids(cf_occs)
+                req_solids = max(exp_vis, orig_solids + missing_cnt)
+                if cf_solids < req_solids:
+                    cf_error_msg = (
+                        f"Counterfactual STEP re-export for '{ref}' yielded {cf_solids} solid(s) "
+                        f"({len(cf_occs)} occurrence(s)), expected >= {req_solids} restored solid(s) "
+                        f"(library declares {exp_vis} visible model(s), tampered board had {orig_solids} solid(s))."
+                    )
         elif not requires_original_geom:
             ref_occs = occ_by_ref.get(ref, [])
             if ref_occs:

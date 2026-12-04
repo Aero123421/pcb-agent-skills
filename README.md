@@ -1,4 +1,4 @@
-# PCB Agent Skills (`pcb-agent-skills` v7.0.1)
+# PCB Agent Skills (`pcb-agent-skills` v7.0.2)
 
 **Full-stack cross-harness (Antigravity / Claude Code / Codex) 0→1 and ECO PCB synthesis, repair, multi-physics verification, and two-layer release signoff for KiCad 9 & 10 — centered on a unified `pcbx` CLI and pure-stdlib MIT `core/pcbkit` engine.**
 
@@ -6,7 +6,9 @@
 
 ---
 
-## What's New in `v7.0.1` & `v7.0.0`
+## What's New in `v7.0.2`, `v7.0.1` & `v7.0.0`
+
+- **`v7.0.2` Final Astra #4 Micro-Closure**: Sign-preserving PDN rail claim qualifiers (`+5V`→`pos_5v`, `-5V`→`neg_5v`) + exact `spec_sha256`/`fidelity` claim verification, `G04 #@!` Gerber X2 polarity preservation + empty shipping ZIP rejection, MCAD multi-model restored solid count verification, aspect-ratio 2D thermal image grid with exact rectangular continuum tail + explicit FEM/2D `h` intent audit, true physical nodal shared-via PDN ngspice topology, shunt ESD/TVS & intermediate-tap exclusion in EMC diff-pair skew, non-connector `fixed=true` SMD pad edge clearance, and `searches`/`expansions` stagnation handling (`72/72` evals, `25/25 TP / 0/25 FP`).
 
 - **`v7.0.1` Mathematical, Physics, Geometry, Routing & Host-Audit Hardening**: Closed all Astra #3 P0/P1 findings — `erc.pin_map` matrix tamper audit, multi-PDN rail keying, `%TF.FilePolarity` + `.zip` CAM parity, downstream `--verify-attestation` release authorization, Union-Find `testbench_refs` subcircuit boundary audit, sub-grid fixed residual CEGAR + edge-pad clearance, KiCad XYZ Euler rotation + model identity, Dijkstra driver-to-receiver EMC path skew, 2D thermal mean floor + 3D FEM intent/bottom-side/refinement, anonymous PDN 1-to-1 bipartite cap matching, VIPPO `(arc ...)` connectivity, DRC error-capable saturation fail-closed, and **25-class** P0 defect injection coverage (`72/72` evals, `25/25 TP / 0/25 FP`).
 

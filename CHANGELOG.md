@@ -2,6 +2,28 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [7.0.2] — 2026-12-04 (Astra #4 Final Micro-Closure: All Remaining P0/P1/P2 Edge Cases)
+
+### Fixed & Hardened
+- **B2 Sign-Preserving Rail Qualifier & Digest/Fidelity Claim Verification (`host/pcbx-release-audit`, `core/pcbkit/verify_runner.py`)**:
+  - Preserved rail polarity explicitly in `_extract_multi_claim_qualifier()` (`+5V` → `pos_5v`, `-5V` → `neg_5v`, never collapsing opposite rails to `5v`).
+  - Required exact `spec_sha256` / `input_sha256` and `fidelity` (`fast` vs `fem`) parity in `_compare_claim()` so a workspace PASS claim with mismatched input digest or fidelity always fails closed as `CLAIM_NOT_REPRODUCED` (`exit 5`), and recorded `spec_sha256` across all spec-driven stages in `verify_runner.py`.
+- **B3 `G04 #@!` Gerber X2 Attribute Preservation & Empty Shipping ZIP Rejection (`host/pcbx-release-audit`)**:
+  - Narrowed `_CAM_VOLATILE_RE` to strip only volatile `TF.(CreationDate|GenerationSoftware|MD5|Part|ProjectId|SameCoordinates)` headers and non-`#@!` comments while preserving and canonicalizing `G04 #@! TF.FilePolarity`, `TF.FileFunction`, and `TA.AperFunction` attributes per Gerber X2 §5.1.1 so polarity flips always trigger `FAB_EXPORT_MISMATCH`.
+  - Rejected empty or non-CAM shipping `.zip` archives in `fab/`/`gerbers/` with `FAB_EXPORT_MISMATCH` (`exit 5`) and recorded their archive digest.
+- **MCAD Multi-Model Restored Solid Count Check (`skills/pcb-floorplan/scripts/mcad_fit_gate.py`)**:
+  - Verified counterfactual STEP re-exports for footprints with removed/hidden models contain at least all expected visible library model solids (`>= max(lib_visible_models, tampered_solids + missing_models)`), failing closed with `MCAD_COUNTERFACTUAL_ERROR` (`exit 4`) if a re-export returns only surviving solids.
+- **Thermal High-Aspect-Ratio Image Grid + Exact Rectangular Tail & Explicit `h` Intent Audit (`skills/pcb-floorplan/scripts/thermal_green2d.py`, `core/pcbkit/verify_runner.py`)**:
+  - Expanded per-axis image reflection orders independently (`N_axis = min(max(base, ceil(6 / (m * L_axis))), 28)`) and replaced the equal-area disk tail with the exact 2D polar rectangular-complement continuum integral so high-aspect-ratio boards (e.g., `5 × 40 mm, 0.1378 W, h=6/6`) converge accurately (`>= 85.981 °C`, `exit 3`).
+  - Extended `_stage_thermal_spice()` post-run intent auditing to compare explicit 2D/FEM spec `h_top_W_m2K` / `h_bot_W_m2K` against `design.intent.json`, rejecting looser convection coefficients without forced-air evidence (`THERMAL_INTENT_MISMATCH`, `exit 3`).
+- **PDN Exact Nodal Shared-Via Branch Topology (`skills/pcb-verify-sim/scripts/pdn_sim_gate.py`)**:
+  - Replaced Union-Find merging of overlapping shared-via groups with true physical via-node modeling in ngspice (separate rail-side and return-side shared via inductors, per-capacitor private via retention, and `1 mΩ` copper ties for multi-via same-side pads), eliminating artificial resonance collapse (`~26.69 mΩ` vs `6.72 mΩ` at `8 MHz`).
+- **EMC/SI Shunt ESD/TVS & Intermediate-Tap Exclusion (`skills/pcb-route/scripts/emc_si_gate.py`)**:
+  - Excluded shunt ESD/TVS protection devices (including `U*` parts like `USBLC6`/`TPD2E`/etc. and topologically intermediate pass-through taps) from diff-pair terminal endpoint selection so longest driver-to-receiver paths always expose true skew regardless of ESD RefDes (`U2` or `D2`).
+- **Placement Non-Connector `fixed=true` Edge Clearance & Router Stagnation (`skills/pcb-floorplan/scripts/unsat_check.py`, `skills/pcb-route/scripts/staged_route.py`)**:
+  - Enforced `copper_edge_clearance_mm` on `fixed=true` non-connector SMD components (exempting only edge connectors, explicit overhang declarations, mounting holes, or explicit `edge_clearance_mm: 0`).
+  - Reclassified `searches`/`expansions` as work counters once `opens` is being reported so stuck opens with rising search counts terminate cleanly on stagnation.
+
 ## [7.0.1] — 2026-12-04 (Astra #3 Mathematical, Physics, Geometry, Routing & Host-Audit P0/P1 Closure)
 
 ### Fixed & Hardened

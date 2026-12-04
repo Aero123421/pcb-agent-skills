@@ -1769,7 +1769,12 @@ def _stage_placement_mcad(ctx: dict[str, Any]) -> dict[str, Any]:
             rc, payload, _ = _run_json_subprocess(cmd, timeout=90)
             rcs.append(rc)
             findings.extend(_extract_sub_findings("placement", payload, rc))
-            sub_details["placement"] = {"status": payload.get("status"), "exit_code": rc, "spec": str(place_spec)}
+            sub_details["placement"] = {
+                "status": payload.get("status"),
+                "exit_code": rc,
+                "spec": str(place_spec),
+                "spec_sha256": report_mod.sha256_file(place_spec),
+            }
 
     if enc_step is not None and pcb_path is not None:
         mcad_script = find_skill_script("mcad_fit_gate.py")
@@ -1805,7 +1810,12 @@ def _stage_placement_mcad(ctx: dict[str, Any]) -> dict[str, Any]:
                     rc, payload, _ = _run_json_subprocess(cmd, timeout=120)
                     rcs.append(rc)
                     findings.extend(_extract_sub_findings("mcad", payload, rc))
-                    sub_details["mcad"] = {"status": payload.get("status"), "exit_code": rc, "spec": str(mcad_spec) if mcad_spec else None}
+                    sub_details["mcad"] = {
+                        "status": payload.get("status"),
+                        "exit_code": rc,
+                        "spec": str(mcad_spec) if mcad_spec else None,
+                        "spec_sha256": report_mod.sha256_file(mcad_spec) if mcad_spec and mcad_spec.is_file() else None,
+                    }
 
     final_rc = report_mod.combine_exit_codes(rcs)
     return _make_stage_result(
@@ -1999,7 +2009,12 @@ def _stage_return_emc(ctx: dict[str, Any]) -> dict[str, Any]:
             rc, payload, _ = _run_json_subprocess(cmd, timeout=120)
             rcs.append(rc)
             findings.extend(_extract_sub_findings("return_path", payload, rc))
-            sub_details["return_path"] = {"status": payload.get("status"), "exit_code": rc, "spec": str(ret_spec)}
+            sub_details["return_path"] = {
+                "status": payload.get("status"),
+                "exit_code": rc,
+                "spec": str(ret_spec),
+                "spec_sha256": report_mod.sha256_file(ret_spec),
+            }
 
     if emc_spec is not None and pcb_path is not None:
         script = find_skill_script("emc_si_gate.py")
@@ -2013,7 +2028,12 @@ def _stage_return_emc(ctx: dict[str, Any]) -> dict[str, Any]:
             rc, payload, _ = _run_json_subprocess(cmd, timeout=120)
             rcs.append(rc)
             findings.extend(_extract_sub_findings("emc_si", payload, rc))
-            sub_details["emc_si"] = {"status": payload.get("status"), "exit_code": rc, "spec": str(emc_spec)}
+            sub_details["emc_si"] = {
+                "status": payload.get("status"),
+                "exit_code": rc,
+                "spec": str(emc_spec),
+                "spec_sha256": report_mod.sha256_file(emc_spec),
+            }
 
     final_rc = report_mod.combine_exit_codes(rcs)
     return _make_stage_result(
@@ -2142,16 +2162,40 @@ def _stage_thermal_spice(ctx: dict[str, Any]) -> dict[str, Any]:
                         tol = 0.05 if derived_thermal_obj is not None else 1.0
                         if float(eff_mp) > float(i_mp) + tol:
                             intent_drifts.append(f"max_pkg_temp_c={eff_mp} > intent max_pkg_temp_c={i_mp}")
-                    if derived_thermal_obj is not None:
-                        for h_key, i_keys in (
-                            ("h_top_W_m2K", ("h_top_W_m2K", "h_top")),
-                            ("h_bot_W_m2K", ("h_bot_W_m2K", "h_bot")),
-                        ):
-                            i_h = next((therm_intent[k] for k in i_keys if intent_mod._is_finite_number(therm_intent.get(k))), None)
-                            eff_h = eff_board.get(h_key)
-                            if i_h is not None and intent_mod._is_finite_number(eff_h):
+                    has_forced_air_evidence = False
+                    if derived_thermal_obj is None and eff_therm is not None and eff_therm.is_file():
+                        try:
+                            _raw_sp = json.loads(eff_therm.read_text(encoding="utf-8"))
+                            spec_doc = _raw_sp if isinstance(_raw_sp, dict) else {}
+                        except Exception:
+                            spec_doc = {}
+                        sp_board = spec_doc.get("board") if isinstance(spec_doc.get("board"), dict) else {}
+                        sp_cool = sp_board.get("cooling") if isinstance(sp_board.get("cooling"), dict) else (
+                            spec_doc.get("cooling") if isinstance(spec_doc.get("cooling"), dict) else {}
+                        )
+                        cool_mode = str(sp_cool.get("mode", "")).strip().lower()
+                        cool_just = str(sp_cool.get("justification", "")).strip()
+                        has_forced_air_evidence = bool(
+                            (cool_mode in ("forced_air", "heatsink", "conduction_chassis") and cool_just)
+                            or (
+                                (sp_board.get("forced_airflow") or sp_cool.get("forced_airflow") or spec_doc.get("forced_airflow"))
+                                and (cool_just or sp_board.get("airflow_m_s") or sp_cool.get("airflow_m_s"))
+                            )
+                        )
+                    for h_key, i_keys in (
+                        ("h_top_W_m2K", ("h_top_W_m2K", "h_top")),
+                        ("h_bot_W_m2K", ("h_bot_W_m2K", "h_bot")),
+                    ):
+                        i_h = next((therm_intent[k] for k in i_keys if intent_mod._is_finite_number(therm_intent.get(k))), None)
+                        eff_h = eff_board.get(h_key)
+                        if i_h is not None and intent_mod._is_finite_number(eff_h):
+                            if derived_thermal_obj is not None:
                                 if abs(float(eff_h) - float(i_h)) > 0.05:
                                     intent_drifts.append(f"{h_key}={eff_h} != intent {i_h}")
+                            elif (float(eff_h) > float(i_h) + 1e-6) and not has_forced_air_evidence:
+                                intent_drifts.append(
+                                    f"{h_key}={eff_h} > intent {i_h} (looser convection without forced-air evidence)"
+                                )
                     if intent_drifts:
                         rc = report_mod.combine_exit_codes([rc, report_mod.EXIT_DESIGN_VIOLATION])
                         findings.append(

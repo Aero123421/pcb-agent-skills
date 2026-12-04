@@ -530,6 +530,7 @@ class BoardModel:
     vias: list[ViaObj] = field(default_factory=list)
     zones: list[ZoneObj] = field(default_factory=list)
     fp_values: dict[str, str] = field(default_factory=dict)
+    fp_lib_ids: dict[str, str] = field(default_factory=dict)
     footprint_count: int = 0
     board_area_mm2: float = 0.0
 
@@ -761,6 +762,8 @@ def parse_board(pcb_path: Path, *, text: str | None = None) -> BoardModel:
                     val = _unquote(ft[2])
         if ref:
             bm.fp_values[ref] = val
+            if len(fp) >= 2 and isinstance(fp[1], str):
+                bm.fp_lib_ids[ref] = _unquote(fp[1])
 
         rad = math.radians(frot)
         cos_r = math.cos(rad)
@@ -1713,7 +1716,17 @@ def _calc_diff_coupling_ratio_symmetric(
 
 
 _DIFF_STUB_PAD_REF_RE = re.compile(r"^(?:TP|TEST|PROBE|MP|FID)(?:\d|_|$)", re.IGNORECASE)
-_DIFF_PRIMARY_REF_RE = re.compile(r"^(?:U|IC|MCU|SOC|FPGA|PHY|ETH|J|P|CN|CON|USB|HDMI|X|MOD|SW|S)(?:\d|_|$)", re.IGNORECASE)
+_DIFF_PRIMARY_REF_RE = re.compile(
+    r"^(?:U|IC|MCU|SOC|FPGA|PHY|ETH|J|P|CN|CON|USB|HDMI|X|MOD|M|SW|S|L|FL|CM|FB|T|TR|XF)(?:\d|_|$)",
+    re.IGNORECASE,
+)
+_DIFF_ESD_REF_RE = re.compile(r"^(?:D|ESD|TVS|DZ|VR|Z|CR|MOV|RV|SURGE)(?:\d|_|$)", re.IGNORECASE)
+_DIFF_ESD_DESC_RE = re.compile(
+    r"(?:usblc|tpd\d|prtr5v|srv05|pesd|esd\d|esd_|_esd|\besd\b|\btvs\b|tvs_|_tvs|"
+    r"smbj|smaj|smf\d|sp05|sp10|sp30|nup\d|rclamp|uclamp|lcda|cdsot|p6ke|1\.5ke|"
+    r"varistor|diode_array|tvs_diode|sn65220|sn65240|ip4220|ip4223|max3207|dt1042|az1045|we-tvs)",
+    re.IGNORECASE,
+)
 
 
 def _build_net_copper_graph(
@@ -1903,11 +1916,14 @@ def _compute_diff_pair_path_lengths(
     n_net: str,
     segs_p: list[SegmentObj],
     segs_n: list[SegmentObj],
+    spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute actual driver-to-receiver path length and branch/stub length for a differential pair.
 
-    Excludes test-point (`TP*`/`TEST*`/`PROBE*`) and single-pad stub branches from the primary
-    driver-to-receiver path so a shorter main path + stub branch can NEVER mask skew!
+    Excludes test-point (`TP*`/`TEST*`/`PROBE*`), single-pad stub branches, shunt ESD/TVS
+    protection devices (even when named `U*`), and topologically intermediate pass-through taps
+    from primary driver/receiver endpoint selection so neither stubs nor shunt ESD arrays can
+    mask true driver-to-receiver skew!
     """
     gp = _build_net_copper_graph(bm, p_net, segs_p)
     gn = _build_net_copper_graph(bm, n_net, segs_n)
@@ -1916,6 +1932,29 @@ def _compute_diff_pair_path_lengths(
     for p in bm.pads:
         if p.ref:
             fp_pad_counts[p.ref] += 1
+
+    spec_esd_refs: set[str] = set()
+    if isinstance(spec, dict):
+        for ec in spec.get("esd_components") or []:
+            if isinstance(ec, dict) and ec.get("ref"):
+                spec_esd_refs.add(str(ec["ref"]).strip())
+        for en in spec.get("esd_nets") or []:
+            if isinstance(en, dict) and en.get("tvs_ref"):
+                spec_esd_refs.add(str(en["tvs_ref"]).strip())
+
+    def _is_esd_or_tvs_ref(ref: str) -> bool:
+        r = (ref or "").strip()
+        if not r:
+            return False
+        if r in spec_esd_refs:
+            return True
+        if _DIFF_ESD_REF_RE.match(r):
+            return True
+        val = bm.fp_values.get(r, "")
+        lib_id = bm.fp_lib_ids.get(r, "")
+        if _DIFF_ESD_DESC_RE.search(val) or _DIFF_ESD_DESC_RE.search(lib_id):
+            return True
+        return False
 
     def _is_stub_pad(p: PadObj) -> bool:
         if _DIFF_STUB_PAD_REF_RE.match(p.ref or ""):
@@ -1964,15 +2003,70 @@ def _compute_diff_pair_path_lengths(
     ref_pairs_n = _by_ref_pair(pads_n, dists_n)
     shared_keys = set(ref_pairs_p.keys()) & set(ref_pairs_n.keys())
 
+    # Identify ESD/TVS protection refs AND topologically intermediate pass-through/shunt taps along the pair
+    shared_refs: set[str] = set()
+    for ra, rb in shared_keys:
+        shared_refs.add(ra)
+        shared_refs.add(rb)
+    esd_refs: set[str] = {r for r in shared_refs if _is_esd_or_tvs_ref(r)}
+
+    def _pair_dist(rp_map: dict[tuple[str, str], tuple[float, float, float, int, int]], a: str, b: str) -> float | None:
+        k = (a, b) if a < b else (b, a)
+        rec = rp_map.get(k)
+        return rec[0] if rec is not None else None
+
+    intermediate_shunt_refs: set[str] = set()
+    if len(shared_refs) >= 3:
+        sr_list = sorted(shared_refs)
+        for mid in sr_list:
+            is_mid = False
+            for idx_a, a in enumerate(sr_list):
+                if a == mid:
+                    continue
+                for b in sr_list[idx_a + 1 :]:
+                    if b == mid:
+                        continue
+                    dab_p, dam_p, dmb_p = _pair_dist(ref_pairs_p, a, b), _pair_dist(ref_pairs_p, a, mid), _pair_dist(ref_pairs_p, mid, b)
+                    dab_n, dam_n, dmb_n = _pair_dist(ref_pairs_n, a, b), _pair_dist(ref_pairs_n, a, mid), _pair_dist(ref_pairs_n, mid, b)
+                    if None in (dab_p, dam_p, dmb_p, dab_n, dam_n, dmb_n):
+                        continue
+                    assert dab_p is not None and dam_p is not None and dmb_p is not None
+                    assert dab_n is not None and dam_n is not None and dmb_n is not None
+                    # `mid` sits strictly along (or as a short shunt tap off) the copper path between `a` and `b`
+                    if (
+                        dam_p > 0.1 and dmb_p > 0.1 and dam_n > 0.1 and dmb_n > 0.1
+                        and (dam_p + dmb_p <= dab_p + 2.0)
+                        and (dam_n + dmb_n <= dab_n + 2.0)
+                        and max(dab_p, dab_n) > max(dam_p, dam_n) + 0.1
+                        and max(dab_p, dab_n) > max(dmb_p, dmb_n) + 0.1
+                    ):
+                        is_mid = True
+                        break
+                if is_mid:
+                    break
+            if is_mid:
+                intermediate_shunt_refs.add(mid)
+
+    excluded_shunts = esd_refs | intermediate_shunt_refs
+
     chosen_p: tuple[float, float, float, list[str], str] | None = None
     chosen_n: tuple[float, float, float, list[str], str] | None = None
 
     if shared_keys:
-        prim_shared = [
+        terminal_shared = [
             k for k in shared_keys
+            if k[0] not in excluded_shunts and k[1] not in excluded_shunts
+        ]
+        non_esd_shared = [
+            k for k in shared_keys
+            if k[0] not in esd_refs and k[1] not in esd_refs
+        ]
+        pool = terminal_shared if terminal_shared else (non_esd_shared if non_esd_shared else sorted(shared_keys))
+        prim_pool = [
+            k for k in pool
             if _DIFF_PRIMARY_REF_RE.match(k[0]) and _DIFF_PRIMARY_REF_RE.match(k[1])
         ]
-        cand_keys = prim_shared if prim_shared else sorted(shared_keys)
+        cand_keys = prim_pool if prim_pool else pool
         best_k = max(cand_keys, key=lambda k: max(ref_pairs_p[k][0], ref_pairs_n[k][0]))
         dp_t, dp_xy, dp_z, pi, pj = ref_pairs_p[best_k]
         dn_t, dn_xy, dn_z, ni, nj = ref_pairs_n[best_k]
@@ -1985,15 +2079,21 @@ def _compute_diff_pair_path_lengths(
         dists: dict[tuple[int, int], tuple[float, float, float]],
     ) -> tuple[float, float, float, list[str], str]:
         pads: list[PadObj] = g["pads"]
-        prim_pairs = [
+        non_esd_pairs = [
             ((i, j), rec)
             for (i, j), rec in dists.items()
             if pads[i].ref != pads[j].ref
-            and _DIFF_PRIMARY_REF_RE.match(pads[i].ref or "")
+            and not _is_esd_or_tvs_ref(pads[i].ref or "")
+            and not _is_esd_or_tvs_ref(pads[j].ref or "")
+        ]
+        prim_pairs = [
+            ((i, j), rec)
+            for (i, j), rec in non_esd_pairs
+            if _DIFF_PRIMARY_REF_RE.match(pads[i].ref or "")
             and _DIFF_PRIMARY_REF_RE.match(pads[j].ref or "")
         ]
         all_pairs = [((i, j), rec) for (i, j), rec in dists.items() if pads[i].ref != pads[j].ref]
-        use_pairs = prim_pairs if prim_pairs else (all_pairs if all_pairs else list(dists.items()))
+        use_pairs = prim_pairs if prim_pairs else (non_esd_pairs if non_esd_pairs else (all_pairs if all_pairs else list(dists.items())))
         if use_pairs:
             (bi, bj), (dtot, dxy, dz) = max(use_pairs, key=lambda kv: kv[1][0])
             eps = sorted([f"{pads[bi].ref}:{pads[bi].pad_num}", f"{pads[bj].ref}:{pads[bj].pad_num}"])
@@ -2070,7 +2170,7 @@ def check_diff_pairs(
         segs_n = [s for s in bm.segments if _net_matches(s.net, n_net)]
         lyrs_p = sorted({s.layer for s in segs_p})
         lyrs_n = sorted({s.layer for s in segs_n})
-        path_info = _compute_diff_pair_path_lengths(bm, p_net, n_net, segs_p, segs_n)
+        path_info = _compute_diff_pair_path_lengths(bm, p_net, n_net, segs_p, segs_n, spec=spec)
         len_p = path_info["len_p"]
         len_n = path_info["len_n"]
         stub_p = path_info["stub_p"]

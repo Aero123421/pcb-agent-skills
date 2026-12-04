@@ -441,7 +441,12 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
                     lv = _nonneg(gv.get("l_nh", gv.get("shared_via_l_nh", 0.6)))
                     if lv is None:
                         return None, f"shared_via_groups[{gk}].l_nh must be finite non-negative."
-                    shared_via_groups_cfg[str(gk).strip()] = {"l_nh": lv, "refs": [str(r).strip() for r in (gv.get("refs") or []) if str(r).strip()]}
+                    shared_via_groups_cfg[str(gk).strip()] = {
+                        "l_nh": lv,
+                        "refs": [str(r).strip() for r in (gv.get("refs") or []) if str(r).strip()],
+                        "side": str(gv.get("side") or "").strip().lower() or None,
+                        "net": str(gv.get("net") or "").strip() or None,
+                    }
                 else:
                     lv = _nonneg(gv)
                     if lv is None:
@@ -455,7 +460,12 @@ def validate_spec(spec: Any) -> tuple[dict[str, Any] | None, str | None]:
                 lv = _nonneg(gv.get("l_nh", gv.get("shared_via_l_nh", 0.6)))
                 if lv is None:
                     return None, f"shared_via_groups[{gidx}].l_nh must be finite non-negative."
-                shared_via_groups_cfg[gname] = {"l_nh": lv, "refs": [str(r).strip() for r in (gv.get("refs") or []) if str(r).strip()]}
+                shared_via_groups_cfg[gname] = {
+                    "l_nh": lv,
+                    "refs": [str(r).strip() for r in (gv.get("refs") or []) if str(r).strip()],
+                    "side": str(gv.get("side") or "").strip().lower() or None,
+                    "net": str(gv.get("net") or "").strip() or None,
+                }
         else:
             return None, "shared_via_groups must be a dict or list when specified."
 
@@ -994,8 +1004,9 @@ def _verify_pcb_caps_and_shared_vias(
             }
         )
 
-    # Auto-detect shared vias on PCB per physical RefDes (expanding multi-ref entries to per-ref branches!)
-    via_to_cap_entries: dict[tuple[str, float, float], list[tuple[int, str, float]]] = {}
+    # Auto-detect shared vias on PCB per physical RefDes & terminal side (rail vs return/GND),
+    # preserving exact physical via-node connectivity (NEVER collapsing overlapping vias via Union-Find!)
+    via_to_cap_entries: dict[tuple[str, str, float, float], list[tuple[int, str, float]]] = {}
     for cidx, c in enumerate(cfg["capacitors"]):
         refs_for_entry = list(c.get("refs") or [])
         if not refs_for_entry and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
@@ -1012,6 +1023,7 @@ def _verify_pcb_caps_and_shared_vias(
                 is_ret_pad = _is_gnd_net(pnet, explicit_ret)
                 if not (is_rail_pad or is_ret_pad):
                     continue
+                side = "rail" if is_rail_pad else "gnd"
                 best_v = None
                 best_d = 2.5  # max 2.5 mm local decoupling via capture radius
                 for v in vias:
@@ -1022,36 +1034,34 @@ def _verify_pcb_caps_and_shared_vias(
                         best_d = d
                         best_v = v
                 if best_v is not None:
-                    vkey = (_norm_net(best_v["net"]), round(best_v["x"], 3), round(best_v["y"], 3))
+                    vkey = (side, _norm_net(best_v["net"]), round(best_v["x"], 3), round(best_v["y"], 3))
                     via_to_cap_entries.setdefault(vkey, []).append((cidx, ref, best_v["drill_mm"]))
 
     auto_shared_groups: dict[str, dict[str, Any]] = {}
-    ref_shared_vias: dict[str, list[tuple[str, float]]] = {}
-    for (vnet, vx, vy), members in sorted(via_to_cap_entries.items()):
+    private_via_l_by_ref_side: dict[tuple[str, str], float] = {}
+    for (vside, vnet, vx, vy), members in sorted(via_to_cap_entries.items()):
         unique_refs = sorted({m[1] for m in members})
+        drill = max(0.15, min(m[2] for m in members))
+        # Standard via barrel partial self-inductance (nH) for effective half-board via length
+        h_eff = max(0.2, board_t_mm * 0.5)
+        l_via_nh = round(0.2 * h_eff * (math.log(max(4.0 * h_eff / drill, 1.5)) + 1.0), 4)
         if len(unique_refs) >= 2:
-            drill = max(0.15, min(m[2] for m in members))
-            # Standard via barrel partial self-inductance (nH) for effective half-board via length
-            h_eff = max(0.2, board_t_mm * 0.5)
-            l_via_nh = round(0.2 * h_eff * (math.log(max(4.0 * h_eff / drill, 1.5)) + 1.0), 4)
-            gid = f"pcb_via_{vnet}_{vx:.2f}_{vy:.2f}".replace(".", "p").replace("-", "m")
+            gid = f"pcb_via_{vside}_{vnet}_{vx:.2f}_{vy:.2f}".replace(".", "p").replace("-", "m")
             auto_shared_groups[gid] = {
                 "via_xy_mm": [vx, vy],
+                "side": vside,
                 "net": vnet,
                 "refs": unique_refs,
                 "l_nh": l_via_nh,
                 "source": "pcb_shared_via_detected",
             }
-            for r in unique_refs:
-                ref_shared_vias.setdefault(r, []).append((gid, l_via_nh))
+        elif len(unique_refs) == 1:
+            r0 = unique_refs[0]
+            prev_l = private_via_l_by_ref_side.get((r0, vside))
+            private_via_l_by_ref_side[(r0, vside)] = l_via_nh if prev_l is None else min(prev_l, l_via_nh)
 
-    # Merge overlapping auto-detected and explicit shared-via groups cleanly via Union-Find
-    # so capacitors sharing any physical via chain ALWAYS share a single common via branch.
-    cfg["capacitors"] = _apply_union_find_shared_via_groups(
-        cfg["capacitors"],
-        auto_shared_groups=auto_shared_groups,
-        shared_via_groups_cfg=cfg.get("shared_via_groups_cfg") or {},
-    )
+    cfg["_auto_shared_groups"] = auto_shared_groups
+    cfg["_private_via_l_by_ref_side"] = private_via_l_by_ref_side
 
     pcb_audit = {
         "pcb_verified": len(violations) == 0,
@@ -1064,49 +1074,85 @@ def _verify_pcb_caps_and_shared_vias(
     return violations, pcb_audit, None
 
 
-def _apply_union_find_shared_via_groups(
+def _build_nodal_shared_via_topology(
     caps: list[dict[str, Any]],
     *,
     auto_shared_groups: dict[str, dict[str, Any]] | None = None,
     shared_via_groups_cfg: dict[str, dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Expand grouped multi-ref caps and merge overlapping shared-via groups via Union-Find."""
-    # Collect all group definitions as (group_name, set_of_refs, l_nh, net_tag)
-    group_defs: list[tuple[str, set[str], float | None, str]] = []
+    private_via_l_by_ref_side: dict[tuple[str, str], float] | None = None,
+    rail_net: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Expand multi-ref caps touching any shared via and map each cap to its exact physical shared via node(s).
+
+    Preserves true physical nodal topology: each distinct physical shared via is modeled as its own
+    inductor (`Lshv_k`) from its via node (`shv_k`) to `rail` (rail-side via) or `0` (return/GND-side via).
+    Overlapping shared-via groups (e.g., C1/C2 sharing rail via V1 and C2/C3 sharing GND via V2) are NEVER
+    collapsed into a single merged branch!
+    """
+    rail_norm = _norm_net(rail_net or "") if rail_net else ""
+
+    def _resolve_side(raw_side: str | None, raw_net: str | None) -> str:
+        s = str(raw_side or "").strip().lower()
+        if s in ("rail", "power", "vdd", "vcc", "pos", "top"):
+            return "rail"
+        if s in ("gnd", "return", "ret", "vss", "neg", "bot", "bottom"):
+            return "gnd"
+        if raw_net and rail_norm and _norm_net(raw_net) == rail_norm:
+            return "rail"
+        return "gnd"
+
+    via_nodes: dict[str, dict[str, Any]] = {}
+
+    def _add_via(gid: str, refs: set[str], l_nh: float | None, side: str) -> None:
+        if not gid or not refs:
+            return
+        if gid not in via_nodes:
+            via_nodes[gid] = {"gid": gid, "refs": set(refs), "l_nh": l_nh, "side": side}
+        else:
+            via_nodes[gid]["refs"].update(refs)
+            if l_nh is not None:
+                prev = via_nodes[gid]["l_nh"]
+                via_nodes[gid]["l_nh"] = max(prev, l_nh) if prev is not None else l_nh
+
     for gid, gobj in sorted((auto_shared_groups or {}).items()):
         grefs = {str(r) for r in (gobj.get("refs") or []) if r}
-        if grefs:
-            group_defs.append((gid, grefs, float(gobj["l_nh"]) if gobj.get("l_nh") is not None else None, str(gobj.get("net") or "")))
+        lv = float(gobj["l_nh"]) if gobj.get("l_nh") is not None else None
+        side = _resolve_side(gobj.get("side"), gobj.get("net"))
+        _add_via(gid, grefs, lv, side)
+
     for gname, gdef in sorted((shared_via_groups_cfg or {}).items()):
         grefs = {str(r) for r in (gdef.get("refs") or []) if r}
-        if grefs:
-            group_defs.append((gname, grefs, float(gdef["l_nh"]) if gdef.get("l_nh") is not None else None, ""))
+        lv = float(gdef["l_nh"]) if gdef.get("l_nh") is not None else None
+        side = _resolve_side(gdef.get("side"), gdef.get("net"))
+        _add_via(gname, grefs, lv, side)
 
-    # Also capture any explicit per-capacitor `shared_via_group` labels already set in spec
-    pre_group_refs: dict[str, set[str]] = {}
-    pre_group_l: dict[str, list[float]] = {}
+    # Also capture explicit per-capacitor `shared_via_group` labels already set in spec
     for c in caps:
         g_lbl = c.get("shared_via_group")
-        if g_lbl:
-            crefs = list(c.get("refs") or [])
-            if not crefs and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
-                crefs = [c["label"]]
-            if not crefs:
-                crefs = [f"__label:{c['label']}"]
-            pre_group_refs.setdefault(str(g_lbl), set()).update(crefs)
-            if c.get("shared_via_l_nh") is not None:
-                pre_group_l.setdefault(str(g_lbl), []).append(float(c["shared_via_l_nh"]))
-    for g_lbl, grefs in sorted(pre_group_refs.items()):
-        l_val = max(pre_group_l[g_lbl]) if g_lbl in pre_group_l else None
-        group_defs.append((g_lbl, grefs, l_val, ""))
+        if not g_lbl:
+            continue
+        crefs = list(c.get("refs") or [])
+        if not crefs and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
+            crefs = [c["label"]]
+        if not crefs:
+            crefs = [f"__label:{c['label']}"]
+        g_cfg = (shared_via_groups_cfg or {}).get(str(g_lbl)) or {}
+        lv = float(c["shared_via_l_nh"]) if c.get("shared_via_l_nh") is not None else (
+            float(g_cfg["l_nh"]) if g_cfg.get("l_nh") is not None else (
+                float(c["l_mount_nh"]) if float(c.get("l_mount_nh", 0.0)) > 0.0 else None
+            )
+        )
+        side = _resolve_side(g_cfg.get("side"), g_cfg.get("net"))
+        _add_via(str(g_lbl), set(crefs), lv, side)
 
-    if not group_defs:
-        return caps
+    if not via_nodes:
+        return [dict(c) for c in caps], {}
 
-    # Split multi-ref capacitor entries into per-ref entries whenever any ref belongs to a shared via group
+    # Expand multi-ref capacitor entries into individual per-ref entries whenever any ref touches a shared via
     all_grouped_refs: set[str] = set()
-    for _, grefs, _, _ in group_defs:
-        all_grouped_refs.update(grefs)
+    for vn in via_nodes.values():
+        all_grouped_refs.update(vn["refs"])
+
     expanded_caps: list[dict[str, Any]] = []
     for c in caps:
         crefs = list(c.get("refs") or [])
@@ -1118,144 +1164,145 @@ def _apply_union_find_shared_via_groups(
                 item["qty"] = 1
                 expanded_caps.append(item)
         else:
-            expanded_caps.append(c)
+            expanded_caps.append(dict(c))
 
-    # Union-Find across group_defs: union any two groups that share >= 1 ref OR share a group name
-    n_g = len(group_defs)
-    uf_parent = list(range(n_g))
-
-    def _uf_find(x: int) -> int:
-        while uf_parent[x] != x:
-            uf_parent[x] = uf_parent[uf_parent[x]]
-            x = uf_parent[x]
-        return x
-
-    def _uf_union(a: int, b: int) -> None:
-        ra, rb = _uf_find(a), _uf_find(b)
-        if ra != rb:
-            uf_parent[rb] = ra
-
-    ref_to_gidxs: dict[str, list[int]] = {}
-    name_to_gidxs: dict[str, list[int]] = {}
-    for gi, (gname, grefs, _, _) in enumerate(group_defs):
-        name_to_gidxs.setdefault(gname, []).append(gi)
-        for r in grefs:
-            ref_to_gidxs.setdefault(r, []).append(gi)
-    for idxs in list(ref_to_gidxs.values()) + list(name_to_gidxs.values()):
-        first_i = idxs[0]
-        for other_i in idxs[1:]:
-            _uf_union(first_i, other_i)
-
-    comp_map: dict[int, list[int]] = {}
-    for gi in range(n_g):
-        comp_map.setdefault(_uf_find(gi), []).append(gi)
-
-    ref_to_merged: dict[str, tuple[str, float | None]] = {}
-    for gidxs in comp_map.values():
-        gnames = sorted({group_defs[i][0] for i in gidxs})
-        merged_gid = "__".join(gnames)
-        # Sum max(l_nh) per distinct net (e.g. rail via + GND via add in series; overlapping same-net vias take max)
-        l_by_net: dict[str, list[float]] = {}
-        for i in gidxs:
-            _, _, lv, ntag = group_defs[i]
-            if lv is not None:
-                l_by_net.setdefault(ntag, []).append(lv)
-        if l_by_net:
-            merged_l_nh: float | None = round(sum(max(vs) for vs in l_by_net.values()), 4)
-        else:
-            merged_l_nh = None
-        for i in gidxs:
-            for r in group_defs[i][1]:
-                ref_to_merged[r] = (merged_gid, merged_l_nh)
-
+    priv_map = private_via_l_by_ref_side or {}
     for c in expanded_caps:
         crefs = list(c.get("refs") or [])
         if not crefs and re.match(r"^C\d+$", c["label"], re.IGNORECASE):
             crefs = [c["label"]]
         if not crefs:
             crefs = [f"__label:{c['label']}"]
-        for r in crefs:
-            if r in ref_to_merged:
-                mgid, ml_nh = ref_to_merged[r]
-                c["shared_via_group"] = mgid
-                if ml_nh is not None:
-                    c["shared_via_l_nh"] = ml_nh
-                break
+        rail_vids: list[str] = []
+        gnd_vids: list[str] = []
+        for gid, vn in sorted(via_nodes.items()):
+            if any(r in vn["refs"] for r in crefs):
+                if vn["side"] == "rail":
+                    rail_vids.append(gid)
+                else:
+                    gnd_vids.append(gid)
+        c["_shared_rail_vias"] = rail_vids
+        c["_shared_gnd_vias"] = gnd_vids
+        # Preserve unshared private PCB via inductance on the opposite terminal when one terminal shares a via
+        priv_l = 0.0
+        if (rail_vids or gnd_vids) and len(crefs) == 1:
+            r0 = crefs[0]
+            if rail_vids and not gnd_vids and (r0, "gnd") in priv_map:
+                priv_l += priv_map[(r0, "gnd")]
+            if gnd_vids and not rail_vids and (r0, "rail") in priv_map:
+                priv_l += priv_map[(r0, "rail")]
+        c["_private_via_l_nh"] = priv_l
+        if rail_vids or gnd_vids:
+            c["shared_via_group"] = ",".join(rail_vids + gnd_vids)
 
-    return expanded_caps
+    return expanded_caps, via_nodes
 
 
 def _cap_bank_netlist_lines(
     caps: list[dict[str, Any]],
     plane: dict[str, float] | None = None,
     shared_via_groups_cfg: dict[str, dict[str, Any]] | None = None,
+    *,
+    auto_shared_groups: dict[str, dict[str, Any]] | None = None,
+    private_via_l_by_ref_side: dict[tuple[str, str], float] | None = None,
+    rail_net: str | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """Emit parallel RLC branches, placing shared via inductance in series with shared groups (no 1/N double-counting)."""
+    """Emit exact nodal RLC subcircuit for all capacitors and physical shared-via inductors."""
     lines: list[str] = []
     sh_cfg = shared_via_groups_cfg or {}
 
-    # Also apply Union-Find shared_via_groups_cfg merging even when called without --pcb
-    caps = _apply_union_find_shared_via_groups(caps, shared_via_groups_cfg=sh_cfg)
+    expanded_caps, via_nodes = _build_nodal_shared_via_topology(
+        caps,
+        auto_shared_groups=auto_shared_groups,
+        shared_via_groups_cfg=sh_cfg,
+        private_via_l_by_ref_side=private_via_l_by_ref_side,
+        rail_net=rail_net,
+    )
 
-    grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-    ungrouped: list[tuple[int, dict[str, Any]]] = []
-    for idx, c in enumerate(caps, 1):
-        grp = c.get("shared_via_group")
-        if grp:
-            grouped.setdefault(str(grp), []).append((idx, c))
+    # Identify all active shared via nodes referenced by >= 1 expanded capacitor
+    used_vids: set[str] = set()
+    for c in expanded_caps:
+        used_vids.update(c.get("_shared_rail_vias") or [])
+        used_vids.update(c.get("_shared_gnd_vias") or [])
+
+    vid_to_spice_node: dict[str, str] = {}
+    vid_to_l_nh: dict[str, float] = {}
+    vid_members: dict[str, list[str]] = {}
+    vid_total_n: dict[str, int] = {}
+
+    for v_idx, gid in enumerate(sorted(used_vids), 1):
+        vn = via_nodes[gid]
+        l_nh = float(vn["l_nh"]) if vn.get("l_nh") is not None else 0.6
+        vid_to_l_nh[gid] = l_nh
+        sh_node = f"shv_{v_idx}"
+        vid_to_spice_node[gid] = sh_node
+        vid_members[gid] = []
+        vid_total_n[gid] = 0
+        if vn["side"] == "rail":
+            lines.append(f"Lshv_{v_idx} rail {sh_node} {max(l_nh, 1e-3) * 1e-9:.9e}")
         else:
-            ungrouped.append((idx, c))
+            lines.append(f"Lshv_{v_idx} {sh_node} 0 {max(l_nh, 1e-3) * 1e-9:.9e}")
 
-    for idx, c in ungrouped:
+    for idx, c in enumerate(expanded_caps, 1):
         n = c["qty"]
         c_eq_f = (c["c_eff_uf"] * 1e-6) * n
         esr_eq = c["esr_ohm"] / n
-        esl_eq_h = (c["esl_nh"] * 1e-9) / n
-        n_r = f"c{idx}_r"
-        n_l = f"c{idx}_l"
-        lines.append(f"Lcap{idx} rail {n_l} {esl_eq_h:.9e}")
-        lines.append(f"Rcap{idx} {n_l} {n_r} {esr_eq:.9e}")
-        lines.append(f"Ccap{idx} {n_r} 0 {c_eq_f:.9e}")
+        r_vids: list[str] = list(c.get("_shared_rail_vias") or [])
+        g_vids: list[str] = list(c.get("_shared_gnd_vias") or [])
 
-    shared_summary: list[dict[str, Any]] = []
-    for g_idx, (grp_name, members) in enumerate(sorted(grouped.items()), 1):
-        # Determine shared via inductance in series with all branches in this group (NOT divided by N!)
-        l_vals: list[float] = []
-        if grp_name in sh_cfg and sh_cfg[grp_name].get("l_nh") is not None:
-            l_vals.append(float(sh_cfg[grp_name]["l_nh"]))
-        for _, c in members:
-            if c.get("shared_via_l_nh") is not None:
-                l_vals.append(float(c["shared_via_l_nh"]))
-            elif c.get("l_mount_nh", 0.0) > 0.0:
-                l_vals.append(float(c["l_mount_nh"]))
-        l_shared_nh = max(l_vals) if l_vals else 0.6
-        sh_node = f"shv_{g_idx}"
-        lines.append(f"Lshv_{g_idx} rail {sh_node} {max(l_shared_nh, 1e-3) * 1e-9:.9e}")
-        member_labels: list[str] = []
-        total_n = 0
-        for idx, c in members:
-            n = c["qty"]
-            total_n += n
-            member_labels.append(c["label"])
-            c_eq_f = (c["c_eff_uf"] * 1e-6) * n
-            esr_eq = c["esr_ohm"] / n
-            # Preserve each branch's own non-shared mounting inductance (trace+pad+unshared via) plus package ESL:
-            # l_own_branch = esl_pkg_nh + max(0, l_mount_nh - l_shared_nh), so sharing a via ALWAYS increases Z!
+        for gid in r_vids + g_vids:
+            vid_members[gid].append(c["label"])
+            vid_total_n[gid] += n
+
+        if not r_vids and not g_vids:
+            esl_eq_h = (c["esl_nh"] * 1e-9) / n
+            top_node = "rail"
+            bot_node = "0"
+        else:
+            if not r_vids:
+                top_node = "rail"
+            elif len(r_vids) == 1:
+                top_node = vid_to_spice_node[r_vids[0]]
+            else:
+                top_node = f"c{idx}_top"
+                for k_tie, gid in enumerate(r_vids, 1):
+                    lines.append(f"Rtie_t{idx}_{k_tie} {top_node} {vid_to_spice_node[gid]} 1.000000000e-03")
+
+            if not g_vids:
+                bot_node = "0"
+            elif len(g_vids) == 1:
+                bot_node = vid_to_spice_node[g_vids[0]]
+            else:
+                bot_node = f"c{idx}_bot"
+                for k_tie, gid in enumerate(g_vids, 1):
+                    lines.append(f"Rtie_b{idx}_{k_tie} {bot_node} {vid_to_spice_node[gid]} 1.000000000e-03")
+
+            # Compute this cap's own non-shared branch inductance:
+            # package ESL + max(declared mounting minus external shared via inductance, private PCB via inductance)
             l_pkg = float(c.get("esl_pkg_nh", c["esl_nh"]))
             l_mnt = float(c.get("l_mount_nh", 0.0))
-            branch_esl_nh = max(l_pkg + max(0.0, l_mnt - l_shared_nh), 1e-3)
+            l_sh_r = (1.0 / sum(1.0 / max(vid_to_l_nh[g], 1e-6) for g in r_vids)) if r_vids else 0.0
+            l_sh_g = (1.0 / sum(1.0 / max(vid_to_l_nh[g], 1e-6) for g in g_vids)) if g_vids else 0.0
+            l_priv = float(c.get("_private_via_l_nh", 0.0))
+            l_own_mnt = max(max(0.0, l_mnt - (l_sh_r + l_sh_g)), l_priv)
+            branch_esl_nh = max(l_pkg + l_own_mnt, 1e-3)
             esl_eq_h = (branch_esl_nh * 1e-9) / n
-            n_r = f"c{idx}_r"
-            n_l = f"c{idx}_l"
-            lines.append(f"Lcap{idx} {sh_node} {n_l} {esl_eq_h:.9e}")
-            lines.append(f"Rcap{idx} {n_l} {n_r} {esr_eq:.9e}")
-            lines.append(f"Ccap{idx} {n_r} 0 {c_eq_f:.9e}")
+
+        n_r = f"c{idx}_r"
+        n_l = f"c{idx}_l"
+        lines.append(f"Lcap{idx} {top_node} {n_l} {esl_eq_h:.9e}")
+        lines.append(f"Rcap{idx} {n_l} {n_r} {esr_eq:.9e}")
+        lines.append(f"Ccap{idx} {n_r} {bot_node} {c_eq_f:.9e}")
+
+    shared_summary: list[dict[str, Any]] = []
+    for gid in sorted(used_vids):
         shared_summary.append(
             {
-                "group": grp_name,
-                "shared_via_l_nh": round(l_shared_nh, 4),
-                "total_caps_sharing_via": total_n,
-                "members": member_labels,
+                "group": gid,
+                "side": via_nodes[gid]["side"],
+                "shared_via_l_nh": round(vid_to_l_nh[gid], 4),
+                "total_caps_sharing_via": vid_total_n[gid],
+                "members": vid_members[gid],
             }
         )
 
@@ -1461,6 +1508,9 @@ def run_pdn_gate(
             cfg["capacitors"],
             plane=cfg["plane"],
             shared_via_groups_cfg=cfg.get("shared_via_groups_cfg"),
+            auto_shared_groups=cfg.get("_auto_shared_groups"),
+            private_via_l_by_ref_side=cfg.get("_private_via_l_by_ref_side"),
+            rail_net=cfg.get("rail_net"),
         )
         base_circuit = [
             "Vsrc src_in 0 DC 0",
