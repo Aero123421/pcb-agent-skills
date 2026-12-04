@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""25-Class Hidden P0 Injection Suite for pcb-agent-skills v7.0.1.
+"""30-Class Hidden P0 Injection Suite for pcb-agent-skills v7.1.0.
 
-Tests 25 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
+Tests 30 distinct clean-vs-poisoned pairs using 100% synthetic fixtures (zero host paths,
 zero project-specific overfit). Each class executes:
   1. A CLEAN board/spec pair that MUST PASS (0 false positives), and
   2. A POISONED pair with an injected P0 fault that MUST FAIL with the exact
-     expected finding code and exit code (25/25 true positives).
+     expected finding code and exit code (30/30 true positives).
 
 Works identically against both the repository layout and `--skills-root ~/.agents/skills`.
-Exits 0 ONLY when `true_positives == 25/25` AND `false_positives == 0/25` AND `errors == 0`.
+Exits 0 ONLY when `true_positives == 30/30` AND `false_positives == 0/30` AND `errors == 0`.
 """
 
 from __future__ import annotations
@@ -152,8 +152,11 @@ def _resolve_layout(skills_root: Path) -> dict[str, Any]:
         "s_pdn": skills_root / "pcb-verify-sim" / "scripts" / "pdn_sim_gate.py",
         "s_emc": skills_root / "pcb-route" / "scripts" / "emc_si_gate.py",
         "s_silk": skills_root / "pcb-floorplan" / "scripts" / "silk_placer.py",
+        "s_pdfm": skills_root / "pcb-floorplan" / "scripts" / "placement_dfm_gate.py",
         "s_fab": skills_root / "pcb-verify-sim" / "scripts" / "fab_geometry_gate.py",
         "s_unsat": skills_root / "pcb-floorplan" / "scripts" / "unsat_check.py",
+        "s_route_algos": skills_root / "pcb-route" / "scripts" / "route_algorithms.py",
+        "s_sch_vis": skills_root / "pcb-schematic-datasheet" / "scripts" / "sch_visual_gate.py",
     }
 
 
@@ -2222,6 +2225,386 @@ def p0_25_astra_signed_failed_attest_and_polarity(ctx: dict[str, Any]) -> dict[s
     )
 
 
+def p0_26_inward_facing_terminal_block(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_26_inward_tb_") as td:
+        tmp = Path(td)
+
+        def _make_board(j1_rot: int) -> str:
+            return (
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user) (49 "F.Fab" user))\n'
+                '  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                f'  (footprint "TerminalBlock_Phoenix:Phoenix_MC_1x02_Horizontal" (layer "F.Cu") (at 6 15 {j1_rot})\n'
+                '    (property "Reference" "J1")\n'
+                '    (model "${KICAD10_3DMODEL_DIR}/TerminalBlock_Phoenix.3dshapes/Phoenix_MC_1x02.step")\n'
+                '    (fp_rect (start -2 -1) (end 5 6) (layer "F.Fab"))\n'
+                '    (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '    (pad "2" thru_hole circle (at 3.5 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 24 15)\n'
+                '    (property "Reference" "R1")\n'
+                '    (model "${KICAD10_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603.step")\n'
+                '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+                ')\n'
+            )
+
+        pcb_clean = tmp / "tb_outward.kicad_pcb"
+        pcb_clean.write_text(_make_board(270), encoding="utf-8")
+        pcb_poison = tmp / "tb_inward.kicad_pcb"
+        pcb_poison.write_text(_make_board(90), encoding="utf-8")
+
+        rc_c, out_c, _, _ = _run([py, str(ctx["s_pdfm"]), "--pcb", str(pcb_clean), "--require-3d-models"])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_pdfm"]), "--pcb", str(pcb_poison), "--require-3d-models"])
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_26_INWARD_FACING_TERMINAL_BLOCK",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"CONNECTOR_FACING_INWARD"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_violations": jc.get("violation_count")},
+    )
+
+
+def p0_27_silk_tether_and_cross_moat(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_27_silk_moat_") as td:
+        tmp = Path(td)
+
+        def _make_board(r1_ref_dx: float, r1_ref_dy: float) -> str:
+            return (
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user) (39 "F.Mask" user) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 80 40) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (zone (net 1) (net_name "PRI_GND") (layer "B.Cu")\n'
+                '    (polygon (pts (xy 0.5 0.5) (xy 22.0 0.5) (xy 22.0 39.5) (xy 0.5 39.5)))\n'
+                '  )\n'
+                '  (zone (net 2) (net_name "GND") (layer "B.Cu")\n'
+                '    (polygon (pts (xy 26.0 0.5) (xy 79.5 0.5) (xy 79.5 39.5) (xy 26.0 39.5)))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 20)\n'
+                f'    (property "Reference" "R1" (at {r1_ref_dx} {r1_ref_dy} 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 50 20)\n'
+                '    (property "Reference" "R2" (at 0 -1.8 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+                '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+                '  )\n'
+                ')\n'
+            )
+
+        pcb_clean = tmp / "silk_tight_same_island.kicad_pcb"
+        pcb_clean.write_text(_make_board(0.0, -1.8), encoding="utf-8")
+        pcb_poison = tmp / "silk_15mm_cross_moat.kicad_pcb"
+        # R1 at x=12, RefDes at dx=+15 -> world x=27 (15 mm away, crossing moat [22..26] into GND island!)
+        pcb_poison.write_text(_make_board(15.0, 0.0), encoding="utf-8")
+
+        rc_c, out_c, _, _ = _run([py, str(ctx["s_silk"]), "--pcb", str(pcb_clean), "--audit-only"])
+        rc_p, out_p, _, _ = _run([py, str(ctx["s_silk"]), "--pcb", str(pcb_poison), "--audit-only"])
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_27_SILK_TETHER_AND_CROSS_MOAT",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"SILK_TETHER_EXCEEDED", "SILK_CROSS_MOAT_VIOLATION"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        require_all_codes=True,
+        detail={
+            "clean_dist": jc.get("refdes_distance_summary"),
+            "poison_dist": jp.get("refdes_distance_summary"),
+        },
+    )
+
+
+def p0_28_power_narrow_trace_and_inductor_under_route(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_28_pwr_ind_") as td:
+        tmp = Path(td)
+        pcb_header = (
+            '(kicad_pcb (version 20241229)\n'
+            '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+            '  (gr_rect (start 0 0) (end 70 50) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (net 0 "") (net 1 "VBUS") (net 2 "SW") (net 3 "VOUT") (net 4 "GND") (net 5 "SIG_A")\n'
+            '  (footprint "Ind:L_PWR" (layer "F.Cu") (at 35 20)\n'
+            '    (property "Reference" "L1")\n'
+            '    (pad "1" smd rect (at -5 0) (size 3.0 6.0) (layers "F.Cu") (net 2 "SW"))\n'
+            '    (pad "2" smd rect (at 5 0) (size 3.0 6.0) (layers "F.Cu") (net 3 "VOUT"))\n'
+            '  )\n'
+        )
+        pcb_clean = tmp / "pwr_poured_clear_l1.kicad_pcb"
+        pcb_clean.write_text(
+            pcb_header
+            + '  (zone (net 1) (net_name "VBUS") (layer "F.Cu")\n'
+            + '    (polygon (pts (xy 4 4) (xy 24 4) (xy 24 16) (xy 4 16)))\n'
+            + '    (filled_polygon (layer "F.Cu") (pts (xy 4 4) (xy 24 4) (xy 24 16) (xy 4 16)))\n'
+            + '  )\n'
+            + '  (segment (start 25 40) (end 45 40) (width 0.2) (layer "F.Cu") (net 5))\n'
+            + ')\n',
+            encoding="utf-8",
+        )
+        pcb_poison = tmp / "pwr_narrow_and_under_l1.kicad_pcb"
+        pcb_poison.write_text(
+            pcb_header
+            + '  (segment (start 5 10) (end 22 10) (width 0.5) (layer "F.Cu") (net 1))\n'
+            + '  (segment (start 30 20) (end 40 20) (width 0.2) (layer "F.Cu") (net 5))\n'
+            + ')\n',
+            encoding="utf-8",
+        )
+        rc_c, out_c, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "check", "copper", "--pcb", str(pcb_clean), "--power-net", "VBUS:10.0", "--copper-oz", "1.0"],
+            env=ctx["env"],
+        )
+        rc_p, out_p, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "check", "copper", "--pcb", str(pcb_poison), "--power-net", "VBUS:10.0", "--copper-oz", "1.0"],
+            env=ctx["env"],
+        )
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_28_POWER_NARROW_TRACE_AND_INDUCTOR_UNDER_ROUTE",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"POWER_NET_MISSING_POUR", "TRACE_UNDER_POWER_INDUCTOR"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        require_all_codes=True,
+        detail={"clean_findings": len(jc.get("findings") or [])},
+    )
+
+
+def p0_29_mounting_hole_in_isolation_barrier(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_29_mh_iso_") as td:
+        tmp = Path(td)
+
+        def _make_board(hx: float, hy: float) -> str:
+            return (
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))\n'
+                '  (gr_rect (start 0 0) (end 80 60) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "GND") (net 2 "ISO_GND")\n'
+                '  (footprint "ISO:U_ISO" (layer "F.Cu") (at 55 30)\n'
+                '    (property "Reference" "U2")\n'
+                '    (pad "1" smd rect (at -4 0) (size 1 1) (layers "F.Cu") (net 1 "GND"))\n'
+                '    (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 2 "ISO_GND"))\n'
+                '  )\n'
+                f'  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at {hx} {hy})\n'
+                '    (property "Reference" "H3")\n'
+                '    (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))\n'
+                '  )\n'
+                '  (zone (net 1) (net_name "GND") (layer "B.Cu")\n'
+                '    (polygon (pts (xy 2 2) (xy 53 2) (xy 53 58) (xy 2 58)))\n'
+                '    (filled_polygon (layer "B.Cu") (pts (xy 2 2) (xy 53 2) (xy 53 58) (xy 2 58)))\n'
+                '  )\n'
+                '  (zone (net 2) (net_name "ISO_GND") (layer "B.Cu")\n'
+                '    (polygon (pts (xy 57 2) (xy 78 2) (xy 78 58) (xy 57 58)))\n'
+                '    (filled_polygon (layer "B.Cu") (pts (xy 57 2) (xy 78 2) (xy 78 58) (xy 57 58)))\n'
+                '  )\n'
+                ')\n'
+            )
+
+        pcb_clean = tmp / "mh_corner_clear.kicad_pcb"
+        pcb_clean.write_text(_make_board(8.0, 8.0), encoding="utf-8")
+        pcb_poison = tmp / "mh_bridge_moat.kicad_pcb"
+        pcb_poison.write_text(_make_board(55.0, 45.0), encoding="utf-8")
+
+        rc_c, out_c, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "check", "copper", "--pcb", str(pcb_clean), "--m3-washer-radius-mm", "3.5", "--creepage-min-mm", "2.5"],
+            env=ctx["env"],
+        )
+        rc_p, out_p, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "check", "copper", "--pcb", str(pcb_poison), "--m3-washer-radius-mm", "3.5", "--creepage-min-mm", "2.5"],
+            env=ctx["env"],
+        )
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_29_MOUNTING_HOLE_IN_ISOLATION_BARRIER",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"MOUNTING_HOLE_IN_ISOLATION_BARRIER"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        detail={"clean_findings": len(jc.get("findings") or [])},
+    )
+
+
+def p0_30_schematic_label_soup_and_empty_hierarchy(ctx: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.monotonic()
+    py = ctx["py"]
+    with tempfile.TemporaryDirectory(prefix="p0_30_sch_soup_") as td:
+        tmp = Path(td)
+
+        # Poison: pure pin-to-label stub grid + pinless hierarchical sheet box
+        bad_dir = tmp / "poison_sch"
+        bad_dir.mkdir()
+        (bad_dir / "empty_sub.kicad_sch").write_text('(kicad_sch (version 20241229) (paper "A4"))\n', encoding="utf-8")
+        bad_lines = [
+            '(kicad_sch (version 20241229) (paper "A4")',
+            '  (title_block (title "Label Soup Board") (date "2026-01-01") (rev "1.0"))',
+            '  (lib_symbols',
+            '    (symbol "Device:R"',
+            '      (symbol "R_1_1"',
+            '        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))',
+            '        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))',
+            '      )',
+            '    )',
+            '  )',
+            '  (sheet (at 20 20) (size 30 20)',
+            '    (property "Sheetname" "PowerStage" (at 20 16 0) (effects (font (size 1.27 1.27)) (justify left)))',
+            '    (property "Sheetfile" "empty_sub.kicad_sch" (at 20 44 0) (effects (font (size 1.27 1.27)) (justify left)))',
+            '  )',
+        ]
+        for i in range(8):
+            x, y = 40.0 + i * 25.0, 80.0
+            bad_lines.append(
+                f'  (symbol (lib_id "Device:R") (at {x} {y} 0) (unit 1)'
+                f'    (property "Reference" "R{i+1}" (at {x+3.5} {y-2.5} 0) (effects (font (size 1.27 1.27)) (justify left)))'
+                f'    (property "Value" "10k" (at {x+3.5} {y+2.5} 0) (effects (font (size 1.27 1.27)) (justify left)))'
+                f'  )'
+            )
+            bad_lines.append(f'  (wire (pts (xy {x} {y-3.81}) (xy {x} {y-8.89})))')
+            bad_lines.append(f'  (label "SIG_A_{i}" (at {x} {y-8.89} 0) (effects (font (size 1.27 1.27))))')
+            bad_lines.append(f'  (wire (pts (xy {x} {y+3.81}) (xy {x} {y+8.89})))')
+            bad_lines.append(f'  (label "SIG_B_{i}" (at {x} {y+8.89} 0) (effects (font (size 1.27 1.27))))')
+        bad_lines.append(")")
+        bad_sch = bad_dir / "root.kicad_sch"
+        bad_sch.write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
+
+        # Clean: direct-wired schematic with power:* symbols and wired hierarchical sheet pin
+        good_dir = tmp / "clean_sch"
+        good_dir.mkdir()
+        (good_dir / "sub_stage.kicad_sch").write_text(
+            '(kicad_sch (version 20241229) (paper "A4")\n'
+            '  (title_block (title "Sub Stage") (date "2026-01-01") (rev "1.0"))\n'
+            '  (lib_symbols\n'
+            '    (symbol "Device:R"\n'
+            '      (symbol "R_1_1"\n'
+            '        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))\n'
+            '        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))\n'
+            '      )\n'
+            '    )\n'
+            '    (symbol "power:GND" (power)\n'
+            '      (symbol "GND_1_1" (pin power_in line (at 0 0 90) (length 0) (name "GND") (number "1")))\n'
+            '    )\n'
+            '  )\n'
+            '  (symbol (lib_id "Device:R") (at 80 80 0) (unit 1)\n'
+            '    (property "Reference" "R9" (at 84 77 0) (effects (font (size 1.27 1.27)) (justify left)))\n'
+            '    (property "Value" "4k7" (at 84 83 0) (effects (font (size 1.27 1.27)) (justify left)))\n'
+            '  )\n'
+            '  (symbol (lib_id "power:GND") (at 80 90.16 0) (unit 1)\n'
+            '    (property "Reference" "#PWR99" (at 80 90.16 0) (hide yes))\n'
+            '    (property "Value" "GND" (at 80 93.5 0) (effects (font (size 1.27 1.27))))\n'
+            '  )\n'
+            '  (wire (pts (xy 80 76.19) (xy 60 76.19)))\n'
+            '  (hierarchical_label "SIG_OUT" (shape input) (at 60 76.19 180) (effects (font (size 1.27 1.27))))\n'
+            '  (wire (pts (xy 80 83.81) (xy 80 90.16)))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        good_lines = [
+            '(kicad_sch (version 20241229) (paper "A4")',
+            '  (title_block (title "Clean Wired Board") (date "2026-01-01") (rev "1.0"))',
+            '  (lib_symbols',
+            '    (symbol "Device:R"',
+            '      (symbol "R_1_1"',
+            '        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))',
+            '        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))',
+            '      )',
+            '    )',
+            '    (symbol "power:GND" (power)',
+            '      (symbol "GND_1_1" (pin power_in line (at 0 0 90) (length 0) (name "GND") (number "1")))',
+            '    )',
+            '    (symbol "power:+3V3" (power)',
+            '      (symbol "+3V3_1_1" (pin power_in line (at 0 0 270) (length 0) (name "+3V3") (number "1")))',
+            '    )',
+            '  )',
+            '  (sheet (at 20 120) (size 30 20)',
+            '    (property "Sheetname" "SubStage" (at 20 116 0) (effects (font (size 1.27 1.27)) (justify left)))',
+            '    (property "Sheetfile" "sub_stage.kicad_sch" (at 20 144 0) (effects (font (size 1.27 1.27)) (justify left)))',
+            '    (pin "SIG_OUT" input (at 50 130 0) (effects (font (size 1.27 1.27))))',
+            '  )',
+            '  (wire (pts (xy 50 130) (xy 70 130)))',
+            '  (wire (pts (xy 70 130) (xy 70 123.81)))',
+            '  (symbol (lib_id "Device:R") (at 70 120 0) (unit 1)',
+            '    (property "Reference" "R7" (at 74 117 0) (effects (font (size 1.27 1.27)) (justify left)))',
+            '    (property "Value" "1k" (at 74 123 0) (effects (font (size 1.27 1.27)) (justify left)))',
+            '  )',
+            '  (symbol (lib_id "power:+3V3") (at 70 110 0) (unit 1)',
+            '    (property "Reference" "#PWR30" (at 70 110 0) (hide yes))',
+            '    (property "Value" "+3V3" (at 70 107 0) (effects (font (size 1.27 1.27))))',
+            '  )',
+            '  (wire (pts (xy 70 116.19) (xy 70 110)))',
+        ]
+        for i in range(6):
+            x, y = 40.0 + i * 25.0, 60.0
+            good_lines.append(
+                f'  (symbol (lib_id "Device:R") (at {x} {y} 0) (unit 1)'
+                f'    (property "Reference" "R{i+1}" (at {x+3.5} {y-2.5} 0) (effects (font (size 1.27 1.27)) (justify left)))'
+                f'    (property "Value" "10k" (at {x+3.5} {y+2.5} 0) (effects (font (size 1.27 1.27)) (justify left)))'
+                f'  )'
+            )
+            good_lines.append(
+                f'  (symbol (lib_id "power:+3V3") (at {x} {y-10.16} 0) (unit 1)'
+                f'    (property "Reference" "#PWR{i*2+1:02d}" (at {x} {y-10.16} 0) (hide yes))'
+                f'    (property "Value" "+3V3" (at {x} {y-13.0} 0) (effects (font (size 1.27 1.27))))'
+                f'  )'
+            )
+            good_lines.append(
+                f'  (symbol (lib_id "power:GND") (at {x} {y+10.16} 0) (unit 1)'
+                f'    (property "Reference" "#PWR{i*2+2:02d}" (at {x} {y+10.16} 0) (hide yes))'
+                f'    (property "Value" "GND" (at {x} {y+13.5} 0) (effects (font (size 1.27 1.27))))'
+                f'  )'
+            )
+            good_lines.append(f'  (wire (pts (xy {x} {y-3.81}) (xy {x} {y-10.16})))')
+            good_lines.append(f'  (wire (pts (xy {x} {y+3.81}) (xy {x} {y+10.16})))')
+        good_lines.append(")")
+        good_sch = good_dir / "root.kicad_sch"
+        good_sch.write_text("\n".join(good_lines) + "\n", encoding="utf-8")
+
+        rc_c, out_c, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "check", "sch-visual", "--sch", str(good_sch), "--strict"],
+            env=ctx["env"],
+        )
+        rc_p, out_p, _, _ = _run(
+            [py, str(ctx["pcbx_bin"]), "check", "sch-visual", "--sch", str(bad_sch)],
+            env=ctx["env"],
+        )
+        jc = _extract_json(out_c)
+        jp = _extract_json(out_p)
+    return _pair_result(
+        "P0_30_SCHEMATIC_LABEL_SOUP_AND_EMPTY_HIERARCHY",
+        clean_rc=rc_c,
+        poison_rc=rc_p,
+        expected_poison_rcs={3},
+        expected_codes={"SCH_LABEL_SOUP_RATIO", "SCH_EMPTY_HIERARCHICAL_SHEET"},
+        observed_poison_codes=_collect_codes(jp),
+        elapsed_s=time.monotonic() - t0,
+        require_all_codes=True,
+        detail={
+            "clean_direct_wire_ratio": (jc.get("summary") or {}).get("direct_wire_ratio"),
+            "poison_direct_wire_ratio": (jp.get("summary") or {}).get("direct_wire_ratio"),
+        },
+    )
+
+
 INJECTION_CLASSES = [
     ("P0_01_SPICE_DETACHED_CIRCUIT", p0_01_spice_detached_circuit),
     ("P0_02_MCAD_OFFSET_TAMPER", p0_02_mcad_offset_tamper),
@@ -2248,6 +2631,11 @@ INJECTION_CLASSES = [
     ("P0_23_ASTRA_SPICE_SERIES_TESTBENCH_AND_PDN_ANON_CAP", p0_23_astra_spice_series_testbench_and_pdn_anon_cap),
     ("P0_24_ASTRA_EMC_STUB_SKEW_AND_THERMAL_MEAN_FLOOR", p0_24_astra_emc_stub_skew_and_thermal_mean_floor),
     ("P0_25_ASTRA_SIGNED_FAILED_ATTEST_AND_POLARITY", p0_25_astra_signed_failed_attest_and_polarity),
+    ("P0_26_INWARD_FACING_TERMINAL_BLOCK", p0_26_inward_facing_terminal_block),
+    ("P0_27_SILK_TETHER_AND_CROSS_MOAT", p0_27_silk_tether_and_cross_moat),
+    ("P0_28_POWER_NARROW_TRACE_AND_INDUCTOR_UNDER_ROUTE", p0_28_power_narrow_trace_and_inductor_under_route),
+    ("P0_29_MOUNTING_HOLE_IN_ISOLATION_BARRIER", p0_29_mounting_hole_in_isolation_barrier),
+    ("P0_30_SCHEMATIC_LABEL_SOUP_AND_EMPTY_HIERARCHY", p0_30_schematic_label_soup_and_empty_hierarchy),
 ]
 
 
@@ -2275,9 +2663,9 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
     total = len(results)
     tp = sum(1 for r in results if r.get("true_positive") is True)
     fp = sum(1 for r in results if r.get("false_positive") is True)
-    passed = tp == total and fp == 0 and errors == 0 and total == 25
+    passed = tp == total and fp == 0 and errors == 0 and total == 30
     summary = {
-        "suite": "pcb-agent-skills-v7.0.1-p0-injection",
+        "suite": "pcb-agent-skills-v7.1.0-p0-injection",
         "status": "PASS" if passed else "FAIL",
         "skills_root": str(skills_root),
         "total_classes": total,
@@ -2294,7 +2682,7 @@ def run_suite(skills_root: Path) -> tuple[int, dict[str, Any]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run 25-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.0.1."
+        description="Run 30-Class Hidden P0 Injection Suite (clean vs poisoned pairs) for pcb-agent-skills v7.1.0."
     )
     parser.add_argument("--skills-root", type=Path, default=REPO_SKILLS_DEFAULT, help="Directory containing pcb-* skills")
     parser.add_argument("--json", action="store_true", help="Emit pure JSON report on stdout")

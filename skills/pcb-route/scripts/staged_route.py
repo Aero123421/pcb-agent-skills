@@ -2965,7 +2965,7 @@ def _build_summary(report: dict[str, Any], rc: int) -> dict[str, Any]:
         }
     final_drc = ((report.get("stages") or {}).get("stage4_audit") or {}).get("drc") or {}
     base_drc = report.get("baseline_drc") or {}
-    return {
+    out = {
         "status": report.get("status"),
         "exit_code": rc,
         "baseline_drc_errors": base_drc.get("drc_errors"),
@@ -2979,6 +2979,155 @@ def _build_summary(report: dict[str, Any], rc: int) -> dict[str, Any]:
         "two_strike_triggered": bool(report.get("two_strike_triggered", False)),
         "budget_starved": bool(report.get("budget_starved", False)),
     }
+    if "milestone_status" in report:
+        out["milestone_status"] = report["milestone_status"]
+    if "export_allowed" in report:
+        out["export_allowed"] = report["export_allowed"]
+    return out
+
+
+def check_zero_opens_gate(
+    pcb_path: Path,
+    *,
+    timeout: int = 120,
+    kicad_cli: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Read-only zero-opens export gate: emits `OPENS_BLOCK_EXPORT` (exit 3) whenever `unconnected_count > 0`."""
+    pcb_p = Path(pcb_path).resolve()
+    if not pcb_p.is_file():
+        return EXIT_VALIDATION_INCOMPLETE, {
+            "schema_version": "v7.1.0",
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "milestone_status": "VALIDATION_INCOMPLETE",
+            "export_allowed": False,
+            "pcb": str(pcb_p),
+            "error": f"PCB file not found: {pcb_p}",
+            "findings": [{"code": "PCB_NOT_FOUND", "severity": "error", "detail": f"PCB file not found: {pcb_p}"}],
+        }
+    kcli = kicad_cli or resolve_tool("PCB_KICAD_CLI", ["kicad10-cli", "kicad-cli"])
+    kpy = resolve_tool("PCB_KICAD_PYTHON", ["kicad10-python", "kicad9-python", "kicad-python"])
+    if not kcli:
+        return EXIT_TOOL_MISSING, {
+            "schema_version": "v7.1.0",
+            "status": "TOOL_MISSING",
+            "exit_code": EXIT_TOOL_MISSING,
+            "milestone_status": "TOOL_MISSING",
+            "export_allowed": False,
+            "pcb": str(pcb_p),
+            "error": "kicad-cli not found on PATH",
+            "findings": [{"code": "TOOL_MISSING", "severity": "error", "detail": "kicad-cli not found on PATH"}],
+        }
+    with tempfile.TemporaryDirectory(prefix="staged_route_opens_") as td_s:
+        drc = run_kicad_drc(kcli, pcb_p, Path(td_s) / "drc_opens.json", timeout=min(180, timeout), kicad_python=kpy)
+    if not drc.get("ok"):
+        rc_fail = EXIT_TOOL_MISSING if drc.get("tool_missing") else EXIT_VALIDATION_INCOMPLETE
+        st_fail = "TOOL_MISSING" if drc.get("tool_missing") else "VALIDATION_INCOMPLETE"
+        return rc_fail, {
+            "schema_version": "v7.1.0",
+            "status": st_fail,
+            "exit_code": rc_fail,
+            "milestone_status": st_fail,
+            "export_allowed": False,
+            "pcb": str(pcb_p),
+            "drc": _public_drc_dict(drc),
+            "error": str(drc.get("error") or "KiCad DRC failed"),
+            "findings": [{"code": st_fail, "severity": "error", "detail": str(drc.get("error") or "KiCad DRC failed")}],
+        }
+    opens = int(drc.get("unconnected_count", 0))
+    drc_errs = int(drc.get("drc_errors", 0))
+    findings: list[dict[str, Any]] = []
+    if opens > 0:
+        findings.append(
+            {
+                "code": "OPENS_BLOCK_EXPORT",
+                "severity": "error",
+                "unconnected_count": opens,
+                "detail": f"Board has {opens} unconnected item(s); export/signoff is blocked until opens == 0.",
+            }
+        )
+        return EXIT_DESIGN_VIOLATION, {
+            "schema_version": "v7.1.0",
+            "status": "DESIGN_VIOLATION",
+            "exit_code": EXIT_DESIGN_VIOLATION,
+            "milestone_status": "BLOCKED_BY_OPENS",
+            "export_allowed": False,
+            "pcb": str(pcb_p),
+            "unconnected_count": opens,
+            "drc_errors": drc_errs,
+            "drc": _public_drc_dict(drc),
+            "findings": findings,
+        }
+    return EXIT_PASS, {
+        "schema_version": "v7.1.0",
+        "status": "PASS",
+        "exit_code": EXIT_PASS,
+        "milestone_status": "READY" if drc_errs == 0 else "BLOCKED_BY_DRC",
+        "export_allowed": (drc_errs == 0),
+        "pcb": str(pcb_p),
+        "unconnected_count": 0,
+        "drc_errors": drc_errs,
+        "drc": _public_drc_dict(drc),
+        "findings": findings,
+    }
+
+
+def run_audit_copper(
+    pcb_path: Path,
+    *,
+    power_nets: dict[str, float] | list[str] | None = None,
+    isolation_domains: dict[str, Any] | list[dict[str, Any]] | None = None,
+    kelvin_pairs: list[tuple[str, str]] | None = None,
+    copper_oz: float | None = None,
+    temp_rise_c: float = 20.0,
+    m3_washer_radius_mm: float = 3.5,
+    creepage_min_mm: float = 2.5,
+    intent_path: Path | None = None,
+    analog_region_bbox: tuple[float, float, float, float] | None = None,
+    strict: bool = False,
+    require_zero_opens: bool = False,
+    timeout: int = 120,
+) -> tuple[int, dict[str, Any]]:
+    """Run v7.1.0 copper craftsmanship & isolation barrier audit (+ optional zero-opens block)."""
+    ra = _load_route_algorithms()
+    if ra is None or not hasattr(ra, "audit_copper_craftsmanship"):
+        return EXIT_TOOL_MISSING, {
+            "schema_version": "v7.1.0",
+            "status": "TOOL_MISSING",
+            "exit_code": EXIT_TOOL_MISSING,
+            "error": "route_algorithms.py audit_copper_craftsmanship unavailable",
+        }
+    intent_data, _ = ra._load_design_intent(intent_path, pcb_path)
+    eff_oz = float(copper_oz) if copper_oz is not None else float(ra._extract_intent_copper_oz(intent_data) or 1.0)
+    p_nets = ra._parse_power_net_specs(power_nets) if power_nets else None
+    rep = ra.audit_copper_craftsmanship(
+        pcb_path,
+        power_nets=p_nets,
+        isolation_domains=isolation_domains,
+        kelvin_pairs=kelvin_pairs,
+        copper_oz=eff_oz,
+        temp_rise_c=temp_rise_c,
+        m3_washer_radius_mm=m3_washer_radius_mm,
+        creepage_min_mm=creepage_min_mm,
+        intent_path=intent_path,
+        analog_region_bbox=analog_region_bbox,
+        strict=strict,
+    )
+    rc = int(rep.get("exit_code", EXIT_PASS if rep.get("ok") else EXIT_DESIGN_VIOLATION))
+    if require_zero_opens:
+        rc_op, op_rep = check_zero_opens_gate(pcb_path, timeout=timeout)
+        rep["zero_opens_gate"] = op_rep
+        rep["milestone_status"] = op_rep.get("milestone_status")
+        rep["export_allowed"] = bool(op_rep.get("export_allowed")) and (rc == EXIT_PASS)
+        if rc_op != EXIT_PASS:
+            for f in op_rep.get("findings") or []:
+                rep.setdefault("findings", []).append(f)
+            if rc == EXIT_PASS or rc_op in (EXIT_TOOL_MISSING, EXIT_VALIDATION_INCOMPLETE):
+                rc = rc_op
+                rep["status"] = op_rep.get("status", "DESIGN_VIOLATION")
+                rep["ok"] = False
+    rep["exit_code"] = rc
+    return rc, rep
 
 
 def _net_exists_in_board(target: str, board_nets: list[str]) -> bool:
@@ -3018,6 +3167,14 @@ def run_staged_route(
     via_bank_near: tuple[float, float] | None = None,
     via_bank_between: tuple[str, str] | None = None,
     via_bank_max_a: float = 1.0,
+    require_zero_opens: bool = False,
+    power_pour: bool = False,
+    power_nets: dict[str, float] | list[str] | None = None,
+    copper_oz: float | None = None,
+    temp_rise_c: float = 20.0,
+    power_pour_clearance_mm: float = 0.25,
+    add_inductor_keepouts: bool = True,
+    intent_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     rc, report = _run_staged_route_impl(
         pcb_path,
@@ -3046,6 +3203,14 @@ def run_staged_route(
         via_bank_near=via_bank_near,
         via_bank_between=via_bank_between,
         via_bank_max_a=via_bank_max_a,
+        require_zero_opens=require_zero_opens,
+        power_pour=power_pour,
+        power_nets=power_nets,
+        copper_oz=copper_oz,
+        temp_rise_c=temp_rise_c,
+        power_pour_clearance_mm=power_pour_clearance_mm,
+        add_inductor_keepouts=add_inductor_keepouts,
+        intent_path=intent_path,
     )
     report["exit_code"] = rc
     report["summary"] = _build_summary(report, rc)
@@ -3080,6 +3245,14 @@ def _run_staged_route_impl(
     via_bank_near: tuple[float, float] | None = None,
     via_bank_between: tuple[str, str] | None = None,
     via_bank_max_a: float = 1.0,
+    require_zero_opens: bool = False,
+    power_pour: bool = False,
+    power_nets: dict[str, float] | list[str] | None = None,
+    copper_oz: float | None = None,
+    temp_rise_c: float = 20.0,
+    power_pour_clearance_mm: float = 0.25,
+    add_inductor_keepouts: bool = True,
+    intent_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     t_start = time.monotonic()
     pcb_path = pcb_path.resolve()
@@ -3131,6 +3304,14 @@ def _run_staged_route_impl(
             via_bank_near=via_bank_near,
             via_bank_between=via_bank_between,
             via_bank_max_a=via_bank_max_a,
+            require_zero_opens=require_zero_opens,
+            power_pour=power_pour,
+            power_nets=power_nets,
+            copper_oz=copper_oz,
+            temp_rise_c=temp_rise_c,
+            power_pour_clearance_mm=power_pour_clearance_mm,
+            add_inductor_keepouts=add_inductor_keepouts,
+            intent_path=intent_path,
         )
     finally:
         _release_route_lock(lock_fh, lock_path)
@@ -3165,6 +3346,14 @@ def _run_staged_route_locked(
     via_bank_near: tuple[float, float] | None,
     via_bank_between: tuple[str, str] | None,
     via_bank_max_a: float,
+    require_zero_opens: bool = False,
+    power_pour: bool = False,
+    power_nets: dict[str, float] | list[str] | None = None,
+    copper_oz: float | None = None,
+    temp_rise_c: float = 20.0,
+    power_pour_clearance_mm: float = 0.25,
+    add_inductor_keepouts: bool = True,
+    intent_path: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if via_bank_only and not via_bank_net:
         return EXIT_VALIDATION_INCOMPLETE, {
@@ -3458,6 +3647,27 @@ def _run_staged_route_locked(
             base_pcb_snap = work_dir / "baseline_snapshot.kicad_pcb"
             shutil.copy2(iso_pcb, best_pcb_snap)
             shutil.copy2(iso_pcb, base_pcb_snap)
+
+            # Stage 0.2 (v7.1.0): High-Current Power-Pour Pre-Router & Inductor Keepout (--power-pour)
+            if power_pour and ra is not None and hasattr(ra, "run_power_pour"):
+                pp_intent_data, _ = ra._load_design_intent(intent_path, pcb_path)
+                eff_oz = float(copper_oz) if copper_oz is not None else float(ra._extract_intent_copper_oz(pp_intent_data) or 1.0)
+                pp_nets_map = ra._parse_power_net_specs(power_nets) if power_nets else None
+                pp_res = ra.run_power_pour(
+                    iso_pcb,
+                    pp_nets_map,
+                    copper_oz=eff_oz,
+                    temp_rise_c=temp_rise_c,
+                    clearance_mm=power_pour_clearance_mm,
+                    add_inductor_keepouts=add_inductor_keepouts,
+                    dry_run=False,
+                    intent_path=intent_path or (pcb_path.parent / "design.intent.json" if (pcb_path.parent / "design.intent.json").is_file() else None),
+                    out_pcb=iso_pcb,
+                )
+                if pp_res.get("ok"):
+                    shutil.copy2(iso_pcb, best_pcb_snap)
+                    best_sig = extract_board_signature(iso_pcb)
+                report["stages"]["stage0_2_power_pour"] = pp_res
 
             # Stage 0.5: Multi-Row Staggered Dogbone Fanout (--fanout-refs / --fanout-only)
             if (fanout_refs or fanout_only) and ra is not None:
@@ -4428,10 +4638,30 @@ def _run_staged_route_locked(
             report["backup"]["dru_sha256_after"] = sha256_file(dru_path)
             report["elapsed_s"] = round(time.monotonic() - t_start, 2)
 
+            final_opens = int(final_drc.get("unconnected_count", 0))
+            final_errs = int(final_drc.get("drc_errors", 0))
+            report["milestone_status"] = (
+                "BLOCKED_BY_OPENS" if final_opens > 0 else ("BLOCKED_BY_DRC" if final_errs > 0 else "READY")
+            )
+            report["export_allowed"] = (final_opens == 0 and final_errs == 0)
+            if final_opens > 0 and (require_zero_opens or not standalone_mode):
+                if not any(f.get("code") == "OPENS_BLOCK_EXPORT" for f in report["findings"]):
+                    report["findings"].append(
+                        {
+                            "code": "OPENS_BLOCK_EXPORT",
+                            "severity": "error",
+                            "unconnected_count": final_opens,
+                            "detail": (
+                                f"Board has {final_opens} unconnected item(s); "
+                                f"export/signoff is blocked until opens == 0."
+                            ),
+                        }
+                    )
+
             has_design_violation = (
-                final_drc["drc_errors"] > 0
-                or ((not standalone_mode) and final_drc["unconnected_count"] > 0)
-                or (stitch_only and (final_drc["unconnected_count"] > base_drc["unconnected_count"] or bool(final_reg_open_nets)))
+                final_errs > 0
+                or ((require_zero_opens or not standalone_mode) and final_opens > 0)
+                or (stitch_only and (final_opens > base_drc["unconnected_count"] or bool(final_reg_open_nets)))
                 or report["two_strike_triggered"]
                 or (not allow_vippo and (new_final_vippo_cnt > 0 or final_sig["vippo_count"] > base_sig["vippo_count"]))
                 or ((not standalone_mode) and cw_res.get("executed") and not cw_res.get("clean", False))
@@ -6071,6 +6301,68 @@ sys.exit(0)
                 "rc26": rc26,
                 "passes26": [{"router": p.get("router"), "escalated_to": p.get("escalated_to"), "accepted": p.get("accepted"), "vippo_repair": p.get("vippo_repair")} for p in passes26],
             })
+
+            # Test 27 (v7.1.0): --audit-copper + --require-zero-opens (OPENS_BLOCK_EXPORT exit 3) + clean zero-opens pass
+            t27 = td / "t27_v71"
+            t27.mkdir()
+            pcb27_open = t27 / "open_board.kicad_pcb"
+            pcb27_open.write_text(
+                '(kicad_pcb (version 20241229) ; MOCK_UNCONNECTED=VBUS:1\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "VBUS") (net 2 "GND")\n'
+                '  (segment (start 5 10) (end 20 10) (width 1.0) (layer "F.Cu") (net 1))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            os.environ["PCB_KICAD_CLI"] = str(mock_kicad)
+            rc27_open, rep27_open = check_zero_opens_gate(pcb27_open, timeout=30)
+            rc27_aud, rep27_aud = run_audit_copper(
+                pcb27_open,
+                power_nets={"VBUS": 10.0},
+                copper_oz=1.0,
+                require_zero_opens=True,
+                timeout=30,
+            )
+            pcb27_clean = t27 / "clean_board.kicad_pcb"
+            pcb27_clean.write_text(
+                '(kicad_pcb (version 20241229) ; MOCK_UNCONNECTED=\n'
+                '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "VBUS") (net 2 "GND")\n'
+                '  (zone (net 1) (net_name "VBUS") (layer "F.Cu")\n'
+                '    (polygon (pts (xy 4 4) (xy 25 4) (xy 25 20) (xy 4 20)))\n'
+                '    (filled_polygon (layer "F.Cu") (pts (xy 4 4) (xy 25 4) (xy 25 20) (xy 4 20)))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            rc27_clean, rep27_clean = run_audit_copper(
+                pcb27_clean,
+                power_nets={"VBUS": 10.0},
+                copper_oz=1.0,
+                require_zero_opens=True,
+                timeout=30,
+            )
+            aud27_codes = {f.get("code") for f in (rep27_aud.get("findings") or [])}
+            tests.append({
+                "name": "v71_audit_copper_and_opens_block_export_gate",
+                "passed": (
+                    rc27_open == EXIT_DESIGN_VIOLATION
+                    and rep27_open.get("milestone_status") == "BLOCKED_BY_OPENS"
+                    and rep27_open.get("export_allowed") is False
+                    and any(f.get("code") == "OPENS_BLOCK_EXPORT" for f in (rep27_open.get("findings") or []))
+                    and rc27_aud == EXIT_DESIGN_VIOLATION
+                    and "POWER_NET_MISSING_POUR" in aud27_codes
+                    and "OPENS_BLOCK_EXPORT" in aud27_codes
+                    and rc27_clean == EXIT_PASS
+                    and rep27_clean.get("export_allowed") is True
+                ),
+                "rc27_open": rc27_open,
+                "rc27_aud": rc27_aud,
+                "aud27_codes": sorted(c for c in aud27_codes if c),
+                "rc27_clean": rc27_clean,
+            })
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "status": "VALIDATION_INCOMPLETE",
@@ -6157,6 +6449,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--via-bank-near", default="", help="Optional target anchor coordinates 'X,Y' in mm for via-bank placement")
     p.add_argument("--via-bank-between", default="", help="Optional pad pair 'REF1.PIN1,REF2.PIN2' to anchor via-bank at bottleneck between pads")
     p.add_argument("--via-bank-max-a", type=float, default=1.0, help="Maximum current per via in Amps for via-bank sizing (default: 1.0)")
+    p.add_argument("--audit-copper", action="store_true", help="Run read-only v7.1.0 copper craftsmanship & isolation barrier audit and exit")
+    p.add_argument("--power-pour", action="store_true", help="Run v7.1.0 high-current power-pour pre-router & inductor keepout synthesis before bulk routing")
+    p.add_argument("--power-pour-only", action="store_true", help="Run v7.1.0 high-current power-pour pre-router & inductor keepouts only (atomic BoardTransaction)")
+    p.add_argument("--power-net", action="append", default=[], help="High-current power net spec 'NET:AMPS' (repeatable, e.g. --power-net VBUS:10.0)")
+    p.add_argument("--intent", type=Path, default=None, help="Optional design.intent.json path for power-pour / copper audit")
+    p.add_argument("--copper-oz", type=float, default=None, help="Outer copper weight in oz (default: intent fab.copper_oz or 1.0)")
+    p.add_argument("--temp-rise-c", type=float, default=20.0, help="IPC-2152 temperature rise in C (default: 20.0)")
+    p.add_argument("--clearance-mm", type=float, default=0.25, help="Synthesized power-pour clearance in mm (default: 0.25)")
+    p.add_argument("--no-inductor-keepouts", action="store_true", help="Skip adding F.Cu signal keepouts under power inductors")
+    p.add_argument("--dry-run", action="store_true", help="For --power-pour-only: compute synthesis without mutating the .kicad_pcb")
+    p.add_argument("--m3-washer-radius-mm", type=float, default=3.5, help="M3 washer radius in mm for isolation barrier audit (default: 3.5)")
+    p.add_argument("--creepage-min-mm", type=float, default=2.5, help="Minimum isolation creepage in mm for copper audit (default: 2.5)")
+    p.add_argument("--kelvin-pair", action="append", default=[], help="Explicit Kelvin pair 'NET_P:NET_N' for copper audit (repeatable)")
+    p.add_argument("--isolation-domain", action="append", default=[], help="Explicit isolation domain 'NAME:NET1,NET2' for copper audit (repeatable)")
+    p.add_argument("--analog-bbox", default="", help="Optional analog region bbox 'XMIN,YMIN,XMAX,YMAX' in mm for copper audit")
+    p.add_argument("--strict", action="store_true", help="Treat warning-level copper audit findings (e.g. analog ground voiding) as errors")
+    p.add_argument("--require-zero-opens", action="store_true", help="Block export / milestone with OPENS_BLOCK_EXPORT (exit 3) whenever unconnected_count > 0")
+    p.add_argument("--check-zero-opens", action="store_true", help="Run read-only zero-opens export block gate (emits OPENS_BLOCK_EXPORT exit 3 if opens > 0)")
     p.add_argument(
         "--max-passes",
         type=int,
@@ -6191,6 +6501,48 @@ def main(argv: list[str] | None = None) -> int:
                 "error": "--pcb is required unless --self-test is set",
             }
             rc = EXIT_VALIDATION_INCOMPLETE
+        elif args.audit_copper:
+            ra_mod = _load_route_algorithms()
+            kp_list = ra_mod._parse_cli_kelvin_pairs(args.kelvin_pair) if (ra_mod and args.kelvin_pair) else None
+            iso_doms = ra_mod._parse_cli_isolation_domains(args.isolation_domain) if (ra_mod and args.isolation_domain) else None
+            an_bbox = ra_mod._parse_cli_bbox(args.analog_bbox) if (ra_mod and args.analog_bbox.strip()) else None
+            rc, report = run_audit_copper(
+                args.pcb,
+                power_nets=args.power_net or None,
+                isolation_domains=iso_doms,
+                kelvin_pairs=kp_list,
+                copper_oz=args.copper_oz,
+                temp_rise_c=args.temp_rise_c,
+                m3_washer_radius_mm=args.m3_washer_radius_mm,
+                creepage_min_mm=args.creepage_min_mm,
+                intent_path=args.intent,
+                analog_region_bbox=an_bbox,
+                strict=args.strict,
+                require_zero_opens=args.require_zero_opens,
+                timeout=args.timeout,
+            )
+        elif args.power_pour_only:
+            ra_mod = _load_route_algorithms()
+            if ra_mod is None or not hasattr(ra_mod, "run_power_pour"):
+                rc = EXIT_TOOL_MISSING
+                report = {"status": "TOOL_MISSING", "error": "route_algorithms.py run_power_pour unavailable"}
+            else:
+                intent_data, _ = ra_mod._load_design_intent(args.intent, args.pcb)
+                eff_oz = float(args.copper_oz) if args.copper_oz is not None else float(ra_mod._extract_intent_copper_oz(intent_data) or 1.0)
+                p_nets = ra_mod._parse_power_net_specs(args.power_net) if args.power_net else None
+                report = ra_mod.run_power_pour(
+                    args.pcb,
+                    p_nets,
+                    copper_oz=eff_oz,
+                    temp_rise_c=args.temp_rise_c,
+                    clearance_mm=args.clearance_mm,
+                    add_inductor_keepouts=not args.no_inductor_keepouts,
+                    dry_run=args.dry_run,
+                    intent_path=args.intent,
+                )
+                rc = int(report.get("exit_code", EXIT_PASS if report.get("ok") else EXIT_VALIDATION_INCOMPLETE))
+        elif args.check_zero_opens:
+            rc, report = check_zero_opens_gate(args.pcb, timeout=args.timeout)
         else:
             crit = [x.strip() for x in args.critical_nets.split(",") if x.strip()]
             pairs: list[tuple[str, str]] = []
@@ -6240,6 +6592,14 @@ def main(argv: list[str] | None = None) -> int:
                 via_bank_near=vb_near,
                 via_bank_between=vb_between,
                 via_bank_max_a=args.via_bank_max_a,
+                require_zero_opens=args.require_zero_opens,
+                power_pour=args.power_pour,
+                power_nets=args.power_net or None,
+                copper_oz=args.copper_oz,
+                temp_rise_c=args.temp_rise_c,
+                power_pour_clearance_mm=args.clearance_mm,
+                add_inductor_keepouts=not args.no_inductor_keepouts,
+                intent_path=args.intent,
             )
     except ImportError as exc:
         rc = EXIT_TOOL_MISSING

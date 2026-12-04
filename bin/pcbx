@@ -19,10 +19,11 @@ Pure-stdlib cross-harness launcher providing:
       `pcbx fetch-datasheet`
       `pcbx datasheet facts|attest`
       `pcbx lock check`
-      `pcbx check dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir`
+      `pcbx check dc-ir|fab|emc|return|mcad|thermal|thermal-3d|pdn|spice|eye|stencil|dfm|silk|jlc|drc|unsat|ir|sch-visual|copper`
       `pcbx place solve [args...]`
-      `pcbx route run|clean|stitch|fanout|via-bank [args...]`
+      `pcbx route run|clean|stitch|fanout|via-bank|power-pour [args...]`
       `pcbx silk place [args...]`
+      `pcbx inspect [--project-dir DIR] [--out-dir DIR] [args...]`
 """
 
 from __future__ import annotations
@@ -549,6 +550,11 @@ GATE_ALIASES: dict[str, tuple[str, str]] = {
     "datasheet-facts": ("extract_datasheet_facts.py", "core"),
     "datasheet-attest": ("extract_datasheet_facts.py", "core"),
     "fetch-datasheet": ("fetch_datasheet.py", "core"),
+    "sch-visual": ("sch_visual_gate.py", "core"),
+    "sch_visual": ("sch_visual_gate.py", "core"),
+    "copper": ("route_algorithms.py", "core"),
+    "power-pour": ("route_algorithms.py", "core"),
+    "inspect": ("visual_inspect_pack.py", "core"),
 }
 
 _SCRIPT_ENV_HINTS: dict[str, str] = {
@@ -1604,7 +1610,7 @@ def build_parser() -> argparse.ArgumentParser:
     # route (Phase 7B passthrough)
     p_rt = sub.add_parser(
         "route",
-        help="Staged router & copper hygiene (`pcbx route run|clean|stitch|fanout|via-bank [args...]`)",
+        help="Staged router & copper hygiene (`pcbx route run|clean|stitch|fanout|via-bank|power-pour [args...]`)",
     )
     p_rt.add_argument("route_args", nargs=argparse.REMAINDER)
 
@@ -1693,6 +1699,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate = sub.add_parser("gate", help="Alias for `pcbx run` (`pcbx gate <tool> [args...]`)")
     p_gate.add_argument("gate_args", nargs=argparse.REMAINDER)
 
+    p_ins = sub.add_parser(
+        "inspect",
+        help="Generate Senior-EE Visual Signoff Pack (`pcbx inspect --project-dir DIR [args...]`)",
+    )
+    p_ins.add_argument("inspect_args", nargs=argparse.REMAINDER)
+
     return ap
 
 
@@ -1760,7 +1772,8 @@ def main(argv: list[str] | None = None) -> int:
                 "Usage: pcbx check <gate> [args...]\n"
                 "Available gates:\n"
                 "  dc-ir | fab | emc | return | mcad | thermal | thermal-3d |\n"
-                "  pdn | spice | eye | stencil | dfm | silk | jlc | drc | unsat | ir\n"
+                "  pdn | spice | eye | stencil | dfm | silk | jlc | drc | unsat |\n"
+                "  ir | sch-visual | copper\n"
                 "Run `pcbx check <gate> --help` for gate-specific options.",
                 file=stream,
             )
@@ -1769,6 +1782,10 @@ def main(argv: list[str] | None = None) -> int:
             return _sentinel("check", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)
         gate_key = raw[1]
         rest = raw[2:]
+        if gate_key == "copper":
+            has_action = "--action" in rest or any(t.startswith("--action=") for t in rest)
+            mapped = list(rest) if (_has_help_flag(rest) or "--self-test" in rest or has_action) else ["--action", "audit-copper", *rest]
+            return _dispatch_tool("check-copper", "copper", mapped)
         if gate_key == "thermal":
             fidelity, cleaned, err = _parse_thermal_fidelity(rest)
             if err:
@@ -1785,6 +1802,11 @@ def main(argv: list[str] | None = None) -> int:
                 return _dispatch_tool("check-thermal-fast", "thermal", _remap_flag(cleaned, "--spec", "--input"))
             return _dispatch_tool("check-thermal", "thermal", cleaned)
         return _dispatch_tool(f"check-{gate_key}", gate_key, rest)
+
+    if head == "inspect":
+        if len(raw) >= 2 and raw[1] in ("-h", "--help"):
+            return _dispatch_tool("inspect", "inspect", ["--help"])
+        return _dispatch_tool("inspect", "inspect", raw[1:])
 
     if head == "audit":
         return _dispatch_audit(raw[1:])
@@ -1807,12 +1829,13 @@ def main(argv: list[str] | None = None) -> int:
             is_help = len(raw) >= 2 and raw[1] in ("-h", "--help")
             stream = sys.stdout if is_help else sys.stderr
             print(
-                "Usage: pcbx route <run|clean|stitch|fanout|via-bank> [args...]\n"
-                "  run       Full staged routing pipeline (staged_route.py)\n"
-                "  clean     Deterministic copper cleanup (staged_route.py --clean-only)\n"
-                "  stitch    GND stitch-via synthesis (staged_route.py --stitch-only)\n"
-                "  fanout    BGA/QFN escape fanout (staged_route.py --fanout-only)\n"
-                "  via-bank  High-current via-bank insertion (--net, --target-a, --near, --between, --max-a)",
+                "Usage: pcbx route <run|clean|stitch|fanout|via-bank|power-pour> [args...]\n"
+                "  run         Full staged routing pipeline (staged_route.py)\n"
+                "  clean       Deterministic copper cleanup (staged_route.py --clean-only)\n"
+                "  stitch      GND stitch-via synthesis (staged_route.py --stitch-only)\n"
+                "  fanout      BGA/QFN escape fanout (staged_route.py --fanout-only)\n"
+                "  via-bank    High-current via-bank insertion (--net, --target-a, --near, --between, --max-a)\n"
+                "  power-pour  Power-net copper pour synthesis (route_algorithms.py --action power-pour)",
                 file=stream,
             )
             if is_help:
@@ -1831,6 +1854,10 @@ def main(argv: list[str] | None = None) -> int:
         if sub_verb == "fanout":
             mapped = rest if _has_help_flag(rest) else _prepend_flag_once("--fanout-only", rest)
             return _dispatch_tool("route-fanout", "route", mapped)
+        if sub_verb == "power-pour":
+            has_action = "--action" in rest or any(t.startswith("--action=") for t in rest)
+            mapped = list(rest) if (_has_help_flag(rest) or "--self-test" in rest or has_action) else ["--action", "power-pour", *rest]
+            return _dispatch_tool("route-power-pour", "power-pour", mapped)
         if sub_verb == "via-bank":
             mapped = _map_via_bank_args(rest)
             if _has_help_flag(rest) or "--self-test" in rest:
@@ -1860,7 +1887,7 @@ def main(argv: list[str] | None = None) -> int:
             mapped = _prepend_flag_once("--via-bank-only", mapped)
             return _dispatch_tool("route-via-bank", "route", mapped)
         print(
-            f"Unknown route subcommand '{sub_verb}'. Usage: pcbx route <run|clean|stitch|fanout|via-bank> [args...]",
+            f"Unknown route subcommand '{sub_verb}'. Usage: pcbx route <run|clean|stitch|fanout|via-bank|power-pour> [args...]",
             file=sys.stderr,
         )
         return _sentinel("route", report.EXIT_VALIDATION_INCOMPLETE, scope="board", json_stdout=True)

@@ -2,6 +2,26 @@
 
 All notable changes to `pcb-agent-skills` are documented in this file.
 
+## [7.1.0] — 2026-12-04 (Senior-EE Visual Craftsmanship, Power-Pour Pre-Routing, Mating-Vector/3D Gates & Schematic Visual DRC)
+
+### Added — Visual, Mechanical, Copper & Schematic Quality Gates (From 4-Model Pixel Audit of 22 Boards)
+- **Pre-Route IPC-2152 Power-Pour Synthesizer & Copper Craftsmanship Gate (`pcbx route power-pour`, `pcbx check copper`, `skills/pcb-route/scripts/route_algorithms.py`, `staged_route.py`)**:
+  - Added atomic `BoardTransaction` `run_power_pour()` to synthesize single-piece IPC-2152 copper polygon zones for high-current nets (`>= 3 A`) and inject outer-layer signal keepout zones beneath power inductors (`L*`) *before* signal routing.
+  - Added `audit_copper_craftsmanship()` checking `POWER_NET_MISSING_POUR`, `POWER_ZONE_FRAGMENTED` (multi-island high-current/switch-node zones), `TRACE_UNDER_POWER_INDUCTOR`, `MOUNTING_HOLE_IN_ISOLATION_BARRIER` (M3 washer radius + creepage clearance), `ISOLATION_CREEPAGE_PINCH`, `KELVIN_PAIR_LENGTH_MISMATCH`, `ANALOG_GROUND_VOID_EXCESSIVE`, and `OPENS_BLOCK_EXPORT` (`opens > 0` export gate).
+- **Silkscreen Association v2 (`skills/pcb-floorplan/scripts/silk_placer.py`)**:
+  - Enforced hard RefDes tether limits (`--max-passive-tether-mm 2.5`, `--max-ic-tether-mm 4.0`) with `refdes_distance_summary` (`median_mm`, `p95_mm`, `max_mm`, top-5 `worst_offenders`) and `SILK_TETHER_EXCEEDED`.
+  - Added galvanic/isolation domain locking (`SILK_CROSS_MOAT_VIOLATION`), 3D body overhang keepouts (`--body-overhang-margin-mm 0.4`, `SILK_OCCLUDED_BY_3D_BODY`), colinear edge-connector order constraints (`SILK_NEIGHBOR_ORDER_SWAPPED`), and board-level functional legend collision/anchor checks (`SILK_FUNCTIONAL_LEGEND_COLLISION`, `SILK_FUNCTIONAL_LEGEND_MISPLACED`).
+- **Connector Mating-Vector, Wire-Entry Corridor, 3D Model & Single-Side Discipline Gates (`skills/pcb-floorplan/scripts/placement_dfm_gate.py`)**:
+  - Added edge-connector mating-vector orientation checks (`CONNECTOR_FACING_INWARD`), `4 mm` interior wire-entry clearance corridor checks (`CONNECTOR_ENTRY_BLOCKED`), un-declared header edge protrusion checks (`CONNECTOR_EDGE_PROTRUSION`), assembled 3D model coverage (`MISSING_3D_MODEL`, `3D_MODEL_PLACEHOLDER`), and single-side discipline warnings (`UNNECESSARY_DOUBLE_SIDED_ASSEMBLY`).
+- **Schematic Visual & Wire-Connectivity DRC (`pcbx check sch-visual`, `skills/pcb-schematic-datasheet/scripts/sch_visual_gate.py`)**:
+  - Added deterministic recursive schematic analysis detecting pure pin-to-label stub grids (`SCH_LABEL_SOUP_RATIO`), supply rails drawn solely as text labels instead of `power:*` symbols (`SCH_POWER_RAIL_TEXT_ONLY`), empty pinless hierarchical sheet boxes (`SCH_EMPTY_HIERARCHICAL_SHEET`), visible RefDes/Value/label/note/SVG glyph collisions (`SCH_TEXT_COLLISION`), incomplete title blocks (`SCH_TITLE_BLOCK_INCOMPLETE`), and underutilized `A0`/`A1` canvases (`SCH_CANVAS_UNDERUTILIZED`).
+- **Senior-EE Visual Inspection Pack & Signoff Checklist (`pcbx inspect`, `skills/pcb-verify-sim/scripts/visual_inspect_pack.py`, `references/VISUAL_SIGNOFF.md`)**:
+  - One-command visual pack generator emitting `schematic.png`, separate per-layer copper plots (`layer_{F,In1,In2,B}_Cu.png`), bright magenta `ratsnest_overlay.png`, standardized orthographic `render_{top,bottom}.png`, and PIL zoom grids (`crops/connectors_grid.png`, `crops/worst_silk_grid.png`) + `visual_pack_manifest.json`.
+  - Embedded mandatory Senior-EE visual signoff instructions across all 4 `SKILL.md` files (`11.4 KB` combined, all `< 3.0 KB`) backed by progressive-disclosure `references/VISUAL_SIGNOFF.md`, and registered all **26** new finding codes in `core/pcbkit/defaults.v7.json` (`391` total `pcbx explain` codes).
+- **Honest `README.md` Showcase & Expanded Verification Suites (`evals/run_skill_eval.py`, `evals/run_p0_injection_suite.py`)**:
+  - Reframed `README.md` around full pixel-vs-report honesty (promoting the cleanest 0-ERC/0-DRC/0-warning board to #1, stating exact isolated vs common-ground channels & caveats, and moving the blocked 2 oz power controller into a dedicated **Caught by `pcbx`: Fail-Closed Release-Hold Case Study**).
+  - Expanded automated regression coverage to **78/78 eval cases** and **30/30 P0 defect injection classes (0/30 FP)**.
+
 ## [7.0.2] — 2026-12-04 (Astra #4 Final Micro-Closure: All Remaining P0/P1/P2 Edge Cases)
 
 ### Fixed & Hardened

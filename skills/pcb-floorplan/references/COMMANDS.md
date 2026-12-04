@@ -148,3 +148,16 @@ LC_ALL=C "$KICAD_CLI" pcb export step --subst-models \
 1. **Archetype A — High-Power Switching / Motor / Power-Delivery**: Linear power flow (`Input -> Protection/EMI -> Switching Stage -> Output`), minimal SW-node & hot-loop area, Kelvin sense separation, IPC-2152 copper width + `thermal_green2d.py`.
 2. **Archetype B — High-Voltage / Galvanically Isolated**: Uninterrupted multi-layer isolation moat (zero copper/silk/mounting hardware inside barrier), creepage/clearance sized per IEC 60664-1 / IPC-2221C, only certified isolators/transformers/Y-caps straddling the boundary.
 3. **Archetype C — Multi-RF & Low-Noise Analog / Mixed-Signal**: Corner/edge antennas with full multi-layer keepouts, switching supplies placed at opposite board end, continuous reference plane beneath analog front-end & clocks (partition placement zones, not split GND planes), 50 Ω CPWG + $\le \lambda/20$ GND via fences.
+
+
+## 7. v7.1.0 Connector Mating-Vector, 3D Model & Silkscreen Association Gates
+```bash
+# DFM gate now checks outward connector mating vectors, >=4 mm wire-entry corridors,
+# excessive un-declared edge protrusion, 3D model coverage, and single-side discipline:
+pcbx check dfm --pcb board.kicad_pcb --parts-lock parts.lock.json --require-3d-models --out verify/dfm.json
+
+# Association-bounded CP-SAT silkscreen (hard tether caps, same-moat domain lock,
+# 3D overhang avoidance, colinear neighbor order, functional legend collision/anchor audit):
+pcbx silk place --pcb board.kicad_pcb --max-passive-tether-mm 2.5 --max-ic-tether-mm 4.0 --body-overhang-margin-mm 0.4 --normalize-font --fix-graphic-stroke
+pcbx silk place --pcb board.kicad_pcb --audit-only --out verify/silk_audit.json
+```

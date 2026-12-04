@@ -1,6 +1,6 @@
 {
   "schema": "pcb.defaults.v7",
-  "version": "7.0.2",
+  "version": "7.1.0",
   "exit_codes": {
     "0": "PASS",
     "1": "TOOL_MISSING",
@@ -2725,6 +2725,188 @@
       "meaning": "3D thermal FEM predicted global domain peak temperature exceeding the configured thermal ceiling.",
       "formula": "T_global_max_3d_c > max_global_temp_c",
       "repair_hint": "Reduce power dissipation, improve thermal paths to ambient/enclosure, or address local hotspots."
+    },
+    "SILK_TETHER_EXCEEDED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A silkscreen RefDes label is placed too far from its parent footprint body, causing visual misattribution during assembly and rework.",
+      "formula": "dist(refdes_center, parent_footprint_body) > max_tether_mm (default 2.5 mm for passives, 5.0 mm for ICs)",
+      "repair_hint": "Relocate the RefDes directly adjacent to its parent footprint body (<= 2.5 mm) using `pcbx silk place`."
+    },
+    "SILK_CROSS_MOAT_VIOLATION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A silkscreen RefDes or legend crosses a galvanic isolation barrier or sits on the opposite side of an isolation moat from its parent component.",
+      "formula": "domain(refdes_pos) != domain(parent_footprint) OR intersects(tether_segment, isolation_moat)",
+      "repair_hint": "Keep every component RefDes strictly within its own galvanic isolation domain and clear of the isolation moat."
+    },
+    "SILK_OCCLUDED_BY_3D_BODY": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A silkscreen label sits under the overhanging 3D mechanical body of a tall component (connector, electrolytic cap, inductor, heatsink) and is hidden after assembly.",
+      "formula": "intersects(silk_bbox, tall_component_3d_shadow)",
+      "repair_hint": "Move the silkscreen text outside the projected 3D footprint overhang of adjacent tall components."
+    },
+    "SILK_NEIGHBOR_ORDER_SWAPPED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "Adjacent silkscreen RefDes labels appear closer to a neighboring footprint than to their own parent, or cross tether lines with a neighbor.",
+      "formula": "dist(refdes_A, body_B) < dist(refdes_A, body_A) OR crosses(tether_A, tether_B)",
+      "repair_hint": "Swap or reposition the adjacent RefDes labels so each label unambiguously borders its own component."
+    },
+    "SILK_FUNCTIONAL_LEGEND_COLLISION": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A user-facing functional legend (polarity, terminal name, voltage/rail marking, LED label) overlaps a pad, hole, or another silkscreen label.",
+      "formula": "intersects(functional_legend_bbox, pad_or_hole_or_silk)",
+      "repair_hint": "Offset the functional legend into clear solder-mask space with >= 0.20 mm clearance from pads, drills, and RefDes text."
+    },
+    "SILK_FUNCTIONAL_LEGEND_MISPLACED": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A connector, indicator, or test-point functional legend is positioned far from or on the wrong side of the terminal it describes.",
+      "formula": "dist(functional_legend, target_pin_or_connector) > max_legend_offset_mm",
+      "repair_hint": "Align the functional legend directly beside the corresponding pin/terminal on the same board face."
+    },
+    "CONNECTOR_FACING_INWARD": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "An external edge connector or wire-entry terminal block is rotated inward toward the board interior instead of facing outward across the nearest board edge.",
+      "formula": "dot(connector_mating_vector, outward_edge_normal) < 0.5",
+      "repair_hint": "Rotate the connector so its wire/plug entry mouth faces outward toward the nearest `Edge.Cuts` perimeter."
+    },
+    "CONNECTOR_ENTRY_BLOCKED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Another component, tall body, or board feature obstructs the wire-insertion or plug-mating corridor in front of a connector.",
+      "formula": "intersects(connector_entry_corridor, foreign_component_or_obstacle)",
+      "repair_hint": "Clear all components from the connector's mating/wire-entry corridor or move the connector flush to the board edge."
+    },
+    "CONNECTOR_EDGE_PROTRUSION": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A connector body or mating shroud protrudes excessively past `Edge.Cuts` or violates enclosure/panel edge tolerances.",
+      "formula": "edge_overhang_mm > max_allowed_overhang_mm OR edge_recess_mm > max_allowed_recess_mm",
+      "repair_hint": "Align the connector reference edge flush with `Edge.Cuts` (or within the specified enclosure recess budget)."
+    },
+    "MISSING_3D_MODEL": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A populated electrical footprint has no 3D STEP/WRL model attached, leaving MCAD clearance checks and 3D visual renders blind to its body.",
+      "formula": "populated_electrical_footprint AND active_3d_model_count == 0",
+      "repair_hint": "Assign an accurate KiCad standard or vendor STEP 3D model to the footprint and verify its orientation/offset."
+    },
+    "3D_MODEL_PLACEHOLDER": {
+      "severity": "error",
+      "scope": "part",
+      "meaning": "A footprint references a generic placeholder bounding-box or unverified dummy 3D model instead of an accurate package STEP model.",
+      "formula": "model_path matches placeholder/dummy/box OR model_file_missing_on_disk",
+      "repair_hint": "Replace the placeholder 3D model with the exact package STEP model from KiCad libraries or the component vendor."
+    },
+    "UNNECESSARY_DOUBLE_SIDED_ASSEMBLY": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "A small number of SMT components were placed on `B.Cu` when sufficient `F.Cu` area exists, doubling PCBA reflow passes and stencil cost unnecessarily.",
+      "formula": "bottom_smd_count > 0 AND front_area_utilization < single_side_threshold AND not double_sided_justified",
+      "repair_hint": "Consolidate all SMT components onto `F.Cu` for single-sided assembly unless mechanical constraints require bottom placement."
+    },
+    "POWER_NET_MISSING_POUR": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A high-current power net or switching power node is routed only with narrow tracks instead of low-impedance copper pours/zones.",
+      "formula": "power_net_current_a >= pour_threshold_a AND filled_zone_area_mm2 == 0",
+      "repair_hint": "Synthesize a filled copper zone/pour for the power net via `pcbx route power-pour` and verify thermal/DC-IR margins."
+    },
+    "POWER_ZONE_FRAGMENTED": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A power or ground copper zone is split into disconnected islands or constricted by narrow necks that degrade current capacity and return paths.",
+      "formula": "zone_connected_components > 1 OR min_zone_neck_width_mm < required_neck_mm",
+      "repair_hint": "Reroute obstructing traces off the plane layer, widen zone bottlenecks, and add stitching vias via `pcbx route stitch`."
+    },
+    "TRACE_UNDER_POWER_INDUCTOR": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "A sensitive signal, feedback, or unshielded copper trace passes directly beneath a switching power inductor body, coupling strong magnetic flux noise.",
+      "formula": "intersects(signal_trace, inductor_body_projection) on same or unshielded adjacent layer",
+      "repair_hint": "Reroute signal and feedback traces outside the power inductor courtyard and keep an unbroken ground shield beneath it."
+    },
+    "MOUNTING_HOLE_IN_ISOLATION_BARRIER": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A mounting hole, standoff, or fastener keepout intrudes into a galvanic isolation barrier moat, shortening safety creepage/clearance.",
+      "formula": "intersects(mounting_hole_keepout, isolation_barrier_moat)",
+      "repair_hint": "Move the mounting hole completely outside the isolation moat or use insulated standoffs with verified creepage distance."
+    },
+    "ISOLATION_CREEPAGE_PINCH": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Copper features on opposite sides of a galvanic isolation barrier pinch closer than the required creepage or clearance distance.",
+      "formula": "min_dist(primary_copper, secondary_copper) < required_creepage_mm",
+      "repair_hint": "Pull back copper pours, pads, vias, and silkscreen on both domains to restore full barrier creepage/clearance (or add milled slots)."
+    },
+    "ANALOG_GROUND_VOID_EXCESSIVE": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "The analog reference ground plane beneath sensitive precision/AFE circuitry contains excessive cutouts or via-antipad Swiss-cheese voids.",
+      "formula": "analog_gnd_void_fraction > max_analog_void_fraction",
+      "repair_hint": "Route digital tracks away from the analog region, restore solid AGND copper coverage, and spread via antipads."
+    },
+    "KELVIN_PAIR_LENGTH_MISMATCH": {
+      "severity": "error",
+      "scope": "block",
+      "meaning": "Positive and negative Kelvin current-sense or precision differential sense traces are mismatched in length or routed asymmetrically.",
+      "formula": "|L_kelvin_P - L_kelvin_N| > max_kelvin_mismatch_mm OR uncoupled_fraction > limit",
+      "repair_hint": "Route both Kelvin sense legs tightly paired and length-matched directly from the shunt/sensor pads to the amplifier inputs."
+    },
+    "OPENS_BLOCK_EXPORT": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "One or more unconnected electrical opens (`unconnected_items > 0`) remain on the PCB, blocking manufacturing export and visual signoff.",
+      "formula": "len(drc.unconnected_items) > 0",
+      "repair_hint": "Inspect `ratsnest_overlay.png` from `pcbx inspect` to locate every magenta open, complete routing/zone refill, and confirm 0 opens."
+    },
+    "SCH_LABEL_SOUP_RATIO": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Schematic consists predominantly of disconnected 1-pin label stubs ('label soup') rather than direct pin-to-pin wires, making circuit topology unreadable.",
+      "formula": "direct_wire_ratio < min_direct_wire_ratio (default 0.35) when non_power_symbols >= 6",
+      "repair_hint": "Wire local subcircuits directly pin-to-pin with orthogonal wires and junctions; reserve net labels for inter-block buses and cross-sheet nets."
+    },
+    "SCH_POWER_RAIL_TEXT_ONLY": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Multiple supply rails (GND, +3V3, +5V, VCC, etc.) are drawn solely as plain text labels with zero canonical KiCad `power:*` supply symbols.",
+      "formula": "distinct_supply_rail_labels >= 3 AND real_power_symbol_count == 0 (excluding PWR_FLAG)",
+      "repair_hint": "Place standard KiCad `power:GND`, `power:+3V3`, `power:+5V`, etc. symbols on supply pins instead of plain net text labels."
+    },
+    "SCH_EMPTY_HIERARCHICAL_SHEET": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "A hierarchical `(sheet ...)` box on the root schematic declares zero hierarchical `(pin ...)` entries, breaking top-level signal flow readability.",
+      "formula": "len(sheet.pins) == 0",
+      "repair_hint": "Add hierarchical `(pin ...)` ports matching every sub-sheet `(hierarchical_label ...)` and wire them cleanly on the root sheet."
+    },
+    "SCH_TEXT_COLLISION": {
+      "severity": "error",
+      "scope": "board",
+      "meaning": "Visible schematic RefDes/Value properties, net labels, or annotation notes overlap each other or cross over electrical pins/wires.",
+      "formula": "bbox_intersection_area(text_a, text_b) > 0.25 mm^2 OR intersects(note_bbox, wire_or_pin)",
+      "repair_hint": "Reposition colliding schematic text, labels, and notes with >= 1.27 mm clearance from adjacent text, pins, and wires."
+    },
+    "SCH_TITLE_BLOCK_INCOMPLETE": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "Root schematic `(title_block ...)` is missing required engineering metadata (`title`, `rev`, or `date`).",
+      "formula": "empty(title_block.title) OR empty(title_block.rev) OR empty(title_block.date)",
+      "repair_hint": "Populate `(title_block (title \"...\") (date \"YYYY-MM-DD\") (rev \"1.0\"))` in the root schematic."
+    },
+    "SCH_CANVAS_UNDERUTILIZED": {
+      "severity": "warning",
+      "scope": "board",
+      "meaning": "An oversized A0 or A1 schematic sheet is mostly empty whitespace (< 25% occupied), making text tiny when exported or printed.",
+      "formula": "paper in {A0, A1} AND occupied_bbox_area / sheet_area < 0.25",
+      "repair_hint": "Resize the schematic to a right-sized sheet (A3 or A2) or organize blocks across clean hierarchical sheets."
     }
   }
 }

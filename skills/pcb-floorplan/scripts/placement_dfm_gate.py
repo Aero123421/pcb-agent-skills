@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards (v6.2.0).
+"""Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb boards (v7.1.0).
 
 Directly parses `.kicad_pcb` S-expressions (zero GUI dependency) and checks:
-  1. Single-sided vs double-sided assembly enforcement (`--sides single|double` / `--max-assembly-sides 1|2`).
+  1. Single-sided vs double-sided assembly enforcement (`--sides single|double` / `--max-assembly-sides 1|2`)
+     and single-side assembly discipline (`UNNECESSARY_DOUBLE_SIDED_ASSEMBLY`).
   2. Official JLCPCB 2026-09-09 package-pair spacing matrix (0402/0603/0805/1206/SOT/SOP/QFP/QFN/BGA).
   3. MLCC board-edge flex-crack clearance (<1.5 mm violation; <5.0 mm warning) & general edge margin
      with explicit `--allowed-overhang-refs` support (e.g. intentional RF antenna overhangs).
@@ -16,11 +17,15 @@ Directly parses `.kicad_pcb` S-expressions (zero GUI dependency) and checks:
        - Supports per-pad `--allow-vippo-pads U1.25,U2.9` or whole-board `--allow-vippo`.
   7. THT finished-hole tolerance stack (`-0.08 mm`) & minimum annular ring audit (2L >= 0.18 mm, 4L+ >= 0.13 mm).
   8. Large exposed thermal pad (EP > 4.0 mm^2) solder-paste coverage (>75% window-pane warning)
-     and placeholder 3D model path screening (`XXX`/`TBD`/`PLACEHOLDER`).
+     and 3D model completeness / placeholder screening (`MISSING_3D_MODEL`, `PLACEHOLDER_3D_MODEL`).
+  9. Heavy-copper outer fine-pitch escape screening (`FINE_PITCH_HEAVY_COPPER_ESCAPE_RISK`).
+ 10. Edge-entry connector mating-vector outward orientation (`CONNECTOR_FACING_INWARD`),
+     wire-entry corridor clearance (`CONNECTOR_ENTRY_BLOCKED`), and un-declared pin protrusion
+     (`CONNECTOR_EDGE_PROTRUSION`).
 
 Semantic exit codes:
     0 = PASS (zero physical/DFM placement violations)
-    3 = DESIGN_VIOLATION (one or more placement/DFM/VIPPO/annular violations found)
+    3 = DESIGN_VIOLATION (one or more placement/DFM/VIPPO/annular/connector/3D-model violations found)
     4 = VALIDATION_INCOMPLETE (missing/unparseable PCB, missing Edge.Cuts outline, or internal error)
 """
 
@@ -30,6 +35,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -41,6 +47,21 @@ from typing import Any
 EXIT_PASS = 0
 EXIT_DESIGN_VIOLATION = 3
 EXIT_VALIDATION_INCOMPLETE = 4
+
+EDGE_ENTRY_CONN_REF_RE = re.compile(r"^(?:J|CN|P|CON|TB|USB|X)(?:\d|$|_)", re.IGNORECASE)
+EDGE_ENTRY_CONN_KW_RE = re.compile(
+    r"(?:TERMINALBLOCK|PHOENIX|MOLEX|JST|USB|RJ45|HORIZONTAL|ANGLED|RIGHTANGLE|RIGHT_ANGLE|"
+    r"HEADER_.*HORIZONTAL|BARRELJACK|BARREL_JACK|COAXIAL.*SMA|BNC|PTSM|EDGE_?CONN|_EDGE(?:$|[_-]))",
+    re.IGNORECASE,
+)
+PROTRUSION_EXEMPT_CONN_RE = re.compile(r"(?:USB|RJ45|COAXIAL|SMA_JACK|SMA_EDGE|CONN_COAX|_SMA(?:$|[_-]))", re.IGNORECASE)
+NON_3D_MODEL_REF_RE = re.compile(r"^(?:FID|H|MH|TP|NT)(?:\d*$|[_-].*$)", re.IGNORECASE)
+NON_3D_MODEL_FP_RE = re.compile(r"(?:MOUNTINGHOLE|FIDUCIAL|TESTPOINT|NETTIE|NET_TIE|LOGO|GRAPHIC|MECH)", re.IGNORECASE)
+PLACEHOLDER_3D_MODEL_RE = re.compile(r"(?:^|[/\\_\-])(?:XXX|TBD|PLACEHOLDER|DUMMY)(?:$|[./\\_\-])", re.IGNORECASE)
+HEAVY_POWER_PKG_RE = re.compile(
+    r"(?:TO[-_]?252|DPAK|D2PAK|TO[-_]?263|SMC|DO[-_]?214AB|POWERPAK|2512|LFPAK|SO[-_]?8FL|DIRECTFET)",
+    re.IGNORECASE,
+)
 
 PACKAGE_PAIR_SPACING_MM: dict[tuple[str, str], float] = {
     ("0402", "0402"): 0.15,
@@ -381,6 +402,13 @@ class FootprintInfo:
     is_mlcc: bool = False
     is_mounting_hole: bool = False
     mounting_drill: float = 0.0
+    value: str = ""
+    fab_bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    crtyd_bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    wire_entry_deg_prop: float | None = None
+    local_entry_vec: tuple[float, float] | None = None
+    is_edge_entry_connector: bool = False
+    models: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _bbox_gap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -437,6 +465,228 @@ def _count_copper_layers(pcb_root: list[Any]) -> int:
         if isinstance(item, list) and len(item) >= 3 and str(item[1]).endswith(".Cu"):
             cnt += 1
     return cnt if cnt >= 2 else 4
+
+
+def _load_parts_lock_meta(parts_lock_path: Path | None) -> dict[str, Any]:
+    """Read optional connector/3D metadata from parts.lock.json."""
+    out: dict[str, Any] = {
+        "wire_entry_deg": {},
+        "allow_edge_overhang": set(),
+        "strict_3d_models": False,
+    }
+    if parts_lock_path is None or not parts_lock_path.is_file():
+        return out
+    try:
+        data = json.loads(parts_lock_path.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    if not isinstance(data, dict):
+        return out
+    if data.get("strict_3d_models") is True:
+        out["strict_3d_models"] = True
+    for entry in (data.get("parts") or []):
+        if not isinstance(entry, dict):
+            continue
+        ref = str(entry.get("ref") or "").strip().upper()
+        if not ref:
+            continue
+        for k in ("wire_entry_deg", "mating_angle_deg"):
+            val = entry.get(k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                out["wire_entry_deg"][ref] = float(val)
+                break
+        if entry.get("allow_edge_overhang") is True:
+            out["allow_edge_overhang"].add(ref)
+    return out
+
+
+def _is_edge_entry_connector_fp(
+    fp_name: str,
+    ref: str,
+    value: str,
+    has_explicit_entry_deg: bool,
+) -> bool:
+    if has_explicit_entry_deg:
+        return True
+    ref_s = ref.strip().upper()
+    up_name = fp_name.upper()
+    up_val = value.upper()
+    # Never classify diodes (e.g. DO-214AC "SMA" package) as coaxial SMA connectors
+    if re.match(r"^D(?:\d|$|_)", ref_s) or "DIODE" in up_name:
+        return False
+    # Exclude explicitly vertical top-entry headers/connectors
+    if "VERTICAL" in up_name and not any(k in up_name for k in ("HORIZONTAL", "ANGLED", "RIGHTANGLE", "RIGHT_ANGLE")):
+        return False
+    if EDGE_ENTRY_CONN_REF_RE.match(ref_s):
+        if EDGE_ENTRY_CONN_KW_RE.search(up_name) or EDGE_ENTRY_CONN_KW_RE.search(up_val):
+            return True
+        if re.search(r"(?:^|[_\-\s])SMA(?:$|[_\-\s])", up_name):
+            return True
+    elif any(k in up_name for k in ("TERMINALBLOCK", "PHOENIX", "USB_C", "USB4", "RJ45", "BARRELJACK")):
+        return True
+    return False
+
+
+def _infer_local_entry_vector(
+    node: list[Any],
+    fp_name: str,
+    local_elec_pads: list[tuple[float, float]],
+    local_all_pads: list[tuple[float, float]],
+) -> tuple[float, float] | None:
+    """Infer connector wire/mating entry direction in footprint LOCAL coords from Fab/CrtYd/SilkS + pad asymmetry."""
+    pads_use = local_elec_pads if local_elec_pads else local_all_pads
+    if not pads_use:
+        return None
+    pcx = sum(p[0] for p in pads_use) / len(pads_use)
+    pcy = sum(p[1] for p in pads_use) / len(pads_use)
+    px_span = max(p[0] for p in pads_use) - min(p[0] for p in pads_use)
+    py_span = max(p[1] for p in pads_use) - min(p[1] for p in pads_use)
+
+    fab_xs: list[float] = []
+    fab_ys: list[float] = []
+    crt_xs: list[float] = []
+    crt_ys: list[float] = []
+    fab_lines: list[tuple[float, float, float, float]] = []
+    silk_polys: list[tuple[float, float]] = []
+
+    for gtag in ("fp_line", "fp_rect", "fp_poly"):
+        for gnode in _find_children(node, gtag):
+            gl = _find_child(gnode, "layer")
+            gls = str(gl[1]) if gl and len(gl) >= 2 else ""
+            pts_l: list[tuple[float, float]] = []
+            if gtag in ("fp_line", "fp_rect"):
+                st = _find_child(gnode, "start")
+                en = _find_child(gnode, "end")
+                if st and en and len(st) >= 3 and len(en) >= 3:
+                    x1, y1 = float(st[1]), float(st[2])
+                    x2, y2 = float(en[1]), float(en[2])
+                    pts_l.extend([(x1, y1), (x2, y2)])
+                    if gtag == "fp_line" and gls.endswith(".Fab"):
+                        fab_lines.append((x1, y1, x2, y2))
+            else:
+                pts_n = _find_child(gnode, "pts")
+                if pts_n:
+                    for xy in _find_children(pts_n, "xy"):
+                        if len(xy) >= 3:
+                            pts_l.append((float(xy[1]), float(xy[2])))
+                if pts_l and gls.endswith((".SilkS", ".Silkscreen")):
+                    mx = sum(p[0] for p in pts_l) / len(pts_l)
+                    my = sum(p[1] for p in pts_l) / len(pts_l)
+                    silk_polys.append((mx, my))
+            if gls.endswith(".Fab"):
+                for lx, ly in pts_l:
+                    fab_xs.append(lx)
+                    fab_ys.append(ly)
+            elif gls.endswith(".CrtYd"):
+                for lx, ly in pts_l:
+                    crt_xs.append(lx)
+                    crt_ys.append(ly)
+
+    bxs = fab_xs if fab_xs else crt_xs
+    bys = fab_ys if fab_ys else crt_ys
+    if not bxs or not bys:
+        return None
+    fx0, fx1 = min(bxs), max(bxs)
+    fy0, fy1 = min(bys), max(bys)
+    fcx = 0.5 * (fx0 + fx1)
+    fcy = 0.5 * (fy0 + fy1)
+    fw = max(fx1 - fx0, 1e-6)
+    fh = max(fy1 - fy0, 1e-6)
+
+    dx_c = fcx - pcx
+    dy_c = fcy - pcy
+    asym_len = math.hypot(dx_c, dy_c)
+
+    # 1. Strong geometric offset between solder pads and body housing (USB-C, Phoenix MC, Molex, JST, RJ45, edge headers)
+    if asym_len >= 0.80:
+        if abs(dx_c) >= abs(dy_c):
+            return (1.0 if dx_c > 0.0 else -1.0, 0.0)
+        return (0.0, 1.0 if dy_c > 0.0 else -1.0)
+
+    # 2. Corner chamfer/bevel on F.Fab (standard KiCad TerminalBlock_Phoenix MKDS/MPT, WAGO, PTSM wire-entry face)
+    if abs(dx_c) < 0.10 and abs(dy_c) >= 0.15:
+        pin_row_horiz = True
+    elif abs(dy_c) < 0.10 and abs(dx_c) >= 0.15:
+        pin_row_horiz = False
+    else:
+        pin_row_horiz = px_span >= py_span
+    for x1, y1, x2, y2 in fab_lines:
+        ldx = abs(x2 - x1)
+        ldy = abs(y2 - y1)
+        seg_len = math.hypot(ldx, ldy)
+        if not (0.30 <= seg_len <= 3.5 and ldx > 0.15 and ldy > 0.15 and 0.5 <= (ldx / ldy) <= 2.0):
+            continue
+        mx = 0.5 * (x1 + x2)
+        my = 0.5 * (y1 + y2)
+        if pin_row_horiz:
+            # Check proximity to +Y or -Y outer Fab wall
+            if abs(my - fy1) < 0.35 * fh and abs(my - fy1) < abs(my - fy0):
+                return (0.0, 1.0)
+            if abs(my - fy0) < 0.35 * fh and abs(my - fy0) < abs(my - fy1):
+                return (0.0, -1.0)
+        else:
+            if abs(mx - fx1) < 0.35 * fw and abs(mx - fx1) < abs(mx - fx0):
+                return (1.0, 0.0)
+            if abs(mx - fx0) < 0.35 * fw and abs(mx - fx0) < abs(mx - fx1):
+                return (-1.0, 0.0)
+
+    # 3. Moderate pad-vs-body centroid asymmetry (>= 0.25 mm)
+    if asym_len >= 0.25:
+        if abs(dx_c) >= abs(dy_c):
+            return (1.0 if dx_c > 0.0 else -1.0, 0.0)
+        return (0.0, 1.0 if dy_c > 0.0 else -1.0)
+
+    # 4. Filled SilkS triangle/arrow outside outer housing wall
+    for sx, sy in silk_polys:
+        if pin_row_horiz:
+            if sy >= fy1 - 0.2:
+                return (0.0, 1.0)
+            if sy <= fy0 + 0.2:
+                return (0.0, -1.0)
+        else:
+            if sx >= fx1 - 0.2:
+                return (1.0, 0.0)
+            if sx <= fx0 + 0.2:
+                return (-1.0, 0.0)
+
+    # 5. KiCad library horizontal terminal-block / right-angle convention fallback when pads form a clear row
+    if any(k in fp_name.upper() for k in ("TERMINALBLOCK", "PHOENIX", "HORIZONTAL", "ANGLED", "RIGHTANGLE")):
+        if px_span > py_span + 0.5:
+            return (0.0, 1.0)
+        if py_span > px_span + 0.5:
+            return (1.0, 0.0)
+
+    return None
+
+
+def _is_excluded_from_3d_check(fp: FootprintInfo) -> bool:
+    if fp.non_assembly:
+        return True
+    if NON_3D_MODEL_REF_RE.match(fp.ref.strip()):
+        return True
+    if NON_3D_MODEL_FP_RE.search(fp.name):
+        return True
+    return False
+
+
+def _resolve_model_local_exists(mpath: str, pcb_dir: Path) -> bool | None:
+    """Return True/False if model path can be resolved on disk locally, or None if it points to an unset KiCad var."""
+    s = mpath.strip()
+    if not s:
+        return False
+    if "${KIPRJMOD}" in s:
+        rel = s.replace("${KIPRJMOD}", "").lstrip("/\\")
+        return (pcb_dir / rel).is_file()
+    var_m = re.match(r"^\$\{([A-Za-z0-9_]+)\}[/\\](.*)$", s)
+    if var_m:
+        env_dir = os.environ.get(var_m.group(1), "").strip()
+        if env_dir and Path(env_dir).is_dir():
+            return (Path(env_dir) / var_m.group(2)).is_file()
+        return None
+    p = Path(s)
+    if p.is_absolute():
+        return p.is_file()
+    return (pcb_dir / p).is_file()
 
 
 def _load_parts_lock_mlcc_map(parts_lock_path: Path | None) -> dict[str, bool]:
@@ -654,6 +904,11 @@ def analyze_pcb_placement(
     min_track_width_mm: float | None = None,
     min_clearance_mm: float | None = None,
     min_via_diameter_mm: float | None = None,
+    check_connector_orientation: bool = True,
+    strict_connector_protrusion: bool = False,
+    check_3d_models: bool = False,
+    require_3d_models: bool = False,
+    strict_visual: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     # Initialize lists FIRST before any loop can append to them!
     violations: list[dict[str, Any]] = []
@@ -661,6 +916,11 @@ def analyze_pcb_placement(
     allowed_pads_set = {p.strip().upper() for p in (allow_vippo_pads or set()) if p.strip()}
     allowed_overhang_set = {r.strip().upper() for r in (allowed_overhang_refs or set()) if r.strip()}
     lock_mlcc_map = _load_parts_lock_mlcc_map(parts_lock_path)
+    lock_meta = _load_parts_lock_meta(parts_lock_path)
+    lock_wire_entry_deg: dict[str, float] = lock_meta["wire_entry_deg"]
+    allowed_overhang_set |= lock_meta["allow_edge_overhang"]
+    eff_require_3d = bool(require_3d_models or lock_meta["strict_3d_models"])
+    eff_check_3d = bool(check_3d_models or strict_visual or parts_lock_path is not None or eff_require_3d)
 
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {
@@ -739,26 +999,51 @@ def analyze_pcb_placement(
         fx, fy, fang = _parse_at(node)
 
         ref = ""
+        fp_val = ""
+        wire_entry_prop: float | None = None
         for prop in _find_children(node, "property"):
-            if len(prop) >= 3 and str(prop[1]) == "Reference":
-                ref = str(prop[2])
-                break
-        if not ref:
+            if len(prop) >= 3:
+                pk = str(prop[1])
+                pv = str(prop[2])
+                if pk == "Reference" and not ref:
+                    ref = pv
+                elif pk == "Value" and not fp_val:
+                    fp_val = pv
+                elif pk.lower() in ("wire_entry_deg", "wireentrydeg", "mating_angle_deg"):
+                    try:
+                        val_deg = float(pv)
+                        if math.isfinite(val_deg):
+                            wire_entry_prop = val_deg
+                    except (ValueError, TypeError):
+                        pass
+        if not ref or not fp_val:
             for fpt in _find_children(node, "fp_text"):
-                if len(fpt) >= 3 and str(fpt[1]) == "reference":
-                    ref = str(fpt[2])
-                    break
+                if len(fpt) >= 3:
+                    fk = str(fpt[1]).lower()
+                    fv = str(fpt[2])
+                    if fk == "reference" and not ref:
+                        ref = fv
+                    elif fk == "value" and not fp_val:
+                        fp_val = fv
 
         attrs: set[str] = set()
         attr_node = _find_child(node, "attr")
         if attr_node:
             attrs = {str(a).lower() for a in attr_node[1:] if isinstance(a, str)}
 
-        # Flag placeholder 3D model paths safely (warnings already initialized!)
+        # Parse 3D models & flag placeholder paths safely (warnings already initialized!)
+        fp_models: list[dict[str, Any]] = []
         for mnode in _find_children(node, "model"):
             if len(mnode) >= 2:
-                mpath = str(mnode[1])
-                if re.search(r"(?:^|[/\\_\-])(?:XXX|TBD|PLACEHOLDER|DUMMY)(?:$|[./\\_\-])", mpath, re.IGNORECASE):
+                mpath = str(mnode[1]).strip()
+                hide_c = _find_child(mnode, "hide")
+                is_hidden_model = (
+                    any(isinstance(tok, str) and tok.lower() == "hide" for tok in mnode[2:])
+                    or (hide_c is not None and len(hide_c) >= 2 and str(hide_c[1]).lower() in ("yes", "true", "1"))
+                )
+                is_placeholder = bool(PLACEHOLDER_3D_MODEL_RE.search(mpath))
+                fp_models.append({"path": mpath, "hidden": is_hidden_model, "placeholder": is_placeholder})
+                if is_placeholder:
                     warnings.append(
                         {
                             "code": "PLACEHOLDER_3D_MODEL",
@@ -772,12 +1057,17 @@ def analyze_pcb_placement(
         pads: list[PadInfo] = []
         p_xs: list[float] = []
         p_ys: list[float] = []
+        local_elec_pads: list[tuple[float, float]] = []
+        local_all_pads: list[tuple[float, float]] = []
 
         for pnode in _find_children(node, "pad"):
             pnum = str(pnode[1]) if len(pnode) >= 2 else ""
             ptype = str(pnode[2]) if len(pnode) >= 3 else "smd"
             pshape = str(pnode[3]) if len(pnode) >= 4 else "rect"
             plx, ply, pang = _parse_at(pnode)
+            local_all_pads.append((plx, ply))
+            if ptype != "np_thru_hole":
+                local_elec_pads.append((plx, ply))
             sz = _find_child(pnode, "size")
             pw = float(sz[1]) if sz and len(sz) >= 2 else 0.5
             ph = float(sz[2]) if sz and len(sz) >= 3 else pw
@@ -853,22 +1143,57 @@ def analyze_pcb_placement(
             p_xs.extend([px0, px1])
             p_ys.extend([py0, py1])
 
-        for gtag in ("fp_line", "fp_rect"):
+        fab_xs: list[float] = list(p_xs)
+        fab_ys: list[float] = list(p_ys)
+        crt_xs: list[float] = []
+        crt_ys: list[float] = []
+        for gtag in ("fp_line", "fp_rect", "fp_poly"):
             for gnode in _find_children(node, gtag):
                 gl = _find_child(gnode, "layer")
-                if gl and len(gl) >= 2 and str(gl[1]).endswith(".Fab"):
+                gls = str(gl[1]) if gl and len(gl) >= 2 else ""
+                if not gls.endswith((".Fab", ".CrtYd")):
+                    continue
+                pts_w: list[tuple[float, float]] = []
+                if gtag in ("fp_line", "fp_rect"):
                     for ptag in ("start", "end"):
                         pt = _find_child(gnode, ptag)
                         if pt and len(pt) >= 3:
                             rx, ry = _rot_pt(float(pt[1]), float(pt[2]), fang)
-                            p_xs.append(fx + rx)
-                            p_ys.append(fy + ry)
+                            pts_w.append((fx + rx, fy + ry))
+                else:
+                    pts_n = _find_child(gnode, "pts")
+                    if pts_n:
+                        for xy in _find_children(pts_n, "xy"):
+                            if len(xy) >= 3:
+                                rx, ry = _rot_pt(float(xy[1]), float(xy[2]), fang)
+                                pts_w.append((fx + rx, fy + ry))
+                if gls.endswith(".Fab"):
+                    for wx_f, wy_f in pts_w:
+                        fab_xs.append(wx_f)
+                        fab_ys.append(wy_f)
+                        if gtag in ("fp_line", "fp_rect"):
+                            p_xs.append(wx_f)
+                            p_ys.append(wy_f)
+                elif gls.endswith(".CrtYd"):
+                    for wx_c, wy_c in pts_w:
+                        crt_xs.append(wx_c)
+                        crt_ys.append(wy_c)
 
         bbox = (min(p_xs), min(p_ys), max(p_xs), max(p_ys)) if p_xs else (fx - 0.5, fy - 0.5, fx + 0.5, fy + 0.5)
+        fab_bbox = (min(fab_xs), min(fab_ys), max(fab_xs), max(fab_ys)) if fab_xs else bbox
+        crtyd_bbox = (min(crt_xs), min(crt_ys), max(crt_xs), max(crt_ys)) if crt_xs else fab_bbox
         pkg_cls = _classify_package(fp_name)
         non_asm = _is_non_assembly_footprint(fp_name, ref, attrs, raw_pad_dicts)
         is_mh, mh_drill = _is_mounting_hole(fp_name, ref, raw_pad_dicts)
         is_conn = _is_edge_connector(fp_name, ref)
+        ref_up = ref.upper()
+        has_explicit_entry = (wire_entry_prop is not None) or (ref_up in lock_wire_entry_deg)
+        is_edge_entry = (not non_asm) and _is_edge_entry_connector_fp(fp_name, ref, fp_val, has_explicit_entry)
+        local_entry_vec = (
+            _infer_local_entry_vector(node, fp_name, local_elec_pads, local_all_pads)
+            if is_edge_entry
+            else None
+        )
         fp_up = fp_name.upper()
         non_ceramic_cap = any(
             k in fp_up
@@ -886,7 +1211,6 @@ def analyze_pcb_placement(
                 or "MLCC" in fp_up
             )
         )
-        ref_up = ref.upper()
         if ref_up in lock_mlcc_map:
             is_mlcc = (not non_asm) and lock_mlcc_map[ref_up]
         else:
@@ -914,6 +1238,13 @@ def analyze_pcb_placement(
                 is_mlcc=is_mlcc,
                 is_mounting_hole=is_mh,
                 mounting_drill=mh_drill,
+                value=fp_val,
+                fab_bbox=fab_bbox,
+                crtyd_bbox=crtyd_bbox,
+                wire_entry_deg_prop=wire_entry_prop,
+                local_entry_vec=local_entry_vec,
+                is_edge_entry_connector=is_edge_entry,
+                models=fp_models,
             )
         )
 
@@ -935,7 +1266,13 @@ def analyze_pcb_placement(
     back_asm = [fp for fp in assembled if fp.side == "B"]
     populated_sides = (1 if front_asm else 0) + (1 if back_asm else 0)
 
-    # 1. Single-sided vs double-sided assembly check
+    # 1. Single-sided vs double-sided assembly check & Single-Side Assembly Discipline
+    board_area_mm2 = max(1.0, (bx1 - bx0) * (by1 - by0))
+    front_area_mm2 = sum(
+        max(0.0, (fp.crtyd_bbox[2] - fp.crtyd_bbox[0]) * (fp.crtyd_bbox[3] - fp.crtyd_bbox[1]))
+        for fp in front_asm
+    )
+    front_util_ratio = front_area_mm2 / board_area_mm2
     if populated_sides > max_assembly_sides:
         offending = [fp.ref for fp in (back_asm if len(front_asm) >= len(back_asm) else front_asm)]
         violations.append(
@@ -947,6 +1284,26 @@ def analyze_pcb_placement(
                 "detail": f"Board has populated parts on {populated_sides} sides (max allowed: {max_assembly_sides}).",
             }
         )
+    elif max_assembly_sides >= 2 and front_asm and back_asm and front_util_ratio < 0.65:
+        heavy_back_refs = [
+            fp.ref for fp in back_asm if HEAVY_POWER_PKG_RE.search(fp.name)
+        ]
+        if (1 <= len(back_asm) <= 15) or heavy_back_refs:
+            warnings.append(
+                {
+                    "code": "UNNECESSARY_DOUBLE_SIDED_ASSEMBLY",
+                    "back_component_count": len(back_asm),
+                    "back_refs": [fp.ref for fp in back_asm[:20]],
+                    "heavy_back_refs": heavy_back_refs,
+                    "front_area_utilization_pct": round(front_util_ratio * 100.0, 1),
+                    "detail": (
+                        f"Board places {len(back_asm)} component(s) on B.Cu"
+                        + (f" (including heavy power package(s): {', '.join(heavy_back_refs)})" if heavy_back_refs else "")
+                        + f" while F.Cu courtyard utilization is only {front_util_ratio * 100.0:.1f}% (< 65%); "
+                        "consolidate to single-sided assembly to eliminate second reflow/stencil cost and B.Cu drop-off risk."
+                    ),
+                }
+            )
 
     # 2. JLCPCB 2026-09-09 package-pair spacing check (per side)
     for side_group in (front_asm, back_asm):
@@ -1296,6 +1653,192 @@ def analyze_pcb_placement(
                     }
                 )
 
+    # 10. Edge-entry connector mating-vector orientation, entry corridor clearance & excessive protrusion
+    connector_orientation_audit: list[dict[str, Any]] = []
+    if check_connector_orientation:
+        for fp in assembled:
+            if not fp.is_edge_entry_connector:
+                continue
+            ref_up = fp.ref.upper()
+            # Determine world wire_entry_vector
+            v_entry: tuple[float, float] | None = None
+            entry_src = ""
+            if ref_up in lock_wire_entry_deg:
+                v_entry = _rot_pt(1.0, 0.0, lock_wire_entry_deg[ref_up] + fp.angle)
+                entry_src = "parts_lock"
+            elif fp.wire_entry_deg_prop is not None:
+                v_entry = _rot_pt(1.0, 0.0, fp.wire_entry_deg_prop + fp.angle)
+                entry_src = "footprint_property"
+            elif fp.local_entry_vec is not None:
+                v_entry = _rot_pt(fp.local_entry_vec[0], fp.local_entry_vec[1], fp.angle)
+                entry_src = "geometry"
+
+            wcx = 0.5 * (fp.fab_bbox[0] + fp.fab_bbox[2])
+            wcy = 0.5 * (fp.fab_bbox[1] + fp.fab_bbox[3])
+            edge_candidates = (
+                ("left", wcx - bx0, (-1.0, 0.0)),
+                ("right", bx1 - wcx, (1.0, 0.0)),
+                ("top", wcy - by0, (0.0, -1.0)),
+                ("bottom", by1 - wcy, (0.0, 1.0)),
+            )
+            nearest_edge, nearest_dist, n_edge = min(edge_candidates, key=lambda e: e[1])
+
+            if v_entry is not None:
+                vlen = math.hypot(v_entry[0], v_entry[1])
+                if vlen > 1e-6:
+                    ux, uy = v_entry[0] / vlen, v_entry[1] / vlen
+                    dot = ux * n_edge[0] + uy * n_edge[1]
+                    connector_orientation_audit.append(
+                        {
+                            "ref": fp.ref,
+                            "source": entry_src,
+                            "entry_vector": [round(ux, 3), round(uy, 3)],
+                            "nearest_edge": nearest_edge,
+                            "nearest_edge_dist_mm": round(nearest_dist, 2),
+                            "nearest_edge_normal": [n_edge[0], n_edge[1]],
+                            "dot_product": round(dot, 3),
+                        }
+                    )
+                    if nearest_dist <= 12.0 + 1e-4 and dot < 0.7 - 1e-6:
+                        ang_v = math.degrees(math.atan2(-uy, ux))
+                        ang_n = math.degrees(math.atan2(-n_edge[1], n_edge[0]))
+                        delta_deg = (ang_n - ang_v + 180.0) % 360.0 - 180.0
+                        if abs(delta_deg + 180.0) < 1e-4:
+                            delta_deg = 180.0
+                        violations.append(
+                            {
+                                "code": "CONNECTOR_FACING_INWARD",
+                                "ref": fp.ref,
+                                "package": fp.name,
+                                "entry_vector": [round(ux, 3), round(uy, 3)],
+                                "nearest_edge": nearest_edge,
+                                "nearest_edge_normal": [n_edge[0], n_edge[1]],
+                                "dot_product": round(dot, 3),
+                                "suggested_rotation_delta_deg": round(delta_deg, 1),
+                                "detail": (
+                                    f"Edge-entry connector {fp.ref} mating vector ({ux:.2f}, {uy:.2f}) does not face "
+                                    f"outward toward nearest {nearest_edge} board edge normal ({n_edge[0]:.0f}, {n_edge[1]:.0f}) "
+                                    f"(dot={dot:.2f} < 0.70); rotate by {delta_deg:+.0f}°."
+                                ),
+                            }
+                        )
+
+                    # Wire-entry corridor (4.0 mm ahead of connector body along v_entry, clipped inside board)
+                    cx0, cy0, cx1, cy1 = fp.fab_bbox
+                    corridor_depth = 4.0
+                    inset = 0.15
+                    if abs(ux) >= abs(uy):
+                        if ux > 0.0:
+                            raw_corr = (cx1 + 0.05, cy0 + inset, cx1 + corridor_depth, cy1 - inset)
+                        else:
+                            raw_corr = (cx0 - corridor_depth, cy0 + inset, cx0 - 0.05, cy1 - inset)
+                    else:
+                        if uy > 0.0:
+                            raw_corr = (cx0 + inset, cy1 + 0.05, cx1 - inset, cy1 + corridor_depth)
+                        else:
+                            raw_corr = (cx0 + inset, cy0 - corridor_depth, cx1 - inset, cy0 - 0.05)
+
+                    clip_corr = (
+                        max(bx0, raw_corr[0]),
+                        max(by0, raw_corr[1]),
+                        min(bx1, raw_corr[2]),
+                        min(by1, raw_corr[3]),
+                    )
+                    if (clip_corr[2] - clip_corr[0]) >= 0.30 and (clip_corr[3] - clip_corr[1]) >= 0.30:
+                        blockers_corr: list[str] = []
+                        for other in assembled:
+                            if other.ref == fp.ref or other.side != fp.side:
+                                continue
+                            if _bbox_gap(clip_corr, other.crtyd_bbox) < -0.05:
+                                blockers_corr.append(other.ref)
+                        if blockers_corr:
+                            violations.append(
+                                {
+                                    "code": "CONNECTOR_ENTRY_BLOCKED",
+                                    "ref": fp.ref,
+                                    "blocked_by": sorted(blockers_corr),
+                                    "entry_vector": [round(ux, 3), round(uy, 3)],
+                                    "corridor_bbox_mm": [round(v, 2) for v in clip_corr],
+                                    "detail": (
+                                        f"Connector {fp.ref} wire-entry corridor (4.0 mm along ({ux:.2f}, {uy:.2f})) "
+                                        f"is blocked inside the board by {', '.join(sorted(blockers_corr))}."
+                                    ),
+                                }
+                            )
+
+            # Excessive un-declared edge protrusion (> 2.5 mm past Edge.Cuts for non-USB/RJ45/SMA)
+            protrusion_mm = max(
+                bx0 - fp.fab_bbox[0],
+                fp.fab_bbox[2] - bx1,
+                by0 - fp.fab_bbox[1],
+                fp.fab_bbox[3] - by1,
+            )
+            is_protrusion_exempt = (
+                ref_up in allowed_overhang_set
+                or bool(PROTRUSION_EXEMPT_CONN_RE.search(f"{fp.name} {fp.value}"))
+            )
+            if protrusion_mm > 2.5 + 1e-4 and not is_protrusion_exempt:
+                prot_entry = {
+                    "code": "CONNECTOR_EDGE_PROTRUSION",
+                    "ref": fp.ref,
+                    "package": fp.name,
+                    "protrusion_mm": round(protrusion_mm, 3),
+                    "limit_mm": 2.5,
+                    "detail": (
+                        f"Connector {fp.ref} protrudes {protrusion_mm:.2f} mm past Edge.Cuts (> 2.50 mm limit; "
+                        "set allow_edge_overhang or pass --allowed-overhang-refs if intentional)."
+                    ),
+                }
+                if strict_connector_protrusion:
+                    violations.append(prot_entry)
+                else:
+                    warnings.append(prot_entry)
+
+    # 11. 3D Model Completeness Gate (always emitted in model_3d_coverage summary!)
+    pcb_dir = pcb_path.parent
+    checked_3d_fps = [fp for fp in assembled if not _is_excluded_from_3d_check(fp)]
+    missing_3d_refs: list[str] = []
+    placeholder_3d_refs: list[str] = []
+    with_3d_count = 0
+    for fp in checked_3d_fps:
+        vis_models = [m for m in fp.models if (not m["hidden"]) and bool(m["path"])]
+        if any(m["placeholder"] for m in vis_models):
+            placeholder_3d_refs.append(fp.ref)
+        valid_models = [
+            m for m in vis_models
+            if _resolve_model_local_exists(m["path"], pcb_dir) is not False
+        ]
+        if valid_models:
+            with_3d_count += 1
+        else:
+            missing_3d_refs.append(fp.ref)
+
+    missing_3d_refs.sort()
+    placeholder_3d_refs.sort()
+    total_3d_asm = len(checked_3d_fps)
+    model_3d_coverage = {
+        "total_assembled": total_3d_asm,
+        "with_3d_model": with_3d_count,
+        "coverage_pct": round(100.0 * with_3d_count / max(1, total_3d_asm), 1) if total_3d_asm > 0 else 100.0,
+        "missing_3d_models": missing_3d_refs,
+        "placeholder_3d_models": placeholder_3d_refs,
+    }
+    if missing_3d_refs:
+        miss_entry = {
+            "code": "MISSING_3D_MODEL",
+            "missing_count": len(missing_3d_refs),
+            "total_assembled": total_3d_asm,
+            "missing_refs": missing_3d_refs[:25],
+            "detail": (
+                f"{len(missing_3d_refs)}/{total_3d_asm} assembled footprint(s) lack a valid 3D model "
+                f"({', '.join(missing_3d_refs[:10])}{'...' if len(missing_3d_refs) > 10 else ''})."
+            ),
+        }
+        if eff_require_3d:
+            violations.append(miss_entry)
+        elif eff_check_3d or (total_3d_asm >= 10 and with_3d_count > 0):
+            warnings.append(miss_entry)
+
     rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if violations else "PASS",
@@ -1303,7 +1846,10 @@ def analyze_pcb_placement(
         "copper_layers": copper_layers,
         "board_mm": [round(bx1 - bx0, 2), round(by1 - by0, 2)],
         "populated_counts": {"front": len(front_asm), "back": len(back_asm), "total": len(assembled)},
+        "front_area_utilization_pct": round(front_util_ratio * 100.0, 1),
         "design_rules_detected": design_rules_detected,
+        "model_3d_coverage": model_3d_coverage,
+        "connector_orientation_audit": connector_orientation_audit,
         "vippo_center_hits_count": len(vippo_center_hits),
         "vippo_edge_encroachment_count": len(vippo_edge_hits),
         "vippo_hits_count": len(vippo_center_hits) + len(vippo_edge_hits),
@@ -1466,14 +2012,65 @@ def run_self_test(out: Path | None = None) -> int:
             encoding="utf-8",
         )
 
+        # 5. v7.1.0: inward edge connector, blocked wire-entry corridor, excessive protrusion,
+        #    missing 3D model (--require-3d-models), and unnecessary double-sided assembly!
+        v71_pcb = root / "v71_conn_3d.kicad_pcb"
+        v71_pcb.write_text(
+            _make_pcb(
+                # J1 on left edge (x=5, rot=+90 -> local +Y maps to +X INWARD into board!), blocked by R_BLK at x=12!
+                '  (footprint "TerminalBlock_Phoenix:Phoenix_MC_1x02_Horizontal" (layer "F.Cu") (at 5 15 90)\n'
+                '    (property "Reference" "J1")\n'
+                '    (fp_rect (start -2 -1) (end 5 6) (layer "F.Fab"))\n'
+                '    (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '    (pad "2" thru_hole circle (at 3.5 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '  )\n'
+                '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12.5 13.5)\n'
+                '    (property "Reference" "R_BLK")\n'
+                '    (model "${KICAD10_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603.step")\n'
+                '    (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '    (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+                '  )\n'
+                # J2 on right edge (x=37, rot=0 -> local +X extends to 43.0 -> 3.0mm protrusion > 2.5mm)
+                '  (footprint "Connector_PinHeader:PinHeader_1x02_Horizontal" (layer "F.Cu") (at 37 15 0)\n'
+                '    (property "Reference" "J2")\n'
+                '    (model "${KICAD10_3DMODEL_DIR}/Connector_PinHeader.3dshapes/PinHeader_1x02_H.step")\n'
+                '    (fp_rect (start -1 -2) (end 6 4) (layer "F.Fab"))\n'
+                '    (pad "1" thru_hole circle (at 0 0) (size 1.8 1.8) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '    (pad "2" thru_hole circle (at 0 2.54) (size 1.8 1.8) (drill 1.0) (layers "*.Cu" "*.Mask"))\n'
+                '  )\n'
+                '  (footprint "Package_TO_SOT_SMD:TO-252-2" (layer "B.Cu") (at 22 20)\n'
+                '    (property "Reference" "Q_BACK")\n'
+                '    (model "${KICAD10_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/TO-252-2.step")\n'
+                '    (pad "1" smd rect (at -2 0) (size 1.5 1.5) (layers "B.Cu" "B.Paste" "B.Mask"))\n'
+                '    (pad "2" smd rect (at 2 0) (size 1.5 1.5) (layers "B.Cu" "B.Paste" "B.Mask"))\n'
+                '  )\n'
+            ),
+            encoding="utf-8",
+        )
+
         rc_clean, out_clean = analyze_pcb_placement(clean_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_graze, out_graze = analyze_pcb_placement(graze_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_bad, out_bad = analyze_pcb_placement(bad_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_empty, out_empty = analyze_pcb_placement(empty_pcb, max_assembly_sides=1, allow_vippo=False)
         rc_heavy, out_heavy = analyze_pcb_placement(heavy_pcb, max_assembly_sides=1, allow_vippo=False)
+        rc_v71, out_v71 = analyze_pcb_placement(
+            v71_pcb,
+            max_assembly_sides=2,
+            allow_vippo=False,
+            check_connector_orientation=True,
+            require_3d_models=True,
+        )
 
         clean_warns = {w["code"] for w in out_clean["warnings"]}
         bad_codes = {v["code"] for v in out_bad["violations"]}
+        v71_viol_codes = {v["code"] for v in out_v71["violations"]}
+        v71_warn_codes = {w["code"] for w in out_v71["warnings"]}
+        v71_ok = (
+            rc_v71 == EXIT_DESIGN_VIOLATION
+            and {"CONNECTOR_FACING_INWARD", "CONNECTOR_ENTRY_BLOCKED", "MISSING_3D_MODEL"}.issubset(v71_viol_codes)
+            and {"CONNECTOR_EDGE_PROTRUSION", "UNNECESSARY_DOUBLE_SIDED_ASSEMBLY"}.issubset(v71_warn_codes)
+            and out_v71.get("model_3d_coverage", {}).get("missing_3d_models") == ["J1"]
+        )
         heavy_cu_ok = (
             rc_heavy == EXIT_PASS
             and any(
@@ -1491,6 +2088,7 @@ def run_self_test(out: Path | None = None) -> int:
             and rc_empty == EXIT_VALIDATION_INCOMPLETE
             and out_empty.get("reason") == "EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS"
             and heavy_cu_ok
+            and v71_ok
             and {
                 "DOUBLE_SIDED_PLACEMENT_FORBIDDEN",
                 "PACKAGE_PAIR_SPACING_VIOLATION",
@@ -1510,6 +2108,9 @@ def run_self_test(out: Path | None = None) -> int:
                 "bad_rc": rc_bad,
                 "empty_board_rc": rc_empty,
                 "heavy_copper_fine_pitch_ok": heavy_cu_ok,
+                "v71_connector_3d_single_side_ok": v71_ok,
+                "v71_viol_codes": sorted(v71_viol_codes),
+                "v71_warn_codes": sorted(v71_warn_codes),
                 "bad_codes": sorted(bad_codes),
             },
             out,
@@ -1519,7 +2120,7 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v6.2.0)."
+        description="Physical & DFM/DFA placement verification gate for KiCad .kicad_pcb files (v7.1.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument(
@@ -1550,14 +2151,47 @@ def _parse_args() -> argparse.Namespace:
         "--parts-lock",
         type=Path,
         default=None,
-        help="Optional parts.lock.json for accurate MLCC vs electrolytic/tantalum classification",
+        help="Optional parts.lock.json for accurate MLCC, wire_entry_deg, overhang, and 3D model checks",
+    )
+    parser.add_argument(
+        "--check-connector-orientation",
+        dest="check_connector_orientation",
+        action="store_true",
+        default=True,
+        help="Enable edge-entry connector mating-vector, corridor, and protrusion checks (default: ON)",
+    )
+    parser.add_argument(
+        "--no-connector-orientation",
+        dest="check_connector_orientation",
+        action="store_false",
+        help="Disable edge-entry connector mating-vector orientation checks",
+    )
+    parser.add_argument(
+        "--strict-connector-protrusion",
+        action="store_true",
+        help="Escalate CONNECTOR_EDGE_PROTRUSION (> 2.5 mm) from warning to error (exit 3)",
+    )
+    parser.add_argument(
+        "--check-3d-models",
+        action="store_true",
+        help="Audit 3D model completeness on all assembled footprints (emits MISSING_3D_MODEL warning)",
+    )
+    parser.add_argument(
+        "--require-3d-models",
+        action="store_true",
+        help="Require valid 3D models on all assembled footprints (emits MISSING_3D_MODEL error, exit 3)",
+    )
+    parser.add_argument(
+        "--strict-visual",
+        action="store_true",
+        help="Enable visual/3D completeness checks (activates --check-3d-models)",
     )
     parser.add_argument(
         "--allow-empty",
         action="store_true",
         help="Allow 0-component empty PCB without exit 4 EMPTY_BOARD_NO_ASSEMBLED_FOOTPRINTS",
     )
-    parser.add_argument("--self-test", action="store_true", help="Run built-in DFM/slot-capsule/VIPPO/empty-board self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in DFM/slot-capsule/VIPPO/connector/3D/empty-board self-tests")
     parser.add_argument("--out", type=Path, help="Write the JSON report to this path as well as stdout")
     return parser.parse_args()
 
@@ -1582,6 +2216,11 @@ def _main_inner(args: argparse.Namespace) -> int:
         allowed_overhang_refs=allow_overhang,
         parts_lock_path=args.parts_lock,
         allow_empty=args.allow_empty,
+        check_connector_orientation=args.check_connector_orientation,
+        strict_connector_protrusion=args.strict_connector_protrusion,
+        check_3d_models=args.check_3d_models,
+        require_3d_models=args.require_3d_models,
+        strict_visual=args.strict_visual,
     )
     _emit_report(result, args.out)
     return rc

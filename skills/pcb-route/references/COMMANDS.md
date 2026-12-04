@@ -200,3 +200,14 @@ tracemaker return-paths --nets '*' board.kicad_pcb
 KRT_REPO="${KRT_REPO:-$HOME/.local/share/pcb-tools/repos/KiCadRoutingTools}"
 krt-python "$KRT_REPO/py_router/check_weird.py" board.kicad_pcb
 ```
+
+
+## v7.1.0 Pre-Route Power-Pour & Copper Craftsmanship Audit
+```bash
+# Synthesize IPC-2152 single-piece power polygons + outer-layer inductor signal keepouts BEFORE signal routing:
+pcbx route power-pour --pcb board.kicad_pcb --power-net VBUS:10.0 --power-net SW:10.0 --copper-oz 2.0 --temp-rise-c 20.0
+
+# Audit power-pour adequacy, zone unity (no multi-island fragmentation), traces under power inductors,
+# isolation-barrier mounting-hole/creepage pinch, Kelvin pair length matching, and analog ground voids:
+pcbx check copper --pcb board.kicad_pcb --power-net VBUS:10.0 --copper-oz 2.0 --out verify/copper_audit.json
+```

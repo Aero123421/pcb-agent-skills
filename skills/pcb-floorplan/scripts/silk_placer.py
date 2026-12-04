@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & CP-SAT global placer (v7.0.0).
+"""Deterministic 'Zero Silkscreen-on-Pad / Body / Keepout' auditor & CP-SAT global placer (v7.1.0).
 
-Enforces clean, readable, manufacturable silkscreen typography:
+Enforces clean, readable, manufacturable silkscreen typography & Silkscreen Association v2:
   - Zero overlap between visible silkscreen text and solder-mask openings / holes (+0.20 mm buffer).
   - Zero overlap with OTHER component bodies (`F.Fab`/`B.Fab` + `F.CrtYd`/`B.CrtYd`), large
-    module/connector housings (>= 6 mm), or board keepout zones (e.g. RF antenna corridors).
+    module/connector housings (>= 6 mm), 3D connector/tall-body overhangs (+0.40 mm margin),
+    or board keepout zones (e.g. RF antenna corridors).
+  - Hard tether radius cap (passives <= 2.5 mm + half_diag; ICs/connectors <= 4.0 mm + half_diag)
+    with full RefDes distance summary (median/p95/max/worst offenders).
+  - Galvanic / isolation domain lock preventing RefDes placement across isolation moats.
+  - Colinear connector RefDes order preservation & board-level functional legend collision/proximity audit.
   - Minimum 0.30 mm edge-to-edge clearance between any two visible silkscreen labels.
   - Minimum 0.50 mm inset from Edge.Cuts board outline.
   - Minimum character height >= 1.00 mm and stroke thickness >= 0.15 mm (auto-normalizable to
@@ -19,7 +24,7 @@ Enforces clean, readable, manufacturable silkscreen typography:
 
 Semantic exit codes:
     0 = PASS (zero silkscreen collisions, fab-min compliant, readable; or eligible proven partial)
-    3 = DESIGN_VIOLATION (silk on pad/body/keepout, label collision, near edge, below fab min, or unresolved)
+    3 = DESIGN_VIOLATION (silk on pad/body/keepout/overhang, label collision, tether/moat/order/legend violation, near edge, below fab min, or unresolved)
     4 = VALIDATION_INCOMPLETE (missing/unparseable PCB or missing Edge.Cuts outline)
 """
 
@@ -60,6 +65,10 @@ MIN_FONT_HEIGHT_MM = 1.00
 MIN_FONT_STROKE_MM = 0.15
 DEFAULT_NORM_HEIGHT_MM = 1.00
 DEFAULT_NORM_STROKE_MM = 0.15
+DEFAULT_MAX_PASSIVE_TETHER_MM = 2.5
+DEFAULT_MAX_IC_TETHER_MM = 4.0
+DEFAULT_BODY_OVERHANG_MARGIN_MM = 0.4
+CONNECTOR_LEGEND_MAX_DIST_MM = 8.0
 GRID_MM = 0.10
 
 CANDIDATE_RINGS_MM: tuple[float, ...] = (0.15, 0.45, 0.85, 1.35)
@@ -73,6 +82,34 @@ COST_SCALE = 1000
 SILK_LAYERS: set[str] = {"F.SilkS", "B.SilkS", "F.Silkscreen", "B.Silkscreen"}
 NON_ASSEMBLED_REF_RE = re.compile(r"^(?:H|MH|FID|TP|LOGO|MECH)(?:\d*$|[_-].*$)", re.IGNORECASE)
 POLARIZED_OR_IC_REF_RE = re.compile(r"^(?:IC|LED|PS|U|J|D|Q|T|Y)(?:\d|$|_)", re.IGNORECASE)
+PASSIVE_REF_RE = re.compile(r"^(?:R|C|L|FB|D)(?:\d|$|_)", re.IGNORECASE)
+CONNECTOR_REF_RE = re.compile(r"^(?:J|CN|P)(?:\d|$|_)", re.IGNORECASE)
+ELECTROLYTIC_CAP_RE = re.compile(
+    r"(?:ELEC|CP_|RADIAL|POLYMER|ALUMINUM|TANTALUM|SUPERCAP|CAN_|CASE_|EIA-)",
+    re.IGNORECASE,
+)
+POWER_INDUCTOR_RE = re.compile(
+    r"(?:INDUCTOR|POWER|SHIELD|CHOKE|SRN|SRP|XAL|XEL|IHLP|CDRH|MSS|DRQ|744|BOURNS|WURTH|COILCRAFT)",
+    re.IGNORECASE,
+)
+ISO_EXPLICIT_NET_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(?:ISO\d*|ISOGND|PRI_?GND|SEC_?GND|GND_?PRI\d*|GND_?SEC\d*|GND_?ISO\d*|"
+    r"HV_?GND|CH\d+_?GND|CAN\d+_?GND|EARTH|CHASSIS|PE_?GND|GND_?[1-9]\d*)(?:$|[^A-Z0-9])",
+    re.IGNORECASE,
+)
+GND_NET_RE = re.compile(
+    r"^(?:A|D|P|S)?GND(?:A|D|_REF|_MAIN|_SYS|_DIGITAL|_ANALOG)?$",
+    re.IGNORECASE,
+)
+FUNCTIONAL_LEGEND_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(SPI\d*|SWD|USB(?:[-_ ]?C)?|CAN\d*|RS[-_ ]?485|24\s*V|48\s*V|12\s*V|"
+    r"PV|BAT|UART\d*|I2C\d*|JTAG|ETH|PWR)(?:$|[^A-Z0-9])",
+    re.IGNORECASE,
+)
+CONNECTOR_CLASS_LEGEND_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(SPI\d*|SWD|USB(?:[-_ ]?C)?|RS[-_ ]?485|JTAG|CAN[1-9]\d*)(?:$|[^A-Z0-9])",
+    re.IGNORECASE,
+)
 
 
 def _tokenize_with_spans(text: str) -> list[tuple[str, int, int]]:
@@ -315,6 +352,24 @@ class FootprintInfo:
     elec_pad_count: int
     is_polarized_or_ic: bool
     is_non_assembled: bool = False
+    fp_name: str = ""
+    value: str = ""
+    description: str = ""
+    pad_nets: tuple[str, ...] = ()
+    pad_points: tuple[tuple[float, float], ...] = ()
+    is_connector: bool = False
+    is_tall_overhang: bool = False
+    body_box: tuple[float, float, float, float] | None = None
+
+
+@dataclass
+class CopperZonePoly:
+    net_key: str
+    layer: str
+    pts: tuple[tuple[float, float], ...]
+    bbox: tuple[float, float, float, float]
+    area: float
+    is_explicit_iso: bool
 
 
 @dataclass
@@ -363,6 +418,11 @@ class BoardScene:
     silk_gfx_keepouts: dict[str, list[ObstacleBox]]
     footprints: dict[str, list[FootprintInfo]]
     silk_items: list[SilkItem]
+    overhang_obstacles: dict[str, list[BodyObstacle]] | None = None
+    isolation_zones: list[CopperZonePoly] | None = None
+    moat_keepouts: list[tuple[float, float, float, float]] | None = None
+    has_isolation_domains: bool = False
+    body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM
 
 
 def _parse_tenting_node(tnode: SNode | None, default_f: bool, default_b: bool) -> tuple[bool, bool]:
@@ -607,15 +667,124 @@ def _extract_silk_gfx_boxes(
     return side, []
 
 
-def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> BoardScene:
+def _point_in_poly(px: float, py: float, pts: tuple[tuple[float, float], ...]) -> bool:
+    n = len(pts)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = pts[i]
+        xj, yj = pts[j]
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _seg_intersects_rect(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    rect: tuple[float, float, float, float],
+) -> bool:
+    x1, y1 = p1
+    x2, y2 = p2
+    rx0, ry0, rx1, ry1 = rect
+    dx = x2 - x1
+    dy = y2 - y1
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x1 - rx0), (dx, rx1 - x1), (-dy, y1 - ry0), (dy, ry1 - y1)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _zone_net_name(znode: SNode, net_id_map: dict[str, str]) -> str:
+    nn = _child(znode, "net_name")
+    if nn and len(nn.items) >= 2 and str(nn.items[1]).strip():
+        return str(nn.items[1]).strip()
+    nc = _child(znode, "net")
+    if nc and len(nc.items) >= 2:
+        raw = str(nc.items[1]).strip()
+        if raw:
+            if raw in net_id_map:
+                return net_id_map[raw]
+            if not raw.isdigit():
+                return raw
+    return ""
+
+
+def _is_connector_footprint(ref: str, fp_name: str) -> bool:
+    if CONNECTOR_REF_RE.match(ref.strip()):
+        return True
+    up = fp_name.upper()
+    if ref.strip().upper().startswith("D") and "DIODE" in up:
+        return False
+    return any(
+        k in up
+        for k in (
+            "CONNECTOR", "TERMINALBLOCK", "PHOENIX", "MOLEX", "JST_", "RJ45",
+            "USB_C", "USB-", "USB4", "PINHEADER", "BARRELJACK", "JACK", "BNC",
+        )
+    )
+
+
+def _is_tall_overhang_component(
+    ref: str,
+    fp_name: str,
+    body_box: tuple[float, float, float, float],
+    is_connector: bool,
+) -> bool:
+    if is_connector:
+        return True
+    ref_s = ref.strip().upper()
+    bw = body_box[2] - body_box[0]
+    bh = body_box[3] - body_box[1]
+    span = max(bw, bh)
+    if re.match(r"^C(?:\d|$|_)", ref_s):
+        return bool(ELECTROLYTIC_CAP_RE.search(fp_name)) or span >= 5.5
+    if re.match(r"^L(?:\d|$|_)", ref_s):
+        return (span >= 4.0) or (span >= 3.0 and bool(POWER_INDUCTOR_RE.search(fp_name)))
+    if re.match(r"^(?:T|K|PS)(?:\d|$|_)", ref_s) and span >= 5.0:
+        return True
+    return False
+
+
+def _extract_board_scene(
+    pcb_node: SNode,
+    *,
+    min_gfx_stroke_mm: float = 0.0,
+    body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
+) -> BoardScene:
     outline = _extract_outline(pcb_node)
     mask_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
     hole_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
     body_obstacles: dict[str, list[BodyObstacle]] = {"F": [], "B": []}
+    overhang_obstacles: dict[str, list[BodyObstacle]] = {"F": [], "B": []}
     zone_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
     silk_gfx_keepouts: dict[str, list[ObstacleBox]] = {"F": [], "B": []}
     footprints: dict[str, list[FootprintInfo]] = {"F": [], "B": []}
     silk_items: list[SilkItem] = []
+    raw_domain_zones: list[CopperZonePoly] = []
+    moat_keepouts: list[tuple[float, float, float, float]] = []
+
+    net_id_map: dict[str, str] = {}
+    for c in pcb_node.items[1:]:
+        if isinstance(c, SNode) and c.tag == "net" and len(c.items) >= 3:
+            net_id_map[str(c.items[1]).strip()] = str(c.items[2]).strip()
 
     board_tent_f, board_tent_b = _parse_board_via_tenting(pcb_node)
     fp_counter = 0
@@ -672,52 +841,113 @@ def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> 
                     silk_gfx_keepouts[gside].append(ObstacleBox(gref, gside, gb, "silk_gfx"))
             continue
 
-        # Board keepout zones (e.g., RF antenna keepouts, copper/silk keepout corridors)
-        if c.tag == "zone" and _child(c, "keepout") is not None:
+        # Board zones: keepout corridors OR copper isolation/ground domain polygons
+        if c.tag == "zone":
+            ko_node = _child(c, "keepout")
             poly = _child(c, "polygon")
             pts = _child(poly, "pts") if poly else None
-            if pts:
-                xs = [float(xy.items[1]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
-                ys = [float(xy.items[2]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
-                if xs and ys:
-                    zone_counter += 1
-                    zref = f"zone{zone_counter}"
-                    zbox = (min(xs), min(ys), max(xs), max(ys))
+            if ko_node is not None:
+                if pts:
+                    xs = [float(xy.items[1]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
+                    ys = [float(xy.items[2]) for xy in _children(pts, "xy") if len(xy.items) >= 3]
+                    if xs and ys:
+                        zone_counter += 1
+                        zref = f"zone{zone_counter}"
+                        zbox = (min(xs), min(ys), max(xs), max(ys))
+                        lay_c = _child(c, "layer")
+                        lays_c = _child(c, "layers")
+                        zlayers = set()
+                        if lay_c and len(lay_c.items) >= 2:
+                            zlayers.add(str(lay_c.items[1]))
+                        if lays_c:
+                            zlayers |= {str(x) for x in lays_c.items[1:]}
+                        if not zlayers or any(l.startswith("F.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
+                            zone_keepouts["F"].append(ObstacleBox(zref, "F", zbox, "keepout"))
+                        if not zlayers or any(l.startswith("B.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
+                            zone_keepouts["B"].append(ObstacleBox(zref, "B", zbox, "keepout"))
+                        cu_layers = [l for l in zlayers if l.endswith(".Cu") or l.startswith("*")]
+                        zw, zh = zbox[2] - zbox[0], zbox[3] - zbox[1]
+                        if (len(cu_layers) >= 2 or any(l.startswith("*") for l in cu_layers)) and max(zw, zh) >= 8.0:
+                            moat_keepouts.append(zbox)
+                continue
+
+            # Non-keepout copper zone -> candidate isolation/ground domain polygon
+            znet = _zone_net_name(c, net_id_map).lstrip("/").strip()
+            if znet and pts:
+                is_iso = bool(ISO_EXPLICIT_NET_RE.search(znet))
+                is_gnd = bool(GND_NET_RE.match(znet))
+                if is_iso or is_gnd:
                     lay_c = _child(c, "layer")
                     lays_c = _child(c, "layers")
-                    zlayers = set()
+                    zlay_list: list[str] = []
                     if lay_c and len(lay_c.items) >= 2:
-                        zlayers.add(str(lay_c.items[1]))
+                        zlay_list.append(str(lay_c.items[1]))
                     if lays_c:
-                        zlayers |= {str(x) for x in lays_c.items[1:]}
-                    if not zlayers or any(l.startswith("F.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
-                        zone_keepouts["F"].append(ObstacleBox(zref, "F", zbox, "keepout"))
-                    if not zlayers or any(l.startswith("B.") or l.startswith("*") or l.upper() == "F&B.CU" for l in zlayers):
-                        zone_keepouts["B"].append(ObstacleBox(zref, "B", zbox, "keepout"))
+                        zlay_list.extend(str(x) for x in lays_c.items[1:])
+                    if not zlay_list:
+                        zlay_list = ["F.Cu"]
+                    zpts = tuple(
+                        (float(xy.items[1]), float(xy.items[2]))
+                        for xy in _children(pts, "xy")
+                        if len(xy.items) >= 3
+                    )
+                    if len(zpts) >= 3:
+                        xs = [p[0] for p in zpts]
+                        ys = [p[1] for p in zpts]
+                        zbox = (min(xs), min(ys), max(xs), max(ys))
+                        zarea = _poly_area(list(zpts))
+                        if zarea >= 4.0:
+                            for zl in zlay_list:
+                                if zl.endswith(".Cu") or zl == "*.Cu":
+                                    raw_domain_zones.append(
+                                        CopperZonePoly(
+                                            net_key=znet.upper(),
+                                            layer=zl,
+                                            pts=zpts,
+                                            bbox=zbox,
+                                            area=zarea,
+                                            is_explicit_iso=is_iso,
+                                        )
+                                    )
             continue
 
         if c.tag in ("footprint", "module"):
             fp_idx = fp_counter
             fp_counter += 1
+            fp_name = str(c.items[1]) if len(c.items) >= 2 else ""
             fx, fy, fang = _at_of(c)
             flay_c = _child(c, "layer")
             fside = "B" if (flay_c and len(flay_c.items) >= 2 and str(flay_c.items[1]).startswith("B.")) else "F"
             fp_ref = ""
+            fp_val = ""
+            fp_desc = ""
             for prop in _children(c, "property"):
-                if len(prop.items) >= 3 and str(prop.items[1]) == "Reference":
-                    fp_ref = str(prop.items[2])
-                    break
-            if not fp_ref:
+                if len(prop.items) >= 3:
+                    pk = str(prop.items[1])
+                    pv = str(prop.items[2])
+                    if pk == "Reference" and not fp_ref:
+                        fp_ref = pv
+                    elif pk == "Value" and not fp_val:
+                        fp_val = pv
+                    elif pk.lower() in ("description", "ki_description") and not fp_desc:
+                        fp_desc = pv
+            if not fp_ref or not fp_val:
                 for ft in _children(c, "fp_text"):
-                    if len(ft.items) >= 3 and str(ft.items[1]) == "reference":
-                        fp_ref = str(ft.items[2])
-                        break
+                    if len(ft.items) >= 3:
+                        fk = str(ft.items[1]).lower()
+                        fv = str(ft.items[2])
+                        if fk == "reference" and not fp_ref:
+                            fp_ref = fv
+                        elif fk == "value" and not fp_val:
+                            fp_val = fv
             obs_ref = fp_ref.strip() or f"FP{fp_idx}"
 
             pxs: list[float] = []
             pys: list[float] = []
             fxs: list[float] = []
             fys: list[float] = []
+            pad_nets: list[str] = []
+            pad_points: list[tuple[float, float]] = []
             elec_pad_count = 0
 
             for p in _children(c, "pad"):
@@ -743,8 +973,18 @@ def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> 
                 ):
                     elec_pad_count += 1
 
+                pnet = _child(p, "net")
+                if pnet:
+                    if len(pnet.items) >= 3 and str(pnet.items[2]).strip():
+                        pad_nets.append(str(pnet.items[2]).strip())
+                    elif len(pnet.items) == 2 and str(pnet.items[1]).strip():
+                        raw_pn = str(pnet.items[1]).strip()
+                        pad_nets.append(net_id_map.get(raw_pn, raw_pn))
+
                 rx, ry = _rot_pt(plx, ply, fang)
                 wx, wy = fx + rx, fy + ry
+                if ptype != "np_thru_hole":
+                    pad_points.append((wx, wy))
                 tot_ang = (pang if pang else fang) % 180.0
                 base_w = max(pw, dw)
                 base_h = max(ph, dh)
@@ -816,10 +1056,14 @@ def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> 
             all_xs = pxs + fxs
             all_ys = pys + fys
             fp_bbox = (min(all_xs), min(all_ys), max(all_xs), max(all_ys)) if all_xs else (fx - 0.5, fy - 0.5, fx + 0.5, fy + 0.5)
+            body_box: tuple[float, float, float, float] | None = (min(fxs), min(fys), max(fxs), max(fys)) if (fxs and fys) else None
             is_non_assembled = (elec_pad_count == 0) or (bool(fp_ref.strip()) and bool(NON_ASSEMBLED_REF_RE.match(fp_ref.strip())))
             is_pol_or_ic = (not is_non_assembled) and (
                 (bool(fp_ref) and bool(POLARIZED_OR_IC_REF_RE.match(fp_ref))) or elec_pad_count >= 4
             )
+            is_conn = (not is_non_assembled) and _is_connector_footprint(obs_ref, fp_name)
+            eff_body_for_tall = body_box if body_box is not None else fp_bbox
+            is_tall = (not is_non_assembled) and _is_tall_overhang_component(obs_ref, fp_name, eff_body_for_tall, is_conn)
 
             footprints[fside].append(
                 FootprintInfo(
@@ -830,13 +1074,20 @@ def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> 
                     elec_pad_count=elec_pad_count,
                     is_polarized_or_ic=is_pol_or_ic,
                     is_non_assembled=is_non_assembled,
+                    fp_name=fp_name,
+                    value=fp_val,
+                    description=fp_desc,
+                    pad_nets=tuple(pad_nets),
+                    pad_points=tuple(pad_points),
+                    is_connector=is_conn,
+                    is_tall_overhang=is_tall,
+                    body_box=body_box,
                 )
             )
 
             # Exclude non-assembled mechanical footprints (NPTH mounting holes H1..H4, MH*, FID*) from opaque body_obstacles
             # (their drill holes remain enforced in hole_keepouts!)
-            if fxs and fys and not is_non_assembled:
-                body_box = (min(fxs), min(fys), max(fxs), max(fys))
+            if body_box is not None and not is_non_assembled:
                 bw_b = body_box[2] - body_box[0]
                 bh_b = body_box[3] - body_box[1]
                 # Large housings (>= 6 mm on either axis: modules, connectors, shields) block even their OWN labels
@@ -849,6 +1100,17 @@ def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> 
                         fp_idx=fp_idx,
                     )
                 )
+                if is_tall and body_overhang_margin_mm > 0.0:
+                    m = body_overhang_margin_mm
+                    overhang_obstacles[fside].append(
+                        BodyObstacle(
+                            ref=obs_ref,
+                            side=fside,
+                            bbox=(body_box[0] - m, body_box[1] - m, body_box[2] + m, body_box[3] + m),
+                            blocks_own_label=True,
+                            fp_idx=fp_idx,
+                        )
+                    )
 
             for tag_kind in ("property", "fp_text"):
                 for tnode in _children(c, tag_kind):
@@ -930,6 +1192,34 @@ def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> 
                 )
             )
 
+    # Determine whether the board has distinct galvanic / isolation ground domains
+    has_iso = any(z.is_explicit_iso for z in raw_domain_zones)
+    if not has_iso and raw_domain_zones:
+        by_layer: dict[str, list[CopperZonePoly]] = {}
+        for z in raw_domain_zones:
+            by_layer.setdefault(z.layer, []).append(z)
+        for zlist in by_layer.values():
+            for i in range(len(zlist)):
+                for j in range(i + 1, len(zlist)):
+                    if zlist[i].net_key != zlist[j].net_key and not _rect_overlaps(zlist[i].bbox, zlist[j].bbox, pad=0.4):
+                        has_iso = True
+                        break
+                if has_iso:
+                    break
+            if has_iso:
+                break
+
+    iso_zones: list[CopperZonePoly] = []
+    if has_iso:
+        # Deduplicate identical (net_key, bbox) polygons across layers so point-in-poly is fast
+        seen_z: set[tuple[str, tuple[float, float, float, float]]] = set()
+        for z in raw_domain_zones:
+            zk = (z.net_key, tuple(round(v, 2) for v in z.bbox))  # type: ignore[arg-type]
+            if zk not in seen_z:
+                seen_z.add(zk)
+                iso_zones.append(z)
+        iso_zones.sort(key=lambda z: (0 if z.is_explicit_iso else 1, z.area))
+
     return BoardScene(
         outline=outline,
         mask_keepouts=mask_keepouts,
@@ -939,6 +1229,11 @@ def _extract_board_scene(pcb_node: SNode, *, min_gfx_stroke_mm: float = 0.0) -> 
         silk_gfx_keepouts=silk_gfx_keepouts,
         footprints=footprints,
         silk_items=silk_items,
+        overhang_obstacles=overhang_obstacles,
+        isolation_zones=iso_zones,
+        moat_keepouts=moat_keepouts,
+        has_isolation_domains=has_iso,
+        body_overhang_margin_mm=body_overhang_margin_mm,
     )
 
 
@@ -1076,7 +1371,438 @@ def _compute_silk_coverage(
     return coverage, cov_violations, cov_warnings
 
 
-def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tuple[int, dict[str, Any]]:
+def _tether_limit_mm(
+    fp_ref: str,
+    fp_bbox: tuple[float, float, float, float],
+    max_passive_tether_mm: float = DEFAULT_MAX_PASSIVE_TETHER_MM,
+    max_ic_tether_mm: float = DEFAULT_MAX_IC_TETHER_MM,
+) -> float:
+    bw = max(0.0, fp_bbox[2] - fp_bbox[0])
+    bh = max(0.0, fp_bbox[3] - fp_bbox[1])
+    half_diag = 0.5 * math.hypot(bw, bh)
+    is_small_passive = bool(PASSIVE_REF_RE.match(fp_ref.strip())) and bw <= 4.0 + 1e-4 and bh <= 4.0 + 1e-4
+    base = max_passive_tether_mm if is_small_passive else max_ic_tether_mm
+    return base + half_diag
+
+
+def _resolve_isolation_domain(scene: BoardScene, px: float, py: float) -> str | None:
+    if not scene.has_isolation_domains or not scene.isolation_zones:
+        return None
+    for z in scene.isolation_zones:
+        bx0, by0, bx1, by1 = z.bbox
+        if bx0 - 1e-6 <= px <= bx1 + 1e-6 and by0 - 1e-6 <= py <= by1 + 1e-6:
+            if _point_in_poly(px, py, z.pts):
+                return z.net_key
+    return None
+
+
+def _is_barrier_straddler(scene: BoardScene, fp: FootprintInfo | None) -> bool:
+    if not scene.has_isolation_domains or fp is None:
+        return False
+    domains: set[str] = set()
+    sample_pts: list[tuple[float, float]] = list(fp.pad_points)
+    bx0, by0, bx1, by1 = fp.bbox
+    sample_pts.extend([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)])
+    for sx, sy in sample_pts:
+        d = _resolve_isolation_domain(scene, sx, sy)
+        if d is not None:
+            domains.add(d)
+            if len(domains) >= 2:
+                return True
+    return False
+
+
+def _check_cross_moat(
+    scene: BoardScene,
+    fp: FootprintInfo | None,
+    fp_bbox: tuple[float, float, float, float],
+    wx: float,
+    wy: float,
+) -> tuple[bool, str | None, str | None]:
+    """Return (violated, fp_domain, label_domain) for galvanic/isolation domain lock."""
+    if not scene.has_isolation_domains or not scene.isolation_zones:
+        return False, None, None
+    if _is_barrier_straddler(scene, fp):
+        return False, None, None
+    fcx = 0.5 * (fp_bbox[0] + fp_bbox[2])
+    fcy = 0.5 * (fp_bbox[1] + fp_bbox[3])
+    dom_fp = _resolve_isolation_domain(scene, fcx, fcy)
+    if dom_fp is None:
+        return False, None, None
+    dom_lbl = _resolve_isolation_domain(scene, wx, wy)
+    if dom_lbl is not None and dom_lbl != dom_fp:
+        return True, dom_fp, dom_lbl
+    if dom_lbl is None and scene.moat_keepouts:
+        for mk in scene.moat_keepouts:
+            if _seg_intersects_rect((fcx, fcy), (wx, wy), mk):
+                return True, dom_fp, "MOAT_GAP"
+    if dom_lbl is None and len({z.net_key for z in scene.isolation_zones}) >= 2:
+        # Check whether label sits inside the gap between two non-overlapping domains (not outer board edge pullback)
+        best_own = float("inf")
+        best_other = float("inf")
+        for z in scene.isolation_zones:
+            d = _point_to_rect_dist(wx, wy, z.bbox)
+            if z.net_key == dom_fp:
+                best_own = min(best_own, d)
+            else:
+                best_other = min(best_other, d)
+        if best_own > 0.6 and best_other <= best_own + 1.5:
+            return True, dom_fp, "MOAT_GAP"
+    return False, dom_fp, dom_lbl
+
+
+def _normalize_iface_token(tok: str) -> str:
+    s = re.sub(r"[\s_\-]+", "", tok.upper())
+    if s.startswith("USB"):
+        return "USB"
+    if s.startswith("RS485"):
+        return "RS485"
+    if re.match(r"^SPI\d*$", s):
+        return "SPI"
+    if re.match(r"^CAN\d+$", s):
+        return s
+    return s
+
+
+def _connector_interface_tags(fp: FootprintInfo) -> set[str]:
+    blob = " ".join([fp.value, fp.fp_name, fp.description, *fp.pad_nets]).upper()
+    tags: set[str] = set()
+    if re.search(r"(?:^|[^A-Z0-9])USB(?:$|[^A-Z0-9]|C|_C|2|3|4)", blob):
+        tags.add("USB")
+    if re.search(r"(?:^|[^A-Z0-9])SWD(?:IO|CLK)?(?:$|[^A-Z0-9])", blob):
+        tags.add("SWD")
+    if re.search(r"(?:^|[^A-Z0-9])JTAG(?:$|[^A-Z0-9])", blob) or re.search(r"(?:^|[^A-Z0-9])(?:TCK|TMS|TDI|TDO)(?:$|[^A-Z0-9])", blob):
+        tags.add("JTAG")
+    if re.search(r"(?:^|[^A-Z0-9])SPI\d*(?:_?(?:MOSI|MISO|SCK|CLK|CS|SS))?(?:$|[^A-Z0-9])", blob) or any(
+        k in blob for k in ("MOSI", "MISO", "SCLK")
+    ):
+        tags.add("SPI")
+    if re.search(r"(?:^|[^A-Z0-9])RS[-_ ]?485", blob) or re.search(r"(?:^|[^A-Z0-9])485[_-]?[AB](?:$|[^A-Z0-9])", blob):
+        tags.add("RS485")
+    for m in re.finditer(r"(?:^|[^A-Z0-9])(CAN[1-9]\d*)(?:$|[^A-Z0-9])", blob):
+        tags.add(m.group(1))
+    if re.search(r"(?:^|[^A-Z0-9])CAN(?:_?[HLNP]|FD)?(?:$|[^A-Z0-9])", blob):
+        tags.add("CAN")
+    return tags
+
+
+def audit_silk_association(
+    pcb_path: Path,
+    *,
+    max_passive_tether_mm: float = DEFAULT_MAX_PASSIVE_TETHER_MM,
+    max_ic_tether_mm: float = DEFAULT_MAX_IC_TETHER_MM,
+    body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
+    _pcb_node: SNode | None = None,
+    _scene: BoardScene | None = None,
+) -> dict[str, Any]:
+    """Audit Silkscreen Association v2: tether radius, galvanic domain lock, 3D overhang occlusion,
+    colinear connector RefDes order, and board-level functional legend collision / proximity."""
+    if _scene is None:
+        if _pcb_node is None:
+            if not pcb_path.is_file():
+                return {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "pcb": str(pcb_path),
+                    "error": f"PCB not found: {pcb_path}",
+                }
+            text = pcb_path.read_text(encoding="utf-8", errors="replace")
+            roots = parse_sexpr_spans(text)
+            _pcb_node = next((r for r in roots if r.tag == "kicad_pcb"), None)
+            if _pcb_node is None:
+                return {
+                    "status": "VALIDATION_INCOMPLETE",
+                    "pcb": str(pcb_path),
+                    "error": "Missing (kicad_pcb ...) root",
+                }
+        _scene = _extract_board_scene(_pcb_node, body_overhang_margin_mm=body_overhang_margin_mm)
+
+    scene = _scene
+    violations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    fp_by_idx: dict[int, FootprintInfo] = {}
+    all_connectors: list[FootprintInfo] = []
+    for side_fps in scene.footprints.values():
+        for fp in side_fps:
+            fp_by_idx[fp.fp_idx] = fp
+            if fp.is_connector and not fp.is_non_assembled:
+                all_connectors.append(fp)
+
+    ref_items: list[SilkItem] = [
+        it for it in scene.silk_items if it.is_ref and not it.is_non_assembled and it.kind != "gr_text"
+    ]
+    gr_items: list[SilkItem] = [it for it in scene.silk_items if it.kind == "gr_text"]
+
+    # 1. Tether radius cap & distance distribution summary
+    dist_records: list[tuple[float, float, SilkItem]] = []
+    for it in ref_items:
+        fcx = 0.5 * (it.fp_bbox[0] + it.fp_bbox[2])
+        fcy = 0.5 * (it.fp_bbox[1] + it.fp_bbox[3])
+        dist = math.hypot(it.wx - fcx, it.wy - fcy)
+        limit = _tether_limit_mm(it.fp_ref, it.fp_bbox, max_passive_tether_mm, max_ic_tether_mm)
+        dist_records.append((dist, limit, it))
+        if dist > limit + 1e-4:
+            violations.append(
+                {
+                    "code": "SILK_TETHER_EXCEEDED",
+                    "ref": it.fp_ref,
+                    "text": it.text,
+                    "side": it.side,
+                    "dist_mm": round(dist, 3),
+                    "limit_mm": round(limit, 3),
+                    "detail": (
+                        f"RefDes '{it.text}' sits {dist:.2f} mm from {it.fp_ref} center "
+                        f"(exceeds tether cap {limit:.2f} mm)."
+                    ),
+                }
+            )
+
+    sorted_dists = sorted(r[0] for r in dist_records)
+    n_ref = len(sorted_dists)
+    if n_ref > 0:
+        mid = n_ref // 2
+        median_mm = sorted_dists[mid] if (n_ref % 2 == 1) else 0.5 * (sorted_dists[mid - 1] + sorted_dists[mid])
+        p95_idx = min(n_ref - 1, max(0, int(math.ceil(0.95 * n_ref)) - 1))
+        p95_mm = sorted_dists[p95_idx]
+        max_mm = sorted_dists[-1]
+        worst = sorted(dist_records, key=lambda r: (-r[0], r[2].fp_ref))[:5]
+        worst_offenders = [
+            {"ref": r[2].fp_ref, "dist_mm": round(r[0], 3), "limit_mm": round(r[1], 3)}
+            for r in worst
+        ]
+    else:
+        median_mm = 0.0
+        p95_mm = 0.0
+        max_mm = 0.0
+        worst_offenders = []
+
+    refdes_distance_summary = {
+        "count": n_ref,
+        "median_mm": round(median_mm, 3),
+        "p95_mm": round(p95_mm, 3),
+        "max_mm": round(max_mm, 3),
+        "worst_offenders": worst_offenders,
+    }
+
+    # 2. Galvanic / isolation domain lock (SILK_CROSS_MOAT_VIOLATION)
+    if scene.has_isolation_domains:
+        for it in ref_items:
+            fp = fp_by_idx.get(it.fp_idx)
+            violated, dom_fp, dom_lbl = _check_cross_moat(scene, fp, it.fp_bbox, it.wx, it.wy)
+            if violated:
+                violations.append(
+                    {
+                        "code": "SILK_CROSS_MOAT_VIOLATION",
+                        "ref": it.fp_ref,
+                        "text": it.text,
+                        "side": it.side,
+                        "footprint_domain": dom_fp,
+                        "label_domain": dom_lbl,
+                        "detail": (
+                            f"RefDes '{it.text}' placed in isolation domain '{dom_lbl}' across moat from "
+                            f"{it.fp_ref} domain '{dom_fp}'."
+                        ),
+                    }
+                )
+
+    # 3. 3D Body Overhang Occlusion Avoidance (SILK_OCCLUDED_BY_3D_BODY)
+    overhang_map = scene.overhang_obstacles or {"F": [], "B": []}
+    for it in ref_items:
+        tb = _text_bbox(it.wx, it.wy, it.text, it.fw, it.fh, it.stroke, it.world_angle)
+        for oobs in overhang_map.get(it.side, []):
+            if _rect_overlaps(tb, oobs.bbox):
+                violations.append(
+                    {
+                        "code": "SILK_OCCLUDED_BY_3D_BODY",
+                        "ref": it.fp_ref,
+                        "text": it.text,
+                        "occluded_by": oobs.ref,
+                        "side": it.side,
+                        "margin_mm": round(body_overhang_margin_mm, 3),
+                        "detail": (
+                            f"RefDes '{it.text}' falls inside 3D body overhang margin (+{body_overhang_margin_mm:.2f} mm) "
+                            f"of connector/tall component {oobs.ref}."
+                        ),
+                    }
+                )
+                break
+
+    # 4. Colinear Neighbor Order (SILK_NEIGHBOR_ORDER_SWAPPED)
+    conn_refs_by_side: dict[str, list[SilkItem]] = {"F": [], "B": []}
+    for it in ref_items:
+        fp = fp_by_idx.get(it.fp_idx)
+        if CONNECTOR_REF_RE.match(it.fp_ref.strip()) or (fp is not None and fp.is_connector):
+            conn_refs_by_side[it.side].append(it)
+
+    for side, clist in conn_refs_by_side.items():
+        for i in range(len(clist)):
+            a = clist[i]
+            cx_a = 0.5 * (a.fp_bbox[0] + a.fp_bbox[2])
+            cy_a = 0.5 * (a.fp_bbox[1] + a.fp_bbox[3])
+            for j in range(i + 1, len(clist)):
+                b = clist[j]
+                cx_b = 0.5 * (b.fp_bbox[0] + b.fp_bbox[2])
+                cy_b = 0.5 * (b.fp_bbox[1] + b.fp_bbox[3])
+                dx = abs(cx_a - cx_b)
+                dy = abs(cy_a - cy_b)
+                dist = math.hypot(dx, dy)
+                if dist <= 1e-3 or dist >= 25.0:
+                    continue
+                if dx < 3.0 and dy >= 3.0 and abs(a.wy - b.wy) > 0.2:
+                    if (cy_a < cy_b) != (a.wy < b.wy):
+                        violations.append(
+                            {
+                                "code": "SILK_NEIGHBOR_ORDER_SWAPPED",
+                                "side": side,
+                                "axis": "vertical",
+                                "ref_a": a.fp_ref,
+                                "ref_b": b.fp_ref,
+                                "detail": (
+                                    f"Colinear connectors {a.fp_ref} (y={cy_a:.1f}) and {b.fp_ref} (y={cy_b:.1f}) "
+                                    f"have crossed RefDes order (labels at y={a.wy:.1f} vs y={b.wy:.1f})."
+                                ),
+                            }
+                        )
+                elif dy < 3.0 and dx >= 3.0 and abs(a.wx - b.wx) > 0.2:
+                    if (cx_a < cx_b) != (a.wx < b.wx):
+                        violations.append(
+                            {
+                                "code": "SILK_NEIGHBOR_ORDER_SWAPPED",
+                                "side": side,
+                                "axis": "horizontal",
+                                "ref_a": a.fp_ref,
+                                "ref_b": b.fp_ref,
+                                "detail": (
+                                    f"Colinear connectors {a.fp_ref} (x={cx_a:.1f}) and {b.fp_ref} (x={cx_b:.1f}) "
+                                    f"have crossed RefDes order (labels at x={a.wx:.1f} vs x={b.wx:.1f})."
+                                ),
+                            }
+                        )
+
+    # 5. Functional Legend Association (SILK_FUNCTIONAL_LEGEND_COLLISION & SILK_FUNCTIONAL_LEGEND_MISPLACED)
+    ref_boxes_by_side: dict[str, list[tuple[SilkItem, tuple[float, float, float, float]]]] = {"F": [], "B": []}
+    for it in ref_items:
+        ref_boxes_by_side[it.side].append((it, _text_bbox(it.wx, it.wy, it.text, it.fw, it.fh, it.stroke, it.world_angle)))
+
+    j_connectors = [
+        fp for fp in all_connectors if CONNECTOR_REF_RE.match(fp.ref.strip()) or fp.is_connector
+    ]
+    conn_tags_cache: dict[int, set[str]] = {fp.fp_idx: _connector_interface_tags(fp) for fp in j_connectors}
+
+    for git in gr_items:
+        txt_clean = git.text.strip()
+        if not FUNCTIONAL_LEGEND_RE.search(txt_clean):
+            continue
+        gbox = _text_bbox(git.wx, git.wy, git.text, git.fw, git.fh, git.stroke, git.world_angle)
+        for rit, rbox in ref_boxes_by_side[git.side]:
+            if _rect_overlaps(gbox, rbox, pad=0.0):
+                violations.append(
+                    {
+                        "code": "SILK_FUNCTIONAL_LEGEND_COLLISION",
+                        "side": git.side,
+                        "legend": txt_clean,
+                        "ref": rit.fp_ref,
+                        "detail": (
+                            f"Functional legend '{txt_clean}' collides with RefDes '{rit.text}' on {git.side}.SilkS."
+                        ),
+                    }
+                )
+
+        # Skip multi-clause revision/title banners (e.g. "REV A / USB 5 V") for single-connector proximity check
+        is_banner = ("/" in txt_clean) or bool(re.search(r"\bREV\b", txt_clean, re.IGNORECASE)) or len(txt_clean) > 16
+        cm = CONNECTOR_CLASS_LEGEND_RE.search(txt_clean)
+        if cm and not is_banner and j_connectors:
+            legend_tag = _normalize_iface_token(cm.group(1))
+            ranked_conns = sorted(
+                ((_point_to_rect_dist(git.wx, git.wy, fp.bbox), fp) for fp in j_connectors),
+                key=lambda x: (x[0], x[1].ref),
+            )
+            d_near, fp_near = ranked_conns[0]
+            if d_near > CONNECTOR_LEGEND_MAX_DIST_MM + 1e-4:
+                violations.append(
+                    {
+                        "code": "SILK_FUNCTIONAL_LEGEND_MISPLACED",
+                        "side": git.side,
+                        "legend": txt_clean,
+                        "legend_interface": legend_tag,
+                        "nearest_connector": fp_near.ref,
+                        "distance_mm": round(d_near, 3),
+                        "max_distance_mm": CONNECTOR_LEGEND_MAX_DIST_MM,
+                        "detail": (
+                            f"Connector-class legend '{txt_clean}' sits {d_near:.2f} mm from nearest connector "
+                            f"{fp_near.ref} (> {CONNECTOR_LEGEND_MAX_DIST_MM:.1f} mm limit)."
+                        ),
+                    }
+                )
+            else:
+                near_tags = conn_tags_cache.get(fp_near.fp_idx, set())
+                mismatch = False
+                if near_tags and legend_tag not in near_tags:
+                    # Distinguish specific CAN channel mismatch (CAN1 vs CAN2) vs generic CAN
+                    if legend_tag.startswith("CAN") and any(t.startswith("CAN") and t != "CAN" for t in near_tags):
+                        mismatch = True
+                    elif not (legend_tag.startswith("CAN") and "CAN" in near_tags and not any(t.startswith("CAN") and t != "CAN" for t in near_tags)):
+                        mismatch = True
+                if mismatch:
+                    matching_other = next(
+                        (
+                            (d_o, fp_o)
+                            for d_o, fp_o in ranked_conns[1:]
+                            if legend_tag in conn_tags_cache.get(fp_o.fp_idx, set())
+                        ),
+                        None,
+                    )
+                    extra = (
+                        f" (matching connector {matching_other[1].ref} is farther at {matching_other[0]:.2f} mm)"
+                        if matching_other
+                        else ""
+                    )
+                    violations.append(
+                        {
+                            "code": "SILK_FUNCTIONAL_LEGEND_MISPLACED",
+                            "side": git.side,
+                            "legend": txt_clean,
+                            "legend_interface": legend_tag,
+                            "nearest_connector": fp_near.ref,
+                            "nearest_connector_interfaces": sorted(near_tags),
+                            "distance_mm": round(d_near, 3),
+                            "detail": (
+                                f"Connector-class legend '{txt_clean}' ({legend_tag}) is closest to {fp_near.ref} "
+                                f"({sorted(near_tags)}) at {d_near:.2f} mm{extra}."
+                            ),
+                        }
+                    )
+
+    iso_domains = sorted({z.net_key for z in (scene.isolation_zones or [])})
+    findings = [
+        {**entry, "severity": severity, "message": entry.get("detail", entry["code"])}
+        for key, severity in (("violations", "error"), ("warnings", "warning"))
+        for entry in (violations if key == "violations" else warnings)
+    ]
+    return {
+        "status": "DESIGN_VIOLATION" if violations else "PASS",
+        "pcb": str(pcb_path),
+        "max_passive_tether_mm": max_passive_tether_mm,
+        "max_ic_tether_mm": max_ic_tether_mm,
+        "body_overhang_margin_mm": body_overhang_margin_mm,
+        "refdes_distance_summary": refdes_distance_summary,
+        "isolation_domains_detected": iso_domains,
+        "violation_count": len(violations),
+        "warning_count": len(warnings),
+        "violations": violations,
+        "warnings": warnings,
+        "findings": findings,
+    }
+
+
+def audit_silkscreen(
+    pcb_path: Path,
+    assembly_drawing_only: bool = False,
+    *,
+    max_passive_tether_mm: float = DEFAULT_MAX_PASSIVE_TETHER_MM,
+    max_ic_tether_mm: float = DEFAULT_MAX_IC_TETHER_MM,
+    body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
+) -> tuple[int, dict[str, Any]]:
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
     text = pcb_path.read_text(encoding="utf-8", errors="replace")
@@ -1085,7 +1811,7 @@ def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tup
     if pcb_node is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
 
-    scene = _extract_board_scene(pcb_node)
+    scene = _extract_board_scene(pcb_node, body_overhang_margin_mm=body_overhang_margin_mm)
     if scene.outline is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
     bx0, by0, bx1, by1 = scene.outline
@@ -1260,12 +1986,25 @@ def audit_silkscreen(pcb_path: Path, assembly_drawing_only: bool = False) -> tup
                         }
                     )
 
+    assoc_res = audit_silk_association(
+        pcb_path,
+        max_passive_tether_mm=max_passive_tether_mm,
+        max_ic_tether_mm=max_ic_tether_mm,
+        body_overhang_margin_mm=body_overhang_margin_mm,
+        _pcb_node=pcb_node,
+        _scene=scene,
+    )
+    violations.extend(assoc_res.get("violations", []))
+    warnings.extend(assoc_res.get("warnings", []))
+
     rc = EXIT_DESIGN_VIOLATION if violations else EXIT_PASS
     return rc, {
         "status": "DESIGN_VIOLATION" if violations else "PASS",
         "pcb": str(pcb_path),
         "silk_items_checked": len(items),
         "silk_coverage": silk_coverage,
+        "refdes_distance_summary": assoc_res.get("refdes_distance_summary"),
+        "silk_association": assoc_res,
         "violation_count": len(violations),
         "warning_count": len(warnings),
         "violations": violations,
@@ -1577,6 +2316,37 @@ def _solve_cpsat(
                     if _rect_overlaps(ck.bbox, cl.bbox, pad=TEXT_GAP_MM):
                         model.Add(x_vars[i][k] + x_vars[j][l] <= 1)
 
+    # Colinear connector RefDes order preservation: forbid candidate pairs that cross over on same edge
+    for i in range(n):
+        mi = movable[i]
+        if not mi.is_ref or mi.is_non_assembled or not CONNECTOR_REF_RE.match(mi.fp_ref.strip()):
+            continue
+        cx_i = 0.5 * (mi.fp_bbox[0] + mi.fp_bbox[2])
+        cy_i = 0.5 * (mi.fp_bbox[1] + mi.fp_bbox[3])
+        for j in range(i + 1, n):
+            mj = movable[j]
+            if mj.side != mi.side or not mj.is_ref or mj.is_non_assembled or not CONNECTOR_REF_RE.match(mj.fp_ref.strip()):
+                continue
+            cx_j = 0.5 * (mj.fp_bbox[0] + mj.fp_bbox[2])
+            cy_j = 0.5 * (mj.fp_bbox[1] + mj.fp_bbox[3])
+            dx = abs(cx_i - cx_j)
+            dy = abs(cy_i - cy_j)
+            dist = math.hypot(dx, dy)
+            if dist <= 1e-3 or dist >= 25.0:
+                continue
+            if dx < 3.0 and dy >= 3.0:
+                want_lt = cy_i < cy_j
+                for k, ck in enumerate(candidates[i]):
+                    for l, cl in enumerate(candidates[j]):
+                        if abs(ck.cy - cl.cy) > 0.2 and ((ck.cy < cl.cy) != want_lt):
+                            model.Add(x_vars[i][k] + x_vars[j][l] <= 1)
+            elif dy < 3.0 and dx >= 3.0:
+                want_lt = cx_i < cx_j
+                for k, ck in enumerate(candidates[i]):
+                    for l, cl in enumerate(candidates[j]):
+                        if abs(ck.cx - cl.cx) > 0.2 and ((ck.cx < cl.cx) != want_lt):
+                            model.Add(x_vars[i][k] + x_vars[j][l] <= 1)
+
     # Prevent any placed label j from colliding with untouched original bbox of unplaced item i,
     # ONLY when item i has candidates AND (item i is gr_text OR (orig bbox is statically valid AND item i is assembled)).
     # Skipping zero-candidate / statically-violating / non-assembled items eliminates pairwise mutual poisoning
@@ -1682,6 +2452,9 @@ def place_silkscreen(
     commit_feasible: bool = False,
     allow_proven_partial: bool = False,
     timeout_s: float = 15.0,
+    max_passive_tether_mm: float = DEFAULT_MAX_PASSIVE_TETHER_MM,
+    max_ic_tether_mm: float = DEFAULT_MAX_IC_TETHER_MM,
+    body_overhang_margin_mm: float = DEFAULT_BODY_OVERHANG_MARGIN_MM,
 ) -> tuple[int, dict[str, Any]]:
     if not pcb_path.is_file():
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": f"PCB not found: {pcb_path}"}
@@ -1694,11 +2467,20 @@ def place_silkscreen(
     if pcb_node is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing (kicad_pcb ...) root"}
 
-    scene = _extract_board_scene(pcb_node, min_gfx_stroke_mm=(min_stroke_mm if fix_graphic_stroke else 0.0))
+    scene = _extract_board_scene(
+        pcb_node,
+        min_gfx_stroke_mm=(min_stroke_mm if fix_graphic_stroke else 0.0),
+        body_overhang_margin_mm=body_overhang_margin_mm,
+    )
     if scene.outline is None:
         return EXIT_VALIDATION_INCOMPLETE, {"status": "VALIDATION_INCOMPLETE", "error": "Missing Edge.Cuts outline"}
     bx0, by0, bx1, by1 = scene.outline
     items = scene.silk_items
+
+    fp_by_idx: dict[int, FootprintInfo] = {
+        fp.fp_idx: fp for side_fps in scene.footprints.values() for fp in side_fps
+    }
+    overhang_map = scene.overhang_obstacles or {"F": [], "B": []}
 
     font_face_info = _check_font_face(font_face)
 
@@ -1707,30 +2489,6 @@ def place_silkscreen(
         if normalize_font:
             return max(it.fw, min_height_mm), max(it.fh, min_height_mm), max(it.stroke, min_stroke_mm)
         return max(it.fw, MIN_FONT_HEIGHT_MM), max(it.fh, MIN_FONT_HEIGHT_MM), max(it.stroke, MIN_FONT_STROKE_MM)
-
-    def _has_non_text_static_hit(it: SilkItem, box: tuple[float, float, float, float], gfx_box: tuple[float, float, float, float]) -> bool:
-        if (
-            box[0] < bx0 + EDGE_INSET_MM
-            or box[2] > bx1 - EDGE_INSET_MM
-            or box[1] < by0 + EDGE_INSET_MM
-            or box[3] > by1 - EDGE_INSET_MM
-        ):
-            return True
-        if any(_rect_overlaps(box, kb.bbox) for kb in scene.mask_keepouts[it.side]):
-            return True
-        if any(_rect_overlaps(box, hb.bbox) for hb in scene.hole_keepouts[it.side]):
-            return True
-        if any(_rect_overlaps(gfx_box, gobs.bbox) for gobs in scene.silk_gfx_keepouts[it.side]):
-            return True
-        for obs in scene.body_obstacles[it.side]:
-            is_own = (obs.fp_idx == it.fp_idx) if (obs.fp_idx >= 0 and it.fp_idx >= 0) else (obs.ref == it.fp_ref)
-            if is_own and not obs.blocks_own_label:
-                continue
-            if _rect_overlaps(box, obs.bbox):
-                return True
-        if any(_rect_overlaps(box, zobs.bbox) for zobs in scene.zone_keepouts[it.side]):
-            return True
-        return False
 
     def _nudge_grid_offsets(max_rad: float, step: float, *, include_fine_rays: bool = False) -> list[tuple[float, float, float]]:
         lim = int(math.ceil(max_rad / step))
@@ -1759,35 +2517,15 @@ def place_silkscreen(
         offs.sort()
         return offs
 
-    gr_nudge_offsets = _nudge_grid_offsets(max_rad=6.0, step=0.5, include_fine_rays=True)
     legend_nudge_offsets = _nudge_grid_offsets(max_rad=6.5, step=0.5, include_fine_rays=True)
 
+    # Treat ALL board-level (gr_text ...) on F.SilkS/B.SilkS as hard obstacles during placement
     fixed_items: list[SilkItem] = []
     movable: list[SilkItem] = []
     all_gr_texts: set[str] = set()
     for it in items:
         if it.kind == "gr_text":
             all_gr_texts.add(it.text)
-            if it.at_node is not None:
-                fw0, fh0, th0 = _eff_metrics(it)
-                b0 = _text_bbox(it.wx, it.wy, it.text, fw0, fh0, th0, it.world_angle)
-                gb0 = _text_bbox_silk_gfx(it.wx, it.wy, it.text, fw0, fh0, th0, it.world_angle)
-                # Only promote a colliding gr_text into movable if a legal local nudge actually exists;
-                # immovable colliding gr_text stays in fixed_items so no RefDes ever lands on top of it!
-                if _has_non_text_static_hit(it, b0, gb0):
-                    norm_a0 = round(it.world_angle % 360.0, 1)
-                    gr_a0 = norm_a0 if norm_a0 in (0.0, 90.0) else (90.0 if 45.0 < (it.world_angle % 180.0) < 135.0 else 0.0)
-                    has_nudge = False
-                    for _, dx, dy in gr_nudge_offsets:
-                        sx, sy = _snap(it.wx + dx), _snap(it.wy + dy)
-                        nb = _text_bbox(sx, sy, it.text, fw0, fh0, th0, gr_a0)
-                        ngb = _text_bbox_silk_gfx(sx, sy, it.text, fw0, fh0, th0, gr_a0)
-                        if not _has_non_text_static_hit(it, nb, ngb):
-                            has_nudge = True
-                            break
-                    if has_nudge:
-                        movable.append(it)
-                        continue
             fixed_items.append(it)
         elif it.at_node is None:
             fixed_items.append(it)
@@ -1795,7 +2533,7 @@ def place_silkscreen(
             movable.append(it)
     movable.sort(
         key=lambda x: (
-            2 if x.kind == "gr_text" else (1 if x.is_non_assembled else 0),
+            1 if x.is_non_assembled else 0,
             x.priority,
             x.side,
             x.fp_ref,
@@ -1817,6 +2555,8 @@ def place_silkscreen(
         gfx_box: tuple[float, float, float, float] | None = None,
     ) -> list[str]:
         gb = gfx_box if gfx_box is not None else box
+        cx_lbl = 0.5 * (box[0] + box[2])
+        cy_lbl = 0.5 * (box[1] + box[3])
         blockers: list[str] = []
         if (
             box[0] < bx0 + EDGE_INSET_MM
@@ -1825,6 +2565,16 @@ def place_silkscreen(
             or box[3] > by1 - EDGE_INSET_MM
         ):
             blockers.append("edge:Edge.Cuts")
+        if it.is_ref and not it.is_non_assembled:
+            fcx = 0.5 * (it.fp_bbox[0] + it.fp_bbox[2])
+            fcy = 0.5 * (it.fp_bbox[1] + it.fp_bbox[3])
+            tlim = _tether_limit_mm(it.fp_ref, it.fp_bbox, max_passive_tether_mm, max_ic_tether_mm)
+            if math.hypot(cx_lbl - fcx, cy_lbl - fcy) > tlim + 1e-4:
+                blockers.append(f"tether:{tlim:.2f}mm")
+            if scene.has_isolation_domains:
+                viol_moat, _, dom_lbl = _check_cross_moat(scene, fp_by_idx.get(it.fp_idx), it.fp_bbox, cx_lbl, cy_lbl)
+                if viol_moat:
+                    blockers.append(f"moat:{dom_lbl or 'GAP'}")
         for kb in scene.mask_keepouts[it.side]:
             if _rect_overlaps(box, kb.bbox):
                 blockers.append(f"{kb.kind}:{kb.ref}")
@@ -1840,6 +2590,10 @@ def place_silkscreen(
                 continue
             if _rect_overlaps(box, obs.bbox):
                 blockers.append(f"body:{obs.ref}")
+        if it.is_ref and not it.is_non_assembled:
+            for oobs in overhang_map.get(it.side, []):
+                if _rect_overlaps(box, oobs.bbox):
+                    blockers.append(f"overhang:{oobs.ref}")
         for zobs in scene.zone_keepouts[it.side]:
             if _rect_overlaps(box, zobs.bbox):
                 blockers.append(f"keepout:{zobs.ref}")
@@ -1854,6 +2608,8 @@ def place_silkscreen(
         gfx_box: tuple[float, float, float, float] | None = None,
     ) -> bool:
         gb = gfx_box if gfx_box is not None else box
+        cx_lbl = 0.5 * (box[0] + box[2])
+        cy_lbl = 0.5 * (box[1] + box[3])
         if (
             box[0] < bx0 + EDGE_INSET_MM
             or box[2] > bx1 - EDGE_INSET_MM
@@ -1861,6 +2617,16 @@ def place_silkscreen(
             or box[3] > by1 - EDGE_INSET_MM
         ):
             return False
+        if it.is_ref and not it.is_non_assembled:
+            fcx = 0.5 * (it.fp_bbox[0] + it.fp_bbox[2])
+            fcy = 0.5 * (it.fp_bbox[1] + it.fp_bbox[3])
+            tlim = _tether_limit_mm(it.fp_ref, it.fp_bbox, max_passive_tether_mm, max_ic_tether_mm)
+            if math.hypot(cx_lbl - fcx, cy_lbl - fcy) > tlim + 1e-4:
+                return False
+            if scene.has_isolation_domains:
+                viol_moat, _, _ = _check_cross_moat(scene, fp_by_idx.get(it.fp_idx), it.fp_bbox, cx_lbl, cy_lbl)
+                if viol_moat:
+                    return False
         for kb in scene.mask_keepouts[it.side]:
             if _rect_overlaps(box, kb.bbox):
                 return False
@@ -1876,6 +2642,10 @@ def place_silkscreen(
                 continue
             if _rect_overlaps(box, obs.bbox):
                 return False
+        if it.is_ref and not it.is_non_assembled:
+            for oobs in overhang_map.get(it.side, []):
+                if _rect_overlaps(box, oobs.bbox):
+                    return False
         for zobs in scene.zone_keepouts[it.side]:
             if _rect_overlaps(box, zobs.bbox):
                 return False
@@ -1901,25 +2671,6 @@ def place_silkscreen(
         seen: set[tuple[float, float, float]] = set()
         fps_side = scene.footprints[it.side]
 
-        if it.kind == "gr_text":
-            # Local 2D grid nudge around original position (preserving orientation) to slide colliding board text off vias/pads
-            gr_ang = norm_orig_ang if norm_orig_ang in (0.0, 90.0) else (90.0 if 45.0 < (it.world_angle % 180.0) < 135.0 else 0.0)
-            for rad, dx, dy in gr_nudge_offsets:
-                sx, sy = _snap(it.wx + dx), _snap(it.wy + dy)
-                key = (sx, sy, gr_ang)
-                if key in seen:
-                    continue
-                seen.add(key)
-                cbox = _text_bbox(sx, sy, it.text, fw, fh, th, gr_ang)
-                cgbox = _text_bbox_silk_gfx(sx, sy, it.text, fw, fh, th, gr_ang)
-                if not _is_valid_static(it, cbox, cgbox):
-                    continue
-                cands.append(Candidate(sx, sy, gr_ang, cbox, cost=max(0.01, rad), ring=round(rad, 2), is_original=False))
-                if len(cands) >= 48:
-                    break
-            all_candidates.append(cands)
-            continue
-
         # Include current position as a candidate if it is already readable (0°/90°) and statically valid
         if norm_orig_ang in (0.0, 90.0) and is_orig_valid:
             cost0, ambig0 = _carbon_ambiguity_cost(it.wx, it.wy, norm_orig_ang, it, fps_side)
@@ -1929,6 +2680,14 @@ def place_silkscreen(
             seen.add(key0)
             cands.append(Candidate(it.wx, it.wy, norm_orig_ang, orig_box, adj_cost, ring=0.0, is_original=True))
 
+        tether_cap = (
+            _tether_limit_mm(it.fp_ref, it.fp_bbox, max_passive_tether_mm, max_ic_tether_mm)
+            if (it.is_ref and not it.is_non_assembled)
+            else float("inf")
+        )
+        fcx_it = 0.5 * (it.fp_bbox[0] + it.fp_bbox[2])
+        fcy_it = 0.5 * (it.fp_bbox[1] + it.fp_bbox[3])
+
         for ring in CANDIDATE_RINGS_MM:
             for ang in (0.0, 90.0):
                 tb0 = _text_bbox(0.0, 0.0, it.text, fw, fh, th, ang)
@@ -1936,6 +2695,8 @@ def place_silkscreen(
                 th_box = 0.5 * (tb0[3] - tb0[1])
                 for cx, cy in _compass_points(it.fp_bbox, tw, th_box, ring):
                     sx, sy = _snap(cx), _snap(cy)
+                    if math.hypot(sx - fcx_it, sy - fcy_it) > tether_cap + 1e-4:
+                        continue
                     key = (sx, sy, ang)
                     if key in seen:
                         continue
@@ -1947,20 +2708,19 @@ def place_silkscreen(
                     cost, _ = _carbon_ambiguity_cost(sx, sy, ang, it, fps_side)
                     cands.append(Candidate(sx, sy, ang, cbox, cost, ring=ring, is_original=False))
 
-        # External-legend local nudge & extended-perimeter fallback:
-        # When a RefDes was already positioned outside its own dense cluster (> 0.5 mm from fp_bbox)
-        # and is clipped by a routing via/body at its original location, search extended perimeter rings
-        # (<= 5.5 mm) and a compact 2D local grid around (wx, wy) if primary rings yielded < 3 legal slots.
+        # External-legend local nudge & extended-perimeter fallback (strictly bounded by tether_cap):
         if (not is_orig_valid) and len(cands) < 3 and _point_to_rect_dist(it.wx, it.wy, it.fp_bbox) > 0.5:
             extra_cands: list[Candidate] = []
             pref_angs = (norm_orig_ang, 90.0 if norm_orig_ang == 0.0 else 0.0) if norm_orig_ang in (0.0, 90.0) else (0.0, 90.0)
-            for ring in (1.8, 2.5, 3.5, 4.5, 5.5):
+            for ring in (1.8, 2.5, 3.5):
                 for ang in pref_angs:
                     tb0 = _text_bbox(0.0, 0.0, it.text, fw, fh, th, ang)
                     tw = 0.5 * (tb0[2] - tb0[0])
                     th_box = 0.5 * (tb0[3] - tb0[1])
                     for cx, cy in _compass_points(it.fp_bbox, tw, th_box, ring):
                         sx, sy = _snap(cx), _snap(cy)
+                        if math.hypot(sx - fcx_it, sy - fcy_it) > tether_cap + 1e-4:
+                            continue
                         key = (sx, sy, ang)
                         if key in seen:
                             continue
@@ -1973,6 +2733,8 @@ def place_silkscreen(
                         extra_cands.append(Candidate(sx, sy, ang, cbox, cost + 2.0 + 0.5 * ring, ring=ring, is_original=False))
             for rad, dx, dy in legend_nudge_offsets:
                 sx, sy = _snap(it.wx + dx), _snap(it.wy + dy)
+                if math.hypot(sx - fcx_it, sy - fcy_it) > tether_cap + 1e-4:
+                    continue
                 for ang in pref_angs:
                     key = (sx, sy, ang)
                     if key in seen:
@@ -2165,17 +2927,30 @@ def place_silkscreen(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(new_text)
-        rc_audit, audit_res = audit_silkscreen(Path(tmp_name), assembly_drawing_only=assembly_drawing_only)
+        rc_audit, audit_res = audit_silkscreen(
+            Path(tmp_name),
+            assembly_drawing_only=assembly_drawing_only,
+            max_passive_tether_mm=max_passive_tether_mm,
+            max_ic_tether_mm=max_ic_tether_mm,
+            body_overhang_margin_mm=body_overhang_margin_mm,
+        )
 
         # Classify remaining violations into:
         #   1. pre-existing immovable gr_text advisories (ref == "BOARD")
         #   2. unresolved RefDes collisions
-        #   3. non-unresolved RefDes/coverage/fab-min violations
+        #   3. non-unresolved RefDes/coverage/fab-min/association violations
         #   4. committed_refs static collisions (guard for --commit-feasible safety)
         non_unresolved_violations: list[dict[str, Any]] = []
         for v in audit_res.get("violations", []):
             code = v.get("code", "")
-            if code in ("SILK_BELOW_FAB_MIN", "SILK_REFDES_STRIPPED", "SILK_MISSING_ALL_LABELS", "SILK_PIN1_MARKER_MISSING"):
+            if code in (
+                "SILK_BELOW_FAB_MIN",
+                "SILK_REFDES_STRIPPED",
+                "SILK_MISSING_ALL_LABELS",
+                "SILK_PIN1_MARKER_MISSING",
+                "SILK_FUNCTIONAL_LEGEND_MISPLACED",
+                "SILK_NEIGHBOR_ORDER_SWAPPED",
+            ):
                 non_unresolved_violations.append(v)
                 continue
             if code == "SILK_TEXT_OVERLAP":
@@ -2237,7 +3012,13 @@ def place_silkscreen(
             if retired_proven_partial_refs:
                 retired_text = _apply_replacements(text, partial_reps)
                 Path(tmp_name).write_text(retired_text, encoding="utf-8")
-                rc_ret_audit, ret_audit_res = audit_silkscreen(Path(tmp_name), assembly_drawing_only=assembly_drawing_only)
+                rc_ret_audit, ret_audit_res = audit_silkscreen(
+                    Path(tmp_name),
+                    assembly_drawing_only=assembly_drawing_only,
+                    max_passive_tether_mm=max_passive_tether_mm,
+                    max_ic_tether_mm=max_ic_tether_mm,
+                    body_overhang_margin_mm=body_overhang_margin_mm,
+                )
                 # Verify retirement introduced zero RefDes/coverage violations
                 ret_non_gr_violations = [
                     v
@@ -2377,6 +3158,8 @@ def place_silkscreen(
         "font_face": font_face_info,
         "proven_unplaceable_certificate": proven_unplaceable_certificate,
         "silk_coverage": audit_res.get("silk_coverage"),
+        "refdes_distance_summary": audit_res.get("refdes_distance_summary"),
+        "silk_association": audit_res.get("silk_association"),
         "post_place_audit": audit_res,
     }
     if solver_fallback:
@@ -2811,6 +3594,67 @@ def run_self_test(out: Path | None = None) -> int:
             and out_pair.get("committed") is True
         )
 
+        # --- v7.1 Test (i): Silkscreen Association v2 (tether, cross-moat, 3D overhang, order swap, legend collision/misplaced) ---
+        assoc_pcb = root / "assoc_v2.kicad_pcb"
+        assoc_pcb.write_text(
+            '(kicad_pcb (version 20240108)\n'
+            '  (gr_rect (start 0 0) (end 80 50) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+            '  (zone (net 1) (net_name "PRI_GND") (layer "B.Cu")\n'
+            '    (polygon (pts (xy 0.5 0.5) (xy 22.0 0.5) (xy 22.0 49.5) (xy 0.5 49.5)))\n'
+            '  )\n'
+            '  (zone (net 2) (net_name "GND") (layer "B.Cu")\n'
+            '    (polygon (pts (xy 26.0 0.5) (xy 79.5 0.5) (xy 79.5 49.5) (xy 26.0 49.5)))\n'
+            '  )\n'
+            '  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (at 12 10)\n'
+            '    (property "Reference" "R1" (at 38 0 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 0.7 0) (size 0.6 0.8) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (footprint "Connector_Generic:Conn_01x02_Horizontal" (layer "F.Cu") (at 6 20)\n'
+            '    (property "Reference" "J1" (at 6 9 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (property "Value" "SPI_HDR")\n'
+            '    (fp_rect (start -4 -4) (end 4 4) (layer "F.Fab"))\n'
+            '    (pad "1" thru_hole circle (at 0 -1) (size 1.6 1.6) (drill 0.9) (layers "*.Cu" "*.Mask"))\n'
+            '  )\n'
+            '  (footprint "Connector_Generic:Conn_01x02_Horizontal" (layer "F.Cu") (at 6 35)\n'
+            '    (property "Reference" "J2" (at 6 -9 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (property "Value" "SWD_HDR")\n'
+            '    (fp_rect (start -4 -4) (end 4 4) (layer "F.Fab"))\n'
+            '    (pad "1" thru_hole circle (at 0 -1) (size 1.6 1.6) (drill 0.9) (layers "*.Cu" "*.Mask"))\n'
+            '  )\n'
+            '  (footprint "Connector_Generic:Conn_01x02_Horizontal" (layer "F.Cu") (at 70 20)\n'
+            '    (property "Reference" "J3" (at 0 4.6 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (property "Value" "USB_PORT")\n'
+            '    (fp_rect (start -4 -4) (end 4 4) (layer "F.Fab"))\n'
+            '    (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.9) (layers "*.Cu" "*.Mask"))\n'
+            '  )\n'
+            '  (footprint "Package_TO_SOT_SMD:SOT-23" (layer "F.Cu") (at 55 15)\n'
+            '    (property "Reference" "Q1" (at 0 2 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at -1 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '    (pad "2" smd rect (at 1 0) (size 0.6 0.6) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            '  (gr_text "USB" (at 55 17 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '  (gr_text "SPI" (at 13 35 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            '  (gr_text "SWD" (at 45 45 0) (layer "F.SilkS") (effects (font (size 1.0 1.0) (thickness 0.15))))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        assoc_rep = audit_silk_association(assoc_pcb)
+        assoc_codes = {v["code"] for v in assoc_rep.get("violations", [])}
+        assoc_dist = assoc_rep.get("refdes_distance_summary", {})
+        v71_assoc_ok = (
+            {
+                "SILK_TETHER_EXCEEDED",
+                "SILK_CROSS_MOAT_VIOLATION",
+                "SILK_OCCLUDED_BY_3D_BODY",
+                "SILK_NEIGHBOR_ORDER_SWAPPED",
+                "SILK_FUNCTIONAL_LEGEND_COLLISION",
+                "SILK_FUNCTIONAL_LEGEND_MISPLACED",
+            }.issubset(assoc_codes)
+            and assoc_dist.get("count") == 5
+            and assoc_dist.get("max_mm", 0.0) > 35.0
+        )
+
         before_codes = {v["code"] for v in out_before["violations"]}
         ok = (
             rc_before == EXIT_DESIGN_VIOLATION
@@ -2834,6 +3678,7 @@ def run_self_test(out: Path | None = None) -> int:
             and via_ok
             and gfx_ok
             and non_poison_ok
+            and v71_assoc_ok
         )
         _emit_report(
             {
@@ -2899,6 +3744,11 @@ def run_self_test(out: Path | None = None) -> int:
                         "committed_refs": out_pair.get("committed_refs", []),
                         "unresolved_refs": out_pair.get("unresolved_refs", []),
                     },
+                    "v71_silk_association_v2": {
+                        "pass": v71_assoc_ok,
+                        "codes": sorted(assoc_codes),
+                        "refdes_distance_summary": assoc_dist,
+                    },
                 },
             },
             out,
@@ -2908,11 +3758,34 @@ def run_self_test(out: Path | None = None) -> int:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Zero Silkscreen-on-Pad/Body/Keepout auditor & CP-SAT global placer (v7.0.0)."
+        description="Zero Silkscreen-on-Pad/Body/Keepout auditor & CP-SAT global placer (v7.1.0)."
     )
     parser.add_argument("--pcb", type=Path, help="Path to .kicad_pcb file")
     parser.add_argument("--apply", action="store_true", help="Reposition colliding silkscreen labels onto 0.1 mm grid")
     parser.add_argument("--dry-run", action="store_true", help="Audit only without modifying the PCB (overrides --apply)")
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Run full silkscreen & Silkscreen Association v2 audit without modifying the PCB (overrides --apply)",
+    )
+    parser.add_argument(
+        "--max-passive-tether-mm",
+        type=float,
+        default=DEFAULT_MAX_PASSIVE_TETHER_MM,
+        help=f"Maximum tether radius in mm (plus half-diagonal) for small passives (default: {DEFAULT_MAX_PASSIVE_TETHER_MM})",
+    )
+    parser.add_argument(
+        "--max-ic-tether-mm",
+        type=float,
+        default=DEFAULT_MAX_IC_TETHER_MM,
+        help=f"Maximum tether radius in mm (plus half-diagonal) for ICs/connectors/large parts (default: {DEFAULT_MAX_IC_TETHER_MM})",
+    )
+    parser.add_argument(
+        "--body-overhang-margin-mm",
+        type=float,
+        default=DEFAULT_BODY_OVERHANG_MARGIN_MM,
+        help=f"3D body overhang expansion margin in mm around connectors and tall components (default: {DEFAULT_BODY_OVERHANG_MARGIN_MM})",
+    )
     parser.add_argument(
         "--solver",
         choices=["cpsat", "greedy"],
@@ -2971,7 +3844,7 @@ def _parse_args() -> argparse.Namespace:
         help="Explicitly allow boards without SilkS reference designators (emits SILK_ASSEMBLY_DRAWING_ONLY warning instead of failing SILK_REFDES_STRIPPED)",
     )
     parser.add_argument("--out", type=Path, help="Audit JSON output, or output .kicad_pcb with --apply (default in-place)")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen CP-SAT, ambiguity, font/stroke, partial-commit & anti-cheat self-tests")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in silkscreen CP-SAT, ambiguity, association v2, font/stroke, partial-commit & anti-cheat self-tests")
     parser.add_argument("--report-out", type=Path, help="Write a JSON report, including with --apply")
     return parser.parse_args()
 
@@ -2983,7 +3856,7 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
     if not args.pcb:
         raise ValueError("--pcb is required")
 
-    if args.apply and not args.dry_run:
+    if args.apply and not args.dry_run and not args.audit_only:
         rc, res = place_silkscreen(
             args.pcb,
             args.out or args.pcb,
@@ -2997,16 +3870,25 @@ def _main_inner(args: argparse.Namespace, report_path: Path | None) -> int:
             commit_feasible=args.commit_feasible,
             allow_proven_partial=args.allow_proven_partial,
             timeout_s=args.timeout,
+            max_passive_tether_mm=args.max_passive_tether_mm,
+            max_ic_tether_mm=args.max_ic_tether_mm,
+            body_overhang_margin_mm=args.body_overhang_margin_mm,
         )
     else:
-        rc, res = audit_silkscreen(args.pcb, assembly_drawing_only=args.assembly_drawing_only)
+        rc, res = audit_silkscreen(
+            args.pcb,
+            assembly_drawing_only=args.assembly_drawing_only,
+            max_passive_tether_mm=args.max_passive_tether_mm,
+            max_ic_tether_mm=args.max_ic_tether_mm,
+            body_overhang_margin_mm=args.body_overhang_margin_mm,
+        )
     _emit_report(res, report_path)
     return rc
 
 
 def main() -> int:
     args = _parse_args()
-    do_apply = bool(args.apply and not args.dry_run)
+    do_apply = bool(args.apply and not args.dry_run and not args.audit_only)
     report_path = args.report_out or (None if do_apply else args.out)
     try:
         if report_path is not None and any(

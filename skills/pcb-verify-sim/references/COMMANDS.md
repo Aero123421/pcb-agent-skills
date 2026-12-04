@@ -172,3 +172,13 @@ PY="${PCB_TOOLS_PYTHON:-$(command -v pcb-python || command -v python3)}"
 - [ ] THT finished-hole `±0.08 mm` tolerance stack and stencil area ratio ($\ge 0.66$) verified.
 - [ ] CPL component rotations and pin-1 / polarity markers visually confirmed in 3D assembly preview (`cpl_rotation_approved: true` with `cpl_rotation_evidence: {"reviewer": "...", "cpl_sha256": "<sha256>"}`).
 - [ ] Human signoff recorded before submitting order.
+
+
+## v7.1.0 Senior-EE Visual Signoff Pack (`pcbx inspect`)
+```bash
+# Generate schematic PNG, separate per-layer copper plots + magenta ratsnest overlay,
+# standardized orthographic 3D top/bottom renders, and connector / worst-silk zoom crops:
+pcbx inspect --project-dir . --out-dir verify/visual_pack --fail-on-opens
+```
+- [ ] Opened and inspected every PNG listed in `verify/visual_pack/visual_pack_manifest.json` against [VISUAL_SIGNOFF.md](VISUAL_SIGNOFF.md).
+- [ ] Confirmed outward connector mouths, 3D model coverage, accurate board/port silkscreen, tight RefDes association, wide single-piece power pours, unbroken isolation moats, and 0 magenta ratsnest opens.

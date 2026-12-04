@@ -117,6 +117,25 @@ _SQRT2 = math.sqrt(2.0)
 
 _EMIR_CACHE: Any = None
 _EMC_CACHE: Any = None
+_BOARD_TX_CACHE: Any = None
+
+
+def _load_board_transaction() -> Any:
+    """Lazily load shared `BoardTransaction` from `core/pcbkit/transaction.py`."""
+    global _BOARD_TX_CACHE
+    if _BOARD_TX_CACHE is not None:
+        return _BOARD_TX_CACHE
+    tx_path = Path(__file__).resolve().parents[3] / "core" / "pcbkit" / "transaction.py"
+    if not tx_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("pcbkit_transaction_route_alg", str(tx_path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["pcbkit_transaction_route_alg"] = mod
+    spec.loader.exec_module(mod)
+    _BOARD_TX_CACHE = getattr(mod, "BoardTransaction", None)
+    return _BOARD_TX_CACHE
 
 
 def _load_em_geometry_ir() -> Any:
@@ -476,22 +495,27 @@ def _insert_primitives_into_pcb(pcb_text: str, lines: list[str]) -> str:
     exp_segs = sum(1 for ln in lines if ln.lstrip().startswith("(segment"))
     exp_vias = sum(1 for ln in lines if ln.lstrip().startswith("(via"))
     exp_arcs = sum(1 for ln in lines if ln.lstrip().startswith("(arc"))
+    exp_zones = sum(1 for ln in lines if ln.lstrip().startswith("(zone"))
     before_segs = sum(1 for tag, _, _, _ in before_spans if tag == "segment")
     before_vias = sum(1 for tag, _, _, _ in before_spans if tag == "via")
     before_arcs = sum(1 for tag, _, _, _ in before_spans if tag == "arc")
+    before_zones = sum(1 for tag, _, _, _ in before_spans if tag == "zone")
     after_segs = sum(1 for tag, _, _, _ in after_spans if tag == "segment")
     after_vias = sum(1 for tag, _, _, _ in after_spans if tag == "via")
     after_arcs = sum(1 for tag, _, _, _ in after_spans if tag == "arc")
+    after_zones = sum(1 for tag, _, _, _ in after_spans if tag == "zone")
     if (
         after_segs != before_segs + exp_segs
         or after_vias != before_vias + exp_vias
         or after_arcs != before_arcs + exp_arcs
+        or after_zones != before_zones + exp_zones
     ):
         raise ValueError(
             f"Root S-expr verification failed after insertion: "
             f"segs {before_segs}+{exp_segs}!={after_segs}, "
             f"vias {before_vias}+{exp_vias}!={after_vias}, "
-            f"arcs {before_arcs}+{exp_arcs}!={after_arcs}"
+            f"arcs {before_arcs}+{exp_arcs}!={after_arcs}, "
+            f"zones {before_zones}+{exp_zones}!={after_zones}"
         )
     return out_text
 
@@ -6887,7 +6911,1743 @@ def fanout_unconnected_zone_pads(
 
 
 # ---------------------------------------------------------------------------
-# Comprehensive Self-Test Suite (All 6 Algorithms on Synthetic KiCad 10 PCBs)
+# Algorithm G (v7.1.0): High-Current Power-Pour Pre-Router & Inductor Keepout
+# ---------------------------------------------------------------------------
+
+_HIGH_CURRENT_ZONE_RE = re.compile(
+    r"(?:^|[/_\-.])(?:"
+    r"VBUS\w*|VBAT\w*|PV(?:_[A-Z0-9]+|\d+)?|"
+    r"SW(?:_(?!CLK|DIO|D\b|O\b)[A-Z0-9]+|\d+)?|"
+    r"PHASE\w*|PH_[A-Z0-9]+|PGND\w*|"
+    r"VIN(?:_[A-Z0-9]+|\d+)?|VOUT(?:_[A-Z0-9]+|\d+)?|"
+    r"BAT_P\w*|BUCK_OUT\w*"
+    r")(?:$|[/_\-.])",
+    re.IGNORECASE,
+)
+
+_POWER_INDUCTOR_REF_RE = re.compile(r"^L\d+[A-Za-z0-9_]*$", re.IGNORECASE)
+
+_ISO_GND_RE = re.compile(
+    r"(?:^|[/_\-.])(?:"
+    r"(?P<p1>ISO\d*)[_\-.]?(?:GND|RET|RETURN|COM)|"
+    r"(?:GND|RET|COM)[_\-.]?(?P<p2>ISO\d*)|"
+    r"(?P<p3>PRI|SEC|HV|FIELD|LINE|EARTH)[_\-.]?GND|"
+    r"GND[_\-.]?(?P<p4>PRI|SEC|HV|FIELD)|"
+    r"(?P<p5>ISOGND\d*)"
+    r")(?:$|[/_\-.])",
+    re.IGNORECASE,
+)
+
+_PRIMARY_GND_RE = re.compile(
+    r"(?:^|[/_\-.])(?:GND|PGND|AGND|DGND|SGND|GND_MAIN|GND_PWR|GND_SYS|GND_REF)(?:$|[/_\-.])",
+    re.IGNORECASE,
+)
+
+_MOUNTING_HOLE_REF_RE = re.compile(r"^(?:H\d+|MH\d*)[A-Za-z0-9_]*$", re.IGNORECASE)
+
+_ANALOG_IC_NET_RE = re.compile(
+    r"(?:^|[/_\-.])(?:AVDD|AVCC|AGND|VREF\w*|REFOUT|AIN\w*|IDAC\w*|RTD\w*|ADC\w*|MUX\w*|SENSE_[PN]|KELVIN\w*|ISNS\w*)(?:$|[/_\-.])",
+    re.IGNORECASE,
+)
+
+_ANALOG_IC_VAL_RE = re.compile(r"(?:ADC|MUX|TMUX|ADS\d|OPA\d|INA\d|DAC\d|AFE\d|LNA\d)", re.IGNORECASE)
+
+_KELVIN_PAIR_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?P<base>.*?(?:^|[/_\-.]))(?P<kind>SENSE_?)P$", re.IGNORECASE), "N"),
+    (re.compile(r"^(?P<base>.*?(?:^|[/_\-.]))(?P<kind>FORCE_?)P$", re.IGNORECASE), "N"),
+    (re.compile(r"^(?P<base>.+?)(?P<kind>_S)P$", re.IGNORECASE), "N"),
+    (re.compile(r"^(?P<base>.+?)(?P<kind>_F)P$", re.IGNORECASE), "N"),
+    (re.compile(r"^(?P<base>.*?KELVIN.*?)(?P<kind>_)P$", re.IGNORECASE), "N"),
+    (re.compile(r"^(?P<base>.*?(?:ISNS|ISENSE|CSENSE|VSNS|VSENSE).*?)(?P<kind>_)P$", re.IGNORECASE), "N"),
+)
+
+
+def ipc2152_outer_track_width_mm(
+    current_a: float,
+    *,
+    copper_oz: float = 1.0,
+    temp_rise_c: float = 20.0,
+) -> dict[str, float]:
+    """Compute required outer-layer copper width (mm) per IPC-2221/2152.
+
+    Formula:
+        A_mil2 = (I / (k * dT^b))^(1 / c)   with k=0.048, b=0.44, c=0.725
+        A_mm2  = A_mil2 * (0.0254^2)
+        thickness_mm = 0.035 * copper_oz
+        width_mm = A_mm2 / thickness_mm
+    """
+    i_a = max(0.0, float(current_a))
+    oz = max(0.25, float(copper_oz))
+    dt = max(1.0, float(temp_rise_c))
+    k = 0.048
+    b = 0.44
+    c = 0.725
+    thickness_mm = 0.035 * oz
+    if i_a <= 0.0:
+        return {
+            "current_a": 0.0,
+            "copper_oz": oz,
+            "temp_rise_c": dt,
+            "area_mil2": 0.0,
+            "area_mm2": 0.0,
+            "thickness_mm": round(thickness_mm, 5),
+            "required_width_mm": 0.0,
+        }
+    area_mil2 = (i_a / (k * (dt ** b))) ** (1.0 / c)
+    area_mm2 = area_mil2 * (0.0254 ** 2)
+    width_mm = area_mm2 / thickness_mm
+    return {
+        "current_a": round(i_a, 4),
+        "copper_oz": round(oz, 4),
+        "temp_rise_c": round(dt, 4),
+        "area_mil2": round(area_mil2, 4),
+        "area_mm2": round(area_mm2, 6),
+        "thickness_mm": round(thickness_mm, 5),
+        "required_width_mm": round(width_mm, 4),
+    }
+
+
+def _load_design_intent(
+    intent_path: Path | str | None,
+    pcb_path: Path | None = None,
+) -> tuple[dict[str, Any], Path | None]:
+    """Load explicit `intent_path` or auto-discover sibling `design.intent.json`."""
+    cand: Path | None = None
+    if intent_path is not None:
+        cand = Path(intent_path)
+    elif pcb_path is not None:
+        sib = Path(pcb_path).resolve().parent / "design.intent.json"
+        if sib.is_file():
+            cand = sib
+    if cand is None or not cand.is_file():
+        return {}, None
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data, cand
+    except Exception:
+        pass
+    return {}, None
+
+
+def _parse_power_net_specs(
+    raw_specs: dict[str, float] | list[tuple[str, float]] | list[str] | None,
+) -> dict[str, float]:
+    """Normalize power-net current declarations into `{net_name: amps}`."""
+    out: dict[str, float] = {}
+    if raw_specs is None:
+        return out
+    if isinstance(raw_specs, dict):
+        for k, v in raw_specs.items():
+            fv = _try_float(v)
+            if k and fv is not None and fv > 0.0:
+                out[str(k).strip()] = fv
+        return out
+    for item in raw_specs:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            fv = _try_float(item[1])
+            if item[0] and fv is not None and fv > 0.0:
+                out[str(item[0]).strip()] = fv
+        elif isinstance(item, str) and ":" in item:
+            net_s, amp_s = item.rsplit(":", 1)
+            fv = _try_float(amp_s.strip().rstrip("Aa"))
+            if net_s.strip() and fv is not None and fv > 0.0:
+                out[net_s.strip()] = fv
+    return out
+
+
+def _extract_intent_power_nets(intent: dict[str, Any], min_current_a: float = 3.0) -> dict[str, float]:
+    """Extract declared high-current nets (`>= min_current_a`) from `design.intent.json`."""
+    out: dict[str, float] = {}
+    if not isinstance(intent, dict):
+        return out
+    # Schema 1: intent["power"]["rails"] -> [{"net": ..., "peak_current_a": ...}, ...]
+    pwr = intent.get("power")
+    if isinstance(pwr, dict):
+        for rail in pwr.get("rails") or []:
+            if not isinstance(rail, dict):
+                continue
+            net = str(rail.get("net") or rail.get("name") or "").strip()
+            if not net:
+                continue
+            amps = None
+            for k in ("peak_current_a", "max_current_a", "current_a", "continuous_current_a", "amps"):
+                fv = _try_float(rail.get(k))
+                if fv is not None and fv > 0.0:
+                    amps = max(amps or 0.0, fv)
+            if amps is not None and amps >= min_current_a:
+                out[net] = max(out.get(net, 0.0), amps)
+    # Schema 2: top-level power_nets dict or list
+    pn = intent.get("power_nets")
+    if isinstance(pn, dict):
+        for net, val in pn.items():
+            fv = _try_float(val)
+            if net and fv is not None and fv >= min_current_a:
+                out[str(net).strip()] = max(out.get(str(net).strip(), 0.0), fv)
+    elif isinstance(pn, list):
+        for item in pn:
+            if isinstance(item, dict):
+                net = str(item.get("net") or item.get("name") or "").strip()
+                fv = _try_float(item.get("current_a") or item.get("peak_current_a") or item.get("amps"))
+                if net and fv is not None and fv >= min_current_a:
+                    out[net] = max(out.get(net, 0.0), fv)
+    return out
+
+
+def _extract_intent_copper_oz(intent: dict[str, Any]) -> float | None:
+    if not isinstance(intent, dict):
+        return None
+    fab = intent.get("fab")
+    if isinstance(fab, dict):
+        fv = _try_float(fab.get("copper_oz"))
+        if fv is not None and fv > 0.0:
+            return fv
+    fv = _try_float(intent.get("copper_oz"))
+    if fv is not None and fv > 0.0:
+        return fv
+    return None
+
+
+def _resolve_board_net_name(target: str, board_nets: list[str]) -> str | None:
+    if target in board_nets:
+        return target
+    for bn in board_nets:
+        if _net_matches(bn, target):
+            return bn
+    return None
+
+
+def _transform_fp_xy(lx: float, ly: float, fx: float, fy: float, cos_r: float, sin_r: float) -> tuple[float, float]:
+    return (fx + lx * cos_r + ly * sin_r, fy - lx * sin_r + ly * cos_r)
+
+
+def _find_power_inductors(
+    root: list[Any],
+    ir: Any,
+    *,
+    min_area_mm2: float = 20.0,
+    clearance_mm: float = 0.25,
+) -> list[dict[str, Any]]:
+    """Locate power inductors (`L*` footprints with pad-span or courtyard area `>= min_area_mm2`)."""
+    pads_by_ref: dict[str, list[Any]] = defaultdict(list)
+    for pd in ir.pads:
+        if pd.ref:
+            pads_by_ref[pd.ref].append(pd)
+
+    out: list[dict[str, Any]] = []
+    for fp in _find_children(root, "footprint"):
+        ref = ""
+        for prop in _find_children(fp, "property"):
+            if len(prop) >= 3 and str(prop[1]) == "Reference":
+                ref = str(prop[2]).strip()
+                break
+        if not ref:
+            for ft in _find_children(fp, "fp_text"):
+                if len(ft) >= 3 and str(ft[1]) == "reference":
+                    ref = str(ft[2]).strip()
+                    break
+        if not ref or not _POWER_INDUCTOR_REF_RE.match(ref):
+            continue
+
+        fp_pads = pads_by_ref.get(ref, [])
+        if not fp_pads:
+            continue
+
+        fx, fy, frot = _parse_at_xy_rot(_find_child(fp, "at"))
+        rad = math.radians(frot)
+        cos_r, sin_r = math.cos(rad), math.sin(rad)
+
+        lyr_n = _find_child(fp, "layer")
+        fp_layer = str(lyr_n[1]) if lyr_n and len(lyr_n) >= 2 else "F.Cu"
+        if fp_layer not in ("F.Cu", "B.Cu"):
+            fp_layer = "B.Cu" if all("B.Cu" in pd.layers and "F.Cu" not in pd.layers for pd in fp_pads) else "F.Cu"
+
+        # Pad-span bounding box
+        pad_polys = [pd.polygon for pd in fp_pads if pd.polygon is not None and not pd.polygon.is_empty]
+        if not pad_polys:
+            continue
+        px_min = min(g.bounds[0] for g in pad_polys)
+        py_min = min(g.bounds[1] for g in pad_polys)
+        px_max = max(g.bounds[2] for g in pad_polys)
+        py_max = max(g.bounds[3] for g in pad_polys)
+        pad_bbox = shp_box(px_min, py_min, px_max, py_max)
+
+        # Courtyard / Fab bounding box in world coordinates
+        crtyd_pts: list[tuple[float, float]] = []
+        fab_pts: list[tuple[float, float]] = []
+        for tag in ("fp_line", "fp_rect", "fp_poly"):
+            for node in _find_children(fp, tag):
+                ln = _find_child(node, "layer")
+                lname = str(ln[1]) if ln and len(ln) >= 2 else ""
+                if lname in ("F.CrtYd", "B.CrtYd"):
+                    bucket = crtyd_pts
+                elif lname in ("F.Fab", "B.Fab"):
+                    bucket = fab_pts
+                else:
+                    continue
+                if tag in ("fp_line", "fp_rect"):
+                    st = _find_child(node, "start")
+                    en = _find_child(node, "end")
+                    if st and en and len(st) >= 3 and len(en) >= 3:
+                        sx, sy = _try_float(st[1]), _try_float(st[2])
+                        ex, ey = _try_float(en[1]), _try_float(en[2])
+                        if None not in (sx, sy, ex, ey):
+                            if tag == "fp_rect":
+                                for cx, cy in ((sx, sy), (ex, sy), (ex, ey), (sx, ey)):
+                                    bucket.append(_transform_fp_xy(cx, cy, fx, fy, cos_r, sin_r))
+                            else:
+                                bucket.append(_transform_fp_xy(sx, sy, fx, fy, cos_r, sin_r))
+                                bucket.append(_transform_fp_xy(ex, ey, fx, fy, cos_r, sin_r))
+                elif tag == "fp_poly":
+                    pts_n = _find_child(node, "pts")
+                    if pts_n:
+                        for xy in _find_children(pts_n, "xy"):
+                            if len(xy) >= 3:
+                                cx, cy = _try_float(xy[1]), _try_float(xy[2])
+                                if cx is not None and cy is not None:
+                                    bucket.append(_transform_fp_xy(cx, cy, fx, fy, cos_r, sin_r))
+
+        body_box = pad_bbox
+        for pts_list in (crtyd_pts, fab_pts):
+            if len(pts_list) >= 2:
+                xs = [p[0] for p in pts_list]
+                ys = [p[1] for p in pts_list]
+                cand_box = shp_box(min(xs), min(ys), max(xs), max(ys))
+                if cand_box.area > body_box.area:
+                    body_box = cand_box
+
+        area_mm2 = max(body_box.area, pad_bbox.area)
+        if area_mm2 < min_area_mm2:
+            continue
+
+        # Interior box for trace-under-inductor check (inset slightly to ignore tangent exterior traces)
+        bx0, by0, bx1, by1 = body_box.bounds
+        inset = min(0.15, 0.05 * min(bx1 - bx0, by1 - by0))
+        interior_box = shp_box(bx0 + inset, by0 + inset, bx1 - inset, by1 - inset)
+
+        # Keepout polygon under inductor body excluding the inductor's own pads (+ clearance) so power leads can attach cleanly
+        pad_union_buf = _safe_union([p.buffer(max(0.15, clearance_mm)) for p in pad_polys])
+        ko_raw = body_box.difference(pad_union_buf)
+        ko_polys = _clean_polygons(ko_raw)
+        if ko_polys:
+            ko_poly = max(ko_polys, key=lambda g: g.area)
+            if ko_poly.area < 1.0:
+                ko_poly = interior_box
+        else:
+            ko_poly = interior_box
+
+        own_nets = sorted({pd.net for pd in fp_pads if pd.net})
+        out.append(
+            {
+                "ref": ref,
+                "layer": fp_layer,
+                "own_nets": own_nets,
+                "own_nets_norm": {n.strip().lstrip("/") for n in own_nets},
+                "pad_count": len(fp_pads),
+                "pad_bbox": pad_bbox,
+                "body_box": body_box,
+                "interior_box": interior_box,
+                "keepout_poly": ko_poly,
+                "area_mm2": round(area_mm2, 3),
+            }
+        )
+    out.sort(key=lambda d: d["ref"])
+    return out
+
+
+def _polygon_to_kicad_pts(poly: Polygon, *, simplify_tol: float = 0.02) -> list[tuple[float, float]]:
+    simp = poly.simplify(simplify_tol, preserve_topology=True) if simplify_tol > 0 else poly
+    cleaned = _clean_polygons(simp)
+    use_poly = max(cleaned, key=lambda g: g.area) if cleaned else poly
+    coords = list(use_poly.exterior.coords)
+    if len(coords) >= 2 and abs(coords[0][0] - coords[-1][0]) < 1e-6 and abs(coords[0][1] - coords[-1][1]) < 1e-6:
+        coords = coords[:-1]
+    return [(float(x), float(y)) for x, y in coords]
+
+
+def _format_power_zone_sexpr(
+    net_id: int,
+    net_name: str,
+    layer: str,
+    poly: Polygon,
+    *,
+    clearance_mm: float = 0.25,
+    name: str = "",
+    uid: str = "",
+    priority: int = 2,
+) -> str:
+    pts = _polygon_to_kicad_pts(poly)
+    pts_str = " ".join(f"(xy {_fmt_num(x)} {_fmt_num(y)})" for x, y in pts)
+    esc_net = net_name.replace("\\", "\\\\").replace('"', '\\"')
+    esc_name = (name or f"pwr_pour_{net_name.strip().lstrip('/')}_{layer}").replace("\\", "\\\\").replace('"', '\\"')
+    uid_s = uid or _deterministic_uuid(f"pwr_zone:{net_name}:{layer}:{pts_str}")
+    return (
+        f'  (zone (net {net_id}) (net_name "{esc_net}") (layer "{layer}") (name "{esc_name}") (uuid "{uid_s}")\n'
+        f'    (hatch edge 0.5)\n'
+        f'    (priority {int(priority)})\n'
+        f'    (connect_pads (clearance {_fmt_num(clearance_mm)}))\n'
+        f'    (min_thickness 0.25)\n'
+        f'    (filled_areas_thickness no)\n'
+        f'    (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.5))\n'
+        f'    (polygon\n'
+        f'      (pts {pts_str})\n'
+        f'    )\n'
+        f'  )'
+    )
+
+
+def _format_keepout_zone_sexpr(
+    layer: str,
+    poly: Polygon,
+    *,
+    name: str = "",
+    uid: str = "",
+) -> str:
+    pts = _polygon_to_kicad_pts(poly)
+    pts_str = " ".join(f"(xy {_fmt_num(x)} {_fmt_num(y)})" for x, y in pts)
+    esc_name = (name or f"inductor_keepout_{layer}").replace("\\", "\\\\").replace('"', '\\"')
+    uid_s = uid or _deterministic_uuid(f"ind_ko:{esc_name}:{layer}:{pts_str}")
+    return (
+        f'  (zone (net 0) (net_name "") (layer "{layer}") (name "{esc_name}") (uuid "{uid_s}")\n'
+        f'    (hatch edge 0.5)\n'
+        f'    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed))\n'
+        f'    (polygon\n'
+        f'      (pts {pts_str})\n'
+        f'    )\n'
+        f'  )'
+    )
+
+
+def _extract_zone_filled_polygons(
+    root: list[Any],
+    board_cu_layers: list[str],
+    id_to_net: dict[int, str],
+    net_to_id: dict[str, int],
+) -> list[dict[str, Any]]:
+    """Extract all non-keepout copper zones with both outline polygon and per-layer filled polygons."""
+    zones_out: list[dict[str, Any]] = []
+    for z_idx, zn in enumerate(_find_children(root, "zone")):
+        if _find_child(zn, "keepout") is not None:
+            continue
+        nn_name = _find_child(zn, "net_name")
+        if nn_name and len(nn_name) >= 2 and str(nn_name[1]).strip():
+            z_net = str(nn_name[1]).strip()
+        else:
+            z_net, _ = _parse_node_net_info(zn, id_to_net, net_to_id)
+        if not z_net:
+            continue
+
+        raw_lyrs: list[str] = []
+        ln = _find_child(zn, "layer")
+        if ln and len(ln) >= 2:
+            raw_lyrs = [str(ln[1])]
+        else:
+            lsn = _find_child(zn, "layers")
+            if lsn:
+                raw_lyrs = [str(x) for x in lsn[1:]]
+        declared_lyrs = sorted(_expand_zone_layers(raw_lyrs, board_cu_layers))
+        if raw_lyrs and not declared_lyrs:
+            continue
+
+        outline_poly: Polygon | None = None
+        poly_n = _find_child(zn, "polygon")
+        pts_n = _find_child(poly_n, "pts") if poly_n else None
+        if pts_n:
+            coords = [
+                (cx, cy)
+                for xy in _find_children(pts_n, "xy")
+                if len(xy) >= 3
+                for cx, cy in [(_try_float(xy[1]), _try_float(xy[2]))]
+                if cx is not None and cy is not None
+            ]
+            if len(coords) >= 3:
+                cleaned = _clean_polygons(Polygon(coords))
+                if cleaned:
+                    outline_poly = max(cleaned, key=lambda g: g.area)
+
+        filled_by_layer: dict[str, list[Polygon]] = defaultdict(list)
+        for fp_n in _find_children(zn, "filled_polygon"):
+            fp_ln = _find_child(fp_n, "layer")
+            fl = str(fp_ln[1]) if fp_ln and len(fp_ln) >= 2 else (declared_lyrs[0] if len(declared_lyrs) == 1 else "F.Cu")
+            fpts = _find_child(fp_n, "pts")
+            if not fpts:
+                continue
+            fcoords = [
+                (cx, cy)
+                for xy in _find_children(fpts, "xy")
+                if len(xy) >= 3
+                for cx, cy in [(_try_float(xy[1]), _try_float(xy[2]))]
+                if cx is not None and cy is not None
+            ]
+            if len(fcoords) >= 3:
+                for p in _clean_polygons(Polygon(fcoords)):
+                    filled_by_layer[fl].append(p)
+
+        name_n = _find_child(zn, "name")
+        z_name = str(name_n[1]) if name_n and len(name_n) >= 2 else ""
+        zones_out.append(
+            {
+                "zone_index": z_idx,
+                "name": z_name,
+                "net": z_net,
+                "net_norm": z_net.strip().lstrip("/"),
+                "declared_layers": declared_lyrs,
+                "outline": outline_poly,
+                "filled_by_layer": dict(filled_by_layer),
+            }
+        )
+    return zones_out
+
+
+def run_power_pour(
+    pcb_path: Path | str,
+    nets_current: dict[str, float] | list[tuple[str, float]] | list[str] | None = None,
+    *,
+    copper_oz: float = 1.0,
+    temp_rise_c: float = 20.0,
+    clearance_mm: float = 0.25,
+    add_inductor_keepouts: bool = True,
+    dry_run: bool = False,
+    intent_path: Path | str | None = None,
+    out_pcb: Path | str | None = None,
+    edge_clearance_mm: float = 0.5,
+    min_power_current_a: float = 3.0,
+) -> dict[str, Any]:
+    """Synthesize IPC-2152 high-current copper pours and power-inductor outer-layer signal keepouts.
+
+    Mutates `pcb_path` atomically via `BoardTransaction` when `dry_run=False` and `out_pcb is None`.
+    """
+    pcb_p = Path(pcb_path).resolve()
+    if not pcb_p.is_file():
+        return {
+            "schema_version": "v7.1.0",
+            "ok": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": f"PCB file not found: {pcb_p}",
+            "synthesized_zones": [],
+            "inductor_keepouts_added": [],
+            "ipc_requirements": {},
+            "findings": [{"code": "PCB_NOT_FOUND", "severity": "error", "detail": f"PCB file not found: {pcb_p}"}],
+        }
+
+    emir = _load_em_geometry_ir()
+    pcb_text = pcb_p.read_text(encoding="utf-8", errors="strict")
+    tree = _parse_kicad_sexpr(emir, pcb_text)
+    root = next((n for n in tree if isinstance(n, list) and n and n[0] == "kicad_pcb"), None)
+    if root is None:
+        return {
+            "schema_version": "v7.1.0",
+            "ok": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": "Missing (kicad_pcb ...) root",
+            "synthesized_zones": [],
+            "inductor_keepouts_added": [],
+            "ipc_requirements": {},
+            "findings": [{"code": "INVALID_PCB_SEXPR", "severity": "error", "detail": "Missing (kicad_pcb ...) root"}],
+        }
+
+    ir = _extract_board_ir_safe(emir, pcb_p)
+    id_to_net, net_to_id = _parse_net_table(root)
+    board_cu_layers = [l.name for l in ir.copper_layers] or ["F.Cu", "B.Cu"]
+    board_nets = sorted({p.net for p in ir.pads if p.net} | {n for n in id_to_net.values() if n})
+
+    # Merge intent high-current rails (>= min_power_current_a) + explicit nets_current overrides
+    intent_data, resolved_intent_path = _load_design_intent(intent_path, pcb_p if nets_current is None else None)
+    intent_nets = _extract_intent_power_nets(intent_data, min_current_a=min_power_current_a)
+    explicit_nets = _parse_power_net_specs(nets_current)
+
+    merged_targets: dict[str, float] = {}
+    for net, amps in intent_nets.items():
+        if amps >= min_power_current_a:
+            merged_targets[net] = amps
+    for net, amps in explicit_nets.items():
+        # Explicitly passed nets are always honored when amps > 0
+        merged_targets[net] = amps
+
+    # Clip envelope strictly inside Edge.Cuts minus edge_clearance_mm
+    safe_board: Any = None
+    if ir.board_outline is not None and not ir.board_outline.is_empty:
+        eb = ir.board_outline.buffer(-float(edge_clearance_mm))
+        eb_clean = _clean_polygons(eb)
+        if eb_clean:
+            safe_board = _safe_union(eb_clean)
+
+    existing_zones = _extract_zone_filled_polygons(root, board_cu_layers, id_to_net, net_to_id)
+    existing_by_nl: dict[tuple[str, str], list[Polygon]] = defaultdict(list)
+    for z in existing_zones:
+        for lyr in z["declared_layers"]:
+            if z["filled_by_layer"].get(lyr):
+                existing_by_nl[(z["net_norm"], lyr)].extend(z["filled_by_layer"][lyr])
+            elif z["outline"] is not None:
+                existing_by_nl[(z["net_norm"], lyr)].append(z["outline"])
+
+    ipc_requirements: dict[str, dict[str, Any]] = {}
+    synthesized_zones: list[dict[str, Any]] = []
+    skipped_existing_zones: list[dict[str, Any]] = []
+    new_sexpr_blocks: list[str] = []
+    findings: list[dict[str, Any]] = []
+
+    for req_net, amps in sorted(merged_targets.items()):
+        resolved_net = _resolve_board_net_name(req_net, board_nets)
+        ipc = ipc2152_outer_track_width_mm(amps, copper_oz=copper_oz, temp_rise_c=temp_rise_c)
+        key_net = resolved_net or req_net
+        ipc_requirements[key_net] = ipc
+        if resolved_net is None:
+            findings.append(
+                {
+                    "code": "POWER_NET_NOT_FOUND",
+                    "severity": "warning",
+                    "net": req_net,
+                    "detail": f"Declared power net '{req_net}' ({amps:.2f} A) not found in PCB netlist.",
+                }
+            )
+            continue
+
+        net_norm = resolved_net.strip().lstrip("/")
+        net_id = net_to_id.get(resolved_net)
+        if net_id is None:
+            for k, nid in net_to_id.items():
+                if _net_matches(k, resolved_net):
+                    net_id = nid
+                    break
+        if net_id is None:
+            net_id = 0
+
+        net_pads = [pd for pd in ir.pads if _net_matches(pd.net, resolved_net) and pd.polygon is not None and not pd.polygon.is_empty]
+        if not net_pads:
+            findings.append(
+                {
+                    "code": "POWER_NET_NO_PADS",
+                    "severity": "warning",
+                    "net": resolved_net,
+                    "detail": f"Power net '{resolved_net}' has no copper pads on board.",
+                }
+            )
+            continue
+
+        f_pads = [pd for pd in net_pads if "F.Cu" in pd.layers]
+        b_only_pads = [pd for pd in net_pads if "B.Cu" in pd.layers and "F.Cu" not in pd.layers]
+        layer_pad_groups: list[tuple[str, list[Any]]] = []
+        if f_pads:
+            layer_pad_groups.append(("F.Cu", f_pads))
+        if b_only_pads:
+            b_all = [pd for pd in net_pads if "B.Cu" in pd.layers]
+            layer_pad_groups.append(("B.Cu", b_all))
+        if not layer_pad_groups:
+            layer_pad_groups.append(("F.Cu", net_pads))
+
+        req_w = float(ipc["required_width_mm"])
+        expand_mm = max(0.6, req_w * 0.35)
+
+        for lyr, pads_on_lyr in layer_pad_groups:
+            # Skip duplicating if an existing adequate zone already covers this net on this layer
+            existing_polys = existing_by_nl.get((net_norm, lyr), [])
+            if existing_polys:
+                ex_union = _safe_union(existing_polys)
+                covered = sum(1 for pd in pads_on_lyr if ex_union.buffer(0.1).intersects(pd.polygon))
+                if covered >= max(1, int(math.ceil(0.8 * len(pads_on_lyr)))) and ex_union.area >= max(2.0, req_w * 1.5):
+                    skipped_existing_zones.append(
+                        {
+                            "net": resolved_net,
+                            "layer": lyr,
+                            "reason": "adequate_zone_already_exists",
+                            "existing_area_mm2": round(ex_union.area, 3),
+                            "pads_covered": covered,
+                            "pads_total": len(pads_on_lyr),
+                        }
+                    )
+                    continue
+
+            pad_union = _safe_union([pd.polygon for pd in pads_on_lyr])
+            hull = pad_union.convex_hull
+            expanded = hull.buffer(expand_mm, quad_segs=2, join_style=2)
+            if safe_board is not None and not safe_board.is_empty:
+                clipped = expanded.intersection(safe_board)
+            else:
+                clipped = expanded
+            polys = _clean_polygons(clipped)
+            if not polys:
+                continue
+            pour_poly = max(polys, key=lambda g: g.area)
+            safe_slug = re.sub(r"[^A-Za-z0-9_]+", "_", net_norm).strip("_") or "PWR"
+            z_name = f"pwr_pour_{safe_slug}_{lyr.replace('.', '_')}"
+            z_uid = _deterministic_uuid(f"v71_pwr_pour:{resolved_net}:{lyr}:{round(pour_poly.area, 2)}")
+            sexpr = _format_power_zone_sexpr(
+                net_id,
+                resolved_net,
+                lyr,
+                pour_poly,
+                clearance_mm=clearance_mm,
+                name=z_name,
+                uid=z_uid,
+                priority=2,
+            )
+            new_sexpr_blocks.append(sexpr)
+            synthesized_zones.append(
+                {
+                    "net": resolved_net,
+                    "net_id": net_id,
+                    "layer": lyr,
+                    "name": z_name,
+                    "uuid": z_uid,
+                    "pad_count": len(pads_on_lyr),
+                    "expand_mm": round(expand_mm, 3),
+                    "required_width_mm": round(req_w, 4),
+                    "area_mm2": round(pour_poly.area, 3),
+                    "bbox_mm": [round(v, 3) for v in pour_poly.bounds],
+                }
+            )
+
+    # Power Inductor Outer-Layer Signal Keepouts
+    inductor_keepouts_added: list[dict[str, Any]] = []
+    inductor_keepouts_skipped: list[dict[str, Any]] = []
+    if add_inductor_keepouts:
+        existing_keepouts = _extract_keepouts(root, board_cu_layers)
+        inductors = _find_power_inductors(root, ir, min_area_mm2=20.0, clearance_mm=clearance_mm)
+        for ind in inductors:
+            ko_poly = ind["keepout_poly"]
+            lyr = ind["layer"]
+            if safe_board is not None and not safe_board.is_empty:
+                ko_clip = _clean_polygons(ko_poly.intersection(safe_board))
+                if ko_clip:
+                    ko_poly = max(ko_clip, key=lambda g: g.area)
+            if ko_poly.area < 0.5:
+                inductor_keepouts_skipped.append({"ref": ind["ref"], "layer": lyr, "reason": "keepout_area_too_small"})
+                continue
+
+            # Check if an existing tracks keepout already protects >= 50% of this inductor body
+            already_covered = False
+            for ek in existing_keepouts:
+                if ek.no_tracks and lyr in ek.layers:
+                    inter_a = ek.polygon.intersection(ko_poly).area
+                    if inter_a >= 0.5 * ko_poly.area:
+                        already_covered = True
+                        break
+            if already_covered:
+                inductor_keepouts_skipped.append({"ref": ind["ref"], "layer": lyr, "reason": "keepout_already_present"})
+                continue
+
+            ko_name = f"inductor_keepout_{ind['ref']}"
+            ko_uid = _deterministic_uuid(f"v71_ind_ko:{ind['ref']}:{lyr}:{round(ko_poly.area, 2)}")
+            ko_sexpr = _format_keepout_zone_sexpr(lyr, ko_poly, name=ko_name, uid=ko_uid)
+            new_sexpr_blocks.append(ko_sexpr)
+            inductor_keepouts_added.append(
+                {
+                    "ref": ind["ref"],
+                    "layer": lyr,
+                    "name": ko_name,
+                    "uuid": ko_uid,
+                    "inductor_area_mm2": ind["area_mm2"],
+                    "keepout_area_mm2": round(ko_poly.area, 3),
+                    "bbox_mm": [round(v, 3) for v in ko_poly.bounds],
+                }
+            )
+
+    tx_info: dict[str, Any] = {"dry_run": bool(dry_run), "mutated": False}
+    if not dry_run and new_sexpr_blocks:
+        if out_pcb is not None and Path(out_pcb).resolve() != pcb_p:
+            out_p = Path(out_pcb).resolve()
+            updated_text = _insert_primitives_into_pcb(pcb_text, new_sexpr_blocks)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(updated_text, encoding="utf-8")
+            tx_info = {"dry_run": False, "mutated": True, "mode": "out_pcb", "out_pcb": str(out_p)}
+        else:
+            BoardTx = _load_board_transaction()
+            if BoardTx is not None:
+                def _reload_check(frozen_pcb: Path) -> tuple[bool, str]:
+                    txt = frozen_pcb.read_text(encoding="utf-8", errors="strict")
+                    _, close_idx = _scan_top_level_kicad_pcb(txt)
+                    if close_idx < 0:
+                        return False, "Malformed (kicad_pcb ...) S-expression after power-pour insertion"
+                    return True, "ok"
+
+                with BoardTx(pcb_p.parent, pcb_p, mirror_prefix="pcbx_pwrpour_") as tx:
+                    assert tx.mirror_pcb_path is not None
+                    m_text = tx.mirror_pcb_path.read_text(encoding="utf-8", errors="strict")
+                    m_updated = _insert_primitives_into_pcb(m_text, new_sexpr_blocks)
+                    tx.mirror_pcb_path.write_text(m_updated, encoding="utf-8")
+                    prom = tx.promote(
+                        tx.mirror_pcb_path,
+                        require_pro_dru_unchanged=True,
+                        require_sch_unchanged=True,
+                        reload_check_fn=_reload_check,
+                    )
+                tx_info = {
+                    "dry_run": False,
+                    "mutated": bool(prom.get("promoted")),
+                    "mode": "BoardTransaction",
+                    "promoted": bool(prom.get("promoted")),
+                    "before_sha256": prom.get("before_sha256"),
+                    "after_sha256": prom.get("after_sha256"),
+                }
+                if not prom.get("promoted"):
+                    rc_fail = int(prom.get("exit_code") or EXIT_VALIDATION_INCOMPLETE)
+                    return {
+                        "schema_version": "v7.1.0",
+                        "ok": False,
+                        "status": str(prom.get("status") or "VALIDATION_INCOMPLETE"),
+                        "exit_code": rc_fail,
+                        "pcb": str(pcb_p),
+                        "error": str(prom.get("error") or "BoardTransaction promotion failed"),
+                        "synthesized_zones": synthesized_zones,
+                        "inductor_keepouts_added": inductor_keepouts_added,
+                        "ipc_requirements": ipc_requirements,
+                        "transaction": prom,
+                        "findings": findings + [
+                            {
+                                "code": str(prom.get("code") or "TRANSACTION_FAILED"),
+                                "severity": "error",
+                                "detail": str(prom.get("error") or "BoardTransaction promotion failed"),
+                            }
+                        ],
+                    }
+            else:
+                updated_text = _insert_primitives_into_pcb(pcb_text, new_sexpr_blocks)
+                tmp_p = pcb_p.parent / f".{pcb_p.name}.pwrpour.tmp"
+                tmp_p.write_text(updated_text, encoding="utf-8")
+                tmp_p.replace(pcb_p)
+                tx_info = {"dry_run": False, "mutated": True, "mode": "atomic_replace"}
+
+    return {
+        "schema_version": "v7.1.0",
+        "ok": True,
+        "status": "PASS",
+        "exit_code": EXIT_PASS,
+        "pcb": str(pcb_p),
+        "intent_path": str(resolved_intent_path) if resolved_intent_path else None,
+        "dry_run": bool(dry_run),
+        "copper_oz": float(copper_oz),
+        "temp_rise_c": float(temp_rise_c),
+        "clearance_mm": float(clearance_mm),
+        "edge_clearance_mm": float(edge_clearance_mm),
+        "ipc_requirements": ipc_requirements,
+        "synthesized_zones": synthesized_zones,
+        "skipped_existing_zones": skipped_existing_zones,
+        "inductor_keepouts_added": inductor_keepouts_added,
+        "inductor_keepouts_skipped": inductor_keepouts_skipped,
+        "transaction": tx_info,
+        "findings": findings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Algorithm H (v7.1.0): Copper Craftsmanship & Isolation Barrier Audit
+# ---------------------------------------------------------------------------
+
+def _classify_iso_ground_domain(net_name: str) -> str | None:
+    """Return canonical isolation domain key if `net_name` is an isolated/primary ground reference."""
+    m = _ISO_GND_RE.search(net_name)
+    if m:
+        for grp in ("p1", "p2", "p3", "p4", "p5"):
+            val = m.group(grp)
+            if val:
+                tok = val.lower()
+                if tok.startswith("isognd"):
+                    suffix = tok[len("isognd"):]
+                    return f"iso{suffix}" if suffix else "iso"
+                return tok
+    if _PRIMARY_GND_RE.search(net_name):
+        return "primary"
+    return None
+
+
+def _resolve_isolation_domains(
+    root: list[Any],
+    ir: Any,
+    *,
+    isolation_domains: dict[str, Any] | list[dict[str, Any]] | None = None,
+    intent: dict[str, Any] | None = None,
+    default_creepage_mm: float = 2.5,
+) -> dict[str, Any]:
+    """Partition board nets into galvanic isolation domains via non-straddler component graph BFS.
+
+    Excludes straddling isolator ICs (`U*`/`T*` whose own pins span >= 2 domains) so creepage
+    and mounting-hole checks accurately measure real cross-domain copper distances.
+    """
+    board_nets = sorted({p.net for p in ir.pads if p.net} | {s.net for s in ir.segments if s.net})
+    fp_nets: dict[str, set[str]] = defaultdict(set)
+    for pd in ir.pads:
+        if pd.ref and pd.net:
+            fp_nets[pd.ref].add(pd.net)
+
+    explicit_straddlers: set[str] = set()
+    pair_creepage_mm: dict[tuple[str, str], float] = {}
+    domain_seeds: dict[str, set[str]] = defaultdict(set)
+    explicit_full_domains = False
+
+    # 1. Explicit `isolation_domains` parameter
+    if isolation_domains is not None:
+        if isinstance(isolation_domains, dict):
+            for dname, nets_val in isolation_domains.items():
+                if not dname:
+                    continue
+                for n in (nets_val or []):
+                    rn = _resolve_board_net_name(str(n), board_nets)
+                    if rn:
+                        domain_seeds[str(dname)].add(rn)
+        elif isinstance(isolation_domains, list):
+            for idx, entry in enumerate(isolation_domains):
+                if isinstance(entry, dict):
+                    dname = str(entry.get("name") or f"domain_{idx}")
+                    for n in (entry.get("nets") or []):
+                        rn = _resolve_board_net_name(str(n), board_nets)
+                        if rn:
+                            domain_seeds[dname].add(rn)
+                    for ref in (entry.get("isolator_refs") or []):
+                        explicit_straddlers.add(str(ref))
+        # If caller explicitly enumerated full multi-net non-ground domains, keep them directly
+        if domain_seeds and any(len(ns) > 2 for ns in domain_seeds.values()):
+            explicit_full_domains = True
+
+    # 2. Intent `safety.isolation_barriers` (when isolation_domains not explicitly provided)
+    if not domain_seeds and isinstance(intent, dict):
+        safety = intent.get("safety") or {}
+        barriers = safety.get("isolation_barriers") or []
+        for b in barriers:
+            if not isinstance(b, dict):
+                continue
+            iref = str(b.get("isolator_ref") or "").strip()
+            if iref:
+                explicit_straddlers.add(iref)
+            pri_ref = str(b.get("primary_reference") or "").strip()
+            sec_ref = str(b.get("secondary_reference") or "").strip()
+            req_cr = _try_float(b.get("creepage_mm")) or _try_float(b.get("min_creepage_mm"))
+            if pri_ref and sec_ref:
+                r_pri = _resolve_board_net_name(pri_ref, board_nets)
+                r_sec = _resolve_board_net_name(sec_ref, board_nets)
+                if r_pri and r_sec and r_pri != r_sec:
+                    d_pri = _classify_iso_ground_domain(r_pri) or r_pri.strip().lstrip("/").lower()
+                    d_sec = _classify_iso_ground_domain(r_sec) or r_sec.strip().lstrip("/").lower()
+                    domain_seeds[d_pri].add(r_pri)
+                    domain_seeds[d_sec].add(r_sec)
+                    if req_cr is not None and req_cr > 0.0:
+                        key = (min(d_pri, d_sec), max(d_pri, d_sec))
+                        pair_creepage_mm[key] = max(pair_creepage_mm.get(key, 0.0), req_cr)
+
+    # 3. Auto-detect isolated ground nets from PCB netlist (always merges any missed isolated grounds if not explicit)
+    if isolation_domains is None:
+        auto_seeds: dict[str, set[str]] = defaultdict(set)
+        for bn in board_nets:
+            dk = _classify_iso_ground_domain(bn)
+            if dk:
+                auto_seeds[dk].add(bn)
+        iso_keys = [k for k in auto_seeds if k != "primary"]
+        if iso_keys:
+            for k, ns in auto_seeds.items():
+                domain_seeds[k].update(ns)
+            # If intent specified a single generic barrier with min_creepage_mm without primary/secondary refs
+            if isinstance(intent, dict):
+                for b in (intent.get("safety") or {}).get("isolation_barriers") or []:
+                    if not isinstance(b, dict):
+                        continue
+                    req_cr = _try_float(b.get("creepage_mm")) or _try_float(b.get("min_creepage_mm"))
+                    if req_cr is not None and req_cr > 0.0 and not b.get("primary_reference"):
+                        for ik in iso_keys:
+                            if "primary" in domain_seeds:
+                                key = (min("primary", ik), max("primary", ik))
+                                pair_creepage_mm[key] = max(pair_creepage_mm.get(key, 0.0), req_cr)
+
+    if len(domain_seeds) < 2:
+        return {
+            "domains": {},
+            "net_to_domain": {},
+            "straddlers": sorted(explicit_straddlers),
+            "pair_creepage_mm": {},
+        }
+
+    # Identify straddling isolator footprints (touching >= 2 seed domains, or explicitly named)
+    straddlers: set[str] = set(explicit_straddlers)
+    for ref, nset in fp_nets.items():
+        touched = [d for d, s in domain_seeds.items() if nset & s]
+        if len(touched) >= 2:
+            straddlers.add(ref)
+
+    if explicit_full_domains:
+        net_to_dom: dict[str, str] = {}
+        for dom, nset in domain_seeds.items():
+            for n in nset:
+                if n not in net_to_dom:
+                    net_to_dom[n] = dom
+        # Also mark any footprint spanning >= 2 explicit domains as a straddler
+        for ref, nset in fp_nets.items():
+            touched_d = {net_to_dom[n] for n in nset if n in net_to_dom}
+            if len(touched_d) >= 2:
+                straddlers.add(ref)
+        dom_nets_final: dict[str, set[str]] = defaultdict(set)
+        for n, d in net_to_dom.items():
+            dom_nets_final[d].add(n)
+    else:
+        # Graph BFS across non-straddler components from each domain's ground seed(s)
+        def _bfs_partition(excl_refs: set[str]) -> dict[str, set[str]]:
+            adj: dict[str, set[str]] = defaultdict(set)
+            for ref, nset in fp_nets.items():
+                if ref in excl_refs:
+                    continue
+                for a in nset:
+                    for b in nset:
+                        if a != b:
+                            adj[a].add(b)
+            reached: dict[str, set[str]] = defaultdict(set)
+            for dom, sset in domain_seeds.items():
+                queue = list(sset)
+                vis = set(sset)
+                qi = 0
+                while qi < len(queue):
+                    cur = queue[qi]
+                    qi += 1
+                    reached[cur].add(dom)
+                    for nxt in adj.get(cur, ()):
+                        if nxt not in vis:
+                            vis.add(nxt)
+                            queue.append(nxt)
+            return reached
+
+        net_doms = _bfs_partition(straddlers)
+        # Second pass: if an undetected isolator IC/transformer (U*/T*/OK*/OP*) bridged two domains
+        # without directly sharing both GND pins, detect it and re-partition cleanly.
+        ambig_nets = {n for n, ds in net_doms.items() if len(ds) >= 2}
+        if ambig_nets:
+            added_strad = False
+            for ref, nset in fp_nets.items():
+                if ref in straddlers:
+                    continue
+                if re.match(r"^(?:U|T|OK|OP|IC|PS|ISO)\d", ref, re.IGNORECASE):
+                    if nset & ambig_nets:
+                        straddlers.add(ref)
+                        added_strad = True
+            if added_strad:
+                net_doms = _bfs_partition(straddlers)
+
+        net_to_dom = {n: next(iter(ds)) for n, ds in net_doms.items() if len(ds) == 1}
+        dom_nets_final = defaultdict(set)
+        for n, d in net_to_dom.items():
+            dom_nets_final[d].add(n)
+
+    # Ensure every pair has at least default_creepage_mm
+    dom_keys = sorted(dom_nets_final.keys())
+    eff_pair_creepage: dict[tuple[str, str], float] = {}
+    for i in range(len(dom_keys)):
+        for j in range(i + 1, len(dom_keys)):
+            key = (dom_keys[i], dom_keys[j])
+            eff_pair_creepage[key] = max(float(default_creepage_mm), float(pair_creepage_mm.get(key, 0.0)))
+
+    return {
+        "domains": {d: sorted(ns) for d, ns in sorted(dom_nets_final.items())},
+        "net_to_domain": net_to_dom,
+        "straddlers": sorted(straddlers),
+        "pair_creepage_mm": eff_pair_creepage,
+    }
+
+
+def _find_mounting_holes(root: list[Any]) -> list[dict[str, Any]]:
+    """Locate mounting holes (`H*`, `MH*`, `MountingHole` footprints) with board coordinates."""
+    out: list[dict[str, Any]] = []
+    for fp in _find_children(root, "footprint"):
+        fp_lib = str(fp[1]) if len(fp) >= 2 else ""
+        ref = ""
+        for prop in _find_children(fp, "property"):
+            if len(prop) >= 3 and str(prop[1]) == "Reference":
+                ref = str(prop[2]).strip()
+                break
+        if not ref:
+            for ft in _find_children(fp, "fp_text"):
+                if len(ft) >= 3 and str(ft[1]) == "reference":
+                    ref = str(ft[2]).strip()
+                    break
+        is_mh = bool(
+            (ref and _MOUNTING_HOLE_REF_RE.match(ref))
+            or ("MOUNT" in fp_lib.upper() and "HOLE" in fp_lib.upper())
+            or ("MOUNTINGHOLE" in fp_lib.upper())
+        )
+        if not is_mh:
+            continue
+        hx, hy, _ = _parse_at_xy_rot(_find_child(fp, "at"))
+        drill_mm = 3.2
+        for pad in _find_children(fp, "pad"):
+            dr = _find_child(pad, "drill")
+            if dr and len(dr) >= 2:
+                dv = _try_float(dr[1])
+                if dv is not None and dv > 0.0:
+                    drill_mm = dv
+                    break
+        out.append({"ref": ref or fp_lib, "footprint": fp_lib, "x_mm": hx, "y_mm": hy, "drill_mm": drill_mm})
+    out.sort(key=lambda d: d["ref"])
+    return out
+
+
+def _detect_kelvin_pairs(
+    board_nets: list[str],
+    *,
+    explicit_pairs: list[tuple[str, str]] | None = None,
+    intent: dict[str, Any] | None = None,
+) -> list[tuple[str, str]]:
+    """Resolve explicit or auto-detected Kelvin / 4-wire sense & force net pairs."""
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(p_raw: str, n_raw: str) -> None:
+        rp = _resolve_board_net_name(p_raw, board_nets)
+        rn = _resolve_board_net_name(n_raw, board_nets)
+        if not rp or not rn or rp == rn:
+            return
+        key = (min(rp, rn), max(rp, rn))
+        if key not in seen:
+            seen.add(key)
+            pairs.append((rp, rn))
+
+    if explicit_pairs:
+        for p_n, n_n in explicit_pairs:
+            _add(p_n, n_n)
+        return pairs
+
+    # Check intent["kelvin_pairs"] if present
+    if isinstance(intent, dict):
+        for kp in intent.get("kelvin_pairs") or []:
+            if isinstance(kp, (list, tuple)) and len(kp) >= 2:
+                _add(str(kp[0]), str(kp[1]))
+            elif isinstance(kp, dict) and kp.get("p") and kp.get("n"):
+                _add(str(kp["p"]), str(kp["n"]))
+
+    # Auto-detect from board net names
+    net_set = set(board_nets)
+    norm_to_actual: dict[str, str] = {n.strip().lstrip("/").upper(): n for n in board_nets}
+    for net in sorted(board_nets):
+        for pat, neg_suffix in _KELVIN_PAIR_RES:
+            m = pat.match(net)
+            if not m:
+                continue
+            cand_n = f"{m.group('base')}{m.group('kind')}{neg_suffix}"
+            if cand_n in net_set:
+                _add(net, cand_n)
+                break
+            cand_norm = cand_n.strip().lstrip("/").upper()
+            if cand_norm in norm_to_actual:
+                _add(net, norm_to_actual[cand_norm])
+                break
+    return pairs
+
+
+def _detect_analog_region_bbox(
+    root: list[Any],
+    ir: Any,
+    *,
+    explicit_bbox: tuple[float, float, float, float] | None = None,
+    intent: dict[str, Any] | None = None,
+) -> tuple[Polygon | None, list[str]]:
+    """Detect analog ADC/MUX region bbox from explicit argument, `design.intent.json`, or PCB ICs."""
+    if explicit_bbox is not None and len(explicit_bbox) == 4:
+        x0, y0, x1, y1 = [float(v) for v in explicit_bbox]
+        if x1 > x0 and y1 > y0:
+            return shp_box(x0, y0, x1, y1), ["explicit_bbox"]
+
+    pads_by_ref: dict[str, list[Any]] = defaultdict(list)
+    for pd in ir.pads:
+        if pd.ref:
+            pads_by_ref[pd.ref].append(pd)
+
+    analog_refs: set[str] = set()
+    # 1. From intent["analog"]["blocks"] (ADC/MUX/AFE/DAC ICs)
+    if isinstance(intent, dict):
+        an = intent.get("analog") or {}
+        if isinstance(an, dict):
+            for blk in an.get("blocks") or []:
+                if not isinstance(blk, dict):
+                    continue
+                cats = {str(c).lower() for c in (blk.get("categories") or [])}
+                if cats & {"adc", "mux", "afe", "dac"}:
+                    for ref in blk.get("refs") or []:
+                        if ref in pads_by_ref:
+                            analog_refs.add(str(ref))
+            # Also include multi-pin mux/ADC ICs (>= 12 pads) touching declared analog_nets
+            an_nets_norm = {str(n).strip().lstrip("/") for n in (an.get("analog_nets") or []) if n}
+            if an_nets_norm and analog_refs:
+                for ref, plist in pads_by_ref.items():
+                    if ref.upper().startswith("U") and len(plist) >= 12:
+                        if any(pd.net.strip().lstrip("/") in an_nets_norm for pd in plist if pd.net):
+                            val = str(plist[0].value or "")
+                            # Avoid pulling in a main digital MCU unless it's clearly an ADC/MUX
+                            if _ANALOG_IC_VAL_RE.search(val) or sum(
+                                1 for pd in plist if pd.net and _ANALOG_IC_NET_RE.search(pd.net)
+                            ) >= 4:
+                                analog_refs.add(ref)
+
+    # 2. Pure-PCB fallback (no intent file): look for ADC/MUX ICs (`U*`, >= 8 pads)
+    if not analog_refs:
+        for ref, plist in pads_by_ref.items():
+            if not ref.upper().startswith("U") or len(plist) < 8:
+                continue
+            val = str(plist[0].value or "")
+            if _ANALOG_IC_VAL_RE.search(val):
+                # Require at least one analog-domain net to confirm it's an analog IC
+                if any(pd.net and _ANALOG_IC_NET_RE.search(pd.net) for pd in plist):
+                    analog_refs.add(ref)
+
+    if not analog_refs:
+        return None, []
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for ref in analog_refs:
+        for pd in pads_by_ref.get(ref, []):
+            if pd.polygon is not None and not pd.polygon.is_empty:
+                b = pd.polygon.bounds
+                xs.extend([b[0], b[2]])
+                ys.extend([b[1], b[3]])
+            else:
+                xs.append(pd.x_mm)
+                ys.append(pd.y_mm)
+    if not xs or not ys:
+        return None, []
+    region = shp_box(min(xs) - 2.0, min(ys) - 2.0, max(xs) + 2.0, max(ys) + 2.0)
+    if ir.board_outline is not None and not ir.board_outline.is_empty:
+        clipped = _clean_polygons(region.intersection(ir.board_outline))
+        if clipped:
+            region = max(clipped, key=lambda g: g.area)
+    return region, sorted(analog_refs)
+
+
+def audit_copper_craftsmanship(
+    pcb_path: Path | str,
+    *,
+    power_nets: dict[str, float] | list[tuple[str, float]] | list[str] | None = None,
+    isolation_domains: dict[str, Any] | list[dict[str, Any]] | None = None,
+    kelvin_pairs: list[tuple[str, str]] | None = None,
+    copper_oz: float = 1.0,
+    temp_rise_c: float = 20.0,
+    m3_washer_radius_mm: float = 3.5,
+    creepage_min_mm: float = 2.5,
+    intent_path: Path | str | None = None,
+    analog_region_bbox: tuple[float, float, float, float] | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Audit copper craftsmanship, power-pour adequacy, inductor keepouts, isolation barriers & Kelvin symmetry.
+
+    Emits deterministic structured findings with semantic exit codes:
+      - `POWER_NET_MISSING_POUR` (error, exit 3)
+      - `POWER_ZONE_FRAGMENTED` (error, exit 3)
+      - `TRACE_UNDER_POWER_INDUCTOR` (error, exit 3)
+      - `MOUNTING_HOLE_IN_ISOLATION_BARRIER` (error, exit 3)
+      - `ISOLATION_CREEPAGE_PINCH` (error, exit 3)
+      - `KELVIN_PAIR_LENGTH_MISMATCH` (error, exit 3)
+      - `ANALOG_GROUND_VOID_EXCESSIVE` (warning, or error when `strict=True`)
+    """
+    pcb_p = Path(pcb_path).resolve()
+    if not pcb_p.is_file():
+        return {
+            "schema_version": "v7.1.0",
+            "ok": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": f"PCB file not found: {pcb_p}",
+            "findings": [{"code": "PCB_NOT_FOUND", "severity": "error", "detail": f"PCB file not found: {pcb_p}"}],
+            "checks": {},
+        }
+
+    emir = _load_em_geometry_ir()
+    pcb_text = pcb_p.read_text(encoding="utf-8", errors="strict")
+    tree = _parse_kicad_sexpr(emir, pcb_text)
+    root = next((n for n in tree if isinstance(n, list) and n and n[0] == "kicad_pcb"), None)
+    if root is None:
+        return {
+            "schema_version": "v7.1.0",
+            "ok": False,
+            "status": "VALIDATION_INCOMPLETE",
+            "exit_code": EXIT_VALIDATION_INCOMPLETE,
+            "error": "Missing (kicad_pcb ...) root",
+            "findings": [{"code": "INVALID_PCB_SEXPR", "severity": "error", "detail": "Missing (kicad_pcb ...) root"}],
+            "checks": {},
+        }
+
+    ir = _extract_board_ir_safe(emir, pcb_p)
+    id_to_net, net_to_id = _parse_net_table(root)
+    board_cu_layers = [l.name for l in ir.copper_layers] or ["F.Cu", "B.Cu"]
+    board_nets = sorted({p.net for p in ir.pads if p.net} | {s.net for s in ir.segments if s.net} | {n for n in id_to_net.values() if n})
+
+    intent_data, resolved_intent_path = _load_design_intent(intent_path, pcb_p)
+    eff_copper_oz = float(copper_oz) if copper_oz is not None else float(_extract_intent_copper_oz(intent_data) or 1.0)
+
+    findings: list[dict[str, Any]] = []
+    zones = _extract_zone_filled_polygons(root, board_cu_layers, id_to_net, net_to_id)
+
+    # Index filled zones & segment widths per normalized net
+    filled_zones_by_net_norm: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for z in zones:
+        if any(z["filled_by_layer"].values()):
+            filled_zones_by_net_norm[z["net_norm"]].append(z)
+
+    max_track_w_by_net_norm: dict[str, float] = defaultdict(float)
+    seg_len_by_net_norm: dict[str, float] = defaultdict(float)
+    via_cnt_by_net_norm: dict[str, int] = defaultdict(int)
+    for s in ir.segments:
+        if not s.net:
+            continue
+        nn = s.net.strip().lstrip("/")
+        if s.width_mm > max_track_w_by_net_norm[nn]:
+            max_track_w_by_net_norm[nn] = s.width_mm
+        seg_len_by_net_norm[nn] += float(getattr(s, "length_mm", 0.0) or math.hypot(s.x2 - s.x1, s.y2 - s.y1))
+    for v in ir.vias:
+        if v.net:
+            via_cnt_by_net_norm[v.net.strip().lstrip("/")] += 1
+
+    # ------------------------------------------------------------------
+    # 1. High-Current Power-Pour Adequacy & Zone Fragmentation
+    # ------------------------------------------------------------------
+    declared_power: dict[str, float] = {}
+    if power_nets is not None:
+        declared_power = _parse_power_net_specs(power_nets)
+    else:
+        declared_power = _extract_intent_power_nets(intent_data, min_current_a=3.0)
+
+    declared_power_norm: set[str] = set()
+    power_pour_rows: list[dict[str, Any]] = []
+    for raw_net, amps in sorted(declared_power.items()):
+        if amps < 3.0:
+            continue
+        resolved = _resolve_board_net_name(raw_net, board_nets)
+        if not resolved:
+            continue
+        nn = resolved.strip().lstrip("/")
+        declared_power_norm.add(nn)
+        req = ipc2152_outer_track_width_mm(amps, copper_oz=eff_copper_oz, temp_rise_c=temp_rise_c)
+        req_w = float(req["required_width_mm"])
+        has_fill = bool(filled_zones_by_net_norm.get(nn))
+        max_w = float(max_track_w_by_net_norm.get(nn, 0.0))
+        adequate = has_fill or (max_w >= req_w - 1e-4)
+        row = {
+            "net": resolved,
+            "current_a": round(amps, 3),
+            "has_filled_zone": has_fill,
+            "max_track_width_mm": round(max_w, 4),
+            "required_width_mm": round(req_w, 4),
+            "adequate": adequate,
+        }
+        power_pour_rows.append(row)
+        if not adequate:
+            findings.append(
+                {
+                    "code": "POWER_NET_MISSING_POUR",
+                    "severity": "error",
+                    "net": resolved,
+                    "current_a": round(amps, 3),
+                    "copper_oz": eff_copper_oz,
+                    "temp_rise_c": float(temp_rise_c),
+                    "max_track_width_mm": round(max_w, 4),
+                    "required_width_mm": round(req_w, 4),
+                    "has_filled_zone": False,
+                    "detail": (
+                        f"High-current net '{resolved}' ({amps:.2f} A) has no filled copper pour and "
+                        f"max track width {max_w:.3f} mm < IPC-2152 required {req_w:.3f} mm "
+                        f"({eff_copper_oz:g} oz, dT={temp_rise_c:g} C)."
+                    ),
+                }
+            )
+
+    # Power/switch-node zone fragmentation check
+    fragmented_rows: list[dict[str, Any]] = []
+    for z in zones:
+        is_pwr_sw_net = (z["net_norm"] in declared_power_norm) or bool(_HIGH_CURRENT_ZONE_RE.search(z["net"]))
+        if not is_pwr_sw_net:
+            continue
+        for lyr, polys in sorted(z["filled_by_layer"].items()):
+            if len(polys) <= 1:
+                continue
+            # Merge touching polygons first so only genuinely disconnected islands are counted
+            merged = _clean_polygons(_safe_union(polys))
+            islands = [p for p in merged if p.area >= 0.01]
+            if len(islands) > 1:
+                areas = sorted((round(p.area, 3) for p in islands), reverse=True)
+                row = {
+                    "net": z["net"],
+                    "layer": lyr,
+                    "zone_index": z["zone_index"],
+                    "zone_name": z["name"],
+                    "island_count": len(islands),
+                    "island_areas_mm2": areas,
+                }
+                fragmented_rows.append(row)
+                findings.append(
+                    {
+                        "code": "POWER_ZONE_FRAGMENTED",
+                        "severity": "error",
+                        "net": z["net"],
+                        "layer": lyr,
+                        "zone_index": z["zone_index"],
+                        "island_count": len(islands),
+                        "island_areas_mm2": areas,
+                        "detail": (
+                            f"Power/switch-node zone '{z['net']}' on {lyr} is fragmented into "
+                            f"{len(islands)} disconnected filled islands (areas_mm2={areas[:6]})."
+                        ),
+                    }
+                )
+
+    # ------------------------------------------------------------------
+    # 2. Signal Trace Under Power Inductor (`TRACE_UNDER_POWER_INDUCTOR`)
+    # ------------------------------------------------------------------
+    inductors = _find_power_inductors(root, ir, min_area_mm2=20.0)
+    inductor_hits: list[dict[str, Any]] = []
+    for ind in inductors:
+        ind_lyr = ind["layer"]
+        own_norm = ind["own_nets_norm"]
+        ibox = ind["interior_box"]
+        by_offending_net: dict[str, list[float]] = defaultdict(list)
+        for s in ir.segments:
+            if s.layer != ind_lyr or not s.net:
+                continue
+            sn = s.net.strip().lstrip("/")
+            if sn in own_norm:
+                continue
+            line_fn = getattr(s, "centerline", None)
+            line = line_fn() if callable(line_fn) else line_fn
+            if line is None or line.is_empty:
+                line = LineString([(s.x1, s.y1), (s.x2, s.y2)])
+            if not line.intersects(ibox):
+                continue
+            inter = line.intersection(ibox)
+            ov_len = float(getattr(inter, "length", 0.0) or 0.0)
+            if ov_len > 0.05 or ibox.contains(line):
+                by_offending_net[s.net].append(max(ov_len, float(getattr(s, "length_mm", 0.0) or 0.0) if ibox.contains(line) else ov_len))
+        for off_net, lens in sorted(by_offending_net.items()):
+            tot_ov = round(sum(lens), 3)
+            hit = {
+                "inductor_ref": ind["ref"],
+                "layer": ind_lyr,
+                "net": off_net,
+                "segment_count": len(lens),
+                "overlap_length_mm": tot_ov,
+                "inductor_area_mm2": ind["area_mm2"],
+                "inductor_bbox_mm": [round(v, 3) for v in ind["body_box"].bounds],
+            }
+            inductor_hits.append(hit)
+            findings.append(
+                {
+                    "code": "TRACE_UNDER_POWER_INDUCTOR",
+                    "severity": "error",
+                    **hit,
+                    "detail": (
+                        f"Foreign/signal net '{off_net}' routes on {ind_lyr} directly under power inductor "
+                        f"{ind['ref']} ({ind['area_mm2']:.1f} mm^2; {len(lens)} segment(s), {tot_ov:.2f} mm inside body)."
+                    ),
+                }
+            )
+
+    # ------------------------------------------------------------------
+    # 3. Mounting Hole in Isolation Barrier & Isolation Creepage Pinch
+    # ------------------------------------------------------------------
+    iso_info = _resolve_isolation_domains(
+        root,
+        ir,
+        isolation_domains=isolation_domains,
+        intent=intent_data,
+        default_creepage_mm=creepage_min_mm,
+    )
+    net_to_dom: dict[str, str] = iso_info["net_to_domain"]
+    straddlers_set: set[str] = set(iso_info["straddlers"])
+    pair_creepage_mm: dict[tuple[str, str], float] = iso_info["pair_creepage_mm"]
+    mh_violations: list[dict[str, Any]] = []
+    creepage_pinches: list[dict[str, Any]] = []
+
+    if len(iso_info["domains"]) >= 2:
+        # Collect per-domain copper geometries (pads + segments + vias + filled zones)
+        dom_copper_all: dict[str, list[Any]] = defaultdict(list)
+        dom_features_by_layer: dict[tuple[str, str], list[tuple[Any, tuple[float, float, float, float], str, str, str]]] = defaultdict(list)
+        # Tuple fields: (geom, bounds, kind, label, net)
+
+        for pd in ir.pads:
+            if pd.net not in net_to_dom or pd.polygon is None or pd.polygon.is_empty:
+                continue
+            dom = net_to_dom[pd.net]
+            dom_copper_all[dom].append((pd.ref, pd.polygon))
+            if pd.ref not in straddlers_set:
+                b = pd.polygon.bounds
+                for lyr in pd.layers:
+                    if lyr in board_cu_layers:
+                        dom_features_by_layer[(dom, lyr)].append((pd.polygon, b, "pad", pd.ref, pd.net))
+
+        for s in ir.segments:
+            if s.net not in net_to_dom:
+                continue
+            dom = net_to_dom[s.net]
+            line_fn = getattr(s, "centerline", None)
+            line = line_fn() if callable(line_fn) else line_fn
+            if line is None or line.is_empty:
+                line = LineString([(s.x1, s.y1), (s.x2, s.y2)])
+            g = line.buffer(max(0.02, float(s.width_mm) / 2.0), quad_segs=4)
+            dom_copper_all[dom].append(("", g))
+            if s.layer in board_cu_layers:
+                dom_features_by_layer[(dom, s.layer)].append((g, g.bounds, "track", f"track({s.net})", s.net))
+
+        for v in ir.vias:
+            if v.net not in net_to_dom:
+                continue
+            dom = net_to_dom[v.net]
+            r = max(0.05, float(getattr(v, "size_mm", 0.5) or 0.5) / 2.0)
+            g = Point(v.x_mm, v.y_mm).buffer(r, quad_segs=8)
+            dom_copper_all[dom].append(("", g))
+            v_lyrs = list(getattr(v, "span_layers", ()) or getattr(v, "layers", ()) or board_cu_layers)
+            for lyr in v_lyrs:
+                if lyr in board_cu_layers:
+                    dom_features_by_layer[(dom, lyr)].append((g, g.bounds, "via", f"via({v.net})", v.net))
+
+        for z in zones:
+            if z["net"] not in net_to_dom:
+                continue
+            dom = net_to_dom[z["net"]]
+            for lyr, polys in z["filled_by_layer"].items():
+                for zp in polys:
+                    dom_copper_all[dom].append(("", zp))
+                    if lyr in board_cu_layers:
+                        dom_features_by_layer[(dom, lyr)].append((zp, zp.bounds, "zone", f"zone({z['net']})", z["net"]))
+
+        # 3a. Mounting holes in isolation barrier
+        mounting_holes = _find_mounting_holes(root)
+        mh_threshold = float(m3_washer_radius_mm) + float(creepage_min_mm)
+        for mh in mounting_holes:
+            hpt = Point(mh["x_mm"], mh["y_mm"])
+            dom_dists: dict[str, float] = {}
+            for dom, items in dom_copper_all.items():
+                best_d = float("inf")
+                for iref, geom in items:
+                    if iref == mh["ref"]:
+                        continue
+                    d = hpt.distance(geom)
+                    if d < best_d:
+                        best_d = d
+                if math.isfinite(best_d):
+                    dom_dists[dom] = round(best_d, 3)
+
+            bridged = [d for d, dist in sorted(dom_dists.items()) if dist < mh_threshold - 1e-4]
+            if len(bridged) >= 2:
+                # Also verify pairwise effective threshold for the closest two bridged domains
+                d_a, d_b = bridged[0], bridged[1]
+                eff_cr = pair_creepage_mm.get((min(d_a, d_b), max(d_a, d_b)), float(creepage_min_mm))
+                eff_thr = float(m3_washer_radius_mm) + eff_cr
+                row = {
+                    "ref": mh["ref"],
+                    "position_mm": [round(mh["x_mm"], 3), round(mh["y_mm"], 3)],
+                    "washer_radius_mm": float(m3_washer_radius_mm),
+                    "creepage_min_mm": float(eff_cr),
+                    "threshold_mm": round(eff_thr, 3),
+                    "domain_distances_mm": dom_dists,
+                    "bridged_domains": bridged,
+                }
+                mh_violations.append(row)
+                findings.append(
+                    {
+                        "code": "MOUNTING_HOLE_IN_ISOLATION_BARRIER",
+                        "severity": "error",
+                        **row,
+                        "detail": (
+                            f"Mounting hole {mh['ref']} at ({mh['x_mm']:.2f}, {mh['y_mm']:.2f}) mm lies within "
+                            f"{mh_threshold:.2f} mm (washer {m3_washer_radius_mm:.2f} + creepage {creepage_min_mm:.2f}) "
+                            f"of multiple isolation domains: "
+                            + ", ".join(f"{d}={dom_dists[d]:.2f}mm" for d in bridged)
+                            + "."
+                        ),
+                    }
+                )
+
+        # 3b. Cross-domain copper-to-copper / pad-to-pad creepage pinch (excluding straddling isolators)
+        dom_names = sorted(iso_info["domains"].keys())
+        best_pinch_by_pair_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for i in range(len(dom_names)):
+            for j in range(i + 1, len(dom_names)):
+                d1, d2 = dom_names[i], dom_names[j]
+                req_cr = pair_creepage_mm.get((d1, d2), float(creepage_min_mm))
+                for lyr in board_cu_layers:
+                    f1_list = dom_features_by_layer.get((d1, lyr), [])
+                    f2_list = dom_features_by_layer.get((d2, lyr), [])
+                    if not f1_list or not f2_list:
+                        continue
+                    for g1, b1, k1, lbl1, net1 in f1_list:
+                        x10, y10, x11, y11 = b1
+                        for g2, b2, k2, lbl2, net2 in f2_list:
+                            x20, y20, x21, y21 = b2
+                            # Fast bbox distance lower-bound prune
+                            dx = max(0.0, x20 - x11, x10 - x21)
+                            if dx >= req_cr:
+                                continue
+                            dy = max(0.0, y20 - y11, y10 - y21)
+                            if dy >= req_cr or (dx * dx + dy * dy) >= req_cr * req_cr:
+                                continue
+                            dist = g1.distance(g2)
+                            if dist < req_cr - 1e-3:
+                                a_lbl, b_lbl = (lbl1, lbl2) if lbl1 <= lbl2 else (lbl2, lbl1)
+                                pkey = (d1, d2, a_lbl, b_lbl)
+                                prev = best_pinch_by_pair_key.get(pkey)
+                                if prev is None or dist < prev["distance_mm"]:
+                                    best_pinch_by_pair_key[pkey] = {
+                                        "domains": [d1, d2],
+                                        "layer": lyr,
+                                        "ref_a": lbl1,
+                                        "ref_b": lbl2,
+                                        "kind_a": k1,
+                                        "kind_b": k2,
+                                        "net_a": net1,
+                                        "net_b": net2,
+                                        "distance_mm": round(dist, 3),
+                                        "required_creepage_mm": round(req_cr, 3),
+                                    }
+
+        creepage_pinches = sorted(best_pinch_by_pair_key.values(), key=lambda r: (r["distance_mm"], r["ref_a"], r["ref_b"]))
+        for row in creepage_pinches:
+            findings.append(
+                {
+                    "code": "ISOLATION_CREEPAGE_PINCH",
+                    "severity": "error",
+                    **row,
+                    "detail": (
+                        f"Isolation creepage pinch on {row['layer']} between {row['ref_a']} ({row['net_a']}, {row['domains'][0]}) "
+                        f"and {row['ref_b']} ({row['net_b']}, {row['domains'][1]}): "
+                        f"{row['distance_mm']:.3f} mm < required {row['required_creepage_mm']:.2f} mm."
+                    ),
+                }
+            )
+
+    # ------------------------------------------------------------------
+    # 4. Kelvin Pair Length Symmetry (`KELVIN_PAIR_LENGTH_MISMATCH`)
+    # ------------------------------------------------------------------
+    resolved_kelvin_pairs = _detect_kelvin_pairs(board_nets, explicit_pairs=kelvin_pairs, intent=intent_data)
+    kelvin_rows: list[dict[str, Any]] = []
+    for p_net, n_net in resolved_kelvin_pairs:
+        pn = p_net.strip().lstrip("/")
+        nn = n_net.strip().lstrip("/")
+        len_p = float(seg_len_by_net_norm.get(pn, 0.0))
+        len_n = float(seg_len_by_net_norm.get(nn, 0.0))
+        vias_p = int(via_cnt_by_net_norm.get(pn, 0))
+        vias_n = int(via_cnt_by_net_norm.get(nn, 0))
+        if len_p <= 1e-6 and len_n <= 1e-6:
+            continue
+        delta_mm = abs(len_p - len_n)
+        max_len = max(len_p, len_n)
+        delta_pct = (delta_mm / max_len * 100.0) if max_len > 1e-6 else 0.0
+        mismatch = (delta_mm > 5.0) or (delta_pct > 30.0 and delta_mm > 1.0)
+        row = {
+            "net_p": p_net,
+            "net_n": n_net,
+            "length_p_mm": round(len_p, 3),
+            "length_n_mm": round(len_n, 3),
+            "delta_mm": round(delta_mm, 3),
+            "delta_pct": round(delta_pct, 2),
+            "vias_p": vias_p,
+            "vias_n": vias_n,
+            "mismatch": mismatch,
+        }
+        kelvin_rows.append(row)
+        if mismatch:
+            findings.append(
+                {
+                    "code": "KELVIN_PAIR_LENGTH_MISMATCH",
+                    "severity": "error",
+                    **row,
+                    "detail": (
+                        f"Kelvin/sense pair '{p_net}' ({len_p:.2f} mm, {vias_p} via(s)) vs "
+                        f"'{n_net}' ({len_n:.2f} mm, {vias_n} via(s)) has length mismatch "
+                        f"{delta_mm:.2f} mm ({delta_pct:.1f}%) exceeding 5.0 mm / 30% limit."
+                    ),
+                }
+            )
+
+    # ------------------------------------------------------------------
+    # 5. Analog Ground Copper Voiding (`ANALOG_GROUND_VOID_EXCESSIVE`)
+    # ------------------------------------------------------------------
+    analog_bbox, analog_refs = _detect_analog_region_bbox(
+        root, ir, explicit_bbox=analog_region_bbox, intent=intent_data
+    )
+    analog_void_rows: list[dict[str, Any]] = []
+    if analog_bbox is not None and analog_bbox.area > 1.0:
+        gnd_filled_by_layer: dict[str, list[Polygon]] = defaultdict(list)
+        gnd_outline_by_layer: dict[str, list[Polygon]] = defaultdict(list)
+        for z in zones:
+            if not _PRIMARY_GND_RE.search(z["net"]):
+                continue
+            for lyr in z["declared_layers"]:
+                if z["outline"] is not None:
+                    gnd_outline_by_layer[lyr].append(z["outline"])
+            for lyr, polys in z["filled_by_layer"].items():
+                gnd_filled_by_layer[lyr].extend(polys)
+
+        # Evaluate reference/bottom ground planes (B.Cu and inner plane layers) whose GND zone covers >= 50% of analog bbox
+        candidate_layers = [lyr for lyr in board_cu_layers if lyr == "B.Cu" or lyr.startswith("In")]
+        for lyr in candidate_layers:
+            outlines = gnd_outline_by_layer.get(lyr, [])
+            fills = gnd_filled_by_layer.get(lyr, [])
+            if not outlines and not fills:
+                continue
+            if outlines:
+                cov = _safe_union(outlines).intersection(analog_bbox).area / analog_bbox.area
+                if cov < 0.50:
+                    continue
+            fill_area = _safe_union(fills).intersection(analog_bbox).area if fills else 0.0
+            fill_frac = fill_area / analog_bbox.area
+            void_frac = max(0.0, 1.0 - fill_frac)
+            row = {
+                "layer": lyr,
+                "analog_refs": analog_refs,
+                "analog_bbox_mm": [round(v, 3) for v in analog_bbox.bounds],
+                "fill_fraction": round(fill_frac, 4),
+                "void_fraction": round(void_frac, 4),
+                "min_required_fill_fraction": 0.70,
+                "excessive_void": fill_frac < 0.70,
+            }
+            analog_void_rows.append(row)
+            if fill_frac < 0.70:
+                findings.append(
+                    {
+                        "code": "ANALOG_GROUND_VOID_EXCESSIVE",
+                        "severity": "error" if strict else "warning",
+                        **row,
+                        "detail": (
+                            f"Analog region ({', '.join(analog_refs)}) ground plane on {lyr} has only "
+                            f"{fill_frac * 100.0:.1f}% copper fill ({void_frac * 100.0:.1f}% voided; min 70.0% required)."
+                        ),
+                    }
+                )
+
+    has_error = any(f.get("severity") == "error" for f in findings)
+    rc = EXIT_DESIGN_VIOLATION if has_error else EXIT_PASS
+    status = "DESIGN_VIOLATION" if has_error else "PASS"
+    code_counts = dict(Counter(f["code"] for f in findings))
+
+    return {
+        "schema_version": "v7.1.0",
+        "ok": not has_error,
+        "status": status,
+        "exit_code": rc,
+        "pcb": str(pcb_p),
+        "intent_path": str(resolved_intent_path) if resolved_intent_path else None,
+        "copper_oz": eff_copper_oz,
+        "temp_rise_c": float(temp_rise_c),
+        "strict": bool(strict),
+        "finding_counts": code_counts,
+        "findings": findings,
+        "checks": {
+            "power_pour_adequacy": power_pour_rows,
+            "power_zone_fragmentation": fragmented_rows,
+            "trace_under_power_inductor": inductor_hits,
+            "isolation_domains": {
+                "domains": iso_info["domains"],
+                "straddlers": iso_info["straddlers"],
+                "mounting_hole_violations": mh_violations,
+                "creepage_pinches": creepage_pinches,
+            },
+            "kelvin_pairs": kelvin_rows,
+            "analog_ground_voiding": analog_void_rows,
+        },
+        "summary": {
+            "status": status,
+            "exit_code": rc,
+            "error_count": sum(1 for f in findings if f.get("severity") == "error"),
+            "warning_count": sum(1 for f in findings if f.get("severity") == "warning"),
+            "finding_counts": code_counts,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Comprehensive Self-Test Suite (All Algorithms on Synthetic KiCad 10 PCBs)
 # ---------------------------------------------------------------------------
 
 def run_self_test() -> tuple[int, dict[str, Any]]:
@@ -7550,6 +9310,190 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
                 }
             )
 
+            # Test 10 (v7.1.0): Algorithm G — High-Current Power-Pour Pre-Router + Inductor Keepout + BoardTransaction
+            p_pp_dir = td / "v71_power_pour"
+            p_pp_dir.mkdir()
+            p_pp = p_pp_dir / "pwr_stage.kicad_pcb"
+            p_pp.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 60 40) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "VBUS") (net 2 "SW") (net 3 "VOUT") (net 4 "GND")\n'
+                '  (footprint "FET:Q1" (layer "F.Cu") (at 10 20)\n'
+                '    (property "Reference" "Q1")\n'
+                '    (pad "1" smd rect (at 0 -2) (size 2.0 2.0) (layers "F.Cu") (net 1 "VBUS"))\n'
+                '    (pad "2" smd rect (at 0 2) (size 2.0 2.0) (layers "F.Cu") (net 2 "SW"))\n'
+                '  )\n'
+                '  (footprint "Cap:C1" (layer "F.Cu") (at 18 18)\n'
+                '    (property "Reference" "C1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1.6 1.6) (layers "F.Cu") (net 1 "VBUS"))\n'
+                '    (pad "2" smd rect (at 0 4) (size 1.6 1.6) (layers "F.Cu") (net 4 "GND"))\n'
+                '  )\n'
+                '  (footprint "Ind:L_PWR" (layer "F.Cu") (at 32 20)\n'
+                '    (property "Reference" "L1")\n'
+                '    (pad "1" smd rect (at -5 0) (size 3.0 6.0) (layers "F.Cu") (net 2 "SW"))\n'
+                '    (pad "2" smd rect (at 5 0) (size 3.0 6.0) (layers "F.Cu") (net 3 "VOUT"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            (p_pp_dir / "pwr_stage.kicad_pro").write_text('{"board":{}}', encoding="utf-8")
+            pp_sha_before = hashlib.sha256(p_pp.read_bytes()).hexdigest()
+            res_pp_dry = run_power_pour(
+                p_pp,
+                {"VBUS": 10.0, "SW": 10.0},
+                copper_oz=2.0,
+                temp_rise_c=20.0,
+                dry_run=True,
+            )
+            pp_sha_after_dry = hashlib.sha256(p_pp.read_bytes()).hexdigest()
+            res_pp_apply = run_power_pour(
+                p_pp,
+                {"VBUS": 10.0, "SW": 10.0},
+                copper_oz=2.0,
+                temp_rise_c=20.0,
+                dry_run=False,
+            )
+            # Re-run must be idempotent (no duplicate zones or keepouts!)
+            res_pp_rerun = run_power_pour(
+                p_pp,
+                {"VBUS": 10.0, "SW": 10.0},
+                copper_oz=2.0,
+                temp_rise_c=20.0,
+                dry_run=False,
+            )
+            pp_txt_after = p_pp.read_text(encoding="utf-8")
+            ipc_10a_2oz = ipc2152_outer_track_width_mm(10.0, copper_oz=2.0, temp_rise_c=20.0)["required_width_mm"]
+            tests.append(
+                {
+                    "name": "v71_power_pour_ipc2152_zone_inductor_keepout_and_idempotency",
+                    "passed": (
+                        2.0 < ipc_10a_2oz < 3.0
+                        and res_pp_dry["ok"] is True
+                        and pp_sha_after_dry == pp_sha_before
+                        and len(res_pp_dry["synthesized_zones"]) == 2
+                        and len(res_pp_dry["inductor_keepouts_added"]) == 1
+                        and res_pp_apply["ok"] is True
+                        and res_pp_apply["transaction"]["mutated"] is True
+                        and "(keepout (tracks not_allowed)" in pp_txt_after
+                        and "(connect_pads (clearance 0.25))" in pp_txt_after
+                        and len(res_pp_rerun["synthesized_zones"]) == 0
+                        and len(res_pp_rerun["inductor_keepouts_added"]) == 0
+                    ),
+                    "ipc_10a_2oz_mm": ipc_10a_2oz,
+                    "zones_added": len(res_pp_apply["synthesized_zones"]),
+                    "keepouts_added": len(res_pp_apply["inductor_keepouts_added"]),
+                    "rerun_zones": len(res_pp_rerun["synthesized_zones"]),
+                    "rerun_keepouts": len(res_pp_rerun["inductor_keepouts_added"]),
+                }
+            )
+
+            # Test 11 (v7.1.0): Algorithm H — Copper Craftsmanship & Isolation Barrier Audit (all 7 codes)
+            p_aud = td / "v71_audit.kicad_pcb"
+            p_aud.write_text(
+                '(kicad_pcb (version 20241229)\n'
+                '  (layers (0 "F.Cu" signal) (1 "In1.Cu" power) (31 "B.Cu" signal))\n'
+                '  (gr_rect (start 0 0) (end 80 60) (layer "Edge.Cuts") (stroke (width 0.1)))\n'
+                '  (net 0 "") (net 1 "VBUS") (net 2 "SW") (net 3 "VOUT") (net 4 "GND")\n'
+                '  (net 5 "SIG_NOISY") (net 6 "ISO_GND") (net 7 "ISO_SIG") (net 8 "PRI_SIG")\n'
+                '  (net 9 "CH1_SP") (net 10 "CH1_SN") (net 11 "AVDD")\n'
+                # High-current VBUS with only 1.0mm trace (no pour -> POWER_NET_MISSING_POUR)
+                '  (segment (start 5 10) (end 20 10) (width 1.0) (layer "F.Cu") (net 1))\n'
+                # Fragmented SW zone on F.Cu (2 disconnected filled_polygons -> POWER_ZONE_FRAGMENTED)
+                '  (zone (net 2) (net_name "SW") (layer "F.Cu")\n'
+                '    (polygon (pts (xy 5 15) (xy 25 15) (xy 25 25) (xy 5 25)))\n'
+                '    (filled_polygon (layer "F.Cu") (pts (xy 5 15) (xy 12 15) (xy 12 22) (xy 5 22)))\n'
+                '    (filled_polygon (layer "F.Cu") (pts (xy 18 15) (xy 25 15) (xy 25 22) (xy 18 22)))\n'
+                '  )\n'
+                # Power inductor L1 with foreign F.Cu signal trace SIG_NOISY underneath (-> TRACE_UNDER_POWER_INDUCTOR)
+                '  (footprint "Ind:L1" (layer "F.Cu") (at 35 15)\n'
+                '    (property "Reference" "L1")\n'
+                '    (pad "1" smd rect (at -5 0) (size 3 6) (layers "F.Cu") (net 2 "SW"))\n'
+                '    (pad "2" smd rect (at 5 0) (size 3 6) (layers "F.Cu") (net 3 "VOUT"))\n'
+                '  )\n'
+                '  (segment (start 30 15) (end 40 15) (width 0.2) (layer "F.Cu") (net 5))\n'
+                # Isolation barrier: straddler U_ISO, primary diode D1, isolated diode D4 at 1.2 mm (-> ISOLATION_CREEPAGE_PINCH)
+                '  (footprint "ISO:U_ISO" (layer "F.Cu") (at 55 30)\n'
+                '    (property "Reference" "U2")\n'
+                '    (pad "1" smd rect (at -4 0) (size 1 1) (layers "F.Cu") (net 4 "GND"))\n'
+                '    (pad "2" smd rect (at 4 0) (size 1 1) (layers "F.Cu") (net 6 "ISO_GND"))\n'
+                '  )\n'
+                '  (footprint "Diode:D1" (layer "F.Cu") (at 52 15)\n'
+                '    (property "Reference" "D1")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 4 "GND"))\n'
+                '    (pad "2" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 8 "PRI_SIG"))\n'
+                '  )\n'
+                '  (footprint "Diode:D4" (layer "F.Cu") (at 54.2 15)\n'
+                '    (property "Reference" "D4")\n'
+                '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 6 "ISO_GND"))\n'
+                '    (pad "2" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 7 "ISO_SIG"))\n'
+                '  )\n'
+                # Mounting hole H3 bridging GND and ISO_GND within washer+creepage (-> MOUNTING_HOLE_IN_ISOLATION_BARRIER)
+                '  (footprint "MountingHole:MountingHole_3.2mm_M3" (layer "F.Cu") (at 55 45)\n'
+                '    (property "Reference" "H3")\n'
+                '    (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))\n'
+                '  )\n'
+                '  (zone (net 4) (net_name "GND") (layer "B.Cu")\n'
+                '    (polygon (pts (xy 2 2) (xy 53 2) (xy 53 58) (xy 2 58)))\n'
+                '    (filled_polygon (layer "B.Cu") (pts (xy 2 2) (xy 53 2) (xy 53 20) (xy 2 20)))\n'
+                '    (filled_polygon (layer "B.Cu") (pts (xy 48 40) (xy 53 40) (xy 53 50) (xy 48 50)))\n'
+                '  )\n'
+                '  (zone (net 6) (net_name "ISO_GND") (layer "B.Cu")\n'
+                '    (polygon (pts (xy 57 38) (xy 78 38) (xy 78 58) (xy 57 58)))\n'
+                '    (filled_polygon (layer "B.Cu") (pts (xy 57 38) (xy 78 38) (xy 78 58) (xy 57 58)))\n'
+                '  )\n'
+                # Kelvin pair CH1_SP (10mm) vs CH1_SN (25mm) -> delta 15mm (-> KELVIN_PAIR_LENGTH_MISMATCH)
+                '  (segment (start 10 35) (end 20 35) (width 0.2) (layer "F.Cu") (net 9))\n'
+                '  (segment (start 10 38) (end 35 38) (width 0.2) (layer "F.Cu") (net 10))\n'
+                # Analog ADC U1 in voided B.Cu ground region [10..30, 30..50] (-> ANALOG_GROUND_VOID_EXCESSIVE)
+                '  (footprint "Pkg:QFP32" (layer "F.Cu") (at 20 40)\n'
+                '    (property "Reference" "U1")\n'
+                '    (property "Value" "ADC24_8CH")\n'
+                '    (pad "1" smd rect (at -3 -3) (size 0.5 0.5) (layers "F.Cu") (net 9 "CH1_SP"))\n'
+                '    (pad "2" smd rect (at -2 -3) (size 0.5 0.5) (layers "F.Cu") (net 10 "CH1_SN"))\n'
+                '    (pad "3" smd rect (at -1 -3) (size 0.5 0.5) (layers "F.Cu") (net 11 "AVDD"))\n'
+                '    (pad "4" smd rect (at 0 -3) (size 0.5 0.5) (layers "F.Cu") (net 4 "GND"))\n'
+                '    (pad "5" smd rect (at 1 -3) (size 0.5 0.5) (layers "F.Cu") (net 4 "GND"))\n'
+                '    (pad "6" smd rect (at 2 -3) (size 0.5 0.5) (layers "F.Cu") (net 4 "GND"))\n'
+                '    (pad "7" smd rect (at 3 -3) (size 0.5 0.5) (layers "F.Cu") (net 4 "GND"))\n'
+                '    (pad "8" smd rect (at 3 3) (size 0.5 0.5) (layers "F.Cu") (net 4 "GND"))\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            res_aud = audit_copper_craftsmanship(
+                p_aud,
+                power_nets={"VBUS": 10.0, "SW": 10.0},
+                copper_oz=1.0,
+                temp_rise_c=20.0,
+                m3_washer_radius_mm=3.5,
+                creepage_min_mm=2.5,
+            )
+            aud_codes = {f["code"] for f in res_aud["findings"]}
+            expected_codes = {
+                "POWER_NET_MISSING_POUR",
+                "POWER_ZONE_FRAGMENTED",
+                "TRACE_UNDER_POWER_INDUCTOR",
+                "MOUNTING_HOLE_IN_ISOLATION_BARRIER",
+                "ISOLATION_CREEPAGE_PINCH",
+                "KELVIN_PAIR_LENGTH_MISMATCH",
+                "ANALOG_GROUND_VOID_EXCESSIVE",
+            }
+            pinch_refs = {(f.get("ref_a"), f.get("ref_b")) for f in res_aud["findings"] if f["code"] == "ISOLATION_CREEPAGE_PINCH"}
+            tests.append(
+                {
+                    "name": "v71_copper_craftsmanship_and_isolation_audit_all_7_gates",
+                    "passed": (
+                        res_aud["exit_code"] == EXIT_DESIGN_VIOLATION
+                        and expected_codes.issubset(aud_codes)
+                        and (("D1", "D4") in pinch_refs or ("D4", "D1") in pinch_refs)
+                    ),
+                    "detected_codes": sorted(aud_codes),
+                    "missing_codes": sorted(expected_codes - aud_codes),
+                    "pinch_refs": sorted(pinch_refs),
+                }
+            )
+
     except Exception as exc:
         return EXIT_VALIDATION_INCOMPLETE, {
             "schema_version": SCHEMA_VERSION,
@@ -7580,22 +9524,130 @@ def run_self_test() -> tuple[int, dict[str, Any]]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Pure-MIT PCB Routing & Copper-Repair Algorithm Engine (v7.0.0).")
+    p = argparse.ArgumentParser(description="Pure-MIT PCB Routing & Copper-Repair Algorithm Engine (v7.1.0).")
     p.add_argument("--self-test", action="store_true", help="Run built-in algorithm self-test suite")
+    p.add_argument("--pcb", type=Path, default=None, help="Target .kicad_pcb file")
+    p.add_argument(
+        "--action",
+        choices=["power-pour", "audit-copper"],
+        default=None,
+        help="Standalone algorithm action to run directly",
+    )
+    p.add_argument("--power-pour", action="store_true", help="Run high-current power-pour pre-router & inductor keepouts")
+    p.add_argument("--audit-copper", action="store_true", help="Run copper craftsmanship & isolation barrier audit")
+    p.add_argument(
+        "--power-net",
+        action="append",
+        default=[],
+        help="High-current power net spec 'NET:AMPS' (repeatable, e.g. --power-net VBUS:10.0)",
+    )
+    p.add_argument("--copper-oz", type=float, default=None, help="Outer copper weight in oz (default: intent fab.copper_oz or 1.0)")
+    p.add_argument("--temp-rise-c", type=float, default=20.0, help="Allowed IPC-2152 temperature rise in C (default: 20.0)")
+    p.add_argument("--clearance-mm", type=float, default=0.25, help="Synthesized power-pour clearance in mm (default: 0.25)")
+    p.add_argument("--no-inductor-keepouts", action="store_true", help="Skip adding F.Cu signal keepouts under power inductors")
+    p.add_argument("--intent", type=Path, default=None, help="Optional design.intent.json path")
+    p.add_argument("--dry-run", action="store_true", help="Compute power-pour synthesis without mutating the .kicad_pcb")
+    p.add_argument("--out-pcb", type=Path, default=None, help="Optional output .kicad_pcb path (default: atomic in-place)")
+    p.add_argument("--m3-washer-radius-mm", type=float, default=3.5, help="M3 washer radius in mm for isolation barrier audit (default: 3.5)")
+    p.add_argument("--creepage-min-mm", type=float, default=2.5, help="Minimum isolation creepage in mm (default: 2.5)")
+    p.add_argument("--kelvin-pair", action="append", default=[], help="Explicit Kelvin pair 'NET_P:NET_N' (repeatable)")
+    p.add_argument("--isolation-domain", action="append", default=[], help="Explicit isolation domain 'NAME:NET1,NET2' (repeatable)")
+    p.add_argument("--analog-bbox", default="", help="Optional analog region bbox 'XMIN,YMIN,XMAX,YMAX' in mm")
+    p.add_argument("--strict", action="store_true", help="Treat warning-level copper craftsmanship issues (e.g. analog voiding) as errors")
     p.add_argument("--output-json", "--out", type=Path, help="Optional JSON output report path")
     return p.parse_args(argv)
 
 
+def _parse_cli_kelvin_pairs(raw_pairs: list[str]) -> list[tuple[str, str]] | None:
+    if not raw_pairs:
+        return None
+    out: list[tuple[str, str]] = []
+    for item in raw_pairs:
+        if ":" in item:
+            a, b = item.split(":", 1)
+            if a.strip() and b.strip():
+                out.append((a.strip(), b.strip()))
+    return out or None
+
+
+def _parse_cli_isolation_domains(raw_domains: list[str]) -> dict[str, list[str]] | None:
+    if not raw_domains:
+        return None
+    out: dict[str, list[str]] = {}
+    for item in raw_domains:
+        if ":" in item:
+            name, nets_csv = item.split(":", 1)
+            nets = [x.strip() for x in nets_csv.split(",") if x.strip()]
+            if name.strip() and nets:
+                out[name.strip()] = nets
+    return out or None
+
+
+def _parse_cli_bbox(raw_bbox: str) -> tuple[float, float, float, float] | None:
+    if not raw_bbox or not raw_bbox.strip():
+        return None
+    parts = [s.strip() for s in raw_bbox.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"Invalid --analog-bbox {raw_bbox!r}; expected 'XMIN,YMIN,XMAX,YMAX'")
+    return (float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3]))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    action = args.action
+    if args.power_pour:
+        action = "power-pour"
+    elif args.audit_copper:
+        action = "audit-copper"
+
     if args.self_test:
         rc, report = run_self_test()
+    elif action in ("power-pour", "audit-copper"):
+        if not args.pcb:
+            rc = EXIT_VALIDATION_INCOMPLETE
+            report = {
+                "schema_version": "v7.1.0",
+                "status": "VALIDATION_INCOMPLETE",
+                "error": f"--pcb is required for --action {action}",
+            }
+        else:
+            intent_data, _ = _load_design_intent(args.intent, args.pcb)
+            eff_oz = float(args.copper_oz) if args.copper_oz is not None else float(_extract_intent_copper_oz(intent_data) or 1.0)
+            p_nets = _parse_power_net_specs(args.power_net) if args.power_net else None
+            if action == "power-pour":
+                report = run_power_pour(
+                    args.pcb,
+                    p_nets,
+                    copper_oz=eff_oz,
+                    temp_rise_c=args.temp_rise_c,
+                    clearance_mm=args.clearance_mm,
+                    add_inductor_keepouts=not args.no_inductor_keepouts,
+                    dry_run=args.dry_run,
+                    intent_path=args.intent,
+                    out_pcb=args.out_pcb,
+                )
+                rc = int(report.get("exit_code", EXIT_PASS if report.get("ok") else EXIT_VALIDATION_INCOMPLETE))
+            else:
+                report = audit_copper_craftsmanship(
+                    args.pcb,
+                    power_nets=p_nets,
+                    isolation_domains=_parse_cli_isolation_domains(args.isolation_domain),
+                    kelvin_pairs=_parse_cli_kelvin_pairs(args.kelvin_pair),
+                    copper_oz=eff_oz,
+                    temp_rise_c=args.temp_rise_c,
+                    m3_washer_radius_mm=args.m3_washer_radius_mm,
+                    creepage_min_mm=args.creepage_min_mm,
+                    intent_path=args.intent,
+                    analog_region_bbox=_parse_cli_bbox(args.analog_bbox),
+                    strict=args.strict,
+                )
+                rc = int(report.get("exit_code", EXIT_PASS if report.get("ok") else EXIT_DESIGN_VIOLATION))
     else:
         rc = EXIT_VALIDATION_INCOMPLETE
         report = {
             "schema_version": SCHEMA_VERSION,
             "status": "VALIDATION_INCOMPLETE",
-            "error": "Invoke via staged_route.py CLI or pass --self-test",
+            "error": "Invoke via staged_route.py CLI or pass --self-test / --power-pour / --action audit-copper",
         }
     report["exit_code"] = rc
     report["tool_sha256"] = TOOL_SHA256

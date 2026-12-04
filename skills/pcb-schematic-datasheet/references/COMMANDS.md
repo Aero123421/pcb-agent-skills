@@ -135,3 +135,12 @@ kicad-happy bom analyze board.kicad_sch --json > "$WORK_TMP/kh_bom.json"
 LC_ALL=C "$KICAD_CLI" sch export netlist --format kicadxml \
   --output "$WORK_TMP/netlist.xml" board.kicad_sch
 ```
+
+
+## 5. v7.1.0 Schematic Visual & Wire-Connectivity Gate
+```bash
+# Audit intra-block direct wiring (anti-label-soup), power:* symbols, hierarchical sheet pins,
+# text/wire collisions, title block completeness, and sheet utilization:
+pcbx check sch-visual --sch board.kicad_sch --out verify/sch_visual.json
+pcbx check sch-visual --sch board.kicad_sch --check-svg --strict --out verify/sch_visual.json
+```
